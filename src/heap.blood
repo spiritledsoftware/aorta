@@ -6,6 +6,8 @@ priv const MAX_DENSE_HOLE_GAP: u64 = 1024
 priv const DEFAULT_GC_THRESHOLD: u64 = 2048
 priv const DEFAULT_ELEM_GC_THRESHOLD: u64 = 65536
 priv const DEFAULT_AB_GC_THRESHOLD: u64 = 524288
+pub const HEAP_TAG_WEAKREF: i32 = -1001
+pub const HEAP_TAG_FINALIZATION_REG: i32 = -1002
 
 /// Compact arena-indexed heap, runtime object model, and mark-sweep GC for Aorta.
 pub struct Heap {
@@ -54,6 +56,9 @@ pub struct Heap {
     pub ab_gc_threshold: u64
     pub active_join_objs: Vec<u32>
     pub active_err_objs: Vec<u32>
+    pub pending_finalizations: Vec<(u32, u64)>
+    pub kept_objects: Vec<u32>
+    pub proto_has_indexed_prop: bool
 
     // Cached intrinsic prototype & global object IDs.
     pub object_proto: u32
@@ -158,6 +163,9 @@ pub fn Heap.new() -> Heap {
         ab_gc_threshold: DEFAULT_AB_GC_THRESHOLD
         active_join_objs: []
         active_err_objs: []
+        pending_finalizations: []
+        kept_objects: []
+        proto_has_indexed_prop: false
         object_proto: NO_OBJ
         function_proto: NO_OBJ
         array_proto: NO_OBJ
@@ -842,6 +850,11 @@ pub fn Heap.set_prop_data(mut h: Heap, obj_id: u32, key: u64, val: Val, attrs: u
     let (new_shape, slot) = h.shapes.transition_add(old_shape, key, data_attrs)
     h.objects[oidx].shape_id = new_shape
     set_obj_slot(mut h, obj_id, slot, val)
+    if (obj_id == h.array_proto || obj_id == h.object_proto) && !prop_key_is_sym(key) {
+        if h.strings.parse_array_index(prop_key_id(key)) is .Some(_) {
+            h.proto_has_indexed_prop = true
+        }
+    }
     true
 }
 
@@ -917,6 +930,11 @@ pub fn Heap.define_own_data_prop(mut h: Heap, obj_id: u32, key: u64, val: Val, a
     let (new_shape, slot) = h.shapes.transition_add(old_shape, key, data_attrs)
     h.objects[oidx].shape_id = new_shape
     set_obj_slot(mut h, obj_id, slot, val)
+    if (obj_id == h.array_proto || obj_id == h.object_proto) && !prop_key_is_sym(key) {
+        if h.strings.parse_array_index(prop_key_id(key)) is .Some(_) {
+            h.proto_has_indexed_prop = true
+        }
+    }
     true
 }
 
@@ -994,6 +1012,11 @@ pub fn Heap.define_own_accessor(
     let (new_shape, slot) = h.shapes.transition_add(old_shape, key, acc_attrs)
     h.objects[oidx].shape_id = new_shape
     set_obj_slot(mut h, obj_id, slot, Val.int32(acc_id.to_i32()))
+    if (obj_id == h.array_proto || obj_id == h.object_proto) && !prop_key_is_sym(key) {
+        if h.strings.parse_array_index(prop_key_id(key)) is .Some(_) {
+            h.proto_has_indexed_prop = true
+        }
+    }
     true
 }
 
@@ -1092,6 +1115,25 @@ pub fn Heap.has_prop(h: Heap, obj_id: u32, key: u64) -> bool {
 }
 
 /// Returns own property keys of `obj_id` in exact ECMA-262 `OrdinaryOwnPropertyKeys` order:
+/// Returns `true` if `obj_id`'s shape contains any array-index property key (e.g. `"0"`).
+pub fn Heap.has_shape_indexed_prop(h: Heap, obj_id: u32) -> bool {
+    let oidx: u64 = obj_id.to_u64()
+    if oidx >= h.objects.len() {
+        return false
+    }
+    let sid = h.objects[oidx].shape_id.to_u64()
+    let entries = h.shapes.shapes[sid].entries.view_of()
+    for i in 0..entries.len() {
+        let k = entries[i].key
+        if !prop_key_is_sym(k) {
+            if h.strings.parse_array_index(prop_key_id(k)) is .Some(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// 1. Array indices in ascending numeric order
 /// 2. String keys in chronological creation order
 /// 3. Symbol keys in chronological creation order (when `include_symbols` is true)
@@ -1846,10 +1888,16 @@ pub fn Heap.gc_collect(mut h: Heap, roots: [Val]) {
         }
     }
 
-    // 2. Mark caller-provided root values.
+    // 2. Mark caller-provided root values and kept WeakRef objects (pending_finalizations do NOT root registries).
     for i in 0..roots.len() {
         gc_mark_val(mut h, mut worklist, mut str_marks, roots[i])
     }
+    for i in 0..h.kept_objects.len() {
+        gc_mark_obj(mut h, mut worklist, h.kept_objects[i])
+    }
+
+    let weakref_maps: Vec<u64> = []
+    let finalreg_objs: Vec<(u32, u64)> = []
 
     // 3. Iterative graph traversal.
     while worklist.len() > 0 {
@@ -1963,11 +2011,38 @@ pub fn Heap.gc_collect(mut h: Heap, roots: [Val]) {
                 .WeakMap => {
                     if ex < h.maps.len() {
                         let mlen: u64 = h.maps[ex].entries.len()
-                        for i in 0..mlen {
-                            let me: MapEntry = h.maps[ex].entries[i]
-                            if !me.deleted {
-                                gc_mark_val(mut h, mut worklist, mut str_marks, me.key)
-                                gc_mark_val(mut h, mut worklist, mut str_marks, me.value)
+                        if mlen > 0 && h.maps[ex].entries[0].key.is_int32() {
+                            let tag_i = h.maps[ex].entries[0].key.as_int32()
+                            if tag_i == HEAP_TAG_WEAKREF {
+                                // WeakRef target is traced weakly and cleared after marking if dead.
+                                weakref_maps.push(ex)
+                            } else if tag_i == HEAP_TAG_FINALIZATION_REG {
+                                // Mark cleanup callback strongly; targets/tokens are weak, holdings are strong.
+                                gc_mark_val(mut h, mut worklist, mut str_marks, h.maps[ex].entries[0].value)
+                                let fi: u64 = 1
+                                while fi + 1 < mlen {
+                                    if !h.maps[ex].entries[fi].deleted {
+                                        gc_mark_val(mut h, mut worklist, mut str_marks, h.maps[ex].entries[fi + 1].value)
+                                    }
+                                    fi += 2
+                                }
+                                finalreg_objs.push((oid, ex))
+                            } else {
+                                for i in 0..mlen {
+                                    let me: MapEntry = h.maps[ex].entries[i]
+                                    if !me.deleted {
+                                        gc_mark_val(mut h, mut worklist, mut str_marks, me.key)
+                                        gc_mark_val(mut h, mut worklist, mut str_marks, me.value)
+                                    }
+                                }
+                            }
+                        } else {
+                            for i in 0..mlen {
+                                let me: MapEntry = h.maps[ex].entries[i]
+                                if !me.deleted {
+                                    gc_mark_val(mut h, mut worklist, mut str_marks, me.key)
+                                    gc_mark_val(mut h, mut worklist, mut str_marks, me.value)
+                                }
                             }
                         }
                     }
@@ -2051,6 +2126,69 @@ pub fn Heap.gc_collect(mut h: Heap, roots: [Val]) {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    // 3.5. Clear dead WeakRef targets, prune dead FinalizationRegistries from pending_finalizations,
+    // and enqueue newly dead FinalizationRegistry entries before sweep.
+    for wi in 0..weakref_maps.len() {
+        let mid = weakref_maps[wi]
+        if mid < h.maps.len() && h.maps[mid].entries.len() > 0 {
+            let tgt = h.maps[mid].entries[0].value
+            if tgt.is_object() {
+                let tid = tgt.as_id().to_u64()
+                if tid < h.objects.len() && h.objects[tid].alive && !h.objects[tid].marked {
+                    h.maps[mid].entries[0].value = Val.undefined()
+                }
+            }
+        }
+    }
+    if h.pending_finalizations.len() > 0 {
+        let kept_pf: Vec<(u32, u64)> = []
+        for pfi in 0..h.pending_finalizations.len() {
+            let (reg_oid, eidx) = h.pending_finalizations[pfi]
+            let ridx = reg_oid.to_u64()
+            if ridx < h.objects.len() && h.objects[ridx].alive && h.objects[ridx].marked {
+                kept_pf.push((reg_oid, eidx))
+            }
+        }
+        h.pending_finalizations = move kept_pf
+    }
+    for fri in 0..finalreg_objs.len() {
+        let (reg_oid, mid) = finalreg_objs[fri]
+        if mid < h.maps.len() && h.maps[mid].entries.len() > 0 {
+            let mlen = h.maps[mid].entries.len()
+            let fi: u64 = 1
+            while fi + 1 < mlen {
+                if !h.maps[mid].entries[fi].deleted {
+                    let already_queued = h.maps[mid].entries[fi + 1].key.is_int32()
+                        && h.maps[mid].entries[fi + 1].key.as_int32() == 1
+                    if !already_queued {
+                        let tgt = h.maps[mid].entries[fi].value
+                        let dead = if tgt.is_object() {
+                            let tid = tgt.as_id().to_u64()
+                            tid < h.objects.len() && h.objects[tid].alive && !h.objects[tid].marked
+                        } else {
+                            false
+                        }
+                        if dead {
+                            // Keep entry undeleted until callback fires so `unregister(token)` inside
+                            // an earlier cleanup callback can still cancel it!
+                            h.maps[mid].entries[fi].value = Val.undefined()
+                            h.maps[mid].entries[fi + 1].key = Val.int32(1)
+                            h.pending_finalizations.push((reg_oid, fi))
+                        }
+                    }
+                    let tok = h.maps[mid].entries[fi].key
+                    if tok.is_object() {
+                        let tok_id = tok.as_id().to_u64()
+                        if tok_id < h.objects.len() && h.objects[tok_id].alive && !h.objects[tok_id].marked {
+                            h.maps[mid].entries[fi].key = Val.undefined()
+                        }
+                    }
+                }
+                fi += 2
             }
         }
     }
