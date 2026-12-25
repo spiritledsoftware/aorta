@@ -1,0 +1,76 @@
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <libkern/OSCacheControl.h>
+#endif
+
+// Allocate an executable RWX/MAP_JIT page region for Blood-emitted ARM64/x86_64 code.
+uint64_t bjs_jit_alloc(uint64_t size) {
+    if (size == 0) return 0;
+    int flags = MAP_PRIVATE | MAP_ANON;
+#if defined(__APPLE__) && defined(MAP_JIT)
+    flags |= MAP_JIT;
+#endif
+    void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    return (uint64_t)(uintptr_t)p;
+}
+
+void bjs_jit_free(uint64_t addr, uint64_t size) {
+    if (addr == 0 || size == 0) return;
+    munmap((void *)(uintptr_t)addr, (size_t)size);
+}
+
+// Copy machine-code bytes into a MAP_JIT buffer at `dst_addr + offset`, handling W^X & icache.
+int32_t bjs_jit_write(uint64_t dst_addr, uint64_t offset, const uint8_t *src, size_t len) {
+    if (dst_addr == 0 || (len > 0 && src == NULL)) return -1;
+    uint8_t *dst = (uint8_t *)(uintptr_t)(dst_addr + offset);
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(0);
+#endif
+    if (len > 0) {
+        memcpy(dst, src, len);
+    }
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(dst, len);
+#elif defined(__GNUC__)
+    __builtin___clear_cache((char *)dst, (char *)(dst + len));
+#endif
+    return 0;
+}
+
+// Direct C-ABI trampolines into Blood-generated JIT entry points.
+typedef uint64_t (*bjs_fn0_t)(void);
+typedef uint64_t (*bjs_fn1_t)(uint64_t);
+typedef uint64_t (*bjs_fn2_t)(uint64_t, uint64_t);
+typedef uint64_t (*bjs_fn3_t)(uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*bjs_fn4_t)(uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*bjs_fn5_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*bjs_fn6_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
+uint64_t bjs_jit_call0(uint64_t fn_addr) {
+    return ((bjs_fn0_t)(uintptr_t)fn_addr)();
+}
+uint64_t bjs_jit_call1(uint64_t fn_addr, uint64_t a0) {
+    return ((bjs_fn1_t)(uintptr_t)fn_addr)(a0);
+}
+uint64_t bjs_jit_call2(uint64_t fn_addr, uint64_t a0, uint64_t a1) {
+    return ((bjs_fn2_t)(uintptr_t)fn_addr)(a0, a1);
+}
+uint64_t bjs_jit_call3(uint64_t fn_addr, uint64_t a0, uint64_t a1, uint64_t a2) {
+    return ((bjs_fn3_t)(uintptr_t)fn_addr)(a0, a1, a2);
+}
+uint64_t bjs_jit_call4(uint64_t fn_addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    return ((bjs_fn4_t)(uintptr_t)fn_addr)(a0, a1, a2, a3);
+}
+uint64_t bjs_jit_call5(uint64_t fn_addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    return ((bjs_fn5_t)(uintptr_t)fn_addr)(a0, a1, a2, a3, a4);
+}
+uint64_t bjs_jit_call6(uint64_t fn_addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+    return ((bjs_fn6_t)(uintptr_t)fn_addr)(a0, a1, a2, a3, a4, a5);
+}

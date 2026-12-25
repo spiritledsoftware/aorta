@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Parallel V8 mjsunit compliance test runner for BloodJS."""
+
+import argparse
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
+
+MJSUNIT_ROOT = os.path.expanduser("~/src/v8-tests/test/mjsunit")
+MJSUNIT_JS = os.path.join(MJSUNIT_ROOT, "mjsunit.js")
+
+V8_INTERNAL_DIRS = {
+    "wasm", "d8", "sandbox", "tools", "inspector", "turbolev", "turboshaft",
+    "baseline", "ignition", "lithium", "shared-memory", "async-hooks",
+    "type-profile", "lower_limits_mode", "extinction", "maglev", "compiler",
+    "opt-proto-seq", "protector-cell",
+}
+
+NATIVE_SYNTAX_RE = re.compile(r"(?:^|[^A-Za-z0-9_$])%[A-Za-z_][A-Za-z0-9_]*\s*\(", re.MULTILINE)
+FLAGS_RE = re.compile(r"^//\s*Flags:\s*(.+)$", re.MULTILINE)
+
+
+def discover_tests(suite: str, include_natives: bool, pattern: str | None) -> list[str]:
+    if suite == "core":
+        files = sorted(glob.glob(os.path.join(MJSUNIT_ROOT, "*.js")))
+    elif suite == "es":
+        files = []
+        for sub in ("es6", "es7", "es8", "es9", "harmony", "private_fields", "regexp", "parser"):
+            files.extend(glob.glob(os.path.join(MJSUNIT_ROOT, sub, "**", "*.js"), recursive=True))
+        files.sort()
+    elif suite == "standard":
+        files = sorted(glob.glob(os.path.join(MJSUNIT_ROOT, "**", "*.js"), recursive=True))
+    else:
+        sub_dir = os.path.join(MJSUNIT_ROOT, suite)
+        if os.path.isdir(sub_dir):
+            files = sorted(glob.glob(os.path.join(sub_dir, "**", "*.js"), recursive=True))
+        else:
+            files = sorted(glob.glob(os.path.join(MJSUNIT_ROOT, "**", "*.js"), recursive=True))
+
+    selected = []
+    for f in files:
+        rel = os.path.relpath(f, MJSUNIT_ROOT)
+        if rel == "mjsunit.js" or rel.endswith("-helper.js") or "/files/" in rel:
+            continue
+        parts = rel.split(os.sep)
+        if suite in ("standard",) and parts[0] in V8_INTERNAL_DIRS:
+            continue
+        if pattern and pattern not in rel:
+            continue
+        if not include_natives:
+            try:
+                with open(f, "r", errors="ignore") as fh:
+                    txt = fh.read()
+                if "--allow-natives-syntax" in txt or NATIVE_SYNTAX_RE.search(txt):
+                    continue
+                if "d8." in txt or "Realm." in txt or "Worker(" in txt:
+                    continue
+            except OSError:
+                continue
+        selected.append(f)
+    return selected
+
+
+def run_one(binary: str, test_file: str, timeout: float, allow_natives: bool) -> dict:
+    rel = os.path.relpath(test_file, MJSUNIT_ROOT)
+    cmd = [binary]
+    if allow_natives:
+        cmd.append("--allow-natives-syntax")
+    cmd.extend([MJSUNIT_JS, test_file])
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            text=True,
+            errors="replace",
+        )
+        dt = time.monotonic() - t0
+        ok = proc.returncode == 0
+        err_line = ""
+        if not ok:
+            combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+            for line in combined.splitlines():
+                line = line.strip()
+                if line:
+                    err_line = line[:160]
+                    break
+            if not err_line:
+                err_line = f"exit={proc.returncode}"
+        return {"test": rel, "status": "pass" if ok else ("crash" if proc.returncode < 0 else "fail"), "rc": proc.returncode, "dt": dt, "err": err_line}
+    except subprocess.TimeoutExpired:
+        return {"test": rel, "status": "timeout", "rc": -1, "dt": timeout, "err": "TIMEOUT"}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--binary", default=os.path.expanduser("~/src/bloodjs/target/bloodjs"))
+    ap.add_argument("--suite", default="core", help="core | es | standard | <subdir>")
+    ap.add_argument("--include-natives", action="store_true")
+    ap.add_argument("--pattern", default=None)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--timeout", type=float, default=3.0)
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4)))
+    ap.add_argument("--json-out", default=None)
+    ap.add_argument("--show-failures", type=int, default=20)
+    args = ap.parse_args()
+
+    tests = discover_tests(args.suite, args.include_natives, args.pattern)
+    if args.limit > 0:
+        tests = tests[: args.limit]
+
+    t0 = time.monotonic()
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        futs = [ex.submit(run_one, args.binary, t, args.timeout, args.include_natives) for t in tests]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+
+    elapsed = time.monotonic() - t0
+    counts = Counter(r["status"] for r in results)
+    total = len(results)
+    passed = counts["pass"]
+    pct = (100.0 * passed / total) if total else 0.0
+
+    print(f"V8 mjsunit [{args.suite}]: {passed}/{total} passed ({pct:.1f}%) | fail={counts['fail']} crash={counts['crash']} timeout={counts['timeout']} | {elapsed:.1f}s")
+
+    err_clusters = Counter()
+    by_dir = defaultdict(lambda: [0, 0])
+    for r in results:
+        d = r["test"].split(os.sep)[0] if os.sep in r["test"] else "<root>"
+        by_dir[d][1] += 1
+        if r["status"] == "pass":
+            by_dir[d][0] += 1
+        else:
+            key = re.sub(r"line \d+|:\d+|0x[0-9a-fA-F]+|\b\d+\b", "N", r["err"])[:100]
+            err_clusters[key] += 1
+
+    if len(by_dir) > 1:
+        print("\nBy directory:")
+        for d, (p, t) in sorted(by_dir.items(), key=lambda kv: -kv[1][1])[:15]:
+            print(f"  {d:20s}: {p:4d}/{t:4d} ({100.0*p/t:5.1f}%)")
+
+    if err_clusters and args.show_failures > 0:
+        print(f"\nTop {args.show_failures} failure clusters:")
+        for msg, cnt in err_clusters.most_common(args.show_failures):
+            print(f"  [{cnt:4d}] {msg}")
+
+    if args.json_out:
+        with open(args.json_out, "w") as fh:
+            json.dump({"suite": args.suite, "total": total, "passed": passed, "counts": dict(counts), "results": results}, fh, indent=2)
+
+
+if __name__ == "__main__":
+    main()
