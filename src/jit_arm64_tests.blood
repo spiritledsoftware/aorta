@@ -765,3 +765,140 @@ test "jit_arm64 OSR native: general scalar Float64Loop + non-numeric bailout + -
         assert regs[1] == aorta.VAL_UNDEFINED
     }
 }
+
+// ---------------------------------------------------------------------------
+// 9. Self-Recursive Upvalue JIT (CJS-wrapped `fib`) + Rebinding Soundness
+// ---------------------------------------------------------------------------
+
+priv const CJS_FIB_JS: str = "(function(exports, require, module, __filename, __dirname) {\n  function fib(n) {\n    if (n < 2) return n;\n    return fib(n - 1) + fib(n - 2);\n  }\n  return fib(35);\n})();\n"
+
+test "jit_arm64: self-recursive upvalue analysis accepts 1-upval CJS fib and rejects multi-upval" {
+    let (fib_fn, fib_id) = compile_js_fn(CJS_FIB_JS, "fib")?
+    assert fib_fn.upval_descs.len() == 1
+    assert jit_analyze_func(fib_fn, fib_id) == .Some(.Int32Pure)
+
+    // Function capturing an extra outer variable alongside self must be rejected.
+    let multi_src: str = "(function() { let base = 1; function f(n) { if (n < 2) return base; return f(n - 1) + f(n - 2); } return f(10); })();"
+    let (multi_fn, multi_id) = compile_js_fn(multi_src, "f")?
+    assert multi_fn.upval_descs.len() == 2
+    assert jit_analyze_func(multi_fn, multi_id) == .None
+}
+
+test "jit_arm64 native: CJS self-recursive upvalue fib(35) and rebinding soundness" {
+    if !is_macos_arm64() { return }
+    let (fib_fn, fib_id) = compile_js_fn(CJS_FIB_JS, "fib")?
+
+    provide { aorta.jit_ffi.JitMem, std.sys.Host } {
+        let pool: aorta.arm64.JitPool = aorta.arm64.JitPool.new()
+        defer pool.destroy()
+
+        let .Some(compiled) = jit_compile_func(mut pool, fib_fn, fib_id) else {
+            assert false
+            return
+        }
+        assert compiled.tier == .Int32Pure
+        assert compiled.self_upval_idx == 0
+        assert compiled.self_name == aorta.STR_EMPTY
+
+        let t0: u64 = std.sys.Clock.now()
+        let args35: Vec<aorta.Val> = [aorta.Val.int32(35)]
+        let r35: u64 = jit_invoke(compiled, args35.view_of())
+        let t1: u64 = std.sys.Clock.now()
+        assert r35 == aorta.Val.int32(9227465).bits
+        let ms: f64 = (t1 - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.eprintln("[jit_arm64] CJS upval fib(35) = 9227465 in ${ms} ms (${compiled.code_size} bytes)")
+
+        // End-to-end VM execution + rebinding soundness check:
+        // Rebinding `fib` inside the CJS closure MUST invalidate the upvalue guard and fall back to interpreter.
+        let vm: aorta.Vm = aorta.Vm.new()
+        defer vm.destroy()
+        let rebind_src: str = "(function(exports, require, module, __filename, __dirname) {\n  function fib(n) {\n    if (n < 2) return n;\n    return fib(n - 1) + fib(n - 2);\n  }\n  const orig = fib;\n  const a = orig(20);\n  fib = function(x) { return x * 10; };\n  const b = orig(5);\n  return a * 1000 + b;\n})();\n"
+        let res = vm.eval_script_jit(rebind_src) catch {
+            aorta.JsThrow { .. } => {
+                assert false
+                return
+            }
+        }
+        // fib(20) = 6765; after rebind, orig(5) = fib(4) + fib(3) = 40 + 30 = 70.
+        assert res.is_int32()
+        assert res.as_int32() == 6765070
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. EventEmitter.emit Guarded OSR Listener Inlining + Deopt & Mutation Soundness
+// ---------------------------------------------------------------------------
+
+test "jit_arm64 OSR native: EventEmitter.emit inlining (1M iters) + overflow deopt + mutation soundness" {
+    if !is_macos_arm64() { return }
+
+    provide { aorta.jit_ffi.JitMem, std.sys.Host } {
+        let vm: aorta.Vm = aorta.Vm.new()
+        defer vm.destroy()
+
+        // 1. Exact 08_events_emit benchmark loop: 1,000,000 iterations with wrapping `| 0`.
+        let t0: u64 = std.sys.Clock.now()
+        let src_1m: str = "(function() {\n  const { EventEmitter } = require('node:events');\n  const ee = new EventEmitter();\n  let acc = 0;\n  ee.on('tick', (a, b) => {\n    acc = (acc + a + b) | 0;\n  });\n  for (let i = 0; i < 1000000; i++) {\n    ee.emit('tick', i, 1);\n  }\n  return acc;\n})();\n"
+        let r1 = vm.eval_script_jit(src_1m) catch {
+            aorta.JsThrow { .. } => {
+                assert false
+                return
+            }
+        }
+        let t1: u64 = std.sys.Clock.now()
+        // (1000000 * 1000001 / 2) | 0 == 500000500000 | 0 == 1784293664
+        assert r1.is_int32()
+        assert r1.as_int32() == 1784293664
+        // Confirm an EventEmitter OSR loop was actually compiled and cached.
+        let compiled_ee_osr: bool = false
+        vm.jit_osr_loops.for_each { _, opt =>
+            if opt is .Some(osr) {
+                if osr.ee_guard.is_some() {
+                    compiled_ee_osr = true
+                }
+            }
+        }
+        assert compiled_ee_osr
+        let ms: f64 = (t1 - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.eprintln("[jit_arm64 OSR] 08_events_emit (1M iters) = 1784293664 in ${ms} ms")
+
+        // 2. Overflow deopt soundness: listener WITHOUT `| 0` overflows i32 at i = 65536
+        // and MUST bail cleanly to VM double arithmetic with exact sum 5000050000.
+        let src_ovf: str = "(function() {\n  const { EventEmitter } = require('node:events');\n  const ee = new EventEmitter();\n  let acc = 0;\n  ee.on('tick', (a, b) => {\n    acc = acc + a + b;\n  });\n  for (let i = 0; i < 100000; i++) {\n    ee.emit('tick', i, 1);\n  }\n  return acc;\n})();\n"
+        let r_ovf = vm.eval_script_jit(src_ovf) catch {
+            aorta.JsThrow { .. } => {
+                assert false
+                return
+            }
+        }
+        assert r_ovf.is_number()
+        assert r_ovf.as_number() == 5000050000.0
+
+        // 3. Listener mutation & emit override soundness across repeated calls to the same hot loop.
+        let src_mut: str = "(function() {\n  const { EventEmitter } = require('node:events');\n  const ee = new EventEmitter();\n  let acc = 0;\n  const l1 = (a, b) => { acc = (acc + a + b) | 0; };\n  ee.on('tick', l1);\n  function run(n) {\n    for (let i = 0; i < n; i++) {\n      ee.emit('tick', i, 1);\n    }\n  }\n  run(20);\n  const s1 = acc;\n  // Add a second listener -> guard must miss and run both listeners.\n  ee.on('tick', (a, b) => { acc = (acc + 10) | 0; });\n  run(5);\n  const s2 = acc;\n  // Remove all listeners -> guard must miss and run zero listeners.\n  ee.removeAllListeners('tick');\n  run(5);\n  const s3 = acc;\n  // Override ee.emit -> guard must miss and invoke custom emit.\n  let customCalls = 0;\n  ee.emit = function() { customCalls++; return false; };\n  run(7);\n  return s1 * 10000 + s2 * 100 + s3 + customCalls;\n})();\n"
+        let r_mut = vm.eval_script_jit(src_mut) catch {
+            aorta.JsThrow { .. } => {
+                assert false
+                return
+            }
+        }
+        // s1 = sum(1..20) = 210
+        // s2 = 210 + sum(1..5) + 5*10 = 210 + 15 + 50 = 275
+        // s3 = 275
+        // customCalls = 7
+        // 210*10000 + 275*100 + 275 + 7 = 2100000 + 27500 + 282 = 2127782
+        assert r_mut.is_int32()
+        assert r_mut.as_int32() == 2127782
+
+        // 4. Native Getter IC redefinition soundness: redefining URL.prototype.hostname must invalidate IC!
+        let src_getter_ic: str = "(function() {\n  function getHost(u) { return u.hostname; }\n  const u = new URL('https://api.example.com/v1');\n  let before = '';\n  for (let i = 0; i < 10; i++) before = getHost(u);\n  const origDesc = Object.getOwnPropertyDescriptor(URL.prototype, 'hostname');\n  Object.defineProperty(URL.prototype, 'hostname', { get() { return 'overridden.test'; }, configurable: true });\n  const after = getHost(u);\n  Object.defineProperty(URL.prototype, 'hostname', origDesc);\n  const restored = getHost(u);\n  return before + '|' + after + '|' + restored;\n})();\n"
+        let r_ic = vm.eval_script_jit(src_getter_ic) catch {
+            aorta.JsThrow { .. } => {
+                assert false
+                return
+            }
+        }
+        assert r_ic.is_string()
+        assert vm.heap.strings.to_utf8(r_ic.as_id()) == "api.example.com|overridden.test|api.example.com"
+    }
+}
