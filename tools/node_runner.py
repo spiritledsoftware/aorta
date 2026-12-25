@@ -10,6 +10,7 @@ import re
 import resource
 import shlex
 import subprocess
+import sys
 import time
 from collections import Counter, defaultdict
 
@@ -74,6 +75,8 @@ def parse_test_meta(test_file: str) -> tuple[list[str], bool]:
 
 
 def _limit_mem():
+    if not sys.platform.startswith("linux"):
+        return
     try:
         limit = 1536 * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
@@ -89,6 +92,8 @@ def run_one(binary: str, test_file: str, timeout: float, include_internals: bool
     cmd = [binary, *flags, test_file]
     env = os.environ.copy()
     env["TEST_PARALLEL_ID"] = str(worker_id)
+    env["TEST_THREAD_ID"] = str(worker_id)
+    env["TEST_SERIAL_ID"] = str(worker_id)
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
