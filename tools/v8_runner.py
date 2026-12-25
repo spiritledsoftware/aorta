@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parallel V8 mjsunit compliance test runner for TypeO."""
+"""Parallel V8 mjsunit compliance test runner for Aorta."""
 
 import argparse
 import concurrent.futures
@@ -102,7 +102,7 @@ def run_one(binary: str, test_file: str, timeout: float, allow_natives: bool) ->
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--binary", default=os.path.expanduser("~/src/typeo/target/typeo"))
+    ap.add_argument("--binary", default=os.path.expanduser("~/src/aorta/target/aorta"))
     ap.add_argument("--suite", default="core", help="core | es | standard | <subdir>")
     ap.add_argument("--include-natives", action="store_true")
     ap.add_argument("--pattern", default=None)
