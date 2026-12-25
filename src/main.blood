@@ -97,6 +97,31 @@ priv fn cli_parse_process_timeout_ms(val: str) -> Option<u64> {
     .Some(acc * mult)
 }
 
+priv struct CliTimeoutArg {
+    timeout_ns: u64,
+    label: str,
+    cancel_rx: std.sync.Channel<u8>,
+}
+
+priv fn cli_timeout_watchdog(move arg: CliTimeoutArg) needs {
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Threads,
+} {
+    let CliTimeoutArg { timeout_ns, label, cancel_rx } = move arg
+    let wait_ns = timeout_ns + 35_000_000u64
+    let r = cancel_rx.recv_timeout(wait_ns)
+    std.sync.Channel.release(move cancel_rx)
+    if r is .Ok(_) || r is .Err(.Closed) {
+        return
+    }
+    let pid = std.sys.Process.pid()
+    std.sys.Stdio.eprintln("(node:${pid}) Process timed out after ${label} (--process-timeout). Exiting with code 124.")
+    std.sys.Stdio.eprintln("Main thread was executing JavaScript.")
+    std.sys.Process.exit(124)
+}
+
 priv fn cli_apply_flag(mut vm: Vm, flag: str, mut env_files: Vec<str>, mut preloads: Vec<str>, mut import_preloads: Vec<str>) {
     if flag == "--no-warnings" {
         vm.node.no_warnings = true
@@ -114,6 +139,8 @@ priv fn cli_apply_flag(mut vm: Vm, flag: str, mut env_files: Vec<str>, mut prelo
         vm.node.allow_fs_read = true
     } else if flag.starts_with("--disable-warning=") {
         vm.node.disabled_warnings.push(flag[18..flag.len()].clone())
+    } else if flag.starts_with("--redirect-warnings=") {
+        vm.node.exec_argv.push(flag.clone())
     } else if flag.starts_with("--env-file=") {
         env_files.push(flag[11..flag.len()].clone())
     } else if flag.starts_with("--require=") {
@@ -162,7 +189,7 @@ priv fn cli_main() -> u8 needs { std.sys.Host, std.sys.Threads, aorta.jit_ffi.Ji
     vm.print_to_stdout = true
     vm.node.start_ns = std.sys.Clock.now()
     vm.node.exec_path = std.sys.Process.self_path() ?? "aorta"
-    vm.node.cwd = std.sys.Fs.resolve(".") ?? "."
+    // Defer Fs.resolve(".") and Fs.resolve(entrypoint) until actually needed (saves 2 realpath syscalls on cold startup).
     vm.node.cli_args.push(vm.node.exec_path.clone())
 
     let eval_snippets: Vec<str> = []
@@ -270,6 +297,12 @@ priv fn cli_main() -> u8 needs { std.sys.Host, std.sys.Threads, aorta.jit_ffi.Ji
                 vm.node.exec_argv.push(args[i + 1].clone())
             }
             i += 2
+        } else if a == "--redirect-warnings" {
+            if i + 1 < args.len() {
+                vm.node.exec_argv.push(a.clone())
+                vm.node.exec_argv.push(args[i + 1].clone())
+            }
+            i += 2
         } else if a == "--env-file" {
             if i + 1 < args.len() {
                 env_files.push(args[i + 1].clone())
@@ -346,6 +379,7 @@ priv fn cli_main() -> u8 needs { std.sys.Host, std.sys.Threads, aorta.jit_ffi.Ji
         std.sys.Stdio.eprintln("${vm.node.exec_path}: --process-timeout-worker-stacks must be used with --process-timeout")
         return 9
     }
+    let timeout_ms: u64 = 0
     if has_process_timeout {
         if conflict_flag.len() > 0 {
             std.sys.Stdio.eprintln("${vm.node.exec_path}: either --process-timeout or ${conflict_flag} can be used, not both")
@@ -357,6 +391,7 @@ priv fn cli_main() -> u8 needs { std.sys.Host, std.sys.Threads, aorta.jit_ffi.Ji
         }
         match cli_parse_process_timeout_ms(timeout_val_raw) {
             .Some(ms) => {
+                timeout_ms = ms
                 vm.node.process_timeout_label = timeout_val_raw.clone()
                 vm.node.process_deadline_ns = vm.node.start_ns + ms * 1_000_000u64
             }
@@ -367,16 +402,49 @@ priv fn cli_main() -> u8 needs { std.sys.Host, std.sys.Threads, aorta.jit_ffi.Ji
         }
     }
 
-    // Set process.entrypoint for file executions before preloads run.
+    // Store raw entrypoint lazily; nc_build_process converts it to a resolved file:// URL on first `process` access.
     if files.len() > 0 {
-        if entry_url_mode && (files[0].starts_with("data:") || files[0].starts_with("file://")) {
-            vm.node.entrypoint = files[0].clone()
-        } else {
-            let ep_abs = std.sys.Fs.resolve(files[0]) ?? files[0].clone()
-            vm.node.entrypoint = cli_path_to_file_url(ep_abs)
-        }
+        vm.node.entrypoint = files[0].clone()
     }
 
+    if has_process_timeout {
+        let cancel_ch = std.sync.Channel.unbounded<u8>()
+        let cancel_sink = cancel_ch.sink()
+        let wd_arg = CliTimeoutArg {
+            timeout_ns: timeout_ms * 1_000_000u64
+            label: timeout_val_raw.clone()
+            cancel_rx: move cancel_ch
+        }
+        let wd_res = std.sys.Thread.spawn(move wd_arg, std.sys.Thread.Options {}, cli_timeout_watchdog)
+        let rc = cli_execute_session(mut vm, env_files.view_of(), preloads.view_of(), import_preloads.view_of(), eval_snippets.view_of(), eval_prints.view_of(), files.view_of(), file_is_module.view_of(), next_is_module, entry_url_mode)
+        let _ = cancel_sink.send(1u8)
+        std.sync.Sink.release(move cancel_sink)
+        match move wd_res {
+            .Ok(thr) => std.sys.Thread.join(move thr)
+            .Err(serr) => {
+                let std.sys.Thread.SpawnError { arg: failed_arg, .. } = move serr
+                let CliTimeoutArg { cancel_rx: fcrx, .. } = move failed_arg
+                std.sync.Channel.release(move fcrx)
+            }
+        }
+        return rc
+    }
+
+    cli_execute_session(mut vm, env_files.view_of(), preloads.view_of(), import_preloads.view_of(), eval_snippets.view_of(), eval_prints.view_of(), files.view_of(), file_is_module.view_of(), next_is_module, entry_url_mode)
+}
+
+priv fn cli_execute_session(
+    mut vm: Vm,
+    env_files: [str],
+    preloads: [str],
+    import_preloads: [str],
+    eval_snippets: [str],
+    eval_prints: [bool],
+    files: [str],
+    file_is_module: [bool],
+    next_is_module: bool,
+    entry_url_mode: bool,
+) -> u8 needs { std.sys.Host, std.sys.Threads, aorta.jit_ffi.JitMem } {
     // Load --env-file entries before executing scripts.
     for ei in 0..env_files.len() {
         let er = try node_core_load_env_file_path(mut vm, env_files[ei], true)
