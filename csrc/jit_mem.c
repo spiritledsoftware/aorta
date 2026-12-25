@@ -74,3 +74,18 @@ uint64_t aorta_jit_call5(uint64_t fn_addr, uint64_t a0, uint64_t a1, uint64_t a2
 uint64_t aorta_jit_call6(uint64_t fn_addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
     return ((bjs_fn6_t)(uintptr_t)fn_addr)(a0, a1, a2, a3, a4, a5);
 }
+
+typedef uint64_t (*bjs_osr_fn_t)(
+    uint64_t *regs, size_t regs_len,
+    uint64_t *arr, size_t arr_len,
+    uint64_t *slots, size_t slots_len
+);
+
+uint64_t aorta_jit_call_osr(
+    uint64_t fn_addr,
+    uint64_t *regs, size_t regs_len,
+    uint64_t *arr, size_t arr_len,
+    uint64_t *slots, size_t slots_len
+) {
+    return ((bjs_osr_fn_t)(uintptr_t)fn_addr)(regs, regs_len, arr, arr_len, slots, slots_len);
+}

@@ -129,6 +129,13 @@ test "jit_arm64 native: fib(30) == 832040 and timed fib(35) == 9227465" {
         let args10: Vec<aorta.Val> = [aorta.Val.int32(10)]
         assert jit_invoke(compiled, args10.view_of()) == aorta.Val.int32(55).bits
 
+        let args2: Vec<aorta.Val> = [aorta.Val.int32(2)]
+        assert jit_invoke(compiled, args2.view_of()) == aorta.Val.int32(1).bits
+        let args3: Vec<aorta.Val> = [aorta.Val.int32(3)]
+        assert jit_invoke(compiled, args3.view_of()) == aorta.Val.int32(2).bits
+        let args_neg: Vec<aorta.Val> = [aorta.Val.int32(-3)]
+        assert jit_invoke(compiled, args_neg.view_of()) == aorta.Val.int32(-3).bits
+
         let args30: Vec<aorta.Val> = [aorta.Val.int32(30)]
         let r30: u64 = jit_invoke(compiled, args30.view_of())
         assert r30 == aorta.Val.int32(832040).bits
@@ -196,6 +203,12 @@ test "jit_arm64 native: mandelbrot(200) and mandelbrot(600) == 142946" {
         let args200: Vec<aorta.Val> = [aorta.Val.int32(200)]
         let r200: u64 = jit_invoke(compiled, args200.view_of())
         assert r200 == aorta.Val.int32(expected_200).bits
+
+        // Odd grid size verifies scalar tail matches reference exactly.
+        let expected_101: i32 = ref_mandelbrot(101)
+        let args101: Vec<aorta.Val> = [aorta.Val.int32(101)]
+        let r101: u64 = jit_invoke(compiled, args101.view_of())
+        assert r101 == aorta.Val.int32(expected_101).bits
 
         let t0: u64 = std.sys.Clock.now()
         let args600: Vec<aorta.Val> = [aorta.Val.int32(600)]
@@ -315,5 +328,265 @@ test "jit_arm64 native: ArrayIntLoop compiles sumArr, propLoop, sieveArr and gua
         assert sieve_jit.tier == .ArrayIntLoop
         assert sieve_jit.uses_mem_ctx
         assert jit_invoke_mem(sieve_jit, 0, 0, 0, 0, 0, 0) == JIT_BAILOUT
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. OSR Hot-Loop ARM64 JIT: Exact Benchmark Loops (`sieve`, `prop_ic`, `array_ops`)
+// ---------------------------------------------------------------------------
+
+priv const BENCH_SIEVE_JS: str = "function sieve(limit) {\n  var flags = new Array(limit + 1);\n  for (var i = 0; i <= limit; i++) flags[i] = 1;\n  var count = 0;\n  for (var i = 2; i <= limit; i++) {\n    if (flags[i]) {\n      count++;\n      for (var j = i + i; j <= limit; j += i) {\n        flags[j] = 0;\n      }\n    }\n  }\n  return count;\n}\n"
+
+priv const BENCH_PROP_IC_JS: str = "function Point(x, y, z) {\n  this.x = x;\n  this.y = y;\n  this.z = z;\n}\nfunction run(n) {\n  var p = new Point(1, 2, 3);\n  var sum = 0;\n  for (var i = 0; i < n; i++) {\n    p.x = (p.x + 1) | 0;\n    p.y = (p.y + p.x) | 0;\n    p.z = (p.z ^ p.y) | 0;\n    sum = (sum + p.z) | 0;\n  }\n  return sum;\n}\n"
+
+priv const BENCH_ARRAY_OPS_JS: str = "function buildAndSum(n) {\n  var arr = [];\n  for (var i = 0; i < n; i++) {\n    arr.push((i * 17 + 3) % 1000);\n  }\n  var sum = 0;\n  for (var r = 0; r < 10; r++) {\n    for (var i = 0; i < n; i++) {\n      sum += arr[i];\n    }\n  }\n  return sum;\n}\n"
+
+priv fn compile_js_fn_with_pool(source: str, fn_name: str) -> (aorta.BytecodeFunc, aorta.StringPool) fails { aorta.ParseErr, aorta.CompileErr } {
+    let (arena, prog) = aorta.parse_script(source, false)?
+    let pool: aorta.StringPool = aorta.StringPool.new()
+    let compiled: aorta.CompiledProgram = aorta.compile_program(arena, prog, mut pool)?
+    let target_id: u32 = pool.intern(fn_name)
+    for i in 0..compiled.funcs.len() {
+        if compiled.funcs[i].name == target_id {
+            return (compiled.funcs[i].clone(), move pool)
+        }
+    }
+    assert false
+    (compiled.funcs[0].clone(), move pool)
+}
+
+priv fn find_backedges(func: aorta.BytecodeFunc) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for pc in 0..func.code.len() {
+        let ins: aorta.Instr = func.code[pc]
+        if ins.op() == aorta.OP_LOOP_BACKEDGE {
+            out.push((ins.imm().to_u32(), pc.to_u32()))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn ref_prop_ic(n: i32) -> (i32, i32, i32, i32) {
+    let x: i32 = 1
+    let y: i32 = 2
+    let z: i32 = 3
+    let sum: i32 = 0
+    for _ in 0..n {
+        x = x + 1
+        y = y + x
+        z = z ^ y
+        sum = sum + z
+    }
+    (sum, x, y, z)
+}
+
+test "jit_arm64 OSR native: 03_sieve (20x sieve(100000) == 191840)" {
+    if !is_macos_arm64() { return }
+    let (sieve_fn, _) = compile_js_fn_with_pool(BENCH_SIEVE_JS, "sieve")?
+    let loops: Vec<(u32, u32)> = find_backedges(sieve_fn)
+    // Expect 3 backedges: init loop [0], inner j loop [1], outer i loop [2].
+    assert loops.len() == 3
+
+    provide { aorta.jit_ffi.JitMem, std.sys.Host } {
+        let pool: aorta.arm64.JitPool = aorta.arm64.JitPool.new()
+        defer pool.destroy()
+
+        let empty_ic: Vec<u32> = []
+        let .Some(osr_init) = jit_compile_loop_osr(mut pool, sieve_fn, loops[0].0, loops[0].1, empty_ic.view_of(), 0) else {
+            assert false
+            return
+        }
+        let .Some(osr_main) = jit_compile_loop_osr(mut pool, sieve_fn, loops[2].0, loops[2].1, empty_ic.view_of(), 0) else {
+            assert false
+            return
+        }
+        assert osr_init.arr_reg == .Some(1)
+        assert osr_main.arr_reg == .Some(1)
+
+        let limit: i32 = 100_000
+        let regs: Vec<u64> = Vec.filled<u64>(sieve_fn.reg_count.to_u64(), aorta.VAL_UNDEFINED)
+        let flags: Vec<u64> = Vec.filled<u64>((limit + 1).to_u64(), aorta.VAL_UNDEFINED)
+        let slots: Vec<u64> = []
+
+        let t0: u64 = std.sys.Clock.now()
+        let total: i32 = 0
+        for _ in 0..20 {
+            // r0 = limit, r1 = flags, r2 = i, r3 = count, r4 = j
+            regs[0] = aorta.Val.int32(limit).bits
+            regs[2] = aorta.Val.int32(0).bits
+            let r_init: u64 = jit_invoke_osr(osr_init, mut regs, mut flags, mut slots)
+            assert r_init == osr_init.exit_pc.to_u64()
+
+            regs[2] = aorta.Val.int32(2).bits
+            regs[3] = aorta.Val.int32(0).bits
+            let r_main: u64 = jit_invoke_osr(osr_main, mut regs, mut flags, mut slots)
+            assert r_main == osr_main.exit_pc.to_u64()
+
+            let count_val: aorta.Val = aorta.Val { bits: regs[3] }
+            assert count_val.is_int32()
+            total += count_val.as_int32()
+        }
+        let t1: u64 = std.sys.Clock.now()
+        assert total == 191_840
+
+        let ms: f64 = (t1 - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.eprintln("[jit_arm64 OSR] 03_sieve (20x 100000) = 191840 in ${ms} ms (${osr_init.code_size}+${osr_main.code_size} bytes)")
+    }
+}
+
+test "jit_arm64 OSR native: 06_prop_ic (run(5000000) monomorphic IC scalar promotion)" {
+    if !is_macos_arm64() { return }
+    let (run_fn, sp) = compile_js_fn_with_pool(BENCH_PROP_IC_JS, "run")?
+    let loops: Vec<(u32, u32)> = find_backedges(run_fn)
+    assert loops.len() == 1
+
+    let id_x: u32 = sp.intern("x")
+    let id_y: u32 = sp.intern("y")
+    let id_z: u32 = sp.intern("z")
+    let ic_slots: Vec<u32> = Vec.filled<u32>(run_fn.ic_keys.len(), 0xFFFF_FFFF)
+    for i in 0..run_fn.ic_keys.len() {
+        let k: u32 = run_fn.ic_keys[i]
+        if k == id_x {
+            ic_slots[i] = 0
+        } else if k == id_y {
+            ic_slots[i] = 1
+        } else if k == id_z {
+            ic_slots[i] = 2
+        }
+    }
+
+    provide { aorta.jit_ffi.JitMem, std.sys.Host } {
+        let pool: aorta.arm64.JitPool = aorta.arm64.JitPool.new()
+        defer pool.destroy()
+
+        let .Some(osr_loop) = jit_compile_loop_osr(mut pool, run_fn, loops[0].0, loops[0].1, ic_slots.view_of(), 42) else {
+            assert false
+            return
+        }
+        assert osr_loop.obj_reg == .Some(1)
+        assert osr_loop.expected_shape == 42
+
+        let n: i32 = 5_000_000
+        let regs: Vec<u64> = Vec.filled<u64>(run_fn.reg_count.to_u64(), aorta.VAL_UNDEFINED)
+        let arr: Vec<u64> = []
+        let slots: Vec<u64> = [
+            aorta.Val.int32(1).bits,
+            aorta.Val.int32(2).bits,
+            aorta.Val.int32(3).bits,
+        ]
+        // r0 = n, r1 = p, r2 = sum, r3 = i
+        regs[0] = aorta.Val.int32(n).bits
+        regs[2] = aorta.Val.int32(0).bits
+        regs[3] = aorta.Val.int32(0).bits
+
+        let t0: u64 = std.sys.Clock.now()
+        let res: u64 = jit_invoke_osr(osr_loop, mut regs, mut arr, mut slots)
+        let t1: u64 = std.sys.Clock.now()
+        assert res == osr_loop.exit_pc.to_u64()
+
+        let (exp_sum, exp_x, exp_y, exp_z) = ref_prop_ic(n)
+        assert regs[2] == aorta.Val.int32(exp_sum).bits
+        assert slots[0] == aorta.Val.int32(exp_x).bits
+        assert slots[1] == aorta.Val.int32(exp_y).bits
+        assert slots[2] == aorta.Val.int32(exp_z).bits
+
+        let ms: f64 = (t1 - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.eprintln("[jit_arm64 OSR] 06_prop_ic (5000000) = ${exp_sum} in ${ms} ms (${osr_loop.code_size} bytes)")
+    }
+}
+
+test "jit_arm64 OSR native: 07_array_ops (10x 200000 sum == 999000000) and sound mid-loop deopt" {
+    if !is_macos_arm64() { return }
+    let (arr_fn, _) = compile_js_fn_with_pool(BENCH_ARRAY_OPS_JS, "buildAndSum")?
+    let loops: Vec<(u32, u32)> = find_backedges(arr_fn)
+    // Expect 3 backedges: push loop [0], inner sum loop [1], outer r loop [2].
+    assert loops.len() == 3
+
+    provide { aorta.jit_ffi.JitMem, std.sys.Host } {
+        let pool: aorta.arm64.JitPool = aorta.arm64.JitPool.new()
+        defer pool.destroy()
+
+        let empty_ic: Vec<u32> = []
+        // Loop 0 calls `arr.push(...)` -> MUST be rejected by OSR.
+        assert jit_compile_loop_osr(mut pool, arr_fn, loops[0].0, loops[0].1, empty_ic.view_of(), 0).is_none()
+
+        // Loop 2 is the nested `for (r = 0; r < 10; r++) for (i = 0; i < n; i++) sum += arr[i];`.
+        let .Some(osr_outer) = jit_compile_loop_osr(mut pool, arr_fn, loops[2].0, loops[2].1, empty_ic.view_of(), 0) else {
+            assert false
+            return
+        }
+        assert osr_outer.arr_reg == .Some(1)
+
+        let n: i32 = 200_000
+        let arr: Vec<u64> = Vec.with_capacity<u64>(n.to_u64())
+        for i in 0..n {
+            arr.push(aorta.Val.int32((i * 17 + 3) % 1000).bits)
+        }
+        let regs: Vec<u64> = Vec.filled<u64>(arr_fn.reg_count.to_u64(), aorta.VAL_UNDEFINED)
+        let slots: Vec<u64> = []
+        // r0 = n, r1 = arr, r2 = i, r3 = sum, r4 = r
+        regs[0] = aorta.Val.int32(n).bits
+        regs[3] = aorta.Val.int32(0).bits
+        regs[4] = aorta.Val.int32(0).bits
+
+        let t0: u64 = std.sys.Clock.now()
+        let res: u64 = jit_invoke_osr(osr_outer, mut regs, mut arr, mut slots)
+        let t1: u64 = std.sys.Clock.now()
+        assert res == osr_outer.exit_pc.to_u64()
+        assert regs[3] == aorta.Val.int32(999_000_000).bits
+
+        let ms: f64 = (t1 - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.eprintln("[jit_arm64 OSR] 07_array_ops (10x 200000) = 999000000 in ${ms} ms (${osr_outer.code_size} bytes)")
+
+        // --- Sound Deoptimization Checks ---
+        // 1. Entry bailout on non-int32 live-in register -> resumes at header_pc, no mutations.
+        let bad_regs: Vec<u64> = Vec.filled<u64>(arr_fn.reg_count.to_u64(), aorta.VAL_UNDEFINED)
+        bad_regs[0] = aorta.Val.int32(10).bits
+        bad_regs[3] = aorta.Val.f64(1.5).bits
+        bad_regs[4] = aorta.Val.int32(0).bits
+        let r_ent: u64 = jit_invoke_osr(osr_outer, mut bad_regs, mut arr, mut slots)
+        assert r_ent == (JIT_OSR_BAILOUT_FLAG | osr_outer.header_pc.to_u64())
+        assert bad_regs[3] == aorta.Val.f64(1.5).bits
+
+        // 2. Mid-loop bailout on non-int32 array element at index 5 -> preserves exact partial sum & i == 5!
+        let small_arr: Vec<u64> = [
+            aorta.Val.int32(10).bits,
+            aorta.Val.int32(20).bits,
+            aorta.Val.int32(30).bits,
+            aorta.Val.int32(40).bits,
+            aorta.Val.int32(50).bits,
+            aorta.Val.f64(2.5).bits,
+            aorta.Val.int32(70).bits,
+        ]
+        let deopt_regs: Vec<u64> = Vec.filled<u64>(arr_fn.reg_count.to_u64(), aorta.VAL_UNDEFINED)
+        deopt_regs[0] = aorta.Val.int32(7).bits
+        deopt_regs[3] = aorta.Val.int32(0).bits
+        deopt_regs[4] = aorta.Val.int32(0).bits
+        let r_mid: u64 = jit_invoke_osr(osr_outer, mut deopt_regs, mut small_arr, mut slots)
+        assert (r_mid & JIT_OSR_BAILOUT_FLAG) != 0
+        let resume_pc: u32 = (r_mid & 0xFFFF_FFFF).to_u32()
+        assert resume_pc >= osr_outer.header_pc && resume_pc <= osr_outer.backedge_pc
+        assert arr_fn.code[resume_pc.to_u64()].op() == aorta.OP_GET_ELEM
+        assert deopt_regs[2] == aorta.Val.int32(5).bits
+        assert deopt_regs[3] == aorta.Val.int32(150).bits
+
+        // 3. Mid-loop overflow bailout -> preserves exact pre-overflow sum & index!
+        let ovf_arr: Vec<u64> = [
+            aorta.Val.int32(10).bits,
+            aorta.Val.int32(20).bits,
+            aorta.Val.int32(2147483647).bits,
+            aorta.Val.int32(1).bits,
+        ]
+        let ovf_regs: Vec<u64> = Vec.filled<u64>(arr_fn.reg_count.to_u64(), aorta.VAL_UNDEFINED)
+        ovf_regs[0] = aorta.Val.int32(4).bits
+        ovf_regs[3] = aorta.Val.int32(0).bits
+        ovf_regs[4] = aorta.Val.int32(0).bits
+        let r_ovf: u64 = jit_invoke_osr(osr_outer, mut ovf_regs, mut ovf_arr, mut slots)
+        assert (r_ovf & JIT_OSR_BAILOUT_FLAG) != 0
+        let ovf_pc: u32 = (r_ovf & 0xFFFF_FFFF).to_u32()
+        assert arr_fn.code[ovf_pc.to_u64()].op() == aorta.OP_ADD
+        assert ovf_regs[2] == aorta.Val.int32(2).bits
+        assert ovf_regs[3] == aorta.Val.int32(30).bits
     }
 }
