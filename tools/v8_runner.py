@@ -30,7 +30,13 @@ V8_INTERNAL_DIRS = {
 NATIVE_SYNTAX_RE = re.compile(r"(?:^|[^A-Za-z0-9_$])%[A-Za-z_][A-Za-z0-9_]*\s*\(", re.MULTILINE)
 FLAGS_RE = re.compile(r"^//\s*Flags:\s*(.+)$", re.MULTILINE)
 FILES_RE = re.compile(r"^//\s*Files:\s*(.+)$", re.MULTILINE)
-V8_EMBEDDER_TOKENS = ("WebAssembly", "createExternalizableString", "d8.", "Realm.", "Worker(")
+V8_EMBEDDER_TOKENS = (
+    "WebAssembly", "createExternalizableString", "createExternalizableTwoByteString",
+    "externalizeString", "d8.", "Realm.", "Worker(", "async_hooks",
+    "getV8Statistics", "readbuffer(", "cputracemark", "triggerAssertFalse",
+    "triggerCheckFalse", "getGlobal(", "JS_BUNDLE_MODULE:",
+    "--enable-experimental-regexp-engine",
+)
 
 
 def parse_test_headers(test_file: str) -> tuple[list[str], list[str]]:
@@ -83,7 +89,8 @@ def discover_tests(suite: str, include_natives: bool, pattern: str | None) -> tu
     skipped_v8_embedder = 0
     for f in files:
         rel = os.path.relpath(f, MJSUNIT_ROOT)
-        if rel == "mjsunit.js" or rel.endswith("-helper.js") or "/files/" in rel:
+        base = os.path.basename(f)
+        if rel == "mjsunit.js" or rel.endswith("-helper.js") or "/files/" in rel or base.startswith("modules-skip-"):
             continue
         parts = rel.split(os.sep)
         if suite in ("standard",) and parts[0] in V8_INTERNAL_DIRS:
