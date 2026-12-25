@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head benchmark harness: BloodJS vs JSCore vs Node/V8 (speed, CPU, peak RSS/footprint)."""
+"""Head-to-head benchmark harness: TypeO vs JSCore vs Node/V8 (speed, CPU, peak RSS/footprint)."""
 
 import argparse
 import glob
@@ -10,8 +10,8 @@ import subprocess
 import sys
 
 JSC_BIN = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc"
-BLOODJS_BIN = os.path.expanduser("~/src/bloodjs/target/bloodjs")
-BENCH_DIR = os.path.expanduser("~/src/bloodjs/bench")
+BLOODJS_BIN = os.path.expanduser("~/src/typeo/target/typeo")
+BENCH_DIR = os.path.expanduser("~/src/typeo/bench")
 
 
 def measure_one(cmd: list[str], runs: int = 3) -> dict | None:
@@ -54,7 +54,7 @@ def measure_one(cmd: list[str], runs: int = 3) -> dict | None:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bloodjs", default=BLOODJS_BIN)
+    ap.add_argument("--typeo", default=BLOODJS_BIN)
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--filter", default=None)
     args = ap.parse_args()
@@ -68,7 +68,7 @@ def main():
     for b in benches:
         name = os.path.basename(b)[:-3]
         jsc = measure_one([JSC_BIN, b], args.runs)
-        bjs = measure_one([args.bloodjs, b], args.runs)
+        bjs = measure_one([args.typeo, b], args.runs)
         if "error" in bjs:
             print(f"{name:20s} | ERROR: {bjs['error']}")
             continue
