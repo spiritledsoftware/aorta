@@ -7,16 +7,17 @@ import glob
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
 
-MJSUNIT_ROOT = os.path.join(
+V8_REPO_ROOT = (
     os.environ.get("V8_TESTS_DIR")
-    or ("/opt/v8-tests" if os.path.isdir("/opt/v8-tests/test/mjsunit") else os.path.expanduser("~/src/v8-tests")),
-    "test/mjsunit",
+    or ("/opt/v8-tests" if os.path.isdir("/opt/v8-tests/test/mjsunit") else os.path.expanduser("~/src/v8-tests"))
 )
+MJSUNIT_ROOT = os.path.join(V8_REPO_ROOT, "test/mjsunit")
 MJSUNIT_JS = os.path.join(MJSUNIT_ROOT, "mjsunit.js")
 
 V8_INTERNAL_DIRS = {
@@ -28,9 +29,40 @@ V8_INTERNAL_DIRS = {
 
 NATIVE_SYNTAX_RE = re.compile(r"(?:^|[^A-Za-z0-9_$])%[A-Za-z_][A-Za-z0-9_]*\s*\(", re.MULTILINE)
 FLAGS_RE = re.compile(r"^//\s*Flags:\s*(.+)$", re.MULTILINE)
+FILES_RE = re.compile(r"^//\s*Files:\s*(.+)$", re.MULTILINE)
+V8_EMBEDDER_TOKENS = ("WebAssembly", "createExternalizableString", "d8.", "Realm.", "Worker(")
 
 
-def discover_tests(suite: str, include_natives: bool, pattern: str | None) -> list[str]:
+def parse_test_headers(test_file: str) -> tuple[list[str], list[str]]:
+    """Extract `// Flags:` and `// Files:` directives from a V8 mjsunit file."""
+    flags: list[str] = []
+    helper_files: list[str] = []
+    try:
+        with open(test_file, "r", errors="ignore") as fh:
+            head = fh.read(8192)
+    except OSError:
+        return flags, helper_files
+
+    for m in FLAGS_RE.finditer(head):
+        try:
+            flags.extend(shlex.split(m.group(1)))
+        except ValueError:
+            flags.extend(m.group(1).split())
+
+    for m in FILES_RE.finditer(head):
+        for raw in m.group(1).split():
+            cand = os.path.join(V8_REPO_ROOT, raw)
+            if not os.path.isfile(cand):
+                cand = os.path.join(MJSUNIT_ROOT, raw)
+            if not os.path.isfile(cand):
+                cand = os.path.join(os.path.dirname(test_file), raw)
+            if os.path.isfile(cand) and cand not in helper_files:
+                helper_files.append(cand)
+
+    return flags, helper_files
+
+
+def discover_tests(suite: str, include_natives: bool, pattern: str | None) -> tuple[list[str], int]:
     if suite == "core":
         files = sorted(glob.glob(os.path.join(MJSUNIT_ROOT, "*.js")))
     elif suite == "es":
@@ -48,6 +80,7 @@ def discover_tests(suite: str, include_natives: bool, pattern: str | None) -> li
             files = sorted(glob.glob(os.path.join(MJSUNIT_ROOT, "**", "*.js"), recursive=True))
 
     selected = []
+    skipped_v8_embedder = 0
     for f in files:
         rel = os.path.relpath(f, MJSUNIT_ROOT)
         if rel == "mjsunit.js" or rel.endswith("-helper.js") or "/files/" in rel:
@@ -57,26 +90,46 @@ def discover_tests(suite: str, include_natives: bool, pattern: str | None) -> li
             continue
         if pattern and pattern not in rel:
             continue
+        try:
+            with open(f, "r", errors="ignore") as fh:
+                txt = fh.read()
+        except OSError:
+            continue
         if not include_natives:
-            try:
-                with open(f, "r", errors="ignore") as fh:
-                    txt = fh.read()
-                if "--allow-natives-syntax" in txt or NATIVE_SYNTAX_RE.search(txt):
-                    continue
-                if "d8." in txt or "Realm." in txt or "Worker(" in txt:
-                    continue
-            except OSError:
+            if "--allow-natives-syntax" in txt or NATIVE_SYNTAX_RE.search(txt):
                 continue
+            if suite == "standard":
+                if any(tok in txt for tok in V8_EMBEDDER_TOKENS):
+                    skipped_v8_embedder += 1
+                    continue
+            else:
+                if "d8." in txt or "Realm." in txt or "Worker(" in txt:
+                    skipped_v8_embedder += 1
+                    continue
         selected.append(f)
-    return selected
+    return selected, skipped_v8_embedder
 
 
 def run_one(binary: str, test_file: str, timeout: float, allow_natives: bool) -> dict:
     rel = os.path.relpath(test_file, MJSUNIT_ROOT)
+    flags, helper_files = parse_test_headers(test_file)
+
     cmd = [binary]
-    if allow_natives:
+    need_natives = allow_natives or ("--allow-natives-syntax" in flags)
+    need_gc = ("--expose-gc" in flags) or ("--expose_gc" in flags)
+    need_module = ("--module" in flags) or test_file.endswith(".mjs")
+
+    if need_natives:
         cmd.append("--allow-natives-syntax")
-    cmd.extend([MJSUNIT_JS, test_file])
+    if need_gc:
+        cmd.append("--expose-gc")
+
+    cmd.append(MJSUNIT_JS)
+    cmd.extend(helper_files)
+    if need_module:
+        cmd.append("--module")
+    cmd.append(test_file)
+
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
@@ -117,7 +170,7 @@ def main():
     ap.add_argument("--show-failures", type=int, default=20)
     args = ap.parse_args()
 
-    tests = discover_tests(args.suite, args.include_natives, args.pattern)
+    tests, skipped_v8_embedder = discover_tests(args.suite, args.include_natives, args.pattern)
     if args.limit > 0:
         tests = tests[: args.limit]
 
@@ -134,7 +187,8 @@ def main():
     passed = counts["pass"]
     pct = (100.0 * passed / total) if total else 0.0
 
-    print(f"V8 mjsunit [{args.suite}]: {passed}/{total} passed ({pct:.1f}%) | fail={counts['fail']} crash={counts['crash']} timeout={counts['timeout']} | {elapsed:.1f}s")
+    skip_str = f" skipped_v8_embedder={skipped_v8_embedder}" if skipped_v8_embedder else ""
+    print(f"V8 mjsunit [{args.suite}]: {passed}/{total} passed ({pct:.1f}%) | fail={counts['fail']} crash={counts['crash']} timeout={counts['timeout']}{skip_str} | {elapsed:.1f}s")
 
     err_clusters = Counter()
     by_dir = defaultdict(lambda: [0, 0])
@@ -159,7 +213,14 @@ def main():
 
     if args.json_out:
         with open(args.json_out, "w") as fh:
-            json.dump({"suite": args.suite, "total": total, "passed": passed, "counts": dict(counts), "results": results}, fh, indent=2)
+            json.dump({
+                "suite": args.suite,
+                "total": total,
+                "passed": passed,
+                "skipped_v8_embedder": skipped_v8_embedder,
+                "counts": dict(counts),
+                "results": results,
+            }, fh, indent=2)
 
 
 if __name__ == "__main__":
