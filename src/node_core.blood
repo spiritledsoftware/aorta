@@ -214,7 +214,8 @@ priv const NC_EE_ON: u32 = 2201
 priv const NC_EE_ONCE: u32 = 2202
 priv const NC_EE_OFF: u32 = 2203
 priv const NC_EE_REMOVE_ALL: u32 = 2204
-priv const NC_EE_EMIT: u32 = 2205
+pub const NC_EE_EMIT_ID: u32 = 2205
+priv const NC_EE_EMIT: u32 = NC_EE_EMIT_ID
 priv const NC_EE_LISTENERS: u32 = 2206
 priv const NC_EE_RAW_LISTENERS: u32 = 2207
 priv const NC_EE_LISTENER_COUNT: u32 = 2208
@@ -1187,6 +1188,7 @@ pub fn node_core_run_event_loop(mut vm: Vm) needs { std.sys.Host } fails { JsThr
     if !proc_needs_lifecycle
         && vm.node.next_ticks.len() == 0
         && vm.microtask_head >= vm.microtasks.len()
+        && vm.heap.pending_finalizations.len() == 0
         && !nc_has_active_refed_timers(vm)
         && !node_net_crypto_has_active_handles(vm)
     {
@@ -1197,6 +1199,49 @@ pub fn node_core_run_event_loop(mut vm: Vm) needs { std.sys.Host } fails { JsThr
 
     let before_exit_rounds: u32 = 0
     while !vm.node.exit_requested {
+        // Clear WeakRef KeepDuringJob objects at turn boundary and run queued FinalizationRegistry cleanups.
+        vm.heap.kept_objects.clear()
+        if vm.heap.pending_finalizations.len() > 0 {
+            let batch_len = vm.heap.pending_finalizations.len()
+            let batch: Vec<(u32, u64)> = Vec.with_capacity<(u32, u64)>(batch_len)
+            for fi in 0..batch_len {
+                batch.push(vm.heap.pending_finalizations[fi])
+            }
+            vm.heap.pending_finalizations.clear()
+            for fi in 0..batch.len() {
+                if vm.node.exit_requested {
+                    return
+                }
+                let (reg_oid, eidx) = batch[fi]
+                let ridx = reg_oid.to_u64()
+                if ridx >= vm.heap.objects.len() || !vm.heap.objects[ridx].alive || vm.heap.objects[ridx].kind != .WeakMap {
+                    continue
+                }
+                let mid = vm.heap.objects[ridx].extra_id.to_u64()
+                if mid >= vm.heap.maps.len() || eidx + 1 >= vm.heap.maps[mid].entries.len() {
+                    continue
+                }
+                if vm.heap.maps[mid].entries[eidx].deleted {
+                    continue
+                }
+                vm.heap.maps[mid].entries[eidx].deleted = true
+                vm.heap.maps[mid].entries[eidx + 1].deleted = true
+                let cb = vm.heap.maps[mid].entries[0].value
+                let held = vm.heap.maps[mid].entries[eidx + 1].value
+                let fres = try vm.call_val(cb, Val.undefined(), [held])
+                if fres is .Err(e) {
+                    if vm.node.exit_requested {
+                        return
+                    }
+                    if !nc_handle_uncaught_exception(mut vm, e.value) {
+                        fail e
+                    }
+                }
+                nc_drain_next_ticks_and_microtasks(mut vm)?
+            }
+            vm.heap.kept_objects.clear()
+        }
+
         // Phase 1: Fire due timers (sorted by fire_at_ns, id).
         let now = node_now_ns()
         let due_ids: Vec<u32> = []
@@ -1388,7 +1433,7 @@ pub fn node_core_run_event_loop(mut vm: Vm) needs { std.sys.Host } fails { JsThr
         }
 
         // Phase 3: Check remaining refed work and poll / sleep cleanly.
-        let has_ticks = vm.node.next_ticks.len() > 0 || vm.microtask_head < vm.microtasks.len()
+        let has_ticks = vm.node.next_ticks.len() > 0 || vm.microtask_head < vm.microtasks.len() || vm.heap.pending_finalizations.len() > 0
         let has_imm = nc_has_active_refed_immediates(vm)
         let has_any_imm = nc_has_active_immediates(vm)
         let has_net = node_net_crypto_has_active_handles(vm)
@@ -1418,6 +1463,7 @@ pub fn node_core_run_event_loop(mut vm: Vm) needs { std.sys.Host } fails { JsThr
                 nc_drain_next_ticks_and_microtasks(mut vm)?
                 let more = vm.node.next_ticks.len() > 0
                     || vm.microtask_head < vm.microtasks.len()
+                    || vm.heap.pending_finalizations.len() > 0
                     || nc_has_active_refed_immediates(vm)
                     || node_net_crypto_has_active_handles(vm)
                     || (nc_earliest_refed_timer_ns(vm) is .Some(_))
@@ -4518,6 +4564,76 @@ priv fn nc_ee_remove_listener(
     this_val
 }
 
+/// Fast-path detector for single JS closure listener in `EventEmitter.prototype.emit`.
+/// Returns `.Some(listener_obj_id)` ONLY when `this_val` is a plain EventEmitter with a single
+/// JS `Function` listener for non-`'error'` string/symbol event `ev_val` (no array, no `once` wrapper).
+@overflow(wrap)
+pub fn nc_ee_emit_fast_single(vm: Vm, this_val: Val, ev_val: Val) -> Option<u32> {
+    if !this_val.is_object() {
+        return .None
+    }
+    let key: u64 = if ev_val.is_string() {
+        prop_key_str(ev_val.as_id())
+    } else if ev_val.is_symbol() {
+        prop_key_sym(ev_val.as_id())
+    } else {
+        return .None
+    }
+    let ctor_id = vm.node.event_emitter_ctor
+    if ctor_id == NO_OBJ || vm.heap.objects[ctor_id.to_u64()].slots.len() <= 2 {
+        return .None
+    }
+    let ev_sid = vm.heap.objects[ctor_id.to_u64()].slots[1].as_int32().to_u32()
+    let err_sid = vm.heap.objects[ctor_id.to_u64()].slots[2].as_int32().to_u32()
+    if ev_val.is_string() && ev_val.as_id() == err_sid {
+        return .None
+    }
+    let ev_map_key = prop_key_str(ev_sid)
+    let oid = this_val.as_id()
+    let oidx = oid.to_u64()
+    if vm.heap.objects[oidx].kind == .Proxy {
+        return .None
+    }
+    let events_oid: u32 = NO_OBJ
+    let obj_sh_id = vm.heap.objects[oidx].shape_id.to_u64()
+    if vm.heap.shapes.shapes[obj_sh_id].entries.len() > 0
+        && vm.heap.shapes.shapes[obj_sh_id].entries[0].key == ev_map_key
+        && (vm.heap.shapes.shapes[obj_sh_id].entries[0].attrs & ATTR_ACCESSOR) == 0
+    {
+        let ev_val_slot = vm.heap.objects[oidx].slots[0]
+        if ev_val_slot.is_object() {
+            events_oid = ev_val_slot.as_id()
+        }
+    } else if nc_get_own_val(vm.heap, oid, ev_map_key) is .Some(ev_val_slot) && ev_val_slot.is_object() {
+        events_oid = ev_val_slot.as_id()
+    }
+    if events_oid == NO_OBJ {
+        return .None
+    }
+    let eidx = events_oid.to_u64()
+    if vm.heap.objects[eidx].kind == .Proxy {
+        return .None
+    }
+    let handler_opt: Option<Val> = {
+        let esh_id = vm.heap.objects[eidx].shape_id.to_u64()
+        if vm.heap.shapes.shapes[esh_id].entries.len() == 1
+            && vm.heap.shapes.shapes[esh_id].entries[0].key == key
+            && (vm.heap.shapes.shapes[esh_id].entries[0].attrs & ATTR_ACCESSOR) == 0
+        {
+            .Some(vm.heap.objects[eidx].slots[vm.heap.shapes.shapes[esh_id].entries[0].slot.to_u64()])
+        } else {
+            nc_get_own_val(vm.heap, events_oid, key)
+        }
+    }
+    if handler_opt is .Some(handler) && handler.is_object() {
+        let hoid = handler.as_id()
+        if vm.heap.objects[hoid.to_u64()].kind == .Function {
+            return .Some(hoid)
+        }
+    }
+    .None
+}
+
 /// ULTRA-FAST EventEmitter.prototype.emit: ZERO heap allocations on the single-listener hot path!
 priv fn nc_ee_emit(mut vm: Vm, this_val: Val, args: [Val]) -> Val needs { std.sys.Host } fails { JsThrow } {
     if !this_val.is_object() {
@@ -5211,15 +5327,15 @@ priv fn nc_path_posix_join(mut vm: Vm, args: [Val]) -> Val needs { std.sys.Host 
         return nc_str(mut vm, ".")
     }
 
-    // Single-pass direct normalize into compact 128-byte stack buffer (zero heap allocs!).
-    if total_len <= 124 {
+    // Single-pass direct normalize into compact 256-byte stack buffer (zero heap allocs!).
+    if total_len <= 252 {
         let first_b = vm.heap.strings.items[args[first_non_empty].as_id().to_u64()].bytes.view_of()
         let is_abs = first_b[0] == '/'
         let last_b = vm.heap.strings.items[args[last_non_empty].as_id().to_u64()].bytes.view_of()
         let trailing_slash = last_b[last_b.len() - 1] == '/'
 
-        let out_buf: [u8; 128] = [0; 128]
-        let seg_pos: [u8; 24] = [0; 24]
+        let out_buf: [u8; 256] = [0; 256]
+        let seg_pos: [u8; 32] = [0; 32]
         let seg_cnt: u64 = 0
         let pos: u64 = 0
         if is_abs {
@@ -5256,7 +5372,7 @@ priv fn nc_path_posix_join(mut vm: Vm, args: [Val]) -> Val needs { std.sys.Host 
                     }
                     continue
                 }
-                if seg_cnt >= 24 {
+                if seg_cnt >= 32 {
                     spilled = true
                     break
                 }
@@ -6489,6 +6605,9 @@ priv fn nc_sd_decode(mut vm: Vm, this_val: Val, args: [Val], flush: bool) -> Val
     // Zero-copy fast path when there are no pending bytes and input is a Buffer/TypedArray/DataView!
     if pend_bytes.len() == 0 && has_buf {
         let n = in_len
+        if n > 0x1fff_ffe8 {
+            fail nc_throw_code_error(mut vm, vm.heap.range_error_proto, "RangeError", "ERR_STRING_TOO_LONG", "Cannot create a string longer than 0x1fffffe8 characters")
+        }
         if n == 0 {
             if flush { nc_sd_update_state(mut vm, oid, [], 0) }
             return Val.string(STR_EMPTY)
