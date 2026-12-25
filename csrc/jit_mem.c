@@ -89,3 +89,20 @@ uint64_t aorta_jit_call_osr(
 ) {
     return ((bjs_osr_fn_t)(uintptr_t)fn_addr)(regs, regs_len, arr, arr_len, slots, slots_len);
 }
+
+uint64_t aorta_jit_call_osr_vals(
+    uint64_t fn_addr,
+    uint64_t *regs, size_t regs_len,
+    uint64_t regs_base,
+    uint64_t *arr, size_t arr_len,
+    uint64_t *slots, size_t slots_len
+) {
+    if (regs_base > regs_len) {
+        return 0x8000000000000000ULL;
+    }
+    return ((bjs_osr_fn_t)(uintptr_t)fn_addr)(
+        regs + regs_base, regs_len - regs_base,
+        arr, arr_len,
+        slots, slots_len
+    );
+}
