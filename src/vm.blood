@@ -456,22 +456,107 @@ priv fn vm_try_jit_call_slice(
     .None
 }
 
+/// Checks if a pure numeric loop `[header_pc..=backedge_pc]` references any register currently holding an `f64`.
+@overflow(wrap)
+priv fn vm_loop_has_f64_reg(
+    vm: Vm,
+    func_idx: u64,
+    base: u64,
+    header_pc: u32,
+    backedge_pc: u32,
+) -> bool {
+    let rc = vm.funcs[func_idx].reg_count.to_u64()
+    if rc == 0 || rc > 64 || base + rc > vm.regs.len() {
+        return false
+    }
+    let h_u64 = header_pc.to_u64()
+    let b_u64 = backedge_pc.to_u64()
+    if b_u64 >= vm.funcs[func_idx].code.len() || h_u64 >= b_u64 {
+        return false
+    }
+    let ref_mask: u64 = 0
+    for p in h_u64..=b_u64 {
+        let ins = vm.funcs[func_idx].code[p]
+        let op = ins.op()
+        if op == OP_GET_ELEM || op == OP_SET_ELEM || op == OP_GET_PROP || op == OP_SET_PROP || op == OP_CALL_METHOD {
+            return false
+        }
+        if op == OP_BIT_AND || op == OP_BIT_OR || op == OP_BIT_XOR || op == OP_BIT_NOT
+            || op == OP_SHL || op == OP_SHR || op == OP_USHR
+        {
+            return false
+        }
+        if op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV
+            || op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE
+            || op == OP_EQ || op == OP_NE || op == OP_STRICT_EQ || op == OP_STRICT_NE
+        {
+            let b = ins.b().to_u64()
+            let c = ins.c().to_u64()
+            if b < rc { ref_mask = ref_mask | (1u64 << b) }
+            if c < rc { ref_mask = ref_mask | (1u64 << c) }
+        } else if op == OP_MOV || op == OP_NEG || op == OP_POS || op == OP_TO_NUMBER
+            || op == OP_ADD_INT_IMM || op == OP_SUB_INT_IMM
+        {
+            let b = ins.b().to_u64()
+            if b < rc { ref_mask = ref_mask | (1u64 << b) }
+        } else if op == OP_INC || op == OP_DEC || op == OP_JMP_FALSE || op == OP_JMP_TRUE {
+            let a = ins.a().to_u64()
+            if a < rc { ref_mask = ref_mask | (1u64 << a) }
+        } else if op == OP_LT_JMP_FALSE {
+            let a = ins.a().to_u64()
+            let b = ins.b().to_u64()
+            if a < rc { ref_mask = ref_mask | (1u64 << a) }
+            if b < rc { ref_mask = ref_mask | (1u64 << b) }
+        }
+    }
+    for r in 0..rc {
+        if (ref_mask & (1u64 << r)) != 0 && vm.regs[base + r].is_f64() {
+            return true
+        }
+    }
+    false
+}
+
 /// Compiles a hot loop `[header_pc..=backedge_pc]` for OSR using live monomorphic IC slot data.
 priv fn vm_compile_osr_loop(
     mut vm: Vm,
     func_idx: u64,
+    base: u64,
     header_pc: u32,
     backedge_pc: u32,
+    force_fp: bool,
 ) -> Option<aorta.jit.CompiledOsrLoop> needs { aorta.jit_ffi.JitMem } {
-    let ic_count = vm.funcs[func_idx].ic_keys.len()
-    let ic_slots: Vec<u32> = Vec.filled<u32>(ic_count, 0xFFFF_FFFF)
-    let expected_shape: u32 = NO_SHAPE
-
     let h_u64 = header_pc.to_u64()
     let b_u64 = backedge_pc.to_u64()
     if b_u64 >= vm.funcs[func_idx].code.len() || h_u64 > b_u64 {
         return .None
     }
+
+    if force_fp || vm_loop_has_f64_reg(vm, func_idx, base, header_pc, backedge_pc) {
+        let old_pool_fp: Option<aorta.arm64.JitPool> = move vm.jit_pool
+        let pool_fp: aorta.arm64.JitPool = match old_pool_fp {
+            .Some(p) => move p
+            .None => aorta.arm64.JitPool.new()
+        }
+        let fp_opt = aorta.jit.jit_compile_loop_osr_fp(
+            mut pool_fp,
+            vm.funcs[func_idx],
+            header_pc,
+            backedge_pc,
+        )
+        if pool_fp.pages.len() > 0 {
+            vm.jit_pool = .Some(move pool_fp)
+        } else {
+            vm.jit_pool = .None
+        }
+        if fp_opt.is_some() || force_fp {
+            return fp_opt
+        }
+    }
+
+    let ic_count = vm.funcs[func_idx].ic_keys.len()
+    let ic_slots: Vec<u32> = Vec.filled<u32>(ic_count, 0xFFFF_FFFF)
+    let expected_shape: u32 = NO_SHAPE
 
     for p in h_u64..=b_u64 {
         let ins = vm.funcs[func_idx].code[p]
@@ -533,7 +618,10 @@ priv fn vm_invoke_osr_entry(
     cur_fidx: u64,
     func_idx: u64,
     base: u64,
+    header_pc: u32,
+    backedge_pc: u32,
     osr_key: u64,
+    osr_tier: aorta.jit.OsrTier,
     entry_addr: u64,
     arr_reg: Option<u16>,
     obj_reg: Option<u16>,
@@ -758,6 +846,17 @@ priv fn vm_invoke_osr_entry(
         }
     }
     if !is_cap_bail {
+        if osr_tier == .Int32Loop
+            && arr_reg.is_none()
+            && obj_reg.is_none()
+            && vm_loop_has_f64_reg(vm, func_idx, base, header_pc, backedge_pc)
+        {
+            let fp_opt = vm_compile_osr_loop(mut vm, func_idx, base, header_pc, backedge_pc, true)
+            if fp_opt.is_some() {
+                vm.jit_osr_loops.insert(osr_key, move fp_opt)
+                return true
+            }
+        }
         let bcnt: u32 = (vm.jit_osr_bailouts.lookup(osr_key) ?? 0) + 1
         vm.jit_osr_bailouts.insert(osr_key, bcnt)
         if bcnt >= 16 {
@@ -780,6 +879,7 @@ priv fn vm_try_osr_backedge(
     let osr_key: u64 = (func_idx << 32) | backedge_pc.to_u64()
 
     let found_entry: bool = false
+    let osr_tier: aorta.jit.OsrTier = .Int32Loop
     let entry_addr: u64 = 0
     let arr_reg: Option<u16> = .None
     let obj_reg: Option<u16> = .None
@@ -789,6 +889,7 @@ priv fn vm_try_osr_backedge(
     if vm.jit_osr_loops.lookup(osr_key) is .Some(cached_opt) {
         if cached_opt is .Some(osr) {
             found_entry = true
+            osr_tier = osr.tier
             entry_addr = osr.entry_addr
             arr_reg = osr.arr_reg
             obj_reg = osr.obj_reg
@@ -798,9 +899,10 @@ priv fn vm_try_osr_backedge(
             return false
         }
     } else {
-        let compiled_opt = vm_compile_osr_loop(mut vm, func_idx, header_pc, backedge_pc)
+        let compiled_opt = vm_compile_osr_loop(mut vm, func_idx, base, header_pc, backedge_pc, false)
         if compiled_opt is .Some(osr) {
             found_entry = true
+            osr_tier = osr.tier
             entry_addr = osr.entry_addr
             arr_reg = osr.arr_reg
             obj_reg = osr.obj_reg
@@ -818,7 +920,10 @@ priv fn vm_try_osr_backedge(
         cur_fidx,
         func_idx,
         base,
+        header_pc,
+        backedge_pc,
         osr_key,
+        osr_tier,
         entry_addr,
         arr_reg,
         obj_reg,
@@ -5096,7 +5201,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     } else {
                         let cnt: u32 = (vm.jit_backedge_counts.lookup(osr_key) ?? 0) + 1
                         vm.jit_backedge_counts.insert(osr_key, cnt)
-                        if cnt >= 8 {
+                        if cnt >= 2 {
                             return .JitOsr { cur_fidx, func_idx, base, header_pc, backedge_pc: pc.to_u32() }
                         }
                     }
