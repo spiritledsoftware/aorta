@@ -684,3 +684,184 @@ test "vm Host effect plumbing, real Date.now() wall clock, and NodeState hooks" 
         vm.collect_garbage()
     }
 }
+
+test "vm ArrayBuffer GC byte tracking, reclamation, and side-table recycling" {
+    provide { std.sys.Host } {
+        let vm = Vm.new()
+        let src = "
+            const keeper = new Uint8Array(32768);
+            keeper[0] = 42;
+            keeper[32767] = 99;
+            let acc = 0;
+            for (let i = 0; i < 120; i++) {
+                const tmp = new Uint8Array(65536);
+                tmp[0] = i & 255;
+                acc += tmp[0];
+            }
+            globalThis.__keeper = keeper;
+            acc + keeper[0] + keeper[32767];
+        "
+        let r = try vm.eval_script(src)
+        match r {
+            .Ok(v) => {
+                assert v.is_number()
+                // sum(0..119) = 7140, + 42 + 99 = 7281
+                assert v.as_number() == 7281.0
+            }
+            .Err(e) => {
+                let _ = vm.format_error(e.value)
+                assert false
+            }
+        }
+        // Automatic GC must have triggered on ArrayBuffer byte pressure (< 120 buffers allocated in table).
+        assert vm.heap.buffers.len() < 80
+        assert vm.heap.typed_arrays.len() < 80
+        vm.collect_garbage()
+        // Only the 32 KB keeper ArrayBuffer survives.
+        assert vm.heap.live_ab_bytes == 32768
+        assert vm.heap.free_buffers.len() > 0
+        assert vm.heap.free_typed_arrays.len() > 0
+        // Re-verify keeper buffer contents survived GC intact.
+        let r2 = try vm.eval_script("globalThis.__keeper[0] === 42 && globalThis.__keeper[32767] === 99")
+        assert r2 is .Ok(v2) && v2.is_bool() && v2.as_bool()
+    }
+}
+
+test "vm prototype-holder IC caching and invalidation (1-hop, 2-hop, shadow, delete, getter, setProto)" {
+    provide { std.sys.Host } {
+        let src = "
+            function Box(v) { this.v = v; }
+            Box.prototype.read = function() { return this.v; };
+            const b1 = new Box(10);
+            const b2 = new Box(20);
+            function callRead(o) { return o.read(); }
+            let sum = 0;
+            for (let i = 0; i < 100; i++) {
+                sum += callRead(b1) + callRead(b2);
+            }
+            // 1. Mutate value in-place on prototype.
+            Box.prototype.read = function() { return this.v * 2; };
+            const afterMut = callRead(b1);
+
+            // 2. Shadow on instance (own shape transition invalidates proto IC).
+            b1.read = function() { return 777; };
+            const afterShadow = callRead(b1);
+            const unshadowed = callRead(b2);
+
+            // 3. Replace prototype method with getter accessor.
+            Object.defineProperty(Box.prototype, 'read', {
+                get() { return function() { return this.v + 5; }; },
+                configurable: true
+            });
+            const afterGetter = callRead(b2);
+
+            // 4. Delete from prototype.
+            delete Box.prototype.read;
+            const afterDelete = (typeof b2.read);
+
+            // 5. 2-hop prototype chain + mid-proto shadowing + setPrototypeOf invalidation.
+            const grand = { tag() { return 'grand'; } };
+            const mid = Object.create(grand);
+            const leaf = Object.create(mid);
+            function getTag(x) { return x.tag(); }
+            let t1 = '';
+            for (let i = 0; i < 10; i++) t1 = getTag(leaf);
+            mid.tag = function() { return 'mid'; };
+            const t2 = getTag(leaf);
+            const alt = { tag() { return 'alt'; } };
+            Object.setPrototypeOf(leaf, alt);
+            const t3 = getTag(leaf);
+
+            [sum, afterMut, afterShadow, unshadowed, afterGetter, afterDelete, t1, t2, t3].join('|');
+        "
+        assert vmt_eval_str(src) == "3000|20|777|40|25|undefined|grand|mid|alt"
+    }
+}
+
+test "vm full ES Module loader: import, export, live bindings, import.meta, dynamic import(), CJS/JSON/builtin interop" {
+    provide { std.sys.Host } {
+        let tmp_dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let root = "${tmp_dir}/aorta_esm_test_${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let _ = try std.sys.Fs.make_dir_all(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let math_src = "
+            export let count = 0;
+            export function inc() { count += 1; return count; }
+            export const PI = 3;
+            export default function add(a, b) { return a + b; }
+        "
+        let reexp_src = "
+            export { inc, count as cnt } from './math.mjs';
+            export * as mathNs from './math.mjs';
+            export * from './math.mjs';
+        "
+        let cjs_src = "
+            exports.tag = 'from-cjs';
+            exports.mul = function(a, b) { return a * b; };
+        "
+        let json_src = "{\"ok\":true,\"n\":7}"
+        let main_src = "
+            import add, { PI, inc } from './math.mjs';
+            import * as re from './reexport.mjs';
+            import cjsDefault, { tag, mul } from './legacy.cjs';
+            import cfg from './data.json';
+            import pathMod, { basename } from 'node:path';
+
+            const before = re.cnt + ':' + re.mathNs.count;
+            inc();
+            re.inc();
+            const after = re.cnt + ':' + re.mathNs.count;
+
+            const metaOk = import.meta === import.meta
+                && import.meta.url.startsWith('file://')
+                && import.meta.filename.endsWith('main.mjs')
+                && import.meta.dirname.length > 0
+                && import.meta.resolve('./math.mjs').endsWith('math.mjs');
+
+            const nsOk = Object.getPrototypeOf(re) === null
+                && Object.prototype.toString.call(re) === '[object Module]'
+                && !Object.isExtensible(re)
+                && Object.keys(re).join(',') === 'PI,cnt,count,inc,mathNs';
+
+            const cjsOk = cjsDefault.tag === 'from-cjs' && tag === 'from-cjs' && mul(3, 4) === 12;
+            const jsonOk = cfg.ok === true && cfg.n === 7;
+            const builtinOk = basename('/a/b/c.txt') === 'c.txt' && pathMod.extname('x.mjs') === '.mjs';
+            const isoOk = typeof globalThis.PI === 'undefined';
+
+            const dyn = await import('./math.mjs');
+            const dynOk = dyn.default(10, 20) === 30 && dyn.count === 2;
+
+            let errCode = '';
+            try {
+                await import('./does_not_exist.mjs');
+            } catch (e) {
+                errCode = e.code || e.name;
+            }
+
+            [add(2, PI), before, after, metaOk, nsOk, cjsOk, jsonOk, builtinOk, isoOk, dynOk, errCode].join('|');
+        "
+
+        let _ = try std.sys.Fs.write("${root}/math.mjs", std.bytes.of_str(math_src))
+        let _ = try std.sys.Fs.write("${root}/reexport.mjs", std.bytes.of_str(reexp_src))
+        let _ = try std.sys.Fs.write("${root}/legacy.cjs", std.bytes.of_str(cjs_src))
+        let _ = try std.sys.Fs.write("${root}/data.json", std.bytes.of_str(json_src))
+        let _ = try std.sys.Fs.write("${root}/main.mjs", std.bytes.of_str(main_src))
+
+        let vm = Vm.new()
+        vm.node.cwd = root.clone()
+        let res = try vm.eval_module_with_path(main_src, "${root}/main.mjs")
+        match res {
+            .Ok(v) => {
+                let s = vmt_val_str(mut vm, v)
+                assert s == "5|0:0|2:2|true|true|true|true|true|true|true|ERR_MODULE_NOT_FOUND"
+            }
+            .Err(e) => {
+                let msg = vm.format_error(e.value)
+                std.sys.Stdio.eprintln("ESM test error: ${msg}")
+                assert false
+            }
+        }
+    }
+}
