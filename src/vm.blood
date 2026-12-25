@@ -169,8 +169,12 @@ pub struct TryEntry {
     pub with_depth: u64
 }
 
+pub const IC_KIND_DATA: u8 = 0
+pub const IC_KIND_PROTO_GETTER: u8 = 1
+
 /// Monomorphic property inline cache supporting own-property slots and 1-hop / 2-hop
-/// prototype-holder method lookups (automatically invalidated on shape or prototype changes).
+/// prototype-holder data & native getter lookups (automatically invalidated on shape,
+/// prototype, or accessor redefinition changes).
 @derive(Copy, Eq)
 pub struct VmPropIc {
     pub shape_id: u32
@@ -180,6 +184,9 @@ pub struct VmPropIc {
     pub holder_shape_id: u32
     pub mid_obj: u32
     pub mid_shape_id: u32
+    pub kind: u8
+    pub getter_fn_id: u32
+    pub accessor_epoch: u32
 }
 
 pub fn VmPropIc.empty() -> VmPropIc {
@@ -191,6 +198,9 @@ pub fn VmPropIc.empty() -> VmPropIc {
         holder_shape_id: NO_SHAPE
         mid_obj: NO_OBJ
         mid_shape_id: NO_SHAPE
+        kind: IC_KIND_DATA
+        getter_fn_id: NO_OBJ
+        accessor_epoch: 0
     }
 }
 
@@ -203,6 +213,9 @@ pub fn VmPropIc.own(shape_id: u32, slot: u32) -> VmPropIc {
         holder_shape_id: NO_SHAPE
         mid_obj: NO_OBJ
         mid_shape_id: NO_SHAPE
+        kind: IC_KIND_DATA
+        getter_fn_id: NO_OBJ
+        accessor_epoch: 0
     }
 }
 
@@ -439,15 +452,43 @@ priv enum VmRunOutcome {
 // ARM64 JIT & OSR Hot-Loop Integration Helpers
 // ============================================================================
 
-/// Verifies that a self-recursive JIT function's global binding still resolves to `closure_obj`.
-priv fn vm_jit_self_binding_ok(vm: Vm, self_name: u32, closure_obj: u32) -> bool {
-    if self_name == STR_EMPTY {
+/// Verifies that a self-recursive JIT function's global/upvalue binding still resolves to `closure_obj`.
+priv fn vm_jit_self_binding_ok(vm: Vm, self_name: u32, self_upval_idx: i32, closure_obj: u32) -> bool {
+    if self_name == STR_EMPTY && self_upval_idx < 0 {
         return true
     }
     if vm.with_stack.len() > 0 {
         return false
     }
     let expected = Val.object(closure_obj)
+    if self_upval_idx >= 0 {
+        let oidx = closure_obj.to_u64()
+        if oidx >= vm.heap.objects.len() || vm.heap.objects[oidx].kind != .Function {
+            return false
+        }
+        let cid = vm.heap.objects[oidx].extra_id.to_u64()
+        let uidx = self_upval_idx.to_u64()
+        if cid >= vm.heap.closures.len() || uidx >= vm.heap.closures[cid].upvalues.len() {
+            return false
+        }
+        let uid = vm.heap.closures[cid].upvalues[uidx].to_u64()
+        if uid >= vm.heap.upvalues.len() {
+            return false
+        }
+        let uv_val = match vm.heap.upvalues[uid] {
+            .Open { stack_slot } => {
+                let s = stack_slot.to_u64()
+                if s < vm.regs.len() { vm.regs[s] } else { Val.undefined() }
+            }
+            .Closed { val } => val
+        }
+        if uv_val.bits != expected.bits {
+            return false
+        }
+    }
+    if self_name == STR_EMPTY {
+        return true
+    }
     if vm.global_lex.lookup(self_name) is .Some(slot) {
         return slot.val.bits == expected.bits
     }
@@ -468,7 +509,7 @@ priv fn vm_ensure_jit_fn(mut vm: Vm, func_idx: u64) -> Option<aorta.jit.Compiled
     }
     vm.jit_fn_tried[func_idx] = true
     if vm.funcs[func_idx].code.len() > 512
-        || vm.funcs[func_idx].upval_descs.len() > 0
+        || vm.funcs[func_idx].upval_descs.len() > 1
         || vm.funcs[func_idx].handlers.len() > 0
         || vm.funcs[func_idx].is_generator
         || vm.funcs[func_idx].is_async
@@ -518,7 +559,7 @@ priv fn vm_try_jit_call_regs(
         return .None
     }
     let .Some(compiled) = vm_ensure_jit_fn(mut vm, fidx) else { return .None }
-    if !vm_jit_self_binding_ok(vm, compiled.self_name, closure_obj) {
+    if !vm_jit_self_binding_ok(vm, compiled.self_name, compiled.self_upval_idx, closure_obj) {
         return .None
     }
     let a0: u64 = if argc > 0 { vm.regs[arg_base].bits } else { VAL_UNDEFINED }
@@ -549,7 +590,7 @@ priv fn vm_try_jit_call_slice(
         return .None
     }
     let .Some(compiled) = vm_ensure_jit_fn(mut vm, fidx) else { return .None }
-    if !vm_jit_self_binding_ok(vm, compiled.self_name, closure_obj) {
+    if !vm_jit_self_binding_ok(vm, compiled.self_name, compiled.self_upval_idx, closure_obj) {
         return .None
     }
     let raw: u64 = aorta.jit.jit_invoke(compiled, args)
@@ -620,6 +661,209 @@ priv fn vm_loop_has_f64_reg(
     false
 }
 
+/// Verifies `ee_val`'s `emit` property still resolves to native `EventEmitter.prototype.emit` (`NC_EE_EMIT_ID`).
+priv fn vm_resolve_ee_emit_fn(vm: Vm, ee_val: Val, emit_str_id: u32) -> Option<Val> {
+    if !ee_val.is_object() {
+        return .None
+    }
+    let oid = ee_val.as_id()
+    let oidx = oid.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive || vm.heap.objects[oidx].kind == .Proxy {
+        return .None
+    }
+    let .Some((_, entry, emit_val)) = vm.heap.get_prop_raw(oid, prop_key_str(emit_str_id)) else {
+        return .None
+    }
+    if (entry.attrs & ATTR_ACCESSOR) != 0 || !emit_val.is_object() {
+        return .None
+    }
+    let eoidx = emit_val.as_id().to_u64()
+    if eoidx >= vm.heap.objects.len() || !vm.heap.objects[eoidx].alive || vm.heap.objects[eoidx].kind != .NativeFn {
+        return .None
+    }
+    let nid = vm.heap.objects[eoidx].extra_id.to_u64()
+    if nid >= vm.heap.native_fns.len() || vm.heap.native_fns[nid].fn_id != NC_EE_EMIT_ID {
+        return .None
+    }
+    .Some(emit_val)
+}
+
+/// Attempts guarded OSR compilation for a hot loop containing a single-listener `EventEmitter.emit` call.
+@overflow(wrap)
+priv fn vm_try_compile_osr_ee_loop(
+    mut vm: Vm,
+    func_idx: u64,
+    base: u64,
+    header_pc: u32,
+    backedge_pc: u32,
+) -> Option<aorta.jit.CompiledOsrLoop> needs { aorta.jit_ffi.JitMem } {
+    let h_u64 = header_pc.to_u64()
+    let b_u64 = backedge_pc.to_u64()
+    let rc = vm.funcs[func_idx].reg_count.to_u64()
+    if rc == 0 || rc > 64 || base + rc > vm.regs.len() {
+        return .None
+    }
+
+    // Locate the unique `OP_CALL_METHOD` in the loop body.
+    let call_pc_opt: Option<u64> = .None
+    let call_this_reg: u16 = 0
+    let call_arg_base: u16 = 0
+    let call_argc: u8 = 0
+    for p in h_u64..=b_u64 {
+        let ins = vm.funcs[func_idx].code[p]
+        if ins.op() == OP_CALL_METHOD {
+            if call_pc_opt.is_some() {
+                return .None
+            }
+            let argc = ins.flags()
+            if argc < 1 || argc > 5 {
+                return .None
+            }
+            call_pc_opt = .Some(p)
+            call_this_reg = ins.b()
+            call_arg_base = ins.c()
+            call_argc = argc
+        }
+    }
+    let .Some(call_pc) = call_pc_opt else { return .None }
+    let _ = call_argc
+
+    // Find `OP_GET_PROP` loading `"emit"` into `call_this_reg + 1`.
+    let emit_str_id: u32 = STR_EMPTY
+    let get_prop_pc: u64 = call_pc
+    let p_scan = call_pc
+    while p_scan > h_u64 {
+        p_scan -= 1
+        let ins = vm.funcs[func_idx].code[p_scan]
+        if ins.op() == OP_GET_PROP && ins.a() == call_this_reg + 1 {
+            let ic_idx = ins.c().to_u64()
+            if ic_idx < vm.funcs[func_idx].ic_keys.len() {
+                let kid = vm.funcs[func_idx].ic_keys[ic_idx]
+                if vm.heap.strings.to_utf8(kid) == "emit" {
+                    emit_str_id = kid
+                    get_prop_pc = p_scan
+                }
+            }
+            break
+        }
+    }
+    if emit_str_id == STR_EMPTY {
+        return .None
+    }
+
+    // Trace `ee_reg` back through simple `OP_MOV` copies before `OP_GET_PROP`.
+    let ee_reg: u16 = call_this_reg
+    let p_mov = get_prop_pc
+    while p_mov > h_u64 {
+        p_mov -= 1
+        let ins = vm.funcs[func_idx].code[p_mov]
+        if ins.op() == OP_MOV && ins.a() == ee_reg {
+            ee_reg = ins.b()
+        }
+    }
+    if ee_reg.to_u64() >= rc {
+        return .None
+    }
+    let ee_val = vm.regs[base + ee_reg.to_u64()]
+    if vm_resolve_ee_emit_fn(vm, ee_val, emit_str_id).is_none() {
+        return .None
+    }
+
+    // Resolve event string from `OP_LOAD_CONST` into `call_arg_base` or live register.
+    let ev_val: Val = Val.undefined()
+    let found_ev_const = false
+    let p_ev = call_pc
+    while p_ev > h_u64 {
+        p_ev -= 1
+        let ins = vm.funcs[func_idx].code[p_ev]
+        if ins.op() == OP_LOAD_CONST && ins.a() == call_arg_base {
+            let ki = ins.imm()
+            if ki >= 0 && ki.to_u64() < vm.funcs[func_idx].consts.len() {
+                ev_val = vm.funcs[func_idx].consts[ki.to_u64()]
+                found_ev_const = true
+            }
+            break
+        }
+    }
+    if !found_ev_const {
+        if call_arg_base.to_u64() >= rc {
+            return .None
+        }
+        ev_val = vm.regs[base + call_arg_base.to_u64()]
+    }
+    if !ev_val.is_string() {
+        return .None
+    }
+    let ev_str_id: u32 = ev_val.as_id()
+
+    // Check single-listener fast path and open upvalues pointing into this caller frame.
+    let .Some(listener_oid) = nc_ee_emit_fast_single(vm, ee_val, ev_val) else {
+        return .None
+    }
+    let loidx = listener_oid.to_u64()
+    if loidx >= vm.heap.objects.len() || !vm.heap.objects[loidx].alive || vm.heap.objects[loidx].kind != .Function {
+        return .None
+    }
+    let lcid = vm.heap.objects[loidx].extra_id.to_u64()
+    if lcid >= vm.heap.closures.len() {
+        return .None
+    }
+    let lfidx: u32 = vm.heap.closures[lcid].func_idx
+    let lfu: u64 = lfidx.to_u64()
+    if lfu >= vm.funcs.len()
+        || vm.funcs[lfu].is_async
+        || vm.funcs[lfu].is_generator
+        || vm.funcs[lfu].handlers.len() > 0
+        || (vm.class_ctors.len() > 0 && vm.class_ctors.contains(lfidx))
+    {
+        return .None
+    }
+    let uv_len = vm.heap.closures[lcid].upvalues.len()
+    if uv_len > 4 || uv_len != vm.funcs[lfu].upval_descs.len() {
+        return .None
+    }
+    let upval_caller_regs: Vec<u16> = Vec.with_capacity<u16>(uv_len)
+    for u in 0..uv_len {
+        let uid = vm.heap.closures[lcid].upvalues[u].to_u64()
+        if uid >= vm.heap.upvalues.len() {
+            return .None
+        }
+        if vm.heap.upvalues[uid] is .Open { stack_slot } {
+            let s = stack_slot.to_u64()
+            if s < base || s >= base + rc {
+                return .None
+            }
+            upval_caller_regs.push((s - base).to_u16())
+        } else {
+            return .None
+        }
+    }
+
+    let old_pool: Option<aorta.arm64.JitPool> = move vm.jit_pool
+    let pool: aorta.arm64.JitPool = match old_pool {
+        .Some(p) => move p
+        .None => aorta.arm64.JitPool.new()
+    }
+    let compiled_opt = aorta.jit.jit_compile_loop_osr_ee(
+        mut pool,
+        vm.funcs[func_idx],
+        header_pc,
+        backedge_pc,
+        emit_str_id,
+        ev_str_id,
+        listener_oid,
+        lfidx,
+        vm.funcs[lfu],
+        upval_caller_regs.view_of(),
+    )
+    if pool.pages.len() > 0 {
+        vm.jit_pool = .Some(move pool)
+    } else {
+        vm.jit_pool = .None
+    }
+    compiled_opt
+}
+
 /// Compiles a hot loop `[header_pc..=backedge_pc]` for OSR using live monomorphic IC slot data.
 priv fn vm_compile_osr_loop(
     mut vm: Vm,
@@ -633,6 +877,21 @@ priv fn vm_compile_osr_loop(
     let b_u64 = backedge_pc.to_u64()
     if b_u64 >= vm.funcs[func_idx].code.len() || h_u64 > b_u64 {
         return .None
+    }
+
+    if !force_fp {
+        let has_call_method = false
+        for p in h_u64..=b_u64 {
+            if vm.funcs[func_idx].code[p].op() == OP_CALL_METHOD {
+                has_call_method = true
+                break
+            }
+        }
+        if has_call_method {
+            if vm_try_compile_osr_ee_loop(mut vm, func_idx, base, header_pc, backedge_pc) is .Some(ee_osr) {
+                return .Some(move ee_osr)
+            }
+        }
     }
 
     if force_fp || vm_loop_has_f64_reg(vm, func_idx, base, header_pc, backedge_pc) {
@@ -730,10 +989,74 @@ priv fn vm_invoke_osr_entry(
     obj_reg: Option<u16>,
     expected_shape: u32,
     has_array_push: bool,
+    ee_guard: Option<aorta.jit.OsrEeGuard>,
 ) -> bool needs { aorta.jit_ffi.JitMem } {
     let rc = vm.funcs[func_idx].reg_count.to_u64()
     if base + rc > vm.regs.len() {
         return false
+    }
+
+    let ee_saved_val: Val = Val.undefined()
+    let ee_saved_emit_fn: Val = Val.undefined()
+    if ee_guard is .Some(eg) {
+        let ee_ok = false
+        if eg.ee_reg.to_u64() < rc {
+            let ee_v = vm.regs[base + eg.ee_reg.to_u64()]
+            if vm_resolve_ee_emit_fn(vm, ee_v, eg.emit_str_id) is .Some(emit_fn_v) {
+                let ev_ok = if eg.ev_reg is .Some(evr) {
+                    evr.to_u64() < rc
+                        && vm.regs[base + evr.to_u64()].is_string()
+                        && vm.regs[base + evr.to_u64()].as_id() == eg.ev_str_id
+                } else {
+                    true
+                }
+                if ev_ok && nc_ee_emit_fast_single(vm, ee_v, Val.string(eg.ev_str_id)) == .Some(eg.listener_oid) {
+                    let loidx = eg.listener_oid.to_u64()
+                    if loidx < vm.heap.objects.len()
+                        && vm.heap.objects[loidx].alive
+                        && vm.heap.objects[loidx].kind == .Function
+                    {
+                        let lcid = vm.heap.objects[loidx].extra_id.to_u64()
+                        if lcid < vm.heap.closures.len()
+                            && vm.heap.closures[lcid].func_idx == eg.listener_func_idx
+                            && vm.heap.closures[lcid].upvalues.len() == eg.upval_count.to_u64()
+                        {
+                            let uvs_ok = true
+                            for u in 0..eg.upval_count.to_u64() {
+                                let uid = vm.heap.closures[lcid].upvalues[u].to_u64()
+                                let exp_slot = base + eg.upval_caller_regs[u].to_u64()
+                                if uid >= vm.heap.upvalues.len() {
+                                    uvs_ok = false
+                                    break
+                                }
+                                if vm.heap.upvalues[uid] is .Open { stack_slot } {
+                                    if stack_slot.to_u64() != exp_slot {
+                                        uvs_ok = false
+                                        break
+                                    }
+                                } else {
+                                    uvs_ok = false
+                                    break
+                                }
+                            }
+                            if uvs_ok {
+                                ee_saved_val = ee_v
+                                ee_saved_emit_fn = emit_fn_v
+                                ee_ok = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !ee_ok {
+            let bcnt: u32 = (vm.jit_osr_bailouts.lookup(osr_key) ?? 0) + 1
+            vm.jit_osr_bailouts.insert(osr_key, bcnt)
+            if bcnt >= 16 {
+                vm.jit_osr_loops.insert(osr_key, .None)
+            }
+            return false
+        }
     }
 
     let arr_idx: u64 = 0
@@ -926,6 +1249,36 @@ priv fn vm_invoke_osr_entry(
     // Mid-loop or entry bailout: live regs & written slots are already consistent with `resume_pc`.
     let resume_pc: u32 = (res & 0xFFFF_FFFF).to_u32()
     vm.frames[cur_fidx].pc = resume_pc
+    if ee_guard is .Some(eg) {
+        if resume_pc <= eg.call_pc {
+            let saw_this_write = false
+            let saw_emit_get = false
+            let saw_ev_write = false
+            let p_scan = resume_pc.to_u64()
+            let call_pc_u64 = eg.call_pc.to_u64()
+            while p_scan < call_pc_u64 {
+                let ins = vm.funcs[func_idx].code[p_scan]
+                let op = ins.op()
+                if op == OP_MOV && ins.a() == eg.call_this_reg {
+                    saw_this_write = true
+                } else if op == OP_GET_PROP && ins.a() == eg.call_this_reg + 1 {
+                    saw_emit_get = true
+                } else if (op == OP_LOAD_CONST || op == OP_MOV) && ins.a() == eg.call_arg_base {
+                    saw_ev_write = true
+                }
+                p_scan += 1
+            }
+            if !saw_this_write {
+                vm.regs[base + eg.call_this_reg.to_u64()] = ee_saved_val
+            }
+            if !saw_emit_get {
+                vm.regs[base + eg.call_this_reg.to_u64() + 1] = ee_saved_emit_fn
+            }
+            if !saw_ev_write {
+                vm.regs[base + eg.call_arg_base.to_u64()] = Val.string(eg.ev_str_id)
+            }
+        }
+    }
     if has_array_push && has_arr {
         // Restore skipped `this_reg` (`arr`) and `callee` (`Array.prototype.push`) if bailout occurred
         // after `OP_GET_PROP "push"` and at or before `OP_CALL_METHOD`.
@@ -993,6 +1346,7 @@ priv fn vm_try_osr_backedge(
     let obj_reg: Option<u16> = .None
     let expected_shape: u32 = NO_SHAPE
     let has_array_push: bool = false
+    let ee_guard: Option<aorta.jit.OsrEeGuard> = .None
 
     if vm.jit_osr_loops.lookup(osr_key) is .Some(cached_opt) {
         if cached_opt is .Some(osr) {
@@ -1003,6 +1357,7 @@ priv fn vm_try_osr_backedge(
             obj_reg = osr.obj_reg
             expected_shape = osr.expected_shape
             has_array_push = osr.has_array_push
+            ee_guard = osr.ee_guard
         } else {
             return false
         }
@@ -1016,6 +1371,7 @@ priv fn vm_try_osr_backedge(
             obj_reg = osr.obj_reg
             expected_shape = osr.expected_shape
             has_array_push = osr.has_array_push
+            ee_guard = osr.ee_guard
         }
         vm.jit_osr_loops.insert(osr_key, move compiled_opt)
         if !found_entry {
@@ -1037,6 +1393,7 @@ priv fn vm_try_osr_backedge(
         obj_reg,
         expected_shape,
         has_array_push,
+        ee_guard,
     )
 }
 
@@ -7680,20 +8037,36 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         if hidx < vm.heap.objects.len()
                             && vm.heap.objects[hidx].alive
                             && vm.heap.objects[hidx].shape_id == ic.holder_shape_id
-                            && ic.slot.to_u64() < vm.heap.objects[hidx].slots.len()
                         {
-                            if ic.mid_obj == NO_OBJ {
-                                vm.regs[base + ins.a().to_u64()] = vm.heap.objects[hidx].slots[ic.slot.to_u64()]
-                                continue
+                            let chain_ok = if ic.mid_obj == NO_OBJ {
+                                true
                             } else {
                                 let midx = ic.mid_obj.to_u64()
-                                if midx < vm.heap.objects.len()
+                                midx < vm.heap.objects.len()
                                     && vm.heap.objects[midx].alive
                                     && vm.heap.objects[midx].shape_id == ic.mid_shape_id
                                     && vm.heap.objects[midx].proto == ic.holder_obj
+                            }
+                            if chain_ok {
+                                if ic.kind == IC_KIND_DATA {
+                                    if ic.slot.to_u64() < vm.heap.objects[hidx].slots.len() {
+                                        vm.regs[base + ins.a().to_u64()] = vm.heap.objects[hidx].slots[ic.slot.to_u64()]
+                                        continue
+                                    }
+                                } else if ic.kind == IC_KIND_PROTO_GETTER
+                                    && ic.accessor_epoch == vm.heap.accessor_epoch
                                 {
-                                    vm.regs[base + ins.a().to_u64()] = vm.heap.objects[hidx].slots[ic.slot.to_u64()]
-                                    continue
+                                    let rkind = vm.heap.objects[oidx].kind
+                                    if rkind != .Proxy && rkind != .BoxedStr {
+                                        vm.native_depth += 1
+                                        let gres = try dispatch_native(mut vm, ic.getter_fn_id, obj_val, [], false)
+                                        vm.native_depth -= 1
+                                        match gres {
+                                            .Ok(v) => { vm.regs[base + ins.a().to_u64()] = v }
+                                            .Err(e) => { if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e } }
+                                        }
+                                        continue
+                                    }
                                 }
                             }
                         }
@@ -7732,7 +8105,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         && vm.heap.shapes.find(shape_id, pkey) is .None
                         && vm.heap.strings.parse_array_index(str_id) is .None
                     {
-                        // 1-hop / 2-hop prototype-holder IC population (e.g. ee.emit, buf.toString, sp.get).
+                        // 1-hop / 2-hop prototype-holder IC population (data methods & native getters).
                         let p1 = vm.heap.objects[oidx].proto
                         if p1 != NO_OBJ && p1.to_u64() < vm.heap.objects.len() {
                             let p1_idx = p1.to_u64()
@@ -7740,18 +8113,60 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             if p1_kind != .Proxy && p1_kind != .BoxedStr {
                                 let p1_shape = vm.heap.objects[p1_idx].shape_id
                                 if vm.heap.shapes.find(p1_shape, pkey) is .Some(p1_entry) {
-                                    if (p1_entry.attrs & ATTR_ACCESSOR) == 0 && p1_entry.slot.to_u64() < vm.heap.objects[p1_idx].slots.len() {
-                                        vm.ics[func_idx][ic_idx] = VmPropIc {
-                                            shape_id
-                                            slot: p1_entry.slot
-                                            proto_obj: p1
-                                            holder_obj: p1
-                                            holder_shape_id: p1_shape
-                                            mid_obj: NO_OBJ
-                                            mid_shape_id: NO_SHAPE
+                                    if p1_entry.slot.to_u64() < vm.heap.objects[p1_idx].slots.len() {
+                                        if (p1_entry.attrs & ATTR_ACCESSOR) == 0 {
+                                            vm.ics[func_idx][ic_idx] = VmPropIc {
+                                                shape_id
+                                                slot: p1_entry.slot
+                                                proto_obj: p1
+                                                holder_obj: p1
+                                                holder_shape_id: p1_shape
+                                                mid_obj: NO_OBJ
+                                                mid_shape_id: NO_SHAPE
+                                                kind: IC_KIND_DATA
+                                                getter_fn_id: NO_OBJ
+                                                accessor_epoch: 0
+                                            }
+                                            vm.regs[base + ins.a().to_u64()] = vm.heap.objects[p1_idx].slots[p1_entry.slot.to_u64()]
+                                            continue
+                                        } else {
+                                            let acc_sv = vm.heap.objects[p1_idx].slots[p1_entry.slot.to_u64()]
+                                            if acc_sv.is_int32() {
+                                                let acc_id = acc_sv.as_int32().to_u32().to_u64()
+                                                if acc_id < vm.heap.accessors.len() {
+                                                    let g = vm.heap.accessors[acc_id].getter
+                                                    if g.is_object() {
+                                                        let goid = g.as_id().to_u64()
+                                                        if goid < vm.heap.objects.len() && vm.heap.objects[goid].kind == .NativeFn {
+                                                            let nid = vm.heap.objects[goid].extra_id.to_u64()
+                                                            let gfn_id = vm.heap.native_fns[nid].fn_id
+                                                            if gfn_id < 0xFFFF_0000 {
+                                                                vm.ics[func_idx][ic_idx] = VmPropIc {
+                                                                    shape_id
+                                                                    slot: p1_entry.slot
+                                                                    proto_obj: p1
+                                                                    holder_obj: p1
+                                                                    holder_shape_id: p1_shape
+                                                                    mid_obj: NO_OBJ
+                                                                    mid_shape_id: NO_SHAPE
+                                                                    kind: IC_KIND_PROTO_GETTER
+                                                                    getter_fn_id: gfn_id
+                                                                    accessor_epoch: vm.heap.accessor_epoch
+                                                                }
+                                                                vm.native_depth += 1
+                                                                let gres = try dispatch_native(mut vm, gfn_id, obj_val, [], false)
+                                                                vm.native_depth -= 1
+                                                                match gres {
+                                                                    .Ok(v) => { vm.regs[base + ins.a().to_u64()] = v }
+                                                                    .Err(e) => { if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e } }
+                                                                }
+                                                                continue
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
-                                        vm.regs[base + ins.a().to_u64()] = vm.heap.objects[p1_idx].slots[p1_entry.slot.to_u64()]
-                                        continue
                                     }
                                 } else if p1 >= 64 || vm.lazy_inited == LAZY_GRP_ALL {
                                     let p2 = vm.heap.objects[p1_idx].proto
@@ -7761,18 +8176,60 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                         if p2_kind != .Proxy && p2_kind != .BoxedStr {
                                             let p2_shape = vm.heap.objects[p2_idx].shape_id
                                             if vm.heap.shapes.find(p2_shape, pkey) is .Some(p2_entry) {
-                                                if (p2_entry.attrs & ATTR_ACCESSOR) == 0 && p2_entry.slot.to_u64() < vm.heap.objects[p2_idx].slots.len() {
-                                                    vm.ics[func_idx][ic_idx] = VmPropIc {
-                                                        shape_id
-                                                        slot: p2_entry.slot
-                                                        proto_obj: p1
-                                                        holder_obj: p2
-                                                        holder_shape_id: p2_shape
-                                                        mid_obj: p1
-                                                        mid_shape_id: p1_shape
+                                                if p2_entry.slot.to_u64() < vm.heap.objects[p2_idx].slots.len() {
+                                                    if (p2_entry.attrs & ATTR_ACCESSOR) == 0 {
+                                                        vm.ics[func_idx][ic_idx] = VmPropIc {
+                                                            shape_id
+                                                            slot: p2_entry.slot
+                                                            proto_obj: p1
+                                                            holder_obj: p2
+                                                            holder_shape_id: p2_shape
+                                                            mid_obj: p1
+                                                            mid_shape_id: p1_shape
+                                                            kind: IC_KIND_DATA
+                                                            getter_fn_id: NO_OBJ
+                                                            accessor_epoch: 0
+                                                        }
+                                                        vm.regs[base + ins.a().to_u64()] = vm.heap.objects[p2_idx].slots[p2_entry.slot.to_u64()]
+                                                        continue
+                                                    } else {
+                                                        let acc_sv = vm.heap.objects[p2_idx].slots[p2_entry.slot.to_u64()]
+                                                        if acc_sv.is_int32() {
+                                                            let acc_id = acc_sv.as_int32().to_u32().to_u64()
+                                                            if acc_id < vm.heap.accessors.len() {
+                                                                let g = vm.heap.accessors[acc_id].getter
+                                                                if g.is_object() {
+                                                                    let goid = g.as_id().to_u64()
+                                                                    if goid < vm.heap.objects.len() && vm.heap.objects[goid].kind == .NativeFn {
+                                                                        let nid = vm.heap.objects[goid].extra_id.to_u64()
+                                                                        let gfn_id = vm.heap.native_fns[nid].fn_id
+                                                                        if gfn_id < 0xFFFF_0000 {
+                                                                            vm.ics[func_idx][ic_idx] = VmPropIc {
+                                                                                shape_id
+                                                                                slot: p2_entry.slot
+                                                                                proto_obj: p1
+                                                                                holder_obj: p2
+                                                                                holder_shape_id: p2_shape
+                                                                                mid_obj: p1
+                                                                                mid_shape_id: p1_shape
+                                                                                kind: IC_KIND_PROTO_GETTER
+                                                                                getter_fn_id: gfn_id
+                                                                                accessor_epoch: vm.heap.accessor_epoch
+                                                                            }
+                                                                            vm.native_depth += 1
+                                                                            let gres = try dispatch_native(mut vm, gfn_id, obj_val, [], false)
+                                                                            vm.native_depth -= 1
+                                                                            match gres {
+                                                                                .Ok(v) => { vm.regs[base + ins.a().to_u64()] = v }
+                                                                                .Err(e) => { if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e } }
+                                                                            }
+                                                                            continue
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
-                                                    vm.regs[base + ins.a().to_u64()] = vm.heap.objects[p2_idx].slots[p2_entry.slot.to_u64()]
-                                                    continue
                                                 }
                                             }
                                         }
@@ -7807,7 +8264,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 let oidx = oid.to_u64()
                 let ic = vm.ics[func_idx][ic_idx]
                 let shape_id = vm.heap.objects[oidx].shape_id
-                if ic.shape_id == shape_id && ic.holder_obj == NO_OBJ && ic.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
+                if ic.shape_id == shape_id && ic.holder_obj == NO_OBJ && ic.kind == IC_KIND_DATA && ic.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
                     vm.heap.objects[oidx].slots[ic.slot.to_u64()] = val
                     continue
                 }
