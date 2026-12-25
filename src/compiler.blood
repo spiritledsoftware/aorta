@@ -1,0 +1,3745 @@
+namespace aorta
+
+// ============================================================================
+// Optimizing Register-Based AST-to-Bytecode Compiler
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum VarResolution {
+    Local { local_idx: u64, reg: u16, is_const: bool, needs_tdz: bool }
+    Upval { uidx: u16, is_const: bool, needs_tdz: bool }
+    Global
+}
+
+@derive(Copy, Eq)
+priv enum BindMode {
+    LocalInit
+    GlobalVar
+    GlobalLet
+    GlobalConst
+    Assign
+}
+
+@derive(Copy, Eq)
+priv struct JumpPatch {
+    pub pc: u32
+    pub is_lt_jmp: bool
+}
+
+priv struct LocalVar {
+    pub name: str
+    pub reg: u16
+    pub scope_depth: u32
+    pub is_const: bool
+    pub is_lexical: bool
+    pub initialized: bool
+    pub is_captured: bool
+    pub is_hoisted_func: bool
+}
+
+priv struct ScopeFrame {
+    pub depth: u32
+    pub locals_start: u64
+    pub reg_base: u16
+    pub close_patches: Vec<u32>
+}
+
+priv struct LoopCtx {
+    pub labels: Vec<str>
+    pub is_loop: bool
+    pub is_switch: bool
+    pub scope_depth: u32
+    pub try_depth: u32
+    pub finally_depth: u64
+    pub break_jmps: Vec<u32>
+    pub continue_jmps: Vec<u32>
+}
+
+priv struct FinallyCtx {
+    pub try_depth: u32
+    pub scope_depth: u32
+    pub stmts: Vec<StmtId>
+}
+
+priv struct FuncCompiler {
+    pub func_idx: u32
+    pub name: u32
+    pub param_count: u16
+    pub is_strict: bool
+    pub is_arrow: bool
+    pub is_async: bool
+    pub is_generator: bool
+    pub is_top_script: bool
+    pub completion_reg: Option<u16>
+
+    pub code: Vec<Instr>
+    pub consts: Vec<Val>
+    pub const_map: Map<u64, u32>
+    pub ic_keys: Vec<u32>
+    pub upval_descs: Vec<UpvalDesc>
+    pub handlers: Vec<TryHandler>
+
+    pub next_reg: u16
+    pub max_reg: u16
+    pub locals: Vec<LocalVar>
+    pub scopes: Vec<ScopeFrame>
+    pub loops: Vec<LoopCtx>
+    pub finally_stack: Vec<FinallyCtx>
+    pub active_try_depth: u32
+    pub pending_labels: Vec<str>
+    pub chain_stack: Vec<Vec<u32>>
+    pub hoisted_funcs: Vec<FuncId>
+    pub top_lex_names: Vec<str>
+}
+
+priv struct Compiler {
+    pub funcs: Vec<BytecodeFunc>
+    pub stack: Vec<FuncCompiler>
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+/// Compiles a parsed ECMAScript `Program` (script or module) into a `CompiledProgram`.
+pub fn compile_program(
+    arena: AstArena,
+    prog: Program,
+    mut pool: StringPool,
+) -> CompiledProgram fails { CompileErr } {
+    let c = Compiler {
+        funcs: [],
+        stack: [],
+    }
+    let is_strict = prog.is_strict || prog.is_module || has_use_strict(arena, prog.body)
+    let is_top_script = !prog.is_module
+    let entry_idx = reserve_func_slot(mut c)
+    let name_id = pool.intern("<script>")
+    push_func_compiler(
+        mut c,
+        entry_idx,
+        name_id,
+        0,
+        is_strict,
+        false,
+        false,
+        false,
+        is_top_script,
+    )
+
+    // Allocate a completion-value register for top-level scripts so eval/REPL gets the value.
+    if is_top_script {
+        let comp_reg = alloc_reg(mut c, 1)?
+        emit(mut c, Instr.abc(OP_LOAD_UNDEF, comp_reg, 0, 0))
+        let top = top_idx(c)
+        c.stack[top].completion_reg = .Some(comp_reg)
+        c.stack[top].scopes[0].reg_base = c.stack[top].next_reg
+    }
+
+    // Hoist var/function declarations (and lexical bindings in modules).
+    hoist_function_body(mut c, arena, prog.body, mut pool)?
+
+    // Compile top-level statements.
+    for i in 0..prog.body.len() {
+        compile_stmt(mut c, arena, prog.body[i], mut pool)?
+    }
+
+    // Emit final return.
+    let top = top_idx(c)
+    if c.stack[top].completion_reg is .Some(r) {
+        emit(mut c, Instr.abc(OP_RETURN, r, 0, 0))
+    } else {
+        emit(mut c, Instr.abc(OP_RETURN_UNDEF, 0, 0, 0))
+    }
+
+    let _ = pop_and_finish_func(mut c)
+    CompiledProgram {
+        funcs: move c.funcs,
+        entry: entry_idx,
+    }
+}
+
+/// Compiles a standalone `FuncData` (e.g., for `eval` or `new Function`).
+pub fn compile_function_body(
+    arena: AstArena,
+    func: FuncData,
+    mut pool: StringPool,
+) -> CompiledProgram fails { CompileErr } {
+    let c = Compiler {
+        funcs: [],
+        stack: [],
+    }
+    let entry_idx = compile_func_data(mut c, arena, func, false, false, mut pool)?
+    CompiledProgram {
+        funcs: move c.funcs,
+        entry: entry_idx,
+    }
+}
+
+// ============================================================================
+// Compiler Frame & Instruction Emission Helpers
+// ============================================================================
+
+priv fn top_idx(c: Compiler) -> u64 {
+    c.stack.len() - 1
+}
+
+priv fn make_empty_bc_func() -> BytecodeFunc {
+    BytecodeFunc {
+        name: STR_EMPTY,
+        param_count: 0,
+        reg_count: 0,
+        is_strict: false,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        code: [],
+        consts: [],
+        ic_keys: [],
+        upval_descs: [],
+        handlers: [],
+        call_count: 0,
+        backedge_count: 0,
+        jit_entry: 0,
+        jit_failed: false,
+    }
+}
+
+priv fn reserve_func_slot(mut c: Compiler) -> u32 {
+    let idx = c.funcs.len().to_u32()
+    c.funcs.push(make_empty_bc_func())
+    idx
+}
+
+priv fn push_func_compiler(
+    mut c: Compiler,
+    func_idx: u32,
+    name: u32,
+    param_count: u16,
+    is_strict: bool,
+    is_arrow: bool,
+    is_async: bool,
+    is_generator: bool,
+    is_top_script: bool,
+) {
+    let root_scope = ScopeFrame {
+        depth: 0,
+        locals_start: 0,
+        reg_base: param_count,
+        close_patches: [],
+    }
+    let scopes: Vec<ScopeFrame> = []
+    scopes.push(move root_scope)
+    let fc = FuncCompiler {
+        func_idx,
+        name,
+        param_count,
+        is_strict,
+        is_arrow,
+        is_async,
+        is_generator,
+        is_top_script,
+        completion_reg: .None,
+        code: [],
+        consts: [],
+        const_map: Map.new(),
+        ic_keys: [],
+        upval_descs: [],
+        handlers: [],
+        next_reg: param_count,
+        max_reg: param_count,
+        locals: [],
+        scopes: move scopes,
+        loops: [],
+        finally_stack: [],
+        active_try_depth: 0,
+        pending_labels: [],
+        chain_stack: [],
+        hoisted_funcs: [],
+        top_lex_names: [],
+    }
+    c.stack.push(move fc)
+}
+
+priv fn pop_and_finish_func(mut c: Compiler) -> u32 {
+    let fc = c.stack.pop() catch { std.NotFound => return 0 }
+    let idx = fc.func_idx
+    c.funcs[idx.to_u64()] = BytecodeFunc {
+        name: fc.name,
+        param_count: fc.param_count,
+        reg_count: fc.max_reg,
+        is_strict: fc.is_strict,
+        is_arrow: fc.is_arrow,
+        is_async: fc.is_async,
+        is_generator: fc.is_generator,
+        code: move fc.code,
+        consts: move fc.consts,
+        ic_keys: move fc.ic_keys,
+        upval_descs: move fc.upval_descs,
+        handlers: move fc.handlers,
+        call_count: 0,
+        backedge_count: 0,
+        jit_entry: 0,
+        jit_failed: false,
+    }
+    idx
+}
+
+priv fn current_pc(c: Compiler) -> u32 {
+    let top = top_idx(c)
+    c.stack[top].code.len().to_u32()
+}
+
+priv fn emit(mut c: Compiler, ins: Instr) {
+    let top = top_idx(c)
+    c.stack[top].code.push(ins)
+}
+
+priv fn emit_pc(mut c: Compiler, ins: Instr) -> u32 {
+    let top = top_idx(c)
+    let pc = c.stack[top].code.len().to_u32()
+    c.stack[top].code.push(ins)
+    pc
+}
+
+priv fn patch_abx(mut c: Compiler, pc: u32, target_pc: u32) {
+    let top = top_idx(c)
+    let old = c.stack[top].code[pc.to_u64()]
+    c.stack[top].code[pc.to_u64()] = Instr.abx(old.op(), old.a(), target_pc.to_i32())
+}
+
+priv fn patch_jump(mut c: Compiler, jp: JumpPatch, target_pc: u32) fails { CompileErr } {
+    let top = top_idx(c)
+    if jp.is_lt_jmp {
+        if target_pc > 65535 {
+            fail CompileErr { message: "Jump target exceeds 16-bit LT_JMP_FALSE range", line: 1 }
+        }
+        let old = c.stack[top].code[jp.pc.to_u64()]
+        c.stack[top].code[jp.pc.to_u64()] = Instr.abc(old.op(), old.a(), old.b(), target_pc.to_u16())
+    } else {
+        patch_abx(mut c, jp.pc, target_pc)
+    }
+}
+
+priv fn alloc_reg(mut c: Compiler, line: u32) -> u16 fails { CompileErr } {
+    let top = top_idx(c)
+    let r = c.stack[top].next_reg
+    if r >= 65534 {
+        fail CompileErr { message: "Too many registers in function", line }
+    }
+    c.stack[top].next_reg = r + 1
+    if c.stack[top].next_reg > c.stack[top].max_reg {
+        c.stack[top].max_reg = c.stack[top].next_reg
+    }
+    r
+}
+
+priv fn alloc_regs(mut c: Compiler, count: u16, line: u32) -> u16 fails { CompileErr } {
+    let top = top_idx(c)
+    let base = c.stack[top].next_reg
+    if base.to_u32() + count.to_u32() >= 65534 {
+        fail CompileErr { message: "Too many registers in function", line }
+    }
+    c.stack[top].next_reg = base + count
+    if c.stack[top].next_reg > c.stack[top].max_reg {
+        c.stack[top].max_reg = c.stack[top].next_reg
+    }
+    base
+}
+
+priv fn save_reg(c: Compiler) -> u16 {
+    c.stack[top_idx(c)].next_reg
+}
+
+priv fn restore_reg(mut c: Compiler, mark: u16) {
+    let top = top_idx(c)
+    c.stack[top].next_reg = mark
+}
+
+priv fn is_strict(c: Compiler) -> bool {
+    c.stack[top_idx(c)].is_strict
+}
+
+priv fn strict_flag(c: Compiler) -> u8 {
+    if is_strict(c) { 1 } else { 0 }
+}
+
+priv fn add_const(mut c: Compiler, v: Val) -> u32 {
+    let top = top_idx(c)
+    if c.stack[top].const_map.lookup(v.bits) is .Some(existing) {
+        return existing
+    }
+    let idx = c.stack[top].consts.len().to_u32()
+    c.stack[top].consts.push(v)
+    c.stack[top].const_map.insert(v.bits, idx)
+    idx
+}
+
+priv fn add_str_const(mut c: Compiler, mut pool: StringPool, s: str) -> (u32, u32) {
+    let str_id = pool.intern(s)
+    let kidx = add_const(mut c, Val.string(str_id))
+    (str_id, kidx)
+}
+
+priv fn alloc_ic(mut c: Compiler, str_id: u32, line: u32) -> u16 fails { CompileErr } {
+    let top = top_idx(c)
+    let idx = c.stack[top].ic_keys.len()
+    if idx >= 65535 {
+        fail CompileErr { message: "Too many inline cache slots in function", line }
+    }
+    c.stack[top].ic_keys.push(str_id)
+    idx.to_u16()
+}
+
+priv fn emit_load_num(mut c: Compiler, dst: u16, x: f64) {
+    let v = Val.number(x)
+    if v.is_int32() {
+        emit(mut c, Instr.abx(OP_LOAD_INT, dst, v.as_int32()))
+    } else {
+        let kidx = add_const(mut c, v)
+        emit(mut c, Instr.abx(OP_LOAD_CONST, dst, kidx.to_i32()))
+    }
+}
+
+priv fn emit_load_str(mut c: Compiler, mut pool: StringPool, dst: u16, s: str) {
+    let (_, kidx) = add_str_const(mut c, mut pool, s)
+    emit(mut c, Instr.abx(OP_LOAD_CONST, dst, kidx.to_i32()))
+}
+
+priv fn current_scope_depth(c: Compiler) -> u32 {
+    let top = top_idx(c)
+    c.stack[top].scopes[c.stack[top].scopes.len() - 1].depth
+}
+
+priv fn begin_scope(mut c: Compiler) {
+    let top = top_idx(c)
+    let depth = c.stack[top].scopes.len().to_u32()
+    let locals_start = c.stack[top].locals.len()
+    let reg_base = c.stack[top].next_reg
+    c.stack[top].scopes.push(ScopeFrame {
+        depth,
+        locals_start,
+        reg_base,
+        close_patches: [],
+    })
+}
+
+priv fn end_scope(mut c: Compiler) {
+    let top = top_idx(c)
+    let frame = c.stack[top].scopes.pop() catch { std.NotFound => return }
+
+    // Find lowest captured local register in this scope (if any).
+    let has_captured = false
+    let min_cap_reg: u16 = 65535
+    for i in frame.locals_start..c.stack[top].locals.len() {
+        if c.stack[top].locals[i].is_captured {
+            has_captured = true
+            let r = c.stack[top].locals[i].reg
+            if r < min_cap_reg {
+                min_cap_reg = r
+            }
+        }
+    }
+
+    if has_captured {
+        emit(mut c, Instr.abc(OP_CLOSE_UPVALS, min_cap_reg, 0, 0))
+        for i in 0..frame.close_patches.len() {
+            let patch_pc = frame.close_patches[i]
+            c.stack[top].code[patch_pc.to_u64()] = Instr.abc(OP_CLOSE_UPVALS, min_cap_reg, 0, 0)
+        }
+    }
+
+    while c.stack[top].locals.len() > frame.locals_start {
+        let _ = try c.stack[top].locals.pop()
+    }
+    c.stack[top].next_reg = frame.reg_base
+}
+
+priv fn emit_scope_close_patches_down_to(mut c: Compiler, target_scope_depth: u32) {
+    let top = top_idx(c)
+    let cur = c.stack[top].scopes.len()
+    while cur > 0 {
+        let idx = cur - 1
+        if c.stack[top].scopes[idx].depth <= target_scope_depth {
+            break
+        }
+        let patch_pc = emit_pc(mut c, Instr.abc(OP_NOP, 0, 0, 0))
+        c.stack[top].scopes[idx].close_patches.push(patch_pc)
+        cur -= 1
+    }
+}
+
+priv fn find_local_in_scope(c: Compiler, name: str, scope_depth: u32) -> Option<u64> {
+    let top = top_idx(c)
+    let i = c.stack[top].locals.len()
+    while i > 0 {
+        i -= 1
+        if c.stack[top].locals[i].scope_depth < scope_depth {
+            return .None
+        }
+        if c.stack[top].locals[i].scope_depth == scope_depth && c.stack[top].locals[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn add_local(
+    mut c: Compiler,
+    move name: str,
+    is_const: bool,
+    is_lexical: bool,
+    initialized: bool,
+    is_hoisted_func: bool,
+    line: u32,
+) -> u16 fails { CompileErr } {
+    let reg = alloc_reg(mut c, line)?
+    let top = top_idx(c)
+    let depth = current_scope_depth(c)
+    c.stack[top].locals.push(LocalVar {
+        name: move name,
+        reg,
+        scope_depth: depth,
+        is_const,
+        is_lexical,
+        initialized,
+        is_captured: false,
+        is_hoisted_func,
+    })
+    reg
+}
+
+priv fn add_param_local(mut c: Compiler, move name: str, reg: u16) {
+    let top = top_idx(c)
+    c.stack[top].locals.push(LocalVar {
+        name: move name,
+        reg,
+        scope_depth: 0,
+        is_const: false,
+        is_lexical: false,
+        initialized: true,
+        is_captured: false,
+        is_hoisted_func: false,
+    })
+}
+
+priv fn add_or_find_upval(
+    mut c: Compiler,
+    depth: u64,
+    is_local: bool,
+    index: u16,
+) -> u16 {
+    let desc = UpvalDesc { is_local, index }
+    for i in 0..c.stack[depth].upval_descs.len() {
+        if c.stack[depth].upval_descs[i] == desc {
+            return i.to_u16()
+        }
+    }
+    let uidx = c.stack[depth].upval_descs.len().to_u16()
+    c.stack[depth].upval_descs.push(desc)
+    uidx
+}
+
+priv fn resolve_var(mut c: Compiler, name: str) -> VarResolution {
+    let top = top_idx(c)
+    // Walk outwards from `top` to `0` to find the nearest enclosing local declaration.
+    let d = top
+    let found_depth: Option<u64> = .None
+    let found_local_idx: u64 = 0
+    loop {
+        let i = c.stack[d].locals.len()
+        while i > 0 {
+            i -= 1
+            if c.stack[d].locals[i].name == name {
+                found_depth = .Some(d)
+                found_local_idx = i
+                break
+            }
+        }
+        if found_depth is .Some(_) {
+            break
+        }
+        if d == 0 {
+            return VarResolution.Global
+        }
+        d -= 1
+    }
+
+    let .Some(owner_depth) = found_depth else { return VarResolution.Global }
+    let owner_reg = c.stack[owner_depth].locals[found_local_idx].reg
+    let is_const = c.stack[owner_depth].locals[found_local_idx].is_const
+    let needs_tdz = c.stack[owner_depth].locals[found_local_idx].is_lexical
+        && !c.stack[owner_depth].locals[found_local_idx].initialized
+
+    if owner_depth == top {
+        return VarResolution.Local {
+            local_idx: found_local_idx,
+            reg: owner_reg,
+            is_const,
+            needs_tdz,
+        }
+    }
+
+    // Mark local as captured in `owner_depth` and thread UpvalDesc down to `top`.
+    c.stack[owner_depth].locals[found_local_idx].is_captured = true
+    let cur_is_local = true
+    let cur_idx = owner_reg
+    let cur_depth = owner_depth + 1
+    while cur_depth <= top {
+        let uidx = add_or_find_upval(mut c, cur_depth, cur_is_local, cur_idx)
+        cur_is_local = false
+        cur_idx = uidx
+        cur_depth += 1
+    }
+    VarResolution.Upval { uidx: cur_idx, is_const, needs_tdz }
+}
+
+priv fn copy_stmt_ids(src: Vec<StmtId>) -> Vec<StmtId> {
+    let out: Vec<StmtId> = Vec.with_capacity<StmtId>(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn str_vec_contains(v: Vec<str>, s: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn func_id_vec_contains(v: Vec<FuncId>, id: FuncId) -> bool {
+    for i in 0..v.len() {
+        if v[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Directive Prologue & Pattern Name Collection (Hoisting)
+// ============================================================================
+
+priv fn has_use_strict(arena: AstArena, stmts: Vec<StmtId>) -> bool {
+    for i in 0..stmts.len() {
+        match arena.stmt(stmts[i]) {
+            .Expr { expr, .. } => {
+                match arena.expr(expr) {
+                    .Str { value, .. } => {
+                        if value == "use strict" {
+                            return true
+                        }
+                    }
+                    _ => { return false }
+                }
+            }
+            _ => { return false }
+        }
+    }
+    false
+}
+
+priv fn collect_pat_names(arena: AstArena, pat_id: PatId, mut out: Vec<str>) {
+    if PatId.is_none(pat_id) {
+        return
+    }
+    match arena.pat(pat_id) {
+        .Ident { name, .. } => {
+            out.push(name.clone())
+        }
+        .Assign { left, .. } => {
+            collect_pat_names(arena, left, mut out)
+        }
+        .Rest { arg, .. } => {
+            collect_pat_names(arena, arg, mut out)
+        }
+        .Array { elems, .. } => {
+            for i in 0..elems.len() {
+                collect_pat_names(arena, elems[i], mut out)
+            }
+        }
+        .Object { props, .. } => {
+            for i in 0..props.len() {
+                collect_pat_names(arena, props[i].value, mut out)
+            }
+        }
+        .Expr { .. } => {}
+    }
+}
+
+priv fn collect_hoisted_vars_stmt(arena: AstArena, stmt_id: StmtId, mut out: Vec<str>) {
+    if StmtId.is_none(stmt_id) {
+        return
+    }
+    match arena.stmt(stmt_id) {
+        .VarDecl { kind, decls, .. } => {
+            if kind == VarKind.Var {
+                for i in 0..decls.len() {
+                    collect_pat_names(arena, decls[i].pat, mut out)
+                }
+            }
+        }
+        .Block { stmts, .. } => {
+            for i in 0..stmts.len() {
+                collect_hoisted_vars_stmt(arena, stmts[i], mut out)
+            }
+        }
+        .If { consequent, alternate, .. } => {
+            collect_hoisted_vars_stmt(arena, consequent, mut out)
+            collect_hoisted_vars_stmt(arena, alternate, mut out)
+        }
+        .While { body, .. } => {
+            collect_hoisted_vars_stmt(arena, body, mut out)
+        }
+        .DoWhile { body, .. } => {
+            collect_hoisted_vars_stmt(arena, body, mut out)
+        }
+        .For { init, body, .. } => {
+            match init {
+                .Var { kind, decls } => {
+                    if kind == VarKind.Var {
+                        for i in 0..decls.len() {
+                            collect_pat_names(arena, decls[i].pat, mut out)
+                        }
+                    }
+                }
+                _ => {}
+            }
+            collect_hoisted_vars_stmt(arena, body, mut out)
+        }
+        .ForIn { left, body, .. } => {
+            match left {
+                .Var { kind, pat } => {
+                    if kind == VarKind.Var {
+                        collect_pat_names(arena, pat, mut out)
+                    }
+                }
+                _ => {}
+            }
+            collect_hoisted_vars_stmt(arena, body, mut out)
+        }
+        .ForOf { left, body, .. } => {
+            match left {
+                .Var { kind, pat } => {
+                    if kind == VarKind.Var {
+                        collect_pat_names(arena, pat, mut out)
+                    }
+                }
+                _ => {}
+            }
+            collect_hoisted_vars_stmt(arena, body, mut out)
+        }
+        .Labeled { body, .. } => {
+            collect_hoisted_vars_stmt(arena, body, mut out)
+        }
+        .Switch { cases, .. } => {
+            for i in 0..cases.len() {
+                let cstmts = cases[i].consequent
+                for j in 0..cstmts.len() {
+                    collect_hoisted_vars_stmt(arena, cstmts[j], mut out)
+                }
+            }
+        }
+        .Try { block, has_catch, catch_body, has_finally, finally_body, .. } => {
+            for i in 0..block.len() {
+                collect_hoisted_vars_stmt(arena, block[i], mut out)
+            }
+            if has_catch {
+                for i in 0..catch_body.len() {
+                    collect_hoisted_vars_stmt(arena, catch_body[i], mut out)
+                }
+            }
+            if has_finally {
+                for i in 0..finally_body.len() {
+                    collect_hoisted_vars_stmt(arena, finally_body[i], mut out)
+                }
+            }
+        }
+        .With { body, .. } => {
+            collect_hoisted_vars_stmt(arena, body, mut out)
+        }
+        .ExportNamed { decl, .. } => {
+            collect_hoisted_vars_stmt(arena, decl, mut out)
+        }
+        .ExportDefault { decl, .. } => {
+            collect_hoisted_vars_stmt(arena, decl, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv struct LexDeclItem {
+    pub name: str
+    pub is_const: bool
+    pub line: u32
+}
+
+priv fn collect_direct_lex_and_funcs(
+    arena: AstArena,
+    stmts: Vec<StmtId>,
+    mut lex_out: Vec<LexDeclItem>,
+    mut funcs_out: Vec<FuncId>,
+) {
+    for i in 0..stmts.len() {
+        match arena.stmt(stmts[i]) {
+            .VarDecl { kind, decls, span } => {
+                if kind == VarKind.Let || kind == VarKind.Const {
+                    let is_c = kind == VarKind.Const
+                    for j in 0..decls.len() {
+                        let names: Vec<str> = []
+                        collect_pat_names(arena, decls[j].pat, mut names)
+                        for k in 0..names.len() {
+                            lex_out.push(LexDeclItem { name: names[k].clone(), is_const: is_c, line: span.line })
+                        }
+                    }
+                }
+            }
+            .ClassDecl { data, span } => {
+                if data.name != "" {
+                    lex_out.push(LexDeclItem { name: data.name.clone(), is_const: false, line: span.line })
+                }
+            }
+            .FuncDecl { id, .. } => {
+                funcs_out.push(id)
+            }
+            .ExportNamed { decl, .. } => {
+                if StmtId.is_some(decl) {
+                    let one: Vec<StmtId> = [decl]
+                    collect_direct_lex_and_funcs(arena, one, mut lex_out, mut funcs_out)
+                }
+            }
+            .ExportDefault { decl, .. } => {
+                if StmtId.is_some(decl) {
+                    let one: Vec<StmtId> = [decl]
+                    collect_direct_lex_and_funcs(arena, one, mut lex_out, mut funcs_out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn hoist_function_body(
+    mut c: Compiler,
+    arena: AstArena,
+    stmts: Vec<StmtId>,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    let var_names: Vec<str> = []
+    for i in 0..stmts.len() {
+        collect_hoisted_vars_stmt(arena, stmts[i], mut var_names)
+    }
+    let lex_items: Vec<LexDeclItem> = []
+    let func_decls: Vec<FuncId> = []
+    collect_direct_lex_and_funcs(arena, stmts, mut lex_items, mut func_decls)
+
+    let top = top_idx(c)
+    let is_script = c.stack[top].is_top_script
+
+    if is_script {
+        // Validate no duplicate top-level lexical declarations.
+        for i in 0..lex_items.len() {
+            let item = lex_items[i]
+            if str_vec_contains(c.stack[top].top_lex_names, item.name) {
+                fail CompileErr { message: "Identifier has already been declared", line: item.line }
+            }
+            c.stack[top].top_lex_names.push(item.name.clone())
+        }
+
+        // Hoist top-level `var`s as globals initialized to `undefined` (skip if also a FuncDecl).
+        let func_names: Vec<str> = []
+        for i in 0..func_decls.len() {
+            let f = arena.func(func_decls[i])
+            if f.name != "" {
+                func_names.push(f.name.clone())
+            }
+        }
+        let emitted_vars: Vec<str> = []
+        for i in 0..var_names.len() {
+            let vn = var_names[i]
+            if !str_vec_contains(emitted_vars, vn) && !str_vec_contains(func_names, vn) {
+                emitted_vars.push(vn.clone())
+                let saved = save_reg(c)
+                let tmp = alloc_reg(mut c, 1)?
+                emit(mut c, Instr.abc(OP_LOAD_UNDEF, tmp, 0, 0))
+                let str_id = pool.intern(vn)
+                emit(mut c, Instr.abx(OP_DECL_GLOBAL_VAR, tmp, str_id.to_i32()))
+                restore_reg(mut c, saved)
+            }
+        }
+
+        // Hoist top-level `function` declarations.
+        for i in 0..func_decls.len() {
+            let fid = func_decls[i]
+            c.stack[top_idx(c)].hoisted_funcs.push(fid)
+            let f = arena.func(fid)
+            let child_idx = compile_func_data(mut c, arena, f, is_strict(c), false, mut pool)?
+            if f.name != "" {
+                let saved = save_reg(c)
+                let tmp = alloc_reg(mut c, f.span.line)?
+                emit(mut c, Instr.abx(OP_MAKE_CLOSURE, tmp, child_idx.to_i32()))
+                let str_id = pool.intern(f.name)
+                emit(mut c, Instr.abx(OP_DECL_GLOBAL_VAR, tmp, str_id.to_i32()))
+                restore_reg(mut c, saved)
+            }
+        }
+        return
+    }
+
+    // Function or Module root scope: allocate all hoisted locals first (enabling mutual recursion).
+    let func_regs: Vec<u16> = []
+    let func_names_reg: Vec<str> = []
+    for i in 0..func_decls.len() {
+        let fid = func_decls[i]
+        let f = arena.func(fid)
+        let r: u16 = if f.name != "" {
+            if find_local_in_scope(c, f.name, 0) is .Some(existing_idx) {
+                c.stack[top_idx(c)].locals[existing_idx].reg
+            } else {
+                add_local(mut c, f.name.clone(), false, false, true, true, f.span.line)?
+            }
+        } else {
+            NO_REG
+        }
+        func_regs.push(r)
+        if f.name != "" {
+            func_names_reg.push(f.name.clone())
+        }
+    }
+
+    // Register hoisted `var`s (skipping existing params / func decls).
+    let var_regs_to_init: Vec<u16> = []
+    for i in 0..var_names.len() {
+        let vn = var_names[i]
+        if find_local_in_scope(c, vn, 0) is .None {
+            let r = add_local(mut c, vn.clone(), false, false, true, false, 1)?
+            var_regs_to_init.push(r)
+        }
+    }
+
+    // Register top-level lexical declarations (`let`/`const`/`class`) in TDZ.
+    let lex_regs_to_hole: Vec<u16> = []
+    for i in 0..lex_items.len() {
+        let item = lex_items[i]
+        if find_local_in_scope(c, item.name, 0) is .Some(_) {
+            fail CompileErr { message: "Identifier has already been declared", line: item.line }
+        }
+        let r = add_local(mut c, item.name.clone(), item.is_const, true, false, false, item.line)?
+        lex_regs_to_hole.push(r)
+    }
+
+    // Initialize `var` locals to `undefined` and lexical locals to `hole` (TDZ).
+    for i in 0..var_regs_to_init.len() {
+        emit(mut c, Instr.abc(OP_LOAD_UNDEF, var_regs_to_init[i], 0, 0))
+    }
+    for i in 0..lex_regs_to_hole.len() {
+        emit(mut c, Instr.abc(OP_LOAD_HOLE, lex_regs_to_hole[i], 0, 0))
+    }
+
+    // Compile hoisted functions and bind their closures into their local registers.
+    for i in 0..func_decls.len() {
+        let fid = func_decls[i]
+        c.stack[top_idx(c)].hoisted_funcs.push(fid)
+        let f = arena.func(fid)
+        let child_idx = compile_func_data(mut c, arena, f, is_strict(c), false, mut pool)?
+        let r = func_regs[i]
+        if r != NO_REG {
+            emit(mut c, Instr.abx(OP_MAKE_CLOSURE, r, child_idx.to_i32()))
+        }
+    }
+}
+
+priv fn hoist_block_lexicals(
+    mut c: Compiler,
+    arena: AstArena,
+    stmts: Vec<StmtId>,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    let lex_items: Vec<LexDeclItem> = []
+    let func_decls: Vec<FuncId> = []
+    collect_direct_lex_and_funcs(arena, stmts, mut lex_items, mut func_decls)
+
+    let depth = current_scope_depth(c)
+
+    // Register block-scoped functions first.
+    let func_regs: Vec<u16> = []
+    for i in 0..func_decls.len() {
+        let fid = func_decls[i]
+        let f = arena.func(fid)
+        if f.name != "" {
+            if find_local_in_scope(c, f.name, depth) is .Some(existing_idx) {
+                if is_strict(c) {
+                    fail CompileErr { message: "Identifier has already been declared", line: f.span.line }
+                }
+                func_regs.push(c.stack[top_idx(c)].locals[existing_idx].reg)
+            } else {
+                let r = add_local(mut c, f.name.clone(), false, true, true, true, f.span.line)?
+                func_regs.push(r)
+            }
+        } else {
+            func_regs.push(NO_REG)
+        }
+    }
+
+    // Register block `let`/`const`/`class` in TDZ (`OP_LOAD_HOLE`).
+    for i in 0..lex_items.len() {
+        let item = lex_items[i]
+        if find_local_in_scope(c, item.name, depth) is .Some(_) {
+            fail CompileErr { message: "Identifier has already been declared", line: item.line }
+        }
+        let r = add_local(mut c, item.name.clone(), item.is_const, true, false, false, item.line)?
+        emit(mut c, Instr.abc(OP_LOAD_HOLE, r, 0, 0))
+    }
+
+    // Compile block-level hoisted function declarations.
+    for i in 0..func_decls.len() {
+        let fid = func_decls[i]
+        c.stack[top_idx(c)].hoisted_funcs.push(fid)
+        let f = arena.func(fid)
+        let child_idx = compile_func_data(mut c, arena, f, is_strict(c), false, mut pool)?
+        let r = func_regs[i]
+        if r != NO_REG {
+            emit(mut c, Instr.abx(OP_MAKE_CLOSURE, r, child_idx.to_i32()))
+        }
+    }
+}
+
+// ============================================================================
+// Function Compilation
+// ============================================================================
+
+priv fn compile_func_data(
+    mut c: Compiler,
+    arena: AstArena,
+    func: FuncData,
+    outer_strict: bool,
+    bind_self_name: bool,
+    mut pool: StringPool,
+) -> u32 fails { CompileErr } {
+    let fn_strict = outer_strict || func.is_strict || has_use_strict(arena, func.body_stmts)
+    let func_idx = reserve_func_slot(mut c)
+    let name_id = pool.intern(func.name)
+
+    // Count fixed positional parameters (excluding trailing Rest param).
+    let fixed_params: u16 = 0
+    for i in 0..func.params.len() {
+        match arena.pat(func.params[i]) {
+            .Rest { .. } => { break }
+            _ => { fixed_params += 1 }
+        }
+    }
+
+    push_func_compiler(
+        mut c,
+        func_idx,
+        name_id,
+        fixed_params,
+        fn_strict,
+        func.is_arrow,
+        func.is_async,
+        func.is_generator,
+        false,
+    )
+
+    // Bind parameters: simple `Ident` params map directly to regs `0..fixed_params`;
+    // default / destructuring / rest params unpack in the prologue.
+    for i in 0..func.params.len() {
+        let pat_id = func.params[i]
+        match arena.pat(pat_id) {
+            .Ident { name, span } => {
+                if fn_strict && find_local_in_scope(c, name, 0) is .Some(_) {
+                    fail CompileErr { message: "Duplicate parameter name not allowed in strict mode", line: span.line }
+                }
+                add_param_local(mut c, name.clone(), i.to_u16())
+            }
+            .Rest { arg, span } => {
+                // Allocate locals for names inside `...arg`.
+                let names: Vec<str> = []
+                collect_pat_names(arena, arg, mut names)
+                for k in 0..names.len() {
+                    if find_local_in_scope(c, names[k], 0) is .None {
+                        let _ = add_local(mut c, names[k].clone(), false, false, true, false, span.line)?
+                    }
+                }
+                // Build rest array from `arguments` starting at index `i`.
+                let saved = save_reg(c)
+                let r_args = alloc_reg(mut c, span.line)?
+                let r_len = alloc_reg(mut c, span.line)?
+                let r_idx = alloc_reg(mut c, span.line)?
+                let r_rest = alloc_reg(mut c, span.line)?
+                let r_elem = alloc_reg(mut c, span.line)?
+                emit(mut c, Instr.abc(OP_LOAD_ARGUMENTS, r_args, 0, 0))
+                let len_ic = alloc_ic(mut c, STR_LENGTH, span.line)?
+                emit(mut c, Instr.abc(OP_GET_PROP, r_len, r_args, len_ic))
+                emit(mut c, Instr.abx(OP_LOAD_INT, r_idx, i.to_i32()))
+                emit(mut c, Instr.abc(OP_NEW_ARRAY, r_rest, 0, 0))
+                let loop_head = current_pc(c)
+                let r_cmp = alloc_reg(mut c, span.line)?
+                emit(mut c, Instr.abc(OP_LT, r_cmp, r_idx, r_len))
+                let jmp_done = emit_pc(mut c, Instr.abx(OP_JMP_FALSE, r_cmp, 0))
+                emit(mut c, Instr.abc(OP_GET_ELEM, r_elem, r_args, r_idx))
+                emit(mut c, Instr.abc(OP_ARRAY_PUSH, r_rest, r_elem, 0))
+                emit(mut c, Instr.abc(OP_INC, r_idx, 0, 0))
+                emit(mut c, Instr.abx(OP_LOOP_BACKEDGE, 0, loop_head.to_i32()))
+                patch_abx(mut c, jmp_done, current_pc(c))
+                compile_pat_store(mut c, arena, mut pool, arg, r_rest, BindMode.LocalInit)?
+                restore_reg(mut c, saved)
+            }
+            _ => {
+                // Destructuring or default parameter: allocate locals for its bindings, then unpack from reg `i`.
+                let names: Vec<str> = []
+                collect_pat_names(arena, pat_id, mut names)
+                for k in 0..names.len() {
+                    if find_local_in_scope(c, names[k], 0) is .None {
+                        let r = add_local(mut c, names[k].clone(), false, false, true, false, func.span.line)?
+                        emit(mut c, Instr.abc(OP_LOAD_UNDEF, r, 0, 0))
+                    }
+                }
+                compile_pat_store(mut c, arena, mut pool, pat_id, i.to_u16(), BindMode.LocalInit)?
+            }
+        }
+    }
+
+    // For named function expressions, bind the function's own name as a const local if not shadowed.
+    if bind_self_name && func.name != "" {
+        if find_local_in_scope(c, func.name, 0) is .None {
+            let r_self = add_local(mut c, func.name.clone(), true, false, true, false, func.span.line)?
+            emit(mut c, Instr.abx(OP_MAKE_CLOSURE, r_self, func_idx.to_i32()))
+        }
+    }
+
+    // Arrow expression body vs block statement body.
+    if ExprId.is_some(func.body_expr) {
+        let r_ret = alloc_reg(mut c, func.span.line)?
+        compile_expr(mut c, arena, func.body_expr, r_ret, mut pool)?
+        emit(mut c, Instr.abc(OP_RETURN, r_ret, 0, 0))
+    } else {
+        hoist_function_body(mut c, arena, func.body_stmts, mut pool)?
+        for i in 0..func.body_stmts.len() {
+            compile_stmt(mut c, arena, func.body_stmts[i], mut pool)?
+        }
+        emit(mut c, Instr.abc(OP_RETURN_UNDEF, 0, 0, 0))
+    }
+
+    pop_and_finish_func(mut c)
+}
+
+// ============================================================================
+// Constant Folding & Superinstruction Helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn try_eval_const_num(arena: AstArena, id: ExprId) -> Option<f64> {
+    if ExprId.is_none(id) {
+        return .None
+    }
+    match arena.expr(id) {
+        .Num { value, .. } => .Some(value)
+        .Unary { op, arg, .. } => {
+            let .Some(v) = try_eval_const_num(arena, arg) else { return .None }
+            match op {
+                .Plus => .Some(v)
+                .Minus => .Some(-v)
+                .Tilde => .Some((~js_to_int32(v)).to_f64())
+                _ => .None
+            }
+        }
+        .Binary { op, left, right, .. } => {
+            let .Some(a) = try_eval_const_num(arena, left) else { return .None }
+            let .Some(b) = try_eval_const_num(arena, right) else { return .None }
+            match op {
+                .Add => .Some(a + b)
+                .Sub => .Some(a - b)
+                .Mul => .Some(a * b)
+                .Div => .Some(a / b)
+                .Mod => {
+                    if b == 0.0 || a.is_nan() || b.is_nan() || a.is_infinite() {
+                        .Some(std.f64.NAN)
+                    } else {
+                        .Some(a % b)
+                    }
+                }
+                .Exp => .Some(std.f64.pow(a, b))
+                .BitAnd => .Some((js_to_int32(a) & js_to_int32(b)).to_f64())
+                .BitOr => .Some((js_to_int32(a) | js_to_int32(b)).to_f64())
+                .BitXor => .Some((js_to_int32(a) ^ js_to_int32(b)).to_f64())
+                .Shl => {
+                    let sh = (js_to_uint32(b) & 31).to_i32()
+                    .Some((js_to_int32(a) << sh).to_f64())
+                }
+                .Shr => {
+                    let sh = (js_to_uint32(b) & 31).to_i32()
+                    .Some((js_to_int32(a) >> sh).to_f64())
+                }
+                .Ushr => {
+                    let sh = js_to_uint32(b) & 31
+                    .Some((js_to_uint32(a) >> sh).to_f64())
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn try_eval_const_str(arena: AstArena, id: ExprId) -> Option<str> {
+    if ExprId.is_none(id) {
+        return .None
+    }
+    match arena.expr(id) {
+        .Str { value, .. } => .Some(value.clone())
+        .Binary { op, left, right, .. } => {
+            if op != BinOp.Add {
+                return .None
+            }
+            let .Some(a) = try_eval_const_str(arena, left) else { return .None }
+            let .Some(b) = try_eval_const_str(arena, right) else { return .None }
+            .Some("$a$b")
+        }
+        _ => .None
+    }
+}
+
+priv fn try_eval_const_bool(arena: AstArena, id: ExprId) -> Option<bool> {
+    if ExprId.is_none(id) {
+        return .None
+    }
+    match arena.expr(id) {
+        .Bool { value, .. } => .Some(value)
+        .Unary { op, arg, .. } => {
+            if op == UnaryOp.Bang {
+                if try_eval_const_bool(arena, arg) is .Some(b) {
+                    return .Some(!b)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn try_get_i16_imm(arena: AstArena, id: ExprId) -> Option<i16> {
+    let .Some(x) = try_eval_const_num(arena, id) else { return .None }
+    let v = Val.number(x)
+    if !v.is_int32() {
+        return .None
+    }
+    let n = v.as_int32()
+    if n >= -32768 && n <= 32767 {
+        .Some(n.to_i16())
+    } else {
+        .None
+    }
+}
+
+@overflow(wrap)
+priv fn i16_to_u16_bits(v: i16) -> u16 {
+    v.to_u16()
+}
+
+/// Compiles a branch-if-false condition, fusing `a < b` into `OP_LT_JMP_FALSE` when safe.
+priv fn compile_cond_jump_false(
+    mut c: Compiler,
+    arena: AstArena,
+    cond_id: ExprId,
+    mut pool: StringPool,
+) -> JumpPatch fails { CompileErr } {
+    let saved = save_reg(c)
+    match arena.expr(cond_id) {
+        .Binary { op, left, right, span } => {
+            if op == BinOp.Lt && current_pc(c) < 60000 {
+                let r_l = alloc_reg(mut c, span.line)?
+                compile_expr(mut c, arena, left, r_l, mut pool)?
+                let r_r = alloc_reg(mut c, span.line)?
+                compile_expr(mut c, arena, right, r_r, mut pool)?
+                let pc = emit_pc(mut c, Instr.abc(OP_LT_JMP_FALSE, r_l, r_r, 0))
+                restore_reg(mut c, saved)
+                return JumpPatch { pc, is_lt_jmp: true }
+            }
+        }
+        _ => {}
+    }
+    let r_cond = alloc_reg(mut c, 1)?
+    compile_expr(mut c, arena, cond_id, r_cond, mut pool)?
+    let pc = emit_pc(mut c, Instr.abx(OP_JMP_FALSE, r_cond, 0))
+    restore_reg(mut c, saved)
+    JumpPatch { pc, is_lt_jmp: false }
+}
+
+// ============================================================================
+// Pattern Destructuring & Assignment Store
+// ============================================================================
+
+priv fn prop_key_static_str(key: PropKeyAst) -> Option<str> {
+    match key {
+        .Ident { name } => .Some(name.clone())
+        .PrivateIdent { name } => .Some("#$name")
+        .Str { value } => .Some(value.clone())
+        .Num { value } => .Some(js_number_to_string(value))
+        .Computed { .. } => .None
+    }
+}
+
+priv fn compile_prop_key(
+    mut c: Compiler,
+    arena: AstArena,
+    key: PropKeyAst,
+    dst: u16,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    match key {
+        .Ident { name } => { emit_load_str(mut c, mut pool, dst, name) }
+        .PrivateIdent { name } => { emit_load_str(mut c, mut pool, dst, "#$name") }
+        .Str { value } => { emit_load_str(mut c, mut pool, dst, value) }
+        .Num { value } => { emit_load_str(mut c, mut pool, dst, js_number_to_string(value)) }
+        .Computed { expr } => { compile_expr(mut c, arena, expr, dst, mut pool)? }
+    }
+}
+
+priv fn emit_store_ident(
+    mut c: Compiler,
+    mut pool: StringPool,
+    name: str,
+    val_reg: u16,
+    mode: BindMode,
+    line: u32,
+) fails { CompileErr } {
+    match mode {
+        .GlobalVar => {
+            let str_id = pool.intern(name)
+            emit(mut c, Instr.abx(OP_DECL_GLOBAL_VAR, val_reg, str_id.to_i32()))
+        }
+        .GlobalLet => {
+            let (_, kidx) = add_str_const(mut c, mut pool, name)
+            emit(mut c, Instr.abc(OP_DECL_GLOBAL_LEX, val_reg, kidx.to_u16(), 0))
+        }
+        .GlobalConst => {
+            let (_, kidx) = add_str_const(mut c, mut pool, name)
+            emit(mut c, Instr.abc(OP_DECL_GLOBAL_LEX, val_reg, kidx.to_u16(), 1))
+        }
+        .LocalInit => {
+            let top = top_idx(c)
+            let depth = current_scope_depth(c)
+            // Find the local in current scope (for let/const) or enclosing scope (for hoisted var).
+            let found_idx: Option<u64> = find_local_in_scope(c, name, depth)
+            let target_idx: Option<u64> = if found_idx is .Some(idx) {
+                .Some(idx)
+            } else {
+                // Search backwards for hoisted `var` in scope 0.
+                let i = c.stack[top].locals.len()
+                let res: Option<u64> = .None
+                while i > 0 {
+                    i -= 1
+                    if c.stack[top].locals[i].name == name {
+                        res = .Some(i)
+                        break
+                    }
+                }
+                res
+            }
+            if target_idx is .Some(idx) {
+                let loc_reg = c.stack[top].locals[idx].reg
+                if loc_reg != val_reg {
+                    emit(mut c, Instr.abc(OP_MOV, loc_reg, val_reg, 0))
+                }
+                c.stack[top].locals[idx].initialized = true
+            } else {
+                // Fallback to global var decl if not a local (e.g., `var` inside script block).
+                let str_id = pool.intern(name)
+                emit(mut c, Instr.abx(OP_DECL_GLOBAL_VAR, val_reg, str_id.to_i32()))
+            }
+        }
+        .Assign => {
+            match resolve_var(mut c, name) {
+                .Local { reg, is_const, needs_tdz, .. } => {
+                    if needs_tdz {
+                        let str_id = pool.intern(name)
+                        emit(mut c, Instr.abx(OP_CHECK_TDZ, reg, str_id.to_i32()))
+                    }
+                    if is_const {
+                        let str_id = pool.intern(name)
+                        emit(mut c, Instr.abx(OP_THROW_CONST_ASSIGN, 0, str_id.to_i32()))
+                    } else if reg != val_reg {
+                        emit(mut c, Instr.abc(OP_MOV, reg, val_reg, 0))
+                    }
+                }
+                .Upval { uidx, is_const, needs_tdz } => {
+                    if needs_tdz {
+                        let saved = save_reg(c)
+                        let tmp = alloc_reg(mut c, line)?
+                        emit(mut c, Instr.abc(OP_GET_UPVAL, tmp, uidx, 0))
+                        let str_id = pool.intern(name)
+                        emit(mut c, Instr.abx(OP_CHECK_TDZ, tmp, str_id.to_i32()))
+                        restore_reg(mut c, saved)
+                    }
+                    if is_const {
+                        let str_id = pool.intern(name)
+                        emit(mut c, Instr.abx(OP_THROW_CONST_ASSIGN, 0, str_id.to_i32()))
+                    } else {
+                        emit(mut c, Instr.abc(OP_SET_UPVAL, uidx, val_reg, 0))
+                    }
+                }
+                .Global => {
+                    let (str_id, kidx) = add_str_const(mut c, mut pool, name)
+                    let ic = alloc_ic(mut c, str_id, line)?
+                    emit(mut c, Instr.abcf(OP_SET_GLOBAL, val_reg, kidx.to_u16(), ic, strict_flag(c)))
+                }
+            }
+        }
+    }
+}
+
+priv fn compile_pat_store(
+    mut c: Compiler,
+    arena: AstArena,
+    mut pool: StringPool,
+    pat_id: PatId,
+    val_reg: u16,
+    mode: BindMode,
+) fails { CompileErr } {
+    if PatId.is_none(pat_id) {
+        return
+    }
+    match arena.pat(pat_id) {
+        .Ident { name, span } => {
+            emit_store_ident(mut c, mut pool, name, val_reg, mode, span.line)?
+        }
+        .Assign { left, right, span } => {
+            let saved = save_reg(c)
+            let r_val = alloc_reg(mut c, span.line)?
+            let r_undef = alloc_reg(mut c, span.line)?
+            let r_eq = alloc_reg(mut c, span.line)?
+            emit(mut c, Instr.abc(OP_MOV, r_val, val_reg, 0))
+            emit(mut c, Instr.abc(OP_LOAD_UNDEF, r_undef, 0, 0))
+            emit(mut c, Instr.abc(OP_STRICT_EQ, r_eq, r_val, r_undef))
+            let jmp_skip = emit_pc(mut c, Instr.abx(OP_JMP_FALSE, r_eq, 0))
+            compile_expr(mut c, arena, right, r_val, mut pool)?
+            patch_abx(mut c, jmp_skip, current_pc(c))
+            compile_pat_store(mut c, arena, mut pool, left, r_val, mode)?
+            restore_reg(mut c, saved)
+        }
+        .Rest { arg, .. } => {
+            compile_pat_store(mut c, arena, mut pool, arg, val_reg, mode)?
+        }
+        .Array { elems, span } => {
+            let saved = save_reg(c)
+            let r_iter = alloc_reg(mut c, span.line)?
+            let r_elem = alloc_reg(mut c, span.line)?
+            let r_done = alloc_reg(mut c, span.line)?
+            emit(mut c, Instr.abc(OP_GET_ITERATOR, r_iter, val_reg, 0))
+
+            for i in 0..elems.len() {
+                let ep = elems[i]
+                if PatId.is_none(ep) {
+                    emit(mut c, Instr.abc(OP_ITER_NEXT, r_elem, r_done, r_iter))
+                } else {
+                    match arena.pat(ep) {
+                        .Rest { arg, .. } => {
+                            let r_rest = alloc_reg(mut c, span.line)?
+                            emit(mut c, Instr.abc(OP_NEW_ARRAY, r_rest, 0, 0))
+                            let loop_head = current_pc(c)
+                            emit(mut c, Instr.abc(OP_ITER_NEXT, r_elem, r_done, r_iter))
+                            let jmp_done = emit_pc(mut c, Instr.abx(OP_JMP_TRUE, r_done, 0))
+                            emit(mut c, Instr.abc(OP_ARRAY_PUSH, r_rest, r_elem, 0))
+                            emit(mut c, Instr.abx(OP_LOOP_BACKEDGE, 0, loop_head.to_i32()))
+                            patch_abx(mut c, jmp_done, current_pc(c))
+                            compile_pat_store(mut c, arena, mut pool, arg, r_rest, mode)?
+                        }
+                        _ => {
+                            emit(mut c, Instr.abc(OP_ITER_NEXT, r_elem, r_done, r_iter))
+                            compile_pat_store(mut c, arena, mut pool, ep, r_elem, mode)?
+                        }
+                    }
+                }
+            }
+            restore_reg(mut c, saved)
+        }
+        .Object { props, span } => {
+            let saved = save_reg(c)
+            let has_rest = false
+            for i in 0..props.len() {
+                if props[i].is_rest {
+                    has_rest = true
+                    break
+                }
+            }
+            let r_excl: u16 = if has_rest {
+                let r = alloc_reg(mut c, span.line)?
+                emit(mut c, Instr.abc(OP_NEW_ARRAY, r, 0, 0))
+                r
+            } else {
+                NO_REG
+            }
+
+            for i in 0..props.len() {
+                let prop = props[i]
+                if prop.is_rest {
+                    let r_rest = alloc_reg(mut c, prop.span.line)?
+                    emit(mut c, Instr.abc(OP_NEW_OBJECT, r_rest, 0, 0))
+                    emit(mut c, Instr.abc(OP_COPY_DATA_PROPS, r_rest, val_reg, r_excl))
+                    compile_pat_store(mut c, arena, mut pool, prop.value, r_rest, mode)?
+                } else {
+                    let p_saved = save_reg(c)
+                    let r_prop = alloc_reg(mut c, prop.span.line)?
+                    if prop_key_static_str(prop.key) is .Some(kstr) {
+                        let str_id = pool.intern(kstr)
+                        let ic = alloc_ic(mut c, str_id, prop.span.line)?
+                        emit(mut c, Instr.abc(OP_GET_PROP, r_prop, val_reg, ic))
+                        if r_excl != NO_REG {
+                            let r_k = alloc_reg(mut c, prop.span.line)?
+                            let kidx = add_const(mut c, Val.string(str_id))
+                            emit(mut c, Instr.abx(OP_LOAD_CONST, r_k, kidx.to_i32()))
+                            emit(mut c, Instr.abc(OP_ARRAY_PUSH, r_excl, r_k, 0))
+                        }
+                    } else {
+                        let r_k = alloc_reg(mut c, prop.span.line)?
+                        compile_prop_key(mut c, arena, prop.key, r_k, mut pool)?
+                        emit(mut c, Instr.abc(OP_GET_ELEM, r_prop, val_reg, r_k))
+                        if r_excl != NO_REG {
+                            emit(mut c, Instr.abc(OP_ARRAY_PUSH, r_excl, r_k, 0))
+                        }
+                    }
+                    compile_pat_store(mut c, arena, mut pool, prop.value, r_prop, mode)?
+                    restore_reg(mut c, p_saved)
+                }
+            }
+            restore_reg(mut c, saved)
+        }
+        .Expr { expr, span } => {
+            if mode != BindMode.Assign {
+                fail CompileErr { message: "Invalid binding pattern", line: span.line }
+            }
+            match arena.expr(expr) {
+                .Ident { name, span: ispan } => {
+                    emit_store_ident(mut c, mut pool, name, val_reg, BindMode.Assign, ispan.line)?
+                }
+                .Member { object, prop, computed, prop_expr, is_private, span: mspan, .. } => {
+                    let saved = save_reg(c)
+                    let r_obj = alloc_reg(mut c, mspan.line)?
+                    compile_expr(mut c, arena, object, r_obj, mut pool)?
+                    if !computed {
+                        let key_name = if is_private { "#$prop" } else { prop }
+                        let str_id = pool.intern(key_name)
+                        let ic = alloc_ic(mut c, str_id, mspan.line)?
+                        emit(mut c, Instr.abcf(OP_SET_PROP, r_obj, val_reg, ic, strict_flag(c)))
+                    } else {
+                        let r_key = alloc_reg(mut c, mspan.line)?
+                        compile_expr(mut c, arena, prop_expr, r_key, mut pool)?
+                        emit(mut c, Instr.abcf(OP_SET_ELEM, r_obj, r_key, val_reg, strict_flag(c)))
+                    }
+                    restore_reg(mut c, saved)
+                }
+                _ => {
+                    fail CompileErr { message: "Invalid left-hand side in assignment", line: span.line }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Finally Unwinding Helper (for return / break / continue)
+// ============================================================================
+
+priv fn emit_unwind_finally(
+    mut c: Compiler,
+    arena: AstArena,
+    target_try_depth: u32,
+    target_finally_depth: u64,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    // Save and pop finally frames above `target_finally_depth` so any abrupt exit
+    // inside a finally block overrides the pending completion without infinite recursion.
+    let popped: Vec<FinallyCtx> = []
+    let top = top_idx(c)
+    while c.stack[top].finally_stack.len() > target_finally_depth {
+        let fctx = c.stack[top].finally_stack.pop() catch { std.NotFound => break }
+        popped.push(move fctx)
+    }
+
+    let cur_try = c.stack[top_idx(c)].active_try_depth
+    for i in 0..popped.len() {
+        let fctx = popped[i]
+        // Pop any try handlers nested inside this finally (plus the finally's own try handler).
+        while cur_try > fctx.try_depth {
+            emit(mut c, Instr.abc(OP_POP_TRY, 0, 0, 0))
+            cur_try -= 1
+        }
+        // Execute finally body in its own block scope.
+        begin_scope(mut c)
+        hoist_block_lexicals(mut c, arena, fctx.stmts, mut pool)?
+        for j in 0..fctx.stmts.len() {
+            compile_stmt(mut c, arena, fctx.stmts[j], mut pool)?
+        }
+        end_scope(mut c)
+    }
+
+    // Pop any remaining try handlers (e.g., try/catch without finally) down to `target_try_depth`.
+    while cur_try > target_try_depth {
+        emit(mut c, Instr.abc(OP_POP_TRY, 0, 0, 0))
+        cur_try -= 1
+    }
+
+    // Restore finally_stack for subsequent code in the enclosing try/catch block!
+    while popped.len() > 0 {
+        let fctx = popped.pop() catch { std.NotFound => break }
+        c.stack[top_idx(c)].finally_stack.push(move fctx)
+    }
+}
+
+// ============================================================================
+// Statement Compilation
+// ============================================================================
+
+priv fn take_pending_labels(mut c: Compiler) -> Vec<str> {
+    let top = top_idx(c)
+    let out: Vec<str> = []
+    for i in 0..c.stack[top].pending_labels.len() {
+        out.push(c.stack[top].pending_labels[i].clone())
+    }
+    while c.stack[top].pending_labels.len() > 0 {
+        let _ = try c.stack[top].pending_labels.pop()
+    }
+    out
+}
+
+priv fn push_loop_ctx(
+    mut c: Compiler,
+    move labels: Vec<str>,
+    is_loop: bool,
+    is_switch: bool,
+) {
+    let top = top_idx(c)
+    let scope_depth = current_scope_depth(c)
+    let try_depth = c.stack[top].active_try_depth
+    let finally_depth = c.stack[top].finally_stack.len()
+    c.stack[top].loops.push(LoopCtx {
+        labels: move labels,
+        is_loop,
+        is_switch,
+        scope_depth,
+        try_depth,
+        finally_depth,
+        break_jmps: [],
+        continue_jmps: [],
+    })
+}
+
+priv fn pop_and_patch_loop_ctx(mut c: Compiler, break_target: u32, continue_target: u32) {
+    let top = top_idx(c)
+    let ctx = c.stack[top].loops.pop() catch { std.NotFound => return }
+    for i in 0..ctx.break_jmps.len() {
+        patch_abx(mut c, ctx.break_jmps[i], break_target)
+    }
+    for i in 0..ctx.continue_jmps.len() {
+        patch_abx(mut c, ctx.continue_jmps[i], continue_target)
+    }
+}
+
+priv fn compile_var_decls(
+    mut c: Compiler,
+    arena: AstArena,
+    kind: VarKind,
+    decls: Vec<VarDeclarator>,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    let top = top_idx(c)
+    let at_top_script = c.stack[top].is_top_script && current_scope_depth(c) == 0
+
+    let mode: BindMode = if at_top_script {
+        match kind {
+            .Var => BindMode.GlobalVar
+            .Let => BindMode.GlobalLet
+            .Const => BindMode.GlobalConst
+        }
+    } else {
+        BindMode.LocalInit
+    }
+
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if kind == VarKind.Const && ExprId.is_none(d.init) {
+            fail CompileErr { message: "Missing initializer in const declaration", line: d.span.line }
+        }
+        let saved = save_reg(c)
+        if ExprId.is_some(d.init) {
+            // Fast path: simple `let/const/var ident = expr` in local scope compiles directly into local reg when safe.
+            let r_val = alloc_reg(mut c, d.span.line)?
+            compile_expr(mut c, arena, d.init, r_val, mut pool)?
+            compile_pat_store(mut c, arena, mut pool, d.pat, r_val, mode)?
+        } else if kind == VarKind.Let {
+            let r_undef = alloc_reg(mut c, d.span.line)?
+            emit(mut c, Instr.abc(OP_LOAD_UNDEF, r_undef, 0, 0))
+            compile_pat_store(mut c, arena, mut pool, d.pat, r_undef, mode)?
+        } else {
+            // `var x;` without initializer: already hoisted to `undefined`, do NOT overwrite existing value!
+        }
+        restore_reg(mut c, saved)
+    }
+}
+
+priv fn compile_stmt(
+    mut c: Compiler,
+    arena: AstArena,
+    stmt_id: StmtId,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    if StmtId.is_none(stmt_id) {
+        return
+    }
+    let saved_reg = save_reg(c)
+
+    match arena.stmt(stmt_id) {
+        .Empty { .. } => {}
+
+        .Expr { expr, span } => {
+            let top = top_idx(c)
+            if c.stack[top].completion_reg is .Some(comp_reg) {
+                compile_expr(mut c, arena, expr, comp_reg, mut pool)?
+            } else {
+                let tmp = alloc_reg(mut c, span.line)?
+                compile_expr(mut c, arena, expr, tmp, mut pool)?
+            }
+        }
+
+        .Block { stmts, .. } => {
+            begin_scope(mut c)
+            hoist_block_lexicals(mut c, arena, stmts, mut pool)?
+            for i in 0..stmts.len() {
+                compile_stmt(mut c, arena, stmts[i], mut pool)?
+            }
+            end_scope(mut c)
+        }
+
+        .VarDecl { kind, decls, .. } => {
+            compile_var_decls(mut c, arena, kind, decls, mut pool)?
+        }
+
+        .FuncDecl { id, .. } => {
+            // Already compiled & bound during function/block hoisting?
+            if func_id_vec_contains(c.stack[top_idx(c)].hoisted_funcs, id) {
+                restore_reg(mut c, saved_reg)
+                return
+            }
+            let f = arena.func(id)
+            let child_idx = compile_func_data(mut c, arena, f, is_strict(c), false, mut pool)?
+            if f.name != "" {
+                let tmp = alloc_reg(mut c, f.span.line)?
+                emit(mut c, Instr.abx(OP_MAKE_CLOSURE, tmp, child_idx.to_i32()))
+                let top = top_idx(c)
+                let mode = if c.stack[top].is_top_script && current_scope_depth(c) == 0 {
+                    BindMode.GlobalVar
+                } else {
+                    BindMode.LocalInit
+                }
+                emit_store_ident(mut c, mut pool, f.name, tmp, mode, f.span.line)?
+            }
+        }
+
+        .ClassDecl { data, span } => {
+            let r_cls = alloc_reg(mut c, span.line)?
+            compile_class_data(mut c, arena, data, r_cls, mut pool)?
+            if data.name != "" {
+                let top = top_idx(c)
+                let mode = if c.stack[top].is_top_script && current_scope_depth(c) == 0 {
+                    BindMode.GlobalLet
+                } else {
+                    BindMode.LocalInit
+                }
+                emit_store_ident(mut c, mut pool, data.name, r_cls, mode, span.line)?
+            }
+        }
+
+        .If { cond, consequent, alternate, .. } => {
+            let jp_false = compile_cond_jump_false(mut c, arena, cond, mut pool)?
+            compile_stmt(mut c, arena, consequent, mut pool)?
+            if StmtId.is_some(alternate) {
+                let jmp_end = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+                patch_jump(mut c, jp_false, current_pc(c))?
+                compile_stmt(mut c, arena, alternate, mut pool)?
+                patch_abx(mut c, jmp_end, current_pc(c))
+            } else {
+                patch_jump(mut c, jp_false, current_pc(c))?
+            }
+        }
+
+        .While { cond, body, .. } => {
+            let labels = take_pending_labels(mut c)
+            let loop_head = current_pc(c)
+            let jp_exit = compile_cond_jump_false(mut c, arena, cond, mut pool)?
+            push_loop_ctx(mut c, move labels, true, false)
+            compile_stmt(mut c, arena, body, mut pool)?
+            emit(mut c, Instr.abx(OP_LOOP_BACKEDGE, 0, loop_head.to_i32()))
+            let end_pc = current_pc(c)
+            patch_jump(mut c, jp_exit, end_pc)?
+            pop_and_patch_loop_ctx(mut c, end_pc, loop_head)
+        }
+
+        .DoWhile { body, cond, .. } => {
+            let labels = take_pending_labels(mut c)
+            let loop_head = current_pc(c)
+            push_loop_ctx(mut c, move labels, true, false)
+            compile_stmt(mut c, arena, body, mut pool)?
+            let cond_pc = current_pc(c)
+            let jp_exit = compile_cond_jump_false(mut c, arena, cond, mut pool)?
+            emit(mut c, Instr.abx(OP_LOOP_BACKEDGE, 0, loop_head.to_i32()))
+            let end_pc = current_pc(c)
+            patch_jump(mut c, jp_exit, end_pc)?
+            pop_and_patch_loop_ctx(mut c, end_pc, cond_pc)
+        }
+
+        .For { init, cond, update, body, span } => {
+            let labels = take_pending_labels(mut c)
+            let has_lex_scope = false
+            match init {
+                .Var { kind, decls } => {
+                    if kind == VarKind.Let || kind == VarKind.Const {
+                        has_lex_scope = true
+                        begin_scope(mut c)
+                        let is_c = kind == VarKind.Const
+                        let depth = current_scope_depth(c)
+                        for i in 0..decls.len() {
+                            let names: Vec<str> = []
+                            collect_pat_names(arena, decls[i].pat, mut names)
+                            for k in 0..names.len() {
+                                if find_local_in_scope(c, names[k], depth) is .Some(_) {
+                                    fail CompileErr { message: "Identifier has already been declared", line: decls[i].span.line }
+                                }
+                                let r = add_local(mut c, names[k].clone(), is_c, true, false, false, decls[i].span.line)?
+                                emit(mut c, Instr.abc(OP_LOAD_HOLE, r, 0, 0))
+                            }
+                        }
+                        compile_var_decls(mut c, arena, kind, decls, mut pool)?
+                    } else {
+                        compile_var_decls(mut c, arena, kind, decls, mut pool)?
+                    }
+                }
+                .Expr { expr } => {
+                    let s2 = save_reg(c)
+                    let tmp = alloc_reg(mut c, span.line)?
+                    compile_expr(mut c, arena, expr, tmp, mut pool)?
+                    restore_reg(mut c, s2)
+                }
+                .None => {}
+            }
+
+            let loop_head = current_pc(c)
+            let has_cond = ExprId.is_some(cond)
+            let jp_exit = JumpPatch { pc: 0, is_lt_jmp: false }
+            if has_cond {
+                jp_exit = compile_cond_jump_false(mut c, arena, cond, mut pool)?
+            }
+
+            push_loop_ctx(mut c, move labels, true, false)
+            compile_stmt(mut c, arena, body, mut pool)?
+
+            let update_pc = current_pc(c)
+            if has_lex_scope {
+                // Close per-iteration captured lexical loop variables before update.
+                let top = top_idx(c)
+                let sc_idx = c.stack[top].scopes.len() - 1
+                let patch_pc = emit_pc(mut c, Instr.abc(OP_NOP, 0, 0, 0))
+                c.stack[top].scopes[sc_idx].close_patches.push(patch_pc)
+            }
+            if ExprId.is_some(update) {
+                let s3 = save_reg(c)
+                let tmp = alloc_reg(mut c, span.line)?
+                compile_expr(mut c, arena, update, tmp, mut pool)?
+                restore_reg(mut c, s3)
+            }
+            emit(mut c, Instr.abx(OP_LOOP_BACKEDGE, 0, loop_head.to_i32()))
+
+            let end_pc = current_pc(c)
+            if has_cond {
+                patch_jump(mut c, jp_exit, end_pc)?
+            }
+            pop_and_patch_loop_ctx(mut c, end_pc, update_pc)
+            if has_lex_scope {
+                end_scope(mut c)
+            }
+        }
+
+        .ForIn { left, right, body, span } => {
+            let labels = take_pending_labels(mut c)
+            let r_obj = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, right, r_obj, mut pool)?
+            let r_iter = alloc_reg(mut c, span.line)?
+            emit(mut c, Instr.abc(OP_FOR_IN_INIT, r_iter, r_obj, 0))
+            let r_key = alloc_reg(mut c, span.line)?
+            let r_done = alloc_reg(mut c, span.line)?
+
+            let loop_head = current_pc(c)
+            emit(mut c, Instr.abc(OP_FOR_IN_NEXT, r_key, r_done, r_iter))
+            let jmp_exit = emit_pc(mut c, Instr.abx(OP_JMP_TRUE, r_done, 0))
+
+            push_loop_ctx(mut c, move labels, true, false)
+            compile_foreach_body(mut c, arena, left, r_key, body, span.line, mut pool)?
+            emit(mut c, Instr.abx(OP_LOOP_BACKEDGE, 0, loop_head.to_i32()))
+
+            let end_pc = current_pc(c)
+            patch_abx(mut c, jmp_exit, end_pc)
+            pop_and_patch_loop_ctx(mut c, end_pc, loop_head)
+        }
+
+        .ForOf { left, right, body, is_await, span } => {
+            let labels = take_pending_labels(mut c)
+            let r_obj = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, right, r_obj, mut pool)?
+            let r_iter = alloc_reg(mut c, span.line)?
+            emit(mut c, Instr.abc(OP_GET_ITERATOR, r_iter, r_obj, 0))
+            let r_val = alloc_reg(mut c, span.line)?
+            let r_done = alloc_reg(mut c, span.line)?
+
+            let loop_head = current_pc(c)
+            emit(mut c, Instr.abc(OP_ITER_NEXT, r_val, r_done, r_iter))
+            if is_await {
+                emit(mut c, Instr.abc(OP_AWAIT, r_val, r_val, 0))
+            }
+            let jmp_exit = emit_pc(mut c, Instr.abx(OP_JMP_TRUE, r_done, 0))
+
+            push_loop_ctx(mut c, move labels, true, false)
+            compile_foreach_body(mut c, arena, left, r_val, body, span.line, mut pool)?
+            emit(mut c, Instr.abx(OP_LOOP_BACKEDGE, 0, loop_head.to_i32()))
+
+            let end_pc = current_pc(c)
+            patch_abx(mut c, jmp_exit, end_pc)
+            pop_and_patch_loop_ctx(mut c, end_pc, loop_head)
+        }
+
+        .Return { arg, span } => {
+            if c.stack[top_idx(c)].is_top_script {
+                fail CompileErr { message: "Illegal return statement", line: span.line }
+            }
+            if ExprId.is_some(arg) {
+                let r_ret = alloc_reg(mut c, span.line)?
+                compile_expr(mut c, arena, arg, r_ret, mut pool)?
+                if c.stack[top_idx(c)].finally_stack.len() > 0 {
+                    emit_unwind_finally(mut c, arena, 0, 0, mut pool)?
+                }
+                emit(mut c, Instr.abc(OP_RETURN, r_ret, 0, 0))
+            } else {
+                if c.stack[top_idx(c)].finally_stack.len() > 0 {
+                    emit_unwind_finally(mut c, arena, 0, 0, mut pool)?
+                }
+                emit(mut c, Instr.abc(OP_RETURN_UNDEF, 0, 0, 0))
+            }
+        }
+
+        .Throw { arg, span } => {
+            let r_err = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, arg, r_err, mut pool)?
+            emit(mut c, Instr.abc(OP_THROW, r_err, 0, 0))
+        }
+
+        .Break { label, span } => {
+            let top = top_idx(c)
+            let found: Option<u64> = .None
+            let i = c.stack[top].loops.len()
+            while i > 0 {
+                i -= 1
+                if label == "" {
+                    if c.stack[top].loops[i].is_loop || c.stack[top].loops[i].is_switch {
+                        found = .Some(i)
+                        break
+                    }
+                } else if str_vec_contains(c.stack[top].loops[i].labels, label) {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(target_idx) = found else {
+                fail CompileErr { message: "Illegal break statement", line: span.line }
+            }
+            let t_scope = c.stack[top_idx(c)].loops[target_idx].scope_depth
+            let t_try = c.stack[top_idx(c)].loops[target_idx].try_depth
+            let t_fin = c.stack[top_idx(c)].loops[target_idx].finally_depth
+            emit_scope_close_patches_down_to(mut c, t_scope)
+            if c.stack[top_idx(c)].active_try_depth > t_try || c.stack[top_idx(c)].finally_stack.len() > t_fin {
+                emit_unwind_finally(mut c, arena, t_try, t_fin, mut pool)?
+            }
+            let jmp_pc = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+            c.stack[top_idx(c)].loops[target_idx].break_jmps.push(jmp_pc)
+        }
+
+        .Continue { label, span } => {
+            let top = top_idx(c)
+            let found: Option<u64> = .None
+            let i = c.stack[top].loops.len()
+            while i > 0 {
+                i -= 1
+                if !c.stack[top].loops[i].is_loop {
+                    continue
+                }
+                if label == "" || str_vec_contains(c.stack[top].loops[i].labels, label) {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(target_idx) = found else {
+                fail CompileErr { message: "Illegal continue statement", line: span.line }
+            }
+            let t_scope = c.stack[top_idx(c)].loops[target_idx].scope_depth
+            let t_try = c.stack[top_idx(c)].loops[target_idx].try_depth
+            let t_fin = c.stack[top_idx(c)].loops[target_idx].finally_depth
+            emit_scope_close_patches_down_to(mut c, t_scope)
+            if c.stack[top_idx(c)].active_try_depth > t_try || c.stack[top_idx(c)].finally_stack.len() > t_fin {
+                emit_unwind_finally(mut c, arena, t_try, t_fin, mut pool)?
+            }
+            let jmp_pc = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+            c.stack[top_idx(c)].loops[target_idx].continue_jmps.push(jmp_pc)
+        }
+
+        .Labeled { label, body, .. } => {
+            c.stack[top_idx(c)].pending_labels.push(label.clone())
+            let body_claims_label = match arena.stmt(body) {
+                .While { .. } | .DoWhile { .. } | .For { .. } | .ForIn { .. }
+                | .ForOf { .. } | .Switch { .. } | .Labeled { .. } => true
+                _ => false
+            }
+            if body_claims_label {
+                compile_stmt(mut c, arena, body, mut pool)?
+            } else {
+                let labels = take_pending_labels(mut c)
+                push_loop_ctx(mut c, move labels, false, false)
+                compile_stmt(mut c, arena, body, mut pool)?
+                let end_pc = current_pc(c)
+                pop_and_patch_loop_ctx(mut c, end_pc, end_pc)
+            }
+        }
+
+        .Switch { discriminant, cases, span } => {
+            let labels = take_pending_labels(mut c)
+            let r_disc = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, discriminant, r_disc, mut pool)?
+
+            begin_scope(mut c)
+            // Hoist lexical declarations across all case clauses (single shared block scope).
+            let all_case_stmts: Vec<StmtId> = []
+            for i in 0..cases.len() {
+                let cs = cases[i].consequent
+                for j in 0..cs.len() {
+                    all_case_stmts.push(cs[j])
+                }
+            }
+            hoist_block_lexicals(mut c, arena, all_case_stmts, mut pool)?
+
+            push_loop_ctx(mut c, move labels, false, true)
+
+            // Emit case test dispatch table.
+            let case_jmps: Vec<u32> = Vec.with_capacity<u32>(cases.len())
+            let default_idx: Option<u64> = .None
+            for i in 0..cases.len() {
+                if ExprId.is_some(cases[i].cond) {
+                    let s2 = save_reg(c)
+                    let r_test = alloc_reg(mut c, cases[i].span.line)?
+                    let r_eq = alloc_reg(mut c, cases[i].span.line)?
+                    compile_expr(mut c, arena, cases[i].cond, r_test, mut pool)?
+                    emit(mut c, Instr.abc(OP_STRICT_EQ, r_eq, r_disc, r_test))
+                    let jmp_case = emit_pc(mut c, Instr.abx(OP_JMP_TRUE, r_eq, 0))
+                    case_jmps.push(jmp_case)
+                    restore_reg(mut c, s2)
+                } else {
+                    default_idx = .Some(i)
+                    case_jmps.push(NO_PC)
+                }
+            }
+            let default_jmp = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+
+            // Emit case bodies in source order (fallthrough preserved).
+            let default_pc: u32 = NO_PC
+            for i in 0..cases.len() {
+                let body_pc = current_pc(c)
+                if case_jmps[i] != NO_PC {
+                    patch_abx(mut c, case_jmps[i], body_pc)
+                } else {
+                    default_pc = body_pc
+                }
+                let cs = cases[i].consequent
+                for j in 0..cs.len() {
+                    compile_stmt(mut c, arena, cs[j], mut pool)?
+                }
+            }
+
+            let end_pc = current_pc(c)
+            if default_idx is .Some(_) && default_pc != NO_PC {
+                patch_abx(mut c, default_jmp, default_pc)
+            } else {
+                patch_abx(mut c, default_jmp, end_pc)
+            }
+            pop_and_patch_loop_ctx(mut c, end_pc, end_pc)
+            end_scope(mut c)
+        }
+
+        .Try { block, has_catch, catch_param, catch_body, has_finally, finally_body, span } => {
+            compile_try_stmt(
+                mut c,
+                arena,
+                block,
+                has_catch,
+                catch_param,
+                catch_body,
+                has_finally,
+                finally_body,
+                span.line,
+                mut pool,
+            )?
+        }
+
+        .With { object, body, span } => {
+            if is_strict(c) {
+                fail CompileErr { message: "Strict mode code may not include a with statement", line: span.line }
+            }
+            let r_obj = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, object, r_obj, mut pool)?
+            emit(mut c, Instr.abc(OP_PUSH_WITH, r_obj, 0, 0))
+            compile_stmt(mut c, arena, body, mut pool)?
+            emit(mut c, Instr.abc(OP_POP_WITH, 0, 0, 0))
+        }
+
+        .Debugger { .. } => {
+            emit(mut c, Instr.abc(OP_DEBUGGER, 0, 0, 0))
+        }
+
+        .ImportDecl { .. } | .ExportAll { .. } => {}
+
+        .ExportNamed { decl, .. } => {
+            if StmtId.is_some(decl) {
+                compile_stmt(mut c, arena, decl, mut pool)?
+            }
+        }
+
+        .ExportDefault { expr, decl, span } => {
+            if StmtId.is_some(decl) {
+                compile_stmt(mut c, arena, decl, mut pool)?
+            } else if ExprId.is_some(expr) {
+                let tmp = alloc_reg(mut c, span.line)?
+                compile_expr(mut c, arena, expr, tmp, mut pool)?
+            }
+        }
+    }
+
+    restore_reg(mut c, saved_reg)
+}
+
+priv fn compile_foreach_body(
+    mut c: Compiler,
+    arena: AstArena,
+    left: ForEachLeft,
+    val_reg: u16,
+    body: StmtId,
+    line: u32,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    match left {
+        .Var { kind, pat } => {
+            if kind == VarKind.Let || kind == VarKind.Const {
+                begin_scope(mut c)
+                let is_c = kind == VarKind.Const
+                let names: Vec<str> = []
+                collect_pat_names(arena, pat, mut names)
+                let depth = current_scope_depth(c)
+                for i in 0..names.len() {
+                    if find_local_in_scope(c, names[i], depth) is .Some(_) {
+                        fail CompileErr { message: "Identifier has already been declared", line }
+                    }
+                    let r = add_local(mut c, names[i].clone(), is_c, true, false, false, line)?
+                    emit(mut c, Instr.abc(OP_LOAD_HOLE, r, 0, 0))
+                }
+                compile_pat_store(mut c, arena, mut pool, pat, val_reg, BindMode.LocalInit)?
+                compile_stmt(mut c, arena, body, mut pool)?
+                end_scope(mut c)
+            } else {
+                let top = top_idx(c)
+                let mode = if c.stack[top].is_top_script && current_scope_depth(c) == 0 {
+                    BindMode.GlobalVar
+                } else {
+                    BindMode.LocalInit
+                }
+                compile_pat_store(mut c, arena, mut pool, pat, val_reg, mode)?
+                compile_stmt(mut c, arena, body, mut pool)?
+            }
+        }
+        .Pat { pat } => {
+            compile_pat_store(mut c, arena, mut pool, pat, val_reg, BindMode.Assign)?
+            compile_stmt(mut c, arena, body, mut pool)?
+        }
+    }
+}
+
+priv fn compile_try_catch_inner(
+    mut c: Compiler,
+    arena: AstArena,
+    block: Vec<StmtId>,
+    catch_param: PatId,
+    catch_body: Vec<StmtId>,
+    line: u32,
+    mut pool: StringPool,
+) -> u64 fails { CompileErr } {
+    let err_reg = alloc_reg(mut c, line)?
+    let push_pc = emit_pc(mut c, Instr.abx(OP_PUSH_TRY, err_reg, 0))
+    let start_pc = current_pc(c)
+    c.stack[top_idx(c)].active_try_depth += 1
+
+    begin_scope(mut c)
+    hoist_block_lexicals(mut c, arena, block, mut pool)?
+    for i in 0..block.len() {
+        compile_stmt(mut c, arena, block[i], mut pool)?
+    }
+    end_scope(mut c)
+
+    c.stack[top_idx(c)].active_try_depth -= 1
+    emit(mut c, Instr.abc(OP_POP_TRY, 0, 0, 0))
+    let end_pc = current_pc(c)
+    let jmp_after = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+
+    let catch_pc = current_pc(c)
+    patch_abx(mut c, push_pc, catch_pc)
+    let handler_idx = c.stack[top_idx(c)].handlers.len()
+    c.stack[top_idx(c)].handlers.push(TryHandler {
+        start_pc,
+        end_pc,
+        catch_pc,
+        finally_pc: NO_PC,
+        err_reg,
+    })
+
+    begin_scope(mut c)
+    if PatId.is_some(catch_param) {
+        let names: Vec<str> = []
+        collect_pat_names(arena, catch_param, mut names)
+        for i in 0..names.len() {
+            if find_local_in_scope(c, names[i], current_scope_depth(c)) is .None {
+                let r = add_local(mut c, names[i].clone(), false, true, false, false, line)?
+                emit(mut c, Instr.abc(OP_LOAD_HOLE, r, 0, 0))
+            }
+        }
+        compile_pat_store(mut c, arena, mut pool, catch_param, err_reg, BindMode.LocalInit)?
+    }
+    hoist_block_lexicals(mut c, arena, catch_body, mut pool)?
+    for i in 0..catch_body.len() {
+        compile_stmt(mut c, arena, catch_body[i], mut pool)?
+    }
+    end_scope(mut c)
+
+    patch_abx(mut c, jmp_after, current_pc(c))
+    handler_idx
+}
+
+priv fn compile_try_stmt(
+    mut c: Compiler,
+    arena: AstArena,
+    block: Vec<StmtId>,
+    has_catch: bool,
+    catch_param: PatId,
+    catch_body: Vec<StmtId>,
+    has_finally: bool,
+    finally_body: Vec<StmtId>,
+    line: u32,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    if !has_finally {
+        let _ = compile_try_catch_inner(mut c, arena, block, catch_param, catch_body, line, mut pool)?
+        return
+    }
+
+    // `try { ... } [catch { ... }] finally { ... }`
+    let fin_err_reg = alloc_reg(mut c, line)?
+    let outer_push_pc = emit_pc(mut c, Instr.abx(OP_PUSH_TRY, fin_err_reg, 0))
+    let fin_start_pc = current_pc(c)
+    let pre_try_depth = c.stack[top_idx(c)].active_try_depth
+    c.stack[top_idx(c)].active_try_depth += 1
+
+    c.stack[top_idx(c)].finally_stack.push(FinallyCtx {
+        try_depth: pre_try_depth,
+        scope_depth: current_scope_depth(c),
+        stmts: copy_stmt_ids(finally_body),
+    })
+
+    let inner_handler_idx: Option<u64> = .None
+    if has_catch {
+        let idx = compile_try_catch_inner(mut c, arena, block, catch_param, catch_body, line, mut pool)?
+        inner_handler_idx = .Some(idx)
+    } else {
+        begin_scope(mut c)
+        hoist_block_lexicals(mut c, arena, block, mut pool)?
+        for i in 0..block.len() {
+            compile_stmt(mut c, arena, block[i], mut pool)?
+        }
+        end_scope(mut c)
+    }
+
+    let _ = try c.stack[top_idx(c)].finally_stack.pop()
+    c.stack[top_idx(c)].active_try_depth -= 1
+    emit(mut c, Instr.abc(OP_POP_TRY, 0, 0, 0))
+    let fin_end_pc = current_pc(c)
+
+    // Normal completion path: execute finally body.
+    let fin_normal_pc = current_pc(c)
+    if inner_handler_idx is .Some(idx) {
+        let old_h = c.stack[top_idx(c)].handlers[idx]
+        c.stack[top_idx(c)].handlers[idx] = TryHandler {
+            start_pc: old_h.start_pc,
+            end_pc: old_h.end_pc,
+            catch_pc: old_h.catch_pc,
+            finally_pc: fin_normal_pc,
+            err_reg: old_h.err_reg,
+        }
+    }
+    begin_scope(mut c)
+    hoist_block_lexicals(mut c, arena, finally_body, mut pool)?
+    for i in 0..finally_body.len() {
+        compile_stmt(mut c, arena, finally_body[i], mut pool)?
+    }
+    end_scope(mut c)
+    let jmp_done = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+
+    // Uncaught-exception path: run finally body and rethrow saved exception.
+    let fin_throw_pc = current_pc(c)
+    patch_abx(mut c, outer_push_pc, fin_throw_pc)
+    c.stack[top_idx(c)].handlers.push(TryHandler {
+        start_pc: fin_start_pc,
+        end_pc: fin_end_pc,
+        catch_pc: fin_throw_pc,
+        finally_pc: fin_normal_pc,
+        err_reg: fin_err_reg,
+    })
+    begin_scope(mut c)
+    hoist_block_lexicals(mut c, arena, finally_body, mut pool)?
+    for i in 0..finally_body.len() {
+        compile_stmt(mut c, arena, finally_body[i], mut pool)?
+    }
+    end_scope(mut c)
+    emit(mut c, Instr.abc(OP_THROW, fin_err_reg, 0, 0))
+
+    patch_abx(mut c, jmp_done, current_pc(c))
+}
+
+// ============================================================================
+// Class Compilation
+// ============================================================================
+
+priv fn emit_instance_fields(
+    mut c: Compiler,
+    arena: AstArena,
+    members: Vec<ClassMember>,
+    this_reg: u16,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    for i in 0..members.len() {
+        let m = members[i]
+        if m.kind == ClassMemberKind.Field && !m.is_static {
+            let s2 = save_reg(c)
+            let r_key = alloc_reg(mut c, m.span.line)?
+            compile_prop_key(mut c, arena, m.key, r_key, mut pool)?
+            let r_val = alloc_reg(mut c, m.span.line)?
+            if ExprId.is_some(m.value) {
+                compile_expr(mut c, arena, m.value, r_val, mut pool)?
+            } else {
+                emit(mut c, Instr.abc(OP_LOAD_UNDEF, r_val, 0, 0))
+            }
+            emit(mut c, Instr.abcf(OP_DEFINE_PROP, this_reg, r_key, r_val, PROP_DEF_INIT))
+            restore_reg(mut c, s2)
+        }
+    }
+}
+
+priv fn has_instance_fields(members: Vec<ClassMember>) -> bool {
+    for i in 0..members.len() {
+        if members[i].kind == ClassMemberKind.Field && !members[i].is_static {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compile_class_data(
+    mut c: Compiler,
+    arena: AstArena,
+    data: ClassData,
+    dst: u16,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    let saved = save_reg(c)
+
+    // Evaluate superclass if present.
+    let has_super = ExprId.is_some(data.super_class)
+    let r_super: u16 = if has_super {
+        let r = alloc_reg(mut c, data.span.line)?
+        compile_expr(mut c, arena, data.super_class, r, mut pool)?
+        r
+    } else {
+        0
+    }
+
+    // Find explicit constructor if any.
+    let ctor_fid = NO_FUNC
+    for i in 0..data.members.len() {
+        if data.members[i].kind == ClassMemberKind.Constructor {
+            ctor_fid = data.members[i].func_id
+            break
+        }
+    }
+    let has_inst_fields = has_instance_fields(data.members)
+
+    // Compile constructor (or synthesize default constructor). Class bodies are always strict!
+    let ctor_idx: u32 = if FuncId.is_some(ctor_fid) {
+        let cf = arena.func(ctor_fid)
+        if has_inst_fields && !has_super {
+            // Compile base constructor with instance field initializers at entry.
+            let idx = reserve_func_slot(mut c)
+            let name_id = pool.intern(if cf.name != "" { cf.name } else { data.name })
+            let fixed_params: u16 = 0
+            for i in 0..cf.params.len() {
+                match arena.pat(cf.params[i]) {
+                    .Rest { .. } => { break }
+                    _ => { fixed_params += 1 }
+                }
+            }
+            push_func_compiler(mut c, idx, name_id, fixed_params, true, false, false, false, false)
+            for i in 0..cf.params.len() {
+                let pat_id = cf.params[i]
+                match arena.pat(pat_id) {
+                    .Ident { name, span } => {
+                        if find_local_in_scope(c, name, 0) is .Some(_) {
+                            fail CompileErr { message: "Duplicate parameter name not allowed in strict mode", line: span.line }
+                        }
+                        add_param_local(mut c, name.clone(), i.to_u16())
+                    }
+                    _ => {
+                        let names: Vec<str> = []
+                        collect_pat_names(arena, pat_id, mut names)
+                        for k in 0..names.len() {
+                            if find_local_in_scope(c, names[k], 0) is .None {
+                                let r = add_local(mut c, names[k].clone(), false, false, true, false, cf.span.line)?
+                                emit(mut c, Instr.abc(OP_LOAD_UNDEF, r, 0, 0))
+                            }
+                        }
+                        compile_pat_store(mut c, arena, mut pool, pat_id, i.to_u16(), BindMode.LocalInit)?
+                    }
+                }
+            }
+            let r_this = alloc_reg(mut c, data.span.line)?
+            emit(mut c, Instr.abc(OP_LOAD_THIS, r_this, 0, 0))
+            emit_instance_fields(mut c, arena, data.members, r_this, mut pool)?
+            hoist_function_body(mut c, arena, cf.body_stmts, mut pool)?
+            for i in 0..cf.body_stmts.len() {
+                compile_stmt(mut c, arena, cf.body_stmts[i], mut pool)?
+            }
+            emit(mut c, Instr.abc(OP_RETURN_UNDEF, 0, 0, 0))
+            pop_and_finish_func(mut c)
+        } else {
+            compile_func_data(mut c, arena, cf, true, false, mut pool)?
+        }
+    } else {
+        let idx = reserve_func_slot(mut c)
+        let name_id = pool.intern(data.name)
+        push_func_compiler(mut c, idx, name_id, 0, true, false, false, false, false)
+        if has_super {
+            // Default derived constructor: forward `super(...arguments)` then init instance fields.
+            let r_sup = alloc_reg(mut c, data.span.line)?
+            let r_args = alloc_reg(mut c, data.span.line)?
+            let r_res = alloc_reg(mut c, data.span.line)?
+            emit(mut c, Instr.abc(OP_LOAD_SUPER, r_sup, 0, 0))
+            emit(mut c, Instr.abc(OP_LOAD_ARGUMENTS, r_args, 0, 0))
+            emit(mut c, Instr.abcf(OP_CALL_SPREAD, r_res, r_sup, r_args, 0))
+            if has_inst_fields {
+                emit_instance_fields(mut c, arena, data.members, r_res, mut pool)?
+            }
+            emit(mut c, Instr.abc(OP_RETURN, r_res, 0, 0))
+        } else {
+            if has_inst_fields {
+                let r_this = alloc_reg(mut c, data.span.line)?
+                emit(mut c, Instr.abc(OP_LOAD_THIS, r_this, 0, 0))
+                emit_instance_fields(mut c, arena, data.members, r_this, mut pool)?
+            }
+            emit(mut c, Instr.abc(OP_RETURN_UNDEF, 0, 0, 0))
+        }
+        pop_and_finish_func(mut c)
+    }
+
+    let r_cls = alloc_reg(mut c, data.span.line)?
+    let super_flag: u8 = if has_super { 1 } else { 0 }
+    emit(mut c, Instr.abcf(OP_NEW_CLASS, r_cls, r_super, ctor_idx.to_u16(), super_flag))
+
+    // Load `r_cls.prototype` for instance methods/accessors.
+    let r_proto = alloc_reg(mut c, data.span.line)?
+    let proto_ic = alloc_ic(mut c, STR_PROTOTYPE, data.span.line)?
+    emit(mut c, Instr.abc(OP_GET_PROP, r_proto, r_cls, proto_ic))
+
+    // Define methods, getters, setters, static fields, and static blocks.
+    for i in 0..data.members.len() {
+        let m = data.members[i]
+        match m.kind {
+            .Constructor => {}
+            .Method | .Get | .Set => {
+                let m_saved = save_reg(c)
+                let target_obj = if m.is_static { r_cls } else { r_proto }
+                let r_key = alloc_reg(mut c, m.span.line)?
+                compile_prop_key(mut c, arena, m.key, r_key, mut pool)?
+                let mf = arena.func(m.func_id)
+                let m_func_idx = compile_func_data(mut c, arena, mf, true, false, mut pool)?
+                let r_fn = alloc_reg(mut c, m.span.line)?
+                emit(mut c, Instr.abx(OP_MAKE_CLOSURE, r_fn, m_func_idx.to_i32()))
+                let def_kind: u8 = match m.kind {
+                    .Get => PROP_DEF_GET
+                    .Set => PROP_DEF_SET
+                    _ => PROP_DEF_METHOD
+                }
+                emit(mut c, Instr.abcf(OP_DEFINE_PROP, target_obj, r_key, r_fn, def_kind))
+                restore_reg(mut c, m_saved)
+            }
+            .Field => {
+                if m.is_static {
+                    let m_saved = save_reg(c)
+                    let r_key = alloc_reg(mut c, m.span.line)?
+                    compile_prop_key(mut c, arena, m.key, r_key, mut pool)?
+                    let r_val = alloc_reg(mut c, m.span.line)?
+                    if ExprId.is_some(m.value) {
+                        compile_expr(mut c, arena, m.value, r_val, mut pool)?
+                    } else {
+                        emit(mut c, Instr.abc(OP_LOAD_UNDEF, r_val, 0, 0))
+                    }
+                    emit(mut c, Instr.abcf(OP_DEFINE_PROP, r_cls, r_key, r_val, PROP_DEF_INIT))
+                    restore_reg(mut c, m_saved)
+                }
+            }
+            .StaticBlock => {
+                let m_saved = save_reg(c)
+                let sb_idx = reserve_func_slot(mut c)
+                let sb_name = pool.intern("<static_block>")
+                push_func_compiler(mut c, sb_idx, sb_name, 0, true, false, false, false, false)
+                hoist_function_body(mut c, arena, m.static_block, mut pool)?
+                for j in 0..m.static_block.len() {
+                    compile_stmt(mut c, arena, m.static_block[j], mut pool)?
+                }
+                emit(mut c, Instr.abc(OP_RETURN_UNDEF, 0, 0, 0))
+                let _ = pop_and_finish_func(mut c)
+
+                // Invoke static block with `this = r_cls` using `OP_CALL_METHOD`.
+                let base = alloc_regs(mut c, 2, m.span.line)?
+                let r_discard = alloc_reg(mut c, m.span.line)?
+                emit(mut c, Instr.abc(OP_MOV, base, r_cls, 0))
+                emit(mut c, Instr.abx(OP_MAKE_CLOSURE, base + 1, sb_idx.to_i32()))
+                emit(mut c, Instr.abcf(OP_CALL_METHOD, r_discard, base, base + 2, 0))
+                restore_reg(mut c, m_saved)
+            }
+        }
+    }
+
+    if dst != r_cls {
+        emit(mut c, Instr.abc(OP_MOV, dst, r_cls, 0))
+    }
+    restore_reg(mut c, saved)
+}
+
+// ============================================================================
+// Expression Compilation
+// ============================================================================
+
+priv fn args_have_spread(arena: AstArena, args: Vec<ExprId>) -> bool {
+    for i in 0..args.len() {
+        match arena.expr(args[i]) {
+            .Spread { .. } => { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn compile_args_array(
+    mut c: Compiler,
+    arena: AstArena,
+    args: Vec<ExprId>,
+    dst_arr: u16,
+    line: u32,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    emit(mut c, Instr.abc(OP_NEW_ARRAY, dst_arr, 0, 0))
+    for i in 0..args.len() {
+        let s2 = save_reg(c)
+        let tmp = alloc_reg(mut c, line)?
+        match arena.expr(args[i]) {
+            .Spread { arg, .. } => {
+                compile_expr(mut c, arena, arg, tmp, mut pool)?
+                emit(mut c, Instr.abc(OP_ARRAY_SPREAD, dst_arr, tmp, 0))
+            }
+            _ => {
+                compile_expr(mut c, arena, args[i], tmp, mut pool)?
+                emit(mut c, Instr.abc(OP_ARRAY_PUSH, dst_arr, tmp, 0))
+            }
+        }
+        restore_reg(mut c, s2)
+    }
+}
+
+priv fn emit_load_ident(
+    mut c: Compiler,
+    mut pool: StringPool,
+    name: str,
+    dst: u16,
+    line: u32,
+) fails { CompileErr } {
+    match resolve_var(mut c, name) {
+        .Local { reg, needs_tdz, .. } => {
+            if needs_tdz {
+                let str_id = pool.intern(name)
+                emit(mut c, Instr.abx(OP_CHECK_TDZ, reg, str_id.to_i32()))
+            }
+            if dst != reg {
+                emit(mut c, Instr.abc(OP_MOV, dst, reg, 0))
+            }
+        }
+        .Upval { uidx, needs_tdz, .. } => {
+            emit(mut c, Instr.abc(OP_GET_UPVAL, dst, uidx, 0))
+            if needs_tdz {
+                let str_id = pool.intern(name)
+                emit(mut c, Instr.abx(OP_CHECK_TDZ, dst, str_id.to_i32()))
+            }
+        }
+        .Global => {
+            if name == "undefined" {
+                emit(mut c, Instr.abc(OP_LOAD_UNDEF, dst, 0, 0))
+            } else if name == "arguments" && !c.stack[top_idx(c)].is_arrow && !c.stack[top_idx(c)].is_top_script {
+                emit(mut c, Instr.abc(OP_LOAD_ARGUMENTS, dst, 0, 0))
+            } else {
+                let (str_id, kidx) = add_str_const(mut c, mut pool, name)
+                let ic = alloc_ic(mut c, str_id, line)?
+                emit(mut c, Instr.abc(OP_GET_GLOBAL, dst, kidx.to_u16(), ic))
+            }
+        }
+    }
+}
+
+priv fn emit_chain_nullish_jmp(mut c: Compiler, val_reg: u16) -> Option<u32> {
+    let top = top_idx(c)
+    let jmp_pc = emit_pc(mut c, Instr.abx(OP_JMP_NULLISH, val_reg, 0))
+    if c.stack[top].chain_stack.len() > 0 {
+        let cidx = c.stack[top].chain_stack.len() - 1
+        c.stack[top].chain_stack[cidx].push(jmp_pc)
+        .None
+    } else {
+        // Bare optional access without wrapping `Expr.Chain`: caller patches locally.
+        .Some(jmp_pc)
+    }
+}
+
+priv fn binop_to_opcode(op: BinOp) -> u8 {
+    match op {
+        .Add => OP_ADD
+        .Sub => OP_SUB
+        .Mul => OP_MUL
+        .Div => OP_DIV
+        .Mod => OP_MOD
+        .Exp => OP_EXP
+        .BitAnd => OP_BIT_AND
+        .BitOr => OP_BIT_OR
+        .BitXor => OP_BIT_XOR
+        .Shl => OP_SHL
+        .Shr => OP_SHR
+        .Ushr => OP_USHR
+        .Eq => OP_EQ
+        .Ne => OP_NE
+        .StrictEq => OP_STRICT_EQ
+        .StrictNe => OP_STRICT_NE
+        .Lt => OP_LT
+        .Le => OP_LE
+        .Gt => OP_GT
+        .Ge => OP_GE
+        .In => OP_IN
+        .Instanceof => OP_INSTANCEOF
+        _ => OP_NOP
+    }
+}
+
+priv fn compound_assign_to_binop(op: AssignOp) -> u8 {
+    match op {
+        .AddAssign => OP_ADD
+        .SubAssign => OP_SUB
+        .MulAssign => OP_MUL
+        .DivAssign => OP_DIV
+        .ModAssign => OP_MOD
+        .ExpAssign => OP_EXP
+        .ShlAssign => OP_SHL
+        .ShrAssign => OP_SHR
+        .UshrAssign => OP_USHR
+        .BitAndAssign => OP_BIT_AND
+        .BitOrAssign => OP_BIT_OR
+        .BitXorAssign => OP_BIT_XOR
+        _ => OP_NOP
+    }
+}
+
+priv fn compile_expr(
+    mut c: Compiler,
+    arena: AstArena,
+    expr_id: ExprId,
+    dst: u16,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    if ExprId.is_none(expr_id) {
+        emit(mut c, Instr.abc(OP_LOAD_UNDEF, dst, 0, 0))
+        return
+    }
+
+    // Constant folding fast path for pure numeric/string/boolean expressions.
+    match arena.expr(expr_id) {
+        .Binary { .. } | .Unary { .. } => {
+            if try_eval_const_num(arena, expr_id) is .Some(v) {
+                emit_load_num(mut c, dst, v)
+                return
+            }
+            if try_eval_const_str(arena, expr_id) is .Some(s) {
+                emit_load_str(mut c, mut pool, dst, s)
+                return
+            }
+            if try_eval_const_bool(arena, expr_id) is .Some(b) {
+                if b {
+                    emit(mut c, Instr.abc(OP_LOAD_TRUE, dst, 0, 0))
+                } else {
+                    emit(mut c, Instr.abc(OP_LOAD_FALSE, dst, 0, 0))
+                }
+                return
+            }
+        }
+        _ => {}
+    }
+
+    let saved = save_reg(c)
+
+    match arena.expr(expr_id) {
+        .Num { value, .. } => {
+            emit_load_num(mut c, dst, value)
+        }
+
+        .BigInt { raw, .. } => {
+            let str_id = pool.intern(raw)
+            emit(mut c, Instr.abx(OP_LOAD_BIGINT, dst, str_id.to_i32()))
+        }
+
+        .Str { value, .. } => {
+            emit_load_str(mut c, mut pool, dst, value)
+        }
+
+        .Bool { value, .. } => {
+            if value {
+                emit(mut c, Instr.abc(OP_LOAD_TRUE, dst, 0, 0))
+            } else {
+                emit(mut c, Instr.abc(OP_LOAD_FALSE, dst, 0, 0))
+            }
+        }
+
+        .Null { .. } => {
+            emit(mut c, Instr.abc(OP_LOAD_NULL, dst, 0, 0))
+        }
+
+        .This { .. } => {
+            emit(mut c, Instr.abc(OP_LOAD_THIS, dst, 0, 0))
+        }
+
+        .Super { .. } => {
+            emit(mut c, Instr.abc(OP_LOAD_SUPER, dst, 0, 0))
+        }
+
+        .NewTarget { .. } => {
+            emit(mut c, Instr.abc(OP_LOAD_NEW_TARGET, dst, 0, 0))
+        }
+
+        .Ident { name, span } => {
+            emit_load_ident(mut c, mut pool, name, dst, span.line)?
+        }
+
+        .PrivateIdent { name, .. } => {
+            emit_load_str(mut c, mut pool, dst, "#$name")
+        }
+
+        .Regex { pattern, flags, .. } => {
+            let (_, pat_kidx) = add_str_const(mut c, mut pool, pattern)
+            let (_, flg_kidx) = add_str_const(mut c, mut pool, flags)
+            emit(mut c, Instr.abc(OP_NEW_REGEX, dst, pat_kidx.to_u16(), flg_kidx.to_u16()))
+        }
+
+        .Array { elems, span } => {
+            let simple = elems.len() <= 255
+            if simple {
+                for i in 0..elems.len() {
+                    if ExprId.is_none(elems[i]) {
+                        simple = false
+                        break
+                    }
+                    match arena.expr(elems[i]) {
+                        .Spread { .. } => {
+                            simple = false
+                            break
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if simple {
+                let count = elems.len().to_u16()
+                if count == 0 {
+                    emit(mut c, Instr.abc(OP_NEW_ARRAY, dst, 0, 0))
+                } else {
+                    let base = alloc_regs(mut c, count, span.line)?
+                    for i in 0..elems.len() {
+                        compile_expr(mut c, arena, elems[i], base + i.to_u16(), mut pool)?
+                    }
+                    emit(mut c, Instr.abc(OP_NEW_ARRAY, dst, base, count))
+                }
+            } else {
+                let r_arr = alloc_reg(mut c, span.line)?
+                emit(mut c, Instr.abc(OP_NEW_ARRAY, r_arr, 0, 0))
+                for i in 0..elems.len() {
+                    let s2 = save_reg(c)
+                    let tmp = alloc_reg(mut c, span.line)?
+                    if ExprId.is_none(elems[i]) {
+                        emit(mut c, Instr.abc(OP_LOAD_HOLE, tmp, 0, 0))
+                        emit(mut c, Instr.abc(OP_ARRAY_PUSH, r_arr, tmp, 0))
+                    } else {
+                        match arena.expr(elems[i]) {
+                            .Spread { arg, .. } => {
+                                compile_expr(mut c, arena, arg, tmp, mut pool)?
+                                emit(mut c, Instr.abc(OP_ARRAY_SPREAD, r_arr, tmp, 0))
+                            }
+                            _ => {
+                                compile_expr(mut c, arena, elems[i], tmp, mut pool)?
+                                emit(mut c, Instr.abc(OP_ARRAY_PUSH, r_arr, tmp, 0))
+                            }
+                        }
+                    }
+                    restore_reg(mut c, s2)
+                }
+                if dst != r_arr {
+                    emit(mut c, Instr.abc(OP_MOV, dst, r_arr, 0))
+                }
+            }
+        }
+
+        .Object { props, span } => {
+            let r_obj = alloc_reg(mut c, span.line)?
+            emit(mut c, Instr.abc(OP_NEW_OBJECT, r_obj, 0, 0))
+            for i in 0..props.len() {
+                let p = props[i]
+                let s2 = save_reg(c)
+                if p.is_spread {
+                    let r_src = alloc_reg(mut c, p.span.line)?
+                    compile_expr(mut c, arena, p.value, r_src, mut pool)?
+                    emit(mut c, Instr.abc(OP_COPY_DATA_PROPS, r_obj, r_src, NO_REG))
+                } else {
+                    let is_proto_setter = false
+                    if p.kind == PropKind.Init && !p.shorthand {
+                        match p.key {
+                            .Ident { name } => {
+                                if name == "__proto__" { is_proto_setter = true }
+                            }
+                            .Str { value } => {
+                                if value == "__proto__" { is_proto_setter = true }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_proto_setter {
+                        let r_proto = alloc_reg(mut c, p.span.line)?
+                        compile_expr(mut c, arena, p.value, r_proto, mut pool)?
+                        emit(mut c, Instr.abc(OP_SET_PROTO, r_obj, r_proto, 0))
+                    } else {
+                        let r_key = alloc_reg(mut c, p.span.line)?
+                        let r_val = alloc_reg(mut c, p.span.line)?
+                        compile_prop_key(mut c, arena, p.key, r_key, mut pool)?
+                        compile_expr(mut c, arena, p.value, r_val, mut pool)?
+                        let def_flag: u8 = match p.kind {
+                            .Init => PROP_DEF_INIT
+                            .Get => PROP_DEF_GET
+                            .Set => PROP_DEF_SET
+                            .Method => PROP_DEF_METHOD
+                        }
+                        emit(mut c, Instr.abcf(OP_DEFINE_PROP, r_obj, r_key, r_val, def_flag))
+                    }
+                }
+                restore_reg(mut c, s2)
+            }
+            if dst != r_obj {
+                emit(mut c, Instr.abc(OP_MOV, dst, r_obj, 0))
+            }
+        }
+
+        .Func { id, .. } => {
+            let f = arena.func(id)
+            let child_idx = compile_func_data(mut c, arena, f, is_strict(c), true, mut pool)?
+            emit(mut c, Instr.abx(OP_MAKE_CLOSURE, dst, child_idx.to_i32()))
+        }
+
+        .Class { data, .. } => {
+            if data.name != "" {
+                begin_scope(mut c)
+                let r_name = add_local(mut c, data.name.clone(), true, true, false, false, data.span.line)?
+                emit(mut c, Instr.abc(OP_LOAD_HOLE, r_name, 0, 0))
+                compile_class_data(mut c, arena, data, r_name, mut pool)?
+                let top = top_idx(c)
+                c.stack[top].locals[c.stack[top].locals.len() - 1].initialized = true
+                if dst != r_name {
+                    emit(mut c, Instr.abc(OP_MOV, dst, r_name, 0))
+                }
+                end_scope(mut c)
+            } else {
+                compile_class_data(mut c, arena, data, dst, mut pool)?
+            }
+        }
+
+        .Template { tag, quasis_cooked, quasis_raw, quasis_valid, exprs, span } => {
+            if ExprId.is_none(tag) {
+                if exprs.len() == 0 {
+                    let s = if quasis_cooked.len() > 0 { quasis_cooked[0].clone() } else { "" }
+                    emit_load_str(mut c, mut pool, dst, s)
+                } else {
+                    let r_acc = alloc_reg(mut c, span.line)?
+                    emit_load_str(mut c, mut pool, r_acc, quasis_cooked[0])
+                    let r_part = alloc_reg(mut c, span.line)?
+                    for i in 0..exprs.len() {
+                        compile_expr(mut c, arena, exprs[i], r_part, mut pool)?
+                        emit(mut c, Instr.abc(OP_TO_STRING, r_part, r_part, 0))
+                        emit(mut c, Instr.abc(OP_ADD, r_acc, r_acc, r_part))
+                        if i + 1 < quasis_cooked.len() && quasis_cooked[i + 1].len() > 0 {
+                            emit_load_str(mut c, mut pool, r_part, quasis_cooked[i + 1])
+                            emit(mut c, Instr.abc(OP_ADD, r_acc, r_acc, r_part))
+                        }
+                    }
+                    if dst != r_acc {
+                        emit(mut c, Instr.abc(OP_MOV, dst, r_acc, 0))
+                    }
+                }
+            } else {
+                // Tagged template literal: build cooked array + `.raw` array, invoke tag.
+                let r_cooked = alloc_reg(mut c, span.line)?
+                let r_raw = alloc_reg(mut c, span.line)?
+                let r_tmp = alloc_reg(mut c, span.line)?
+                emit(mut c, Instr.abc(OP_NEW_ARRAY, r_cooked, 0, 0))
+                emit(mut c, Instr.abc(OP_NEW_ARRAY, r_raw, 0, 0))
+                for i in 0..quasis_cooked.len() {
+                    if i < quasis_valid.len() && !quasis_valid[i] {
+                        emit(mut c, Instr.abc(OP_LOAD_UNDEF, r_tmp, 0, 0))
+                    } else {
+                        emit_load_str(mut c, mut pool, r_tmp, quasis_cooked[i])
+                    }
+                    emit(mut c, Instr.abc(OP_ARRAY_PUSH, r_cooked, r_tmp, 0))
+                    if i < quasis_raw.len() {
+                        emit_load_str(mut c, mut pool, r_tmp, quasis_raw[i])
+                    } else {
+                        emit_load_str(mut c, mut pool, r_tmp, "")
+                    }
+                    emit(mut c, Instr.abc(OP_ARRAY_PUSH, r_raw, r_tmp, 0))
+                }
+                let r_raw_key = alloc_reg(mut c, span.line)?
+                emit_load_str(mut c, mut pool, r_raw_key, "raw")
+                emit(mut c, Instr.abcf(OP_DEFINE_PROP, r_cooked, r_raw_key, r_raw, PROP_DEF_INIT))
+
+                let total_args = (1 + exprs.len()).to_u16()
+                match arena.expr(tag) {
+                    .Member { object, prop, computed, prop_expr, is_private, .. } => {
+                        let base = alloc_regs(mut c, 2 + total_args, span.line)?
+                        compile_expr(mut c, arena, object, base, mut pool)?
+                        if !computed {
+                            let kn = if is_private { "#$prop" } else { prop }
+                            let sid = pool.intern(kn)
+                            let ic = alloc_ic(mut c, sid, span.line)?
+                            emit(mut c, Instr.abc(OP_GET_PROP, base + 1, base, ic))
+                        } else {
+                            let rk = alloc_reg(mut c, span.line)?
+                            compile_expr(mut c, arena, prop_expr, rk, mut pool)?
+                            emit(mut c, Instr.abc(OP_GET_ELEM, base + 1, base, rk))
+                        }
+                        emit(mut c, Instr.abc(OP_MOV, base + 2, r_cooked, 0))
+                        for i in 0..exprs.len() {
+                            compile_expr(mut c, arena, exprs[i], base + 3 + i.to_u16(), mut pool)?
+                        }
+                        emit(mut c, Instr.abcf(OP_CALL_METHOD, dst, base, base + 2, total_args.to_u8()))
+                    }
+                    _ => {
+                        let r_callee = alloc_reg(mut c, span.line)?
+                        compile_expr(mut c, arena, tag, r_callee, mut pool)?
+                        let arg_base = alloc_regs(mut c, total_args, span.line)?
+                        emit(mut c, Instr.abc(OP_MOV, arg_base, r_cooked, 0))
+                        for i in 0..exprs.len() {
+                            compile_expr(mut c, arena, exprs[i], arg_base + 1 + i.to_u16(), mut pool)?
+                        }
+                        emit(mut c, Instr.abcf(OP_CALL, dst, r_callee, arg_base, total_args.to_u8()))
+                    }
+                }
+            }
+        }
+
+        .Unary { op, arg, span } => {
+            compile_unary_expr(mut c, arena, op, arg, dst, span.line, mut pool)?
+        }
+
+        .Update { op, arg, prefix, span } => {
+            compile_update_expr(mut c, arena, op, arg, prefix, dst, span.line, mut pool)?
+        }
+
+        .Binary { op, left, right, span } => {
+            compile_binary_expr(mut c, arena, op, left, right, dst, span.line, mut pool)?
+        }
+
+        .Assign { op, left, right, span } => {
+            compile_assign_expr(mut c, arena, op, left, right, dst, span.line, mut pool)?
+        }
+
+        .Conditional { cond, consequent, alternate, .. } => {
+            let jp_alt = compile_cond_jump_false(mut c, arena, cond, mut pool)?
+            compile_expr(mut c, arena, consequent, dst, mut pool)?
+            let jmp_end = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+            patch_jump(mut c, jp_alt, current_pc(c))?
+            compile_expr(mut c, arena, alternate, dst, mut pool)?
+            patch_abx(mut c, jmp_end, current_pc(c))
+        }
+
+        .Sequence { exprs, span } => {
+            if exprs.len() == 0 {
+                emit(mut c, Instr.abc(OP_LOAD_UNDEF, dst, 0, 0))
+            } else {
+                for i in 0..(exprs.len() - 1) {
+                    let s2 = save_reg(c)
+                    let tmp = alloc_reg(mut c, span.line)?
+                    compile_expr(mut c, arena, exprs[i], tmp, mut pool)?
+                    restore_reg(mut c, s2)
+                }
+                compile_expr(mut c, arena, exprs[exprs.len() - 1], dst, mut pool)?
+            }
+        }
+
+        .Member { object, prop, computed, prop_expr, is_private, optional, span } => {
+            let r_obj = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, object, r_obj, mut pool)?
+            let local_opt_jmp: Option<u32> = if optional {
+                emit_chain_nullish_jmp(mut c, r_obj)
+            } else {
+                .None
+            }
+            if !computed {
+                let key_name = if is_private { "#$prop" } else { prop }
+                let str_id = pool.intern(key_name)
+                let ic = alloc_ic(mut c, str_id, span.line)?
+                emit(mut c, Instr.abc(OP_GET_PROP, dst, r_obj, ic))
+            } else {
+                let r_key = alloc_reg(mut c, span.line)?
+                compile_expr(mut c, arena, prop_expr, r_key, mut pool)?
+                emit(mut c, Instr.abc(OP_GET_ELEM, dst, r_obj, r_key))
+            }
+            if local_opt_jmp is .Some(jpc) {
+                let jmp_done = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+                patch_abx(mut c, jpc, current_pc(c))
+                emit(mut c, Instr.abc(OP_LOAD_UNDEF, dst, 0, 0))
+                patch_abx(mut c, jmp_done, current_pc(c))
+            }
+        }
+
+        .Call { callee, args, optional, span } => {
+            compile_call_expr(mut c, arena, callee, args, optional, dst, span.line, mut pool)?
+        }
+
+        .New { callee, args, span } => {
+            let r_callee = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, callee, r_callee, mut pool)?
+            let use_spread = args_have_spread(arena, args) || args.len() > 255
+            if use_spread {
+                let r_arr = alloc_reg(mut c, span.line)?
+                compile_args_array(mut c, arena, args, r_arr, span.line, mut pool)?
+                emit(mut c, Instr.abc(OP_NEW_SPREAD, dst, r_callee, r_arr))
+            } else {
+                let argc = args.len().to_u16()
+                let arg_base = alloc_regs(mut c, argc, span.line)?
+                for i in 0..args.len() {
+                    compile_expr(mut c, arena, args[i], arg_base + i.to_u16(), mut pool)?
+                }
+                emit(mut c, Instr.abcf(OP_NEW, dst, r_callee, arg_base, argc.to_u8()))
+            }
+        }
+
+        .Chain { expr, .. } => {
+            let top = top_idx(c)
+            let empty_jmps: Vec<u32> = []
+            c.stack[top].chain_stack.push(move empty_jmps)
+            compile_expr(mut c, arena, expr, dst, mut pool)?
+            let short_jmps = c.stack[top_idx(c)].chain_stack.pop() catch {
+                std.NotFound => {
+                    restore_reg(mut c, saved)
+                    return
+                }
+            }
+            if short_jmps.len() > 0 {
+                let jmp_done = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+                let undef_pc = current_pc(c)
+                for i in 0..short_jmps.len() {
+                    patch_abx(mut c, short_jmps[i], undef_pc)
+                }
+                emit(mut c, Instr.abc(OP_LOAD_UNDEF, dst, 0, 0))
+                patch_abx(mut c, jmp_done, current_pc(c))
+            }
+        }
+
+        .Spread { span, .. } => {
+            fail CompileErr { message: "Unexpected spread expression", line: span.line }
+        }
+
+        .Yield { arg, delegate, span } => {
+            let r_val = alloc_reg(mut c, span.line)?
+            if ExprId.is_some(arg) {
+                compile_expr(mut c, arena, arg, r_val, mut pool)?
+            } else {
+                emit(mut c, Instr.abc(OP_LOAD_UNDEF, r_val, 0, 0))
+            }
+            let dflag: u8 = if delegate { 1 } else { 0 }
+            emit(mut c, Instr.abcf(OP_YIELD, dst, r_val, 0, dflag))
+        }
+
+        .Await { arg, span } => {
+            let r_val = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, arg, r_val, mut pool)?
+            emit(mut c, Instr.abc(OP_AWAIT, dst, r_val, 0))
+        }
+
+        .ImportMeta { .. } => {
+            emit(mut c, Instr.abc(OP_NEW_OBJECT, dst, 0, 0))
+        }
+
+        .DynamicImport { source, options, span } => {
+            let r_src = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, source, r_src, mut pool)?
+            if ExprId.is_some(options) {
+                let r_opt = alloc_reg(mut c, span.line)?
+                compile_expr(mut c, arena, options, r_opt, mut pool)?
+            }
+            emit(mut c, Instr.abc(OP_LOAD_UNDEF, dst, 0, 0))
+        }
+
+        .V8Intrinsic { name, args, span } => {
+            let (_, name_kidx) = add_str_const(mut c, mut pool, name)
+            let argc = args.len().to_u16()
+            if argc > 255 {
+                fail CompileErr { message: "Too many arguments to V8 intrinsic", line: span.line }
+            }
+            let arg_base = alloc_regs(mut c, argc, span.line)?
+            for i in 0..args.len() {
+                compile_expr(mut c, arena, args[i], arg_base + i.to_u16(), mut pool)?
+            }
+            emit(mut c, Instr.abcf(OP_CALL_V8_INTRINSIC, dst, name_kidx.to_u16(), arg_base, argc.to_u8()))
+        }
+    }
+
+    restore_reg(mut c, saved)
+}
+
+priv fn compile_unary_expr(
+    mut c: Compiler,
+    arena: AstArena,
+    op: UnaryOp,
+    arg: ExprId,
+    dst: u16,
+    line: u32,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    let saved = save_reg(c)
+    match op {
+        .Plus => {
+            let r = alloc_reg(mut c, line)?
+            compile_expr(mut c, arena, arg, r, mut pool)?
+            emit(mut c, Instr.abc(OP_POS, dst, r, 0))
+        }
+        .Minus => {
+            let r = alloc_reg(mut c, line)?
+            compile_expr(mut c, arena, arg, r, mut pool)?
+            emit(mut c, Instr.abc(OP_NEG, dst, r, 0))
+        }
+        .Bang => {
+            let r = alloc_reg(mut c, line)?
+            compile_expr(mut c, arena, arg, r, mut pool)?
+            emit(mut c, Instr.abc(OP_NOT, dst, r, 0))
+        }
+        .Tilde => {
+            let r = alloc_reg(mut c, line)?
+            compile_expr(mut c, arena, arg, r, mut pool)?
+            emit(mut c, Instr.abc(OP_BIT_NOT, dst, r, 0))
+        }
+        .Void => {
+            let r = alloc_reg(mut c, line)?
+            compile_expr(mut c, arena, arg, r, mut pool)?
+            emit(mut c, Instr.abc(OP_LOAD_UNDEF, dst, 0, 0))
+        }
+        .Typeof => {
+            match arena.expr(arg) {
+                .Ident { name, .. } => {
+                    match resolve_var(mut c, name.clone()) {
+                        .Local { reg, needs_tdz, .. } => {
+                            if needs_tdz {
+                                let sid = pool.intern(name)
+                                emit(mut c, Instr.abx(OP_CHECK_TDZ, reg, sid.to_i32()))
+                            }
+                            emit(mut c, Instr.abc(OP_TYPEOF, dst, reg, 0))
+                        }
+                        .Upval { uidx, needs_tdz, .. } => {
+                            let tmp = alloc_reg(mut c, line)?
+                            emit(mut c, Instr.abc(OP_GET_UPVAL, tmp, uidx, 0))
+                            if needs_tdz {
+                                let sid = pool.intern(name)
+                                emit(mut c, Instr.abx(OP_CHECK_TDZ, tmp, sid.to_i32()))
+                            }
+                            emit(mut c, Instr.abc(OP_TYPEOF, dst, tmp, 0))
+                        }
+                        .Global => {
+                            let sid = pool.intern(name)
+                            emit(mut c, Instr.abx(OP_TYPEOF_GLOBAL, dst, sid.to_i32()))
+                        }
+                    }
+                }
+                _ => {
+                    let r = alloc_reg(mut c, line)?
+                    compile_expr(mut c, arena, arg, r, mut pool)?
+                    emit(mut c, Instr.abc(OP_TYPEOF, dst, r, 0))
+                }
+            }
+        }
+        .Delete => {
+            compile_delete_expr(mut c, arena, arg, dst, line, mut pool)?
+        }
+    }
+    restore_reg(mut c, saved)
+}
+
+priv fn compile_delete_expr(
+    mut c: Compiler,
+    arena: AstArena,
+    arg: ExprId,
+    dst: u16,
+    line: u32,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    let saved = save_reg(c)
+    match arena.expr(arg) {
+        .Chain { expr, .. } => {
+            let empty_jmps: Vec<u32> = []
+            c.stack[top_idx(c)].chain_stack.push(move empty_jmps)
+            compile_delete_expr(mut c, arena, expr, dst, line, mut pool)?
+            let short_jmps: Vec<u32> = c.stack[top_idx(c)].chain_stack.pop() catch { std.NotFound => [] }
+            if short_jmps.len() > 0 {
+                let jmp_done = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+                let true_pc = current_pc(c)
+                for i in 0..short_jmps.len() {
+                    patch_abx(mut c, short_jmps[i], true_pc)
+                }
+                emit(mut c, Instr.abc(OP_LOAD_TRUE, dst, 0, 0))
+                patch_abx(mut c, jmp_done, current_pc(c))
+            }
+        }
+        .Member { object, prop, computed, prop_expr, is_private, optional, span } => {
+            if is_private {
+                fail CompileErr { message: "Private fields cannot be deleted", line: span.line }
+            }
+            let r_obj = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, object, r_obj, mut pool)?
+            let local_opt_jmp: Option<u32> = if optional {
+                emit_chain_nullish_jmp(mut c, r_obj)
+            } else {
+                .None
+            }
+            let r_key = alloc_reg(mut c, span.line)?
+            if !computed {
+                emit_load_str(mut c, mut pool, r_key, prop)
+            } else {
+                compile_expr(mut c, arena, prop_expr, r_key, mut pool)?
+            }
+            emit(mut c, Instr.abcf(OP_DEL_PROP, dst, r_obj, r_key, strict_flag(c)))
+            if local_opt_jmp is .Some(jpc) {
+                let jmp_done = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+                patch_abx(mut c, jpc, current_pc(c))
+                emit(mut c, Instr.abc(OP_LOAD_TRUE, dst, 0, 0))
+                patch_abx(mut c, jmp_done, current_pc(c))
+            }
+        }
+        .Ident { name, span } => {
+            if is_strict(c) {
+                fail CompileErr { message: "Delete of an unqualified identifier in strict mode", line: span.line }
+            }
+            match resolve_var(mut c, name.clone()) {
+                .Local { .. } | .Upval { .. } => {
+                    emit(mut c, Instr.abc(OP_LOAD_FALSE, dst, 0, 0))
+                }
+                .Global => {
+                    emit(mut c, Instr.abc(OP_LOAD_TRUE, dst, 0, 0))
+                }
+            }
+        }
+        _ => {
+            let tmp = alloc_reg(mut c, line)?
+            compile_expr(mut c, arena, arg, tmp, mut pool)?
+            emit(mut c, Instr.abc(OP_LOAD_TRUE, dst, 0, 0))
+        }
+    }
+    restore_reg(mut c, saved)
+}
+
+priv fn compile_binary_expr(
+    mut c: Compiler,
+    arena: AstArena,
+    op: BinOp,
+    left: ExprId,
+    right: ExprId,
+    dst: u16,
+    line: u32,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    // Short-circuit logical operators.
+    match op {
+        .LogAnd => {
+            compile_expr(mut c, arena, left, dst, mut pool)?
+            let j = emit_pc(mut c, Instr.abx(OP_JMP_FALSE, dst, 0))
+            compile_expr(mut c, arena, right, dst, mut pool)?
+            patch_abx(mut c, j, current_pc(c))
+            return
+        }
+        .LogOr => {
+            compile_expr(mut c, arena, left, dst, mut pool)?
+            let j = emit_pc(mut c, Instr.abx(OP_JMP_TRUE, dst, 0))
+            compile_expr(mut c, arena, right, dst, mut pool)?
+            patch_abx(mut c, j, current_pc(c))
+            return
+        }
+        .NullishCoalesce => {
+            compile_expr(mut c, arena, left, dst, mut pool)?
+            let j = emit_pc(mut c, Instr.abx(OP_JMP_NOT_NULLISH, dst, 0))
+            compile_expr(mut c, arena, right, dst, mut pool)?
+            patch_abx(mut c, j, current_pc(c))
+            return
+        }
+        _ => {}
+    }
+
+    let saved = save_reg(c)
+
+    // Superinstructions: `x + imm16` and `x - imm16`.
+    if op == BinOp.Add {
+        if try_get_i16_imm(arena, right) is .Some(imm) {
+            let r_l = alloc_reg(mut c, line)?
+            compile_expr(mut c, arena, left, r_l, mut pool)?
+            emit(mut c, Instr.abc(OP_ADD_INT_IMM, dst, r_l, i16_to_u16_bits(imm)))
+            restore_reg(mut c, saved)
+            return
+        }
+    } else if op == BinOp.Sub {
+        if try_get_i16_imm(arena, right) is .Some(imm) {
+            let r_l = alloc_reg(mut c, line)?
+            compile_expr(mut c, arena, left, r_l, mut pool)?
+            emit(mut c, Instr.abc(OP_SUB_INT_IMM, dst, r_l, i16_to_u16_bits(imm)))
+            restore_reg(mut c, saved)
+            return
+        }
+    }
+
+    let r_l = alloc_reg(mut c, line)?
+    compile_expr(mut c, arena, left, r_l, mut pool)?
+    let r_r = alloc_reg(mut c, line)?
+    compile_expr(mut c, arena, right, r_r, mut pool)?
+    let opc = binop_to_opcode(op)
+    emit(mut c, Instr.abc(opc, dst, r_l, r_r))
+    restore_reg(mut c, saved)
+}
+
+priv fn compile_update_expr(
+    mut c: Compiler,
+    arena: AstArena,
+    op: UpdateOp,
+    arg: ExprId,
+    prefix: bool,
+    dst: u16,
+    line: u32,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    let saved = save_reg(c)
+    let inc_op: u8 = if op == UpdateOp.Inc { OP_INC } else { OP_DEC }
+
+    match arena.expr(arg) {
+        .Ident { name, span } => {
+            match resolve_var(mut c, name.clone()) {
+                .Local { reg, is_const, needs_tdz, .. } => {
+                    if needs_tdz {
+                        let sid = pool.intern(name)
+                        emit(mut c, Instr.abx(OP_CHECK_TDZ, reg, sid.to_i32()))
+                    }
+                    if is_const {
+                        let sid = pool.intern(name)
+                        emit(mut c, Instr.abx(OP_THROW_CONST_ASSIGN, 0, sid.to_i32()))
+                    } else if prefix {
+                        emit(mut c, Instr.abc(inc_op, reg, 0, 0))
+                        if dst != reg {
+                            emit(mut c, Instr.abc(OP_MOV, dst, reg, 0))
+                        }
+                    } else {
+                        let r_old = alloc_reg(mut c, span.line)?
+                        emit(mut c, Instr.abc(OP_TO_NUMBER, r_old, reg, 0))
+                        emit(mut c, Instr.abc(inc_op, reg, 0, 0))
+                        if dst != r_old {
+                            emit(mut c, Instr.abc(OP_MOV, dst, r_old, 0))
+                        }
+                    }
+                }
+                .Upval { uidx, is_const, needs_tdz } => {
+                    let r_val = alloc_reg(mut c, span.line)?
+                    emit(mut c, Instr.abc(OP_GET_UPVAL, r_val, uidx, 0))
+                    if needs_tdz {
+                        let sid = pool.intern(name)
+                        emit(mut c, Instr.abx(OP_CHECK_TDZ, r_val, sid.to_i32()))
+                    }
+                    if is_const {
+                        let sid = pool.intern(name)
+                        emit(mut c, Instr.abx(OP_THROW_CONST_ASSIGN, 0, sid.to_i32()))
+                    } else {
+                        emit(mut c, Instr.abc(OP_TO_NUMBER, r_val, r_val, 0))
+                        if !prefix {
+                            emit(mut c, Instr.abc(OP_MOV, dst, r_val, 0))
+                        }
+                        emit(mut c, Instr.abc(inc_op, r_val, 0, 0))
+                        emit(mut c, Instr.abc(OP_SET_UPVAL, uidx, r_val, 0))
+                        if prefix {
+                            emit(mut c, Instr.abc(OP_MOV, dst, r_val, 0))
+                        }
+                    }
+                }
+                .Global => {
+                    let (str_id, kidx) = add_str_const(mut c, mut pool, name)
+                    let get_ic = alloc_ic(mut c, str_id, span.line)?
+                    let set_ic = alloc_ic(mut c, str_id, span.line)?
+                    let r_val = alloc_reg(mut c, span.line)?
+                    emit(mut c, Instr.abc(OP_GET_GLOBAL, r_val, kidx.to_u16(), get_ic))
+                    emit(mut c, Instr.abc(OP_TO_NUMBER, r_val, r_val, 0))
+                    if !prefix {
+                        emit(mut c, Instr.abc(OP_MOV, dst, r_val, 0))
+                    }
+                    emit(mut c, Instr.abc(inc_op, r_val, 0, 0))
+                    emit(mut c, Instr.abcf(OP_SET_GLOBAL, r_val, kidx.to_u16(), set_ic, strict_flag(c)))
+                    if prefix {
+                        emit(mut c, Instr.abc(OP_MOV, dst, r_val, 0))
+                    }
+                }
+            }
+        }
+        .Member { object, prop, computed, prop_expr, is_private, span, .. } => {
+            let r_obj = alloc_reg(mut c, span.line)?
+            compile_expr(mut c, arena, object, r_obj, mut pool)?
+            let r_val = alloc_reg(mut c, span.line)?
+            if !computed {
+                let kn = if is_private { "#$prop" } else { prop }
+                let str_id = pool.intern(kn)
+                let get_ic = alloc_ic(mut c, str_id, span.line)?
+                let set_ic = alloc_ic(mut c, str_id, span.line)?
+                emit(mut c, Instr.abc(OP_GET_PROP, r_val, r_obj, get_ic))
+                emit(mut c, Instr.abc(OP_TO_NUMBER, r_val, r_val, 0))
+                if !prefix {
+                    emit(mut c, Instr.abc(OP_MOV, dst, r_val, 0))
+                }
+                emit(mut c, Instr.abc(inc_op, r_val, 0, 0))
+                emit(mut c, Instr.abcf(OP_SET_PROP, r_obj, r_val, set_ic, strict_flag(c)))
+                if prefix {
+                    emit(mut c, Instr.abc(OP_MOV, dst, r_val, 0))
+                }
+            } else {
+                let r_key = alloc_reg(mut c, span.line)?
+                compile_expr(mut c, arena, prop_expr, r_key, mut pool)?
+                emit(mut c, Instr.abc(OP_GET_ELEM, r_val, r_obj, r_key))
+                emit(mut c, Instr.abc(OP_TO_NUMBER, r_val, r_val, 0))
+                if !prefix {
+                    emit(mut c, Instr.abc(OP_MOV, dst, r_val, 0))
+                }
+                emit(mut c, Instr.abc(inc_op, r_val, 0, 0))
+                emit(mut c, Instr.abcf(OP_SET_ELEM, r_obj, r_key, r_val, strict_flag(c)))
+                if prefix {
+                    emit(mut c, Instr.abc(OP_MOV, dst, r_val, 0))
+                }
+            }
+        }
+        _ => {
+            fail CompileErr { message: "Invalid left-hand side expression in update operation", line }
+        }
+    }
+    restore_reg(mut c, saved)
+}
+
+priv fn compile_assign_expr(
+    mut c: Compiler,
+    arena: AstArena,
+    op: AssignOp,
+    left: PatId,
+    right: ExprId,
+    dst: u16,
+    line: u32,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    let saved = save_reg(c)
+
+    if op == AssignOp.Assign {
+        // Respect ES evaluation order: for `obj.prop = right` / `obj[k] = right`,
+        // evaluate `obj` (and `k`) BEFORE evaluating `right`.
+        match arena.pat(left) {
+            .Expr { expr, .. } => {
+                match arena.expr(expr) {
+                    .Member { object, prop, computed, prop_expr, is_private, span, .. } => {
+                        let r_obj = alloc_reg(mut c, span.line)?
+                        compile_expr(mut c, arena, object, r_obj, mut pool)?
+                        if !computed {
+                            compile_expr(mut c, arena, right, dst, mut pool)?
+                            let kn = if is_private { "#$prop" } else { prop }
+                            let sid = pool.intern(kn)
+                            let ic = alloc_ic(mut c, sid, span.line)?
+                            emit(mut c, Instr.abcf(OP_SET_PROP, r_obj, dst, ic, strict_flag(c)))
+                        } else {
+                            let r_key = alloc_reg(mut c, span.line)?
+                            compile_expr(mut c, arena, prop_expr, r_key, mut pool)?
+                            compile_expr(mut c, arena, right, dst, mut pool)?
+                            emit(mut c, Instr.abcf(OP_SET_ELEM, r_obj, r_key, dst, strict_flag(c)))
+                        }
+                        restore_reg(mut c, saved)
+                        return
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        compile_expr(mut c, arena, right, dst, mut pool)?
+        compile_pat_store(mut c, arena, mut pool, left, dst, BindMode.Assign)?
+        restore_reg(mut c, saved)
+        return
+    }
+
+    // Compound assignment (`+=`, `-=`, ...) and logical assignment (`&&=`, `||=`, `??=`).
+    let is_logical = op == AssignOp.LogAndAssign || op == AssignOp.LogOrAssign || op == AssignOp.NullishAssign
+    let logical_jmp_op: u8 = match op {
+        .LogAndAssign => OP_JMP_FALSE
+        .LogOrAssign => OP_JMP_TRUE
+        .NullishAssign => OP_JMP_NOT_NULLISH
+        _ => OP_NOP
+    }
+    let bin_opc = compound_assign_to_binop(op)
+
+    // Extract target ident or member from `left`.
+    let target_ident: Option<str> = .None
+    let target_member_expr: ExprId = NO_EXPR
+    match arena.pat(left) {
+        .Ident { name, .. } => { target_ident = .Some(name.clone()) }
+        .Expr { expr, .. } => {
+            match arena.expr(expr) {
+                .Ident { name, .. } => { target_ident = .Some(name.clone()) }
+                .Member { .. } => { target_member_expr = expr }
+                _ => { fail CompileErr { message: "Invalid left-hand side in assignment", line } }
+            }
+        }
+        _ => { fail CompileErr { message: "Invalid left-hand side in compound assignment", line } }
+    }
+
+    if target_ident is .Some(name) {
+        emit_load_ident(mut c, mut pool, name, dst, line)?
+        if is_logical {
+            let jmp_short = emit_pc(mut c, Instr.abx(logical_jmp_op, dst, 0))
+            compile_expr(mut c, arena, right, dst, mut pool)?
+            emit_store_ident(mut c, mut pool, name, dst, BindMode.Assign, line)?
+            patch_abx(mut c, jmp_short, current_pc(c))
+        } else {
+            if op == AssignOp.AddAssign && try_get_i16_imm(arena, right) is .Some(imm) {
+                emit(mut c, Instr.abc(OP_ADD_INT_IMM, dst, dst, i16_to_u16_bits(imm)))
+            } else if op == AssignOp.SubAssign && try_get_i16_imm(arena, right) is .Some(imm) {
+                emit(mut c, Instr.abc(OP_SUB_INT_IMM, dst, dst, i16_to_u16_bits(imm)))
+            } else {
+                let r_rhs = alloc_reg(mut c, line)?
+                compile_expr(mut c, arena, right, r_rhs, mut pool)?
+                emit(mut c, Instr.abc(bin_opc, dst, dst, r_rhs))
+            }
+            emit_store_ident(mut c, mut pool, name, dst, BindMode.Assign, line)?
+        }
+    } else if ExprId.is_some(target_member_expr) {
+        match arena.expr(target_member_expr) {
+            .Member { object, prop, computed, prop_expr, is_private, span, .. } => {
+                let r_obj = alloc_reg(mut c, span.line)?
+                compile_expr(mut c, arena, object, r_obj, mut pool)?
+                if !computed {
+                    let kn = if is_private { "#$prop" } else { prop }
+                    let sid = pool.intern(kn)
+                    let get_ic = alloc_ic(mut c, sid, span.line)?
+                    let set_ic = alloc_ic(mut c, sid, span.line)?
+                    emit(mut c, Instr.abc(OP_GET_PROP, dst, r_obj, get_ic))
+                    if is_logical {
+                        let jmp_short = emit_pc(mut c, Instr.abx(logical_jmp_op, dst, 0))
+                        compile_expr(mut c, arena, right, dst, mut pool)?
+                        emit(mut c, Instr.abcf(OP_SET_PROP, r_obj, dst, set_ic, strict_flag(c)))
+                        patch_abx(mut c, jmp_short, current_pc(c))
+                    } else {
+                        let r_rhs = alloc_reg(mut c, line)?
+                        compile_expr(mut c, arena, right, r_rhs, mut pool)?
+                        emit(mut c, Instr.abc(bin_opc, dst, dst, r_rhs))
+                        emit(mut c, Instr.abcf(OP_SET_PROP, r_obj, dst, set_ic, strict_flag(c)))
+                    }
+                } else {
+                    let r_key = alloc_reg(mut c, span.line)?
+                    compile_expr(mut c, arena, prop_expr, r_key, mut pool)?
+                    emit(mut c, Instr.abc(OP_GET_ELEM, dst, r_obj, r_key))
+                    if is_logical {
+                        let jmp_short = emit_pc(mut c, Instr.abx(logical_jmp_op, dst, 0))
+                        compile_expr(mut c, arena, right, dst, mut pool)?
+                        emit(mut c, Instr.abcf(OP_SET_ELEM, r_obj, r_key, dst, strict_flag(c)))
+                        patch_abx(mut c, jmp_short, current_pc(c))
+                    } else {
+                        let r_rhs = alloc_reg(mut c, line)?
+                        compile_expr(mut c, arena, right, r_rhs, mut pool)?
+                        emit(mut c, Instr.abc(bin_opc, dst, dst, r_rhs))
+                        emit(mut c, Instr.abcf(OP_SET_ELEM, r_obj, r_key, dst, strict_flag(c)))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    restore_reg(mut c, saved)
+}
+
+priv fn compile_call_expr(
+    mut c: Compiler,
+    arena: AstArena,
+    callee: ExprId,
+    args: Vec<ExprId>,
+    optional: bool,
+    dst: u16,
+    line: u32,
+    mut pool: StringPool,
+) fails { CompileErr } {
+    let saved = save_reg(c)
+    let use_spread = args_have_spread(arena, args) || args.len() > 255
+
+    // Check if callee is a member expression (`obj.m(...)` or `obj[k](...)`) -> `OP_CALL_METHOD`.
+    match arena.expr(callee) {
+        .Member { object, prop, computed, prop_expr, is_private, optional: mem_opt, span } => {
+            if !use_spread {
+                let argc = args.len().to_u16()
+                // Contiguous convention:
+                //   base          = this_reg
+                //   base + 1      = callee
+                //   base + 2..    = arg_base .. arg_base + argc - 1
+                let base = alloc_regs(mut c, 2 + argc, line)?
+                let r_this = base
+                let r_callee = base + 1
+                let arg_base = base + 2
+
+                compile_expr(mut c, arena, object, r_this, mut pool)?
+                let local_mem_jmp: Option<u32> = if mem_opt {
+                    emit_chain_nullish_jmp(mut c, r_this)
+                } else {
+                    .None
+                }
+                if !computed {
+                    let kn = if is_private { "#$prop" } else { prop }
+                    let sid = pool.intern(kn)
+                    let ic = alloc_ic(mut c, sid, span.line)?
+                    emit(mut c, Instr.abc(OP_GET_PROP, r_callee, r_this, ic))
+                } else {
+                    let s_key = save_reg(c)
+                    let r_key = alloc_reg(mut c, span.line)?
+                    compile_expr(mut c, arena, prop_expr, r_key, mut pool)?
+                    emit(mut c, Instr.abc(OP_GET_ELEM, r_callee, r_this, r_key))
+                    restore_reg(mut c, s_key)
+                }
+                let local_call_jmp: Option<u32> = if optional {
+                    emit_chain_nullish_jmp(mut c, r_callee)
+                } else {
+                    .None
+                }
+                for i in 0..args.len() {
+                    compile_expr(mut c, arena, args[i], arg_base + i.to_u16(), mut pool)?
+                }
+                emit(mut c, Instr.abcf(OP_CALL_METHOD, dst, r_this, arg_base, argc.to_u8()))
+
+                if local_mem_jmp is .Some(_) || local_call_jmp is .Some(_) {
+                    let jmp_done = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+                    let undef_pc = current_pc(c)
+                    if local_mem_jmp is .Some(j) { patch_abx(mut c, j, undef_pc) }
+                    if local_call_jmp is .Some(j) { patch_abx(mut c, j, undef_pc) }
+                    emit(mut c, Instr.abc(OP_LOAD_UNDEF, dst, 0, 0))
+                    patch_abx(mut c, jmp_done, current_pc(c))
+                }
+            } else {
+                // Method call with spread: [this_reg = base, callee = base + 1], `OP_CALL_SPREAD` with `flags = 1`.
+                let base = alloc_regs(mut c, 2, line)?
+                let r_this = base
+                let r_callee = base + 1
+                compile_expr(mut c, arena, object, r_this, mut pool)?
+                let local_mem_jmp: Option<u32> = if mem_opt {
+                    emit_chain_nullish_jmp(mut c, r_this)
+                } else {
+                    .None
+                }
+                if !computed {
+                    let kn = if is_private { "#$prop" } else { prop }
+                    let sid = pool.intern(kn)
+                    let ic = alloc_ic(mut c, sid, span.line)?
+                    emit(mut c, Instr.abc(OP_GET_PROP, r_callee, r_this, ic))
+                } else {
+                    let s_key = save_reg(c)
+                    let r_key = alloc_reg(mut c, span.line)?
+                    compile_expr(mut c, arena, prop_expr, r_key, mut pool)?
+                    emit(mut c, Instr.abc(OP_GET_ELEM, r_callee, r_this, r_key))
+                    restore_reg(mut c, s_key)
+                }
+                let local_call_jmp: Option<u32> = if optional {
+                    emit_chain_nullish_jmp(mut c, r_callee)
+                } else {
+                    .None
+                }
+                let r_arr = alloc_reg(mut c, line)?
+                compile_args_array(mut c, arena, args, r_arr, line, mut pool)?
+                emit(mut c, Instr.abcf(OP_CALL_SPREAD, dst, r_callee, r_arr, 1))
+
+                if local_mem_jmp is .Some(_) || local_call_jmp is .Some(_) {
+                    let jmp_done = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+                    let undef_pc = current_pc(c)
+                    if local_mem_jmp is .Some(j) { patch_abx(mut c, j, undef_pc) }
+                    if local_call_jmp is .Some(j) { patch_abx(mut c, j, undef_pc) }
+                    emit(mut c, Instr.abc(OP_LOAD_UNDEF, dst, 0, 0))
+                    patch_abx(mut c, jmp_done, current_pc(c))
+                }
+            }
+            restore_reg(mut c, saved)
+            return
+        }
+        _ => {}
+    }
+
+    // Plain function call (`OP_CALL` or `OP_CALL_SPREAD` with `flags = 0`).
+    let r_callee = alloc_reg(mut c, line)?
+    compile_expr(mut c, arena, callee, r_callee, mut pool)?
+    let local_opt_jmp: Option<u32> = if optional {
+        emit_chain_nullish_jmp(mut c, r_callee)
+    } else {
+        .None
+    }
+    if !use_spread {
+        let argc = args.len().to_u16()
+        let arg_base = alloc_regs(mut c, argc, line)?
+        for i in 0..args.len() {
+            compile_expr(mut c, arena, args[i], arg_base + i.to_u16(), mut pool)?
+        }
+        emit(mut c, Instr.abcf(OP_CALL, dst, r_callee, arg_base, argc.to_u8()))
+    } else {
+        let r_arr = alloc_reg(mut c, line)?
+        compile_args_array(mut c, arena, args, r_arr, line, mut pool)?
+        emit(mut c, Instr.abcf(OP_CALL_SPREAD, dst, r_callee, r_arr, 0))
+    }
+
+    if local_opt_jmp is .Some(j) {
+        let jmp_done = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+        patch_abx(mut c, j, current_pc(c))
+        emit(mut c, Instr.abc(OP_LOAD_UNDEF, dst, 0, 0))
+        patch_abx(mut c, jmp_done, current_pc(c))
+    }
+    restore_reg(mut c, saved)
+}
