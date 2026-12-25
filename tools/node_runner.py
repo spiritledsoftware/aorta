@@ -7,6 +7,8 @@ import glob
 import json
 import os
 import re
+import resource
+import shlex
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -14,6 +16,9 @@ from collections import Counter, defaultdict
 NODE_TESTS_ROOT = os.environ.get("NODE_TESTS_DIR") or (
     "/opt/node-tests" if os.path.isdir("/opt/node-tests/test/parallel") else os.path.expanduser("~/src/node-tests")
 )
+
+FLAGS_RE = re.compile(r"^//\s*Flags:\s*(.+)$", re.MULTILINE)
+INTERNAL_RE = re.compile(r"--expose-internals|require\(['\"]internal/|from\s+['\"]internal/")
 
 
 def discover_tests(suite: str, pattern: str | None) -> list[str]:
@@ -24,8 +29,19 @@ def discover_tests(suite: str, pattern: str | None) -> list[str]:
         files = sorted(glob.glob(os.path.join(NODE_TESTS_ROOT, "test/es-module", "test-*.js")))
         files += sorted(glob.glob(os.path.join(NODE_TESTS_ROOT, "test/es-module", "test-*.mjs")))
     else:
-        files = sorted(glob.glob(os.path.join(NODE_TESTS_ROOT, "test/parallel", f"test-{suite}*.js")))
-        files += sorted(glob.glob(os.path.join(NODE_TESTS_ROOT, "test/parallel", f"test-{suite}*.mjs")))
+        pats = [
+            f"test-{suite}.js",
+            f"test-{suite}.mjs",
+            f"test-{suite}-*.js",
+            f"test-{suite}-*.mjs",
+        ]
+        seen = set()
+        files = []
+        for p in pats:
+            for f in sorted(glob.glob(os.path.join(NODE_TESTS_ROOT, "test/parallel", p))):
+                if f not in seen:
+                    seen.add(f)
+                    files.append(f)
 
     selected = []
     for f in files:
@@ -36,9 +52,41 @@ def discover_tests(suite: str, pattern: str | None) -> list[str]:
     return selected
 
 
-def run_one(binary: str, test_file: str, timeout: float) -> dict:
+def parse_test_meta(test_file: str) -> tuple[list[str], bool]:
+    try:
+        with open(test_file, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return [], False
+    is_internal = bool(INTERNAL_RE.search(head))
+    flags: list[str] = []
+    m = FLAGS_RE.search(head)
+    if m:
+        try:
+            for tok in shlex.split(m.group(1)):
+                if tok == "--expose-internals":
+                    is_internal = True
+                elif tok.startswith("-"):
+                    flags.append(tok)
+        except ValueError:
+            pass
+    return flags, is_internal
+
+
+def _limit_mem():
+    try:
+        limit = 1536 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    except (ValueError, OSError):
+        pass
+
+
+def run_one(binary: str, test_file: str, timeout: float, include_internals: bool) -> dict:
     rel = os.path.relpath(test_file, NODE_TESTS_ROOT)
-    cmd = [binary, test_file]
+    flags, is_internal = parse_test_meta(test_file)
+    if is_internal and not include_internals:
+        return {"test": rel, "status": "skipped_internal", "rc": 0, "dt": 0.0, "err": ""}
+    cmd = [binary, *flags, test_file]
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
@@ -49,6 +97,7 @@ def run_one(binary: str, test_file: str, timeout: float) -> dict:
             text=True,
             errors="replace",
             cwd=NODE_TESTS_ROOT,
+            preexec_fn=_limit_mem,
         )
         dt = time.monotonic() - t0
         ok = proc.returncode == 0
@@ -81,6 +130,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--timeout", type=float, default=3.0)
     ap.add_argument("--jobs", type=int, default=max(1, os.cpu_count() or 4))
+    ap.add_argument("--include-internals", action="store_true")
     ap.add_argument("--json-out", default=None)
     ap.add_argument("--show-failures", type=int, default=20)
     args = ap.parse_args()
@@ -92,20 +142,24 @@ def main():
     t0 = time.monotonic()
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futs = [ex.submit(run_one, args.binary, t, args.timeout) for t in tests]
+        futs = [ex.submit(run_one, args.binary, t, args.timeout, args.include_internals) for t in tests]
         for fut in concurrent.futures.as_completed(futs):
             results.append(fut.result())
 
     elapsed = time.monotonic() - t0
     counts = Counter(r["status"] for r in results)
-    total = len(results)
+    skipped = counts["skipped_internal"]
+    total = len(results) - skipped
     passed = counts["pass"]
     pct = (100.0 * passed / total) if total else 0.0
-    print(f"Node.js [{args.suite}]: {passed}/{total} passed ({pct:.1f}%) | fail={counts['fail']} crash={counts['crash']} timeout={counts['timeout']} | {elapsed:.1f}s")
+    skip_note = f" skipped_internal={skipped}" if skipped else ""
+    print(f"Node.js [{args.suite}]: {passed}/{total} passed ({pct:.1f}%) | fail={counts['fail']} crash={counts['crash']} timeout={counts['timeout']}{skip_note} | {elapsed:.1f}s")
 
     by_prefix = defaultdict(lambda: [0, 0])
     err_clusters = Counter()
     for r in results:
+        if r["status"] == "skipped_internal":
+            continue
         base = os.path.basename(r["test"])
         m = re.match(r"test-([a-z0-9_]+)", base)
         prefix = m.group(1) if m else "other"
@@ -128,7 +182,7 @@ def main():
 
     if args.json_out:
         with open(args.json_out, "w") as fh:
-            json.dump({"suite": args.suite, "total": total, "passed": passed, "counts": dict(counts), "results": results}, fh, indent=2)
+            json.dump({"suite": args.suite, "total": total, "passed": passed, "skipped_internal": skipped, "counts": dict(counts), "results": results}, fh, indent=2)
 
 
 if __name__ == "__main__":
