@@ -1,0 +1,3316 @@
+namespace aorta
+
+/// Saved lexer and parser state for O(1) zero-copy lookahead backtracking (arrows, etc.).
+priv struct Checkpoint {
+    lex_pos: u64
+    lex_line: u32
+    lex_line_start: u64
+    lex_at_line_start: bool
+    cur: Token
+    prev_end: u32
+    prev_line: u32
+    has_cover_init_err: bool
+    cover_init_line: u32
+    cover_init_col: u32
+    expr_len: u64
+    stmt_len: u64
+    pat_len: u64
+    func_len: u64
+}
+
+/// ECMAScript 2024 recursive-descent + Pratt parser.
+priv struct Parser {
+    lex: Lexer
+    cur: Token
+    prev_end: u32
+    prev_line: u32
+    arena: AstArena
+    is_module: bool
+    is_strict: bool
+    in_function: bool
+    in_async: bool
+    in_generator: bool
+    allow_in: bool
+    has_cover_init_err: bool
+    cover_init_line: u32
+    cover_init_col: u32
+}
+
+priv fn Parser.new(source: str, is_module: bool, allow_natives: bool) -> Parser fails { ParseErr } {
+    let lex = Lexer.new(source, allow_natives)
+    let first = lex.next_token()?
+    let est = source.len() / 8 + 16
+    Parser {
+        lex: move lex,
+        cur: move first,
+        prev_end: 0,
+        prev_line: 1,
+        arena: AstArena.with_capacity(est, est / 2 + 8, est / 4 + 8, est / 16 + 4),
+        is_module,
+        is_strict: is_module,
+        in_function: false,
+        in_async: is_module,
+        in_generator: false,
+        allow_in: true,
+        has_cover_init_err: false,
+        cover_init_line: 0,
+        cover_init_col: 0,
+    }
+}
+
+priv fn err_at(line: u32, col: u32, message: str) -> ParseErr {
+    ParseErr { message: message.clone(), line, col }
+}
+
+priv fn err_cur(p: Parser, message: str) -> ParseErr {
+    let col: u32 = if p.cur.start.to_u64() >= p.lex.line_start {
+        (p.cur.start.to_u64() - p.lex.line_start + 1).to_u32()
+    } else {
+        1
+    }
+    ParseErr { message: message.clone(), line: p.cur.line, col }
+}
+
+priv fn advance(mut p: Parser) fails { ParseErr } {
+    p.prev_end = p.cur.end
+    p.prev_line = p.cur.line
+    p.cur = p.lex.next_token()?
+}
+
+/// Peek one token ahead without mutating the lexer cursor (safe across regex & template rescans).
+priv fn peek(mut p: Parser) -> Token fails { ParseErr } {
+    let saved_pos = p.lex.pos
+    let saved_line = p.lex.line
+    let saved_line_start = p.lex.line_start
+    let saved_at_line_start = p.lex.at_line_start
+    let res = try p.lex.next_token()
+    p.lex.pos = saved_pos
+    p.lex.line = saved_line
+    p.lex.line_start = saved_line_start
+    p.lex.at_line_start = saved_at_line_start
+    match res {
+        .Ok(tok) => tok,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn save(p: Parser) -> Checkpoint {
+    Checkpoint {
+        lex_pos: p.lex.pos,
+        lex_line: p.lex.line,
+        lex_line_start: p.lex.line_start,
+        lex_at_line_start: p.lex.at_line_start,
+        cur: p.cur.clone(),
+        prev_end: p.prev_end,
+        prev_line: p.prev_line,
+        has_cover_init_err: p.has_cover_init_err,
+        cover_init_line: p.cover_init_line,
+        cover_init_col: p.cover_init_col,
+        expr_len: p.arena.exprs.len(),
+        stmt_len: p.arena.stmts.len(),
+        pat_len: p.arena.pats.len(),
+        func_len: p.arena.funcs.len(),
+    }
+}
+
+priv fn restore(mut p: Parser, cp: Checkpoint) {
+    p.lex.pos = cp.lex_pos
+    p.lex.line = cp.lex_line
+    p.lex.line_start = cp.lex_line_start
+    p.lex.at_line_start = cp.lex_at_line_start
+    p.cur = cp.cur.clone()
+    p.prev_end = cp.prev_end
+    p.prev_line = cp.prev_line
+    p.has_cover_init_err = cp.has_cover_init_err
+    p.cover_init_line = cp.cover_init_line
+    p.cover_init_col = cp.cover_init_col
+    while p.arena.exprs.len() > cp.expr_len {
+        let _ = try p.arena.exprs.pop()
+    }
+    while p.arena.stmts.len() > cp.stmt_len {
+        let _ = try p.arena.stmts.pop()
+    }
+    while p.arena.pats.len() > cp.pat_len {
+        let _ = try p.arena.pats.pop()
+    }
+    while p.arena.funcs.len() > cp.func_len {
+        let _ = try p.arena.funcs.pop()
+    }
+}
+
+priv fn expect(mut p: Parser, kind: TokKind, msg: str) fails { ParseErr } {
+    if p.cur.kind != kind {
+        fail err_cur(p, msg)
+    }
+    advance(mut p)?
+}
+
+priv fn eat(mut p: Parser, kind: TokKind) -> bool fails { ParseErr } {
+    if p.cur.kind == kind {
+        advance(mut p)?
+        return true
+    }
+    false
+}
+
+/// Automatic Semicolon Insertion (ASI).
+priv fn expect_semi(mut p: Parser) fails { ParseErr } {
+    if p.cur.kind == TokKind.Semi {
+        advance(mut p)?
+        return
+    }
+    if p.cur.had_newline || p.cur.kind == TokKind.RBrace || p.cur.kind == TokKind.Eof {
+        return
+    }
+    fail err_cur(p, "Expected ';'")
+}
+
+priv fn check_no_cover_init(p: Parser) fails { ParseErr } {
+    if p.has_cover_init_err {
+        fail err_at(p.cover_init_line, p.cover_init_col, "Invalid shorthand property initializer")
+    }
+}
+
+priv fn clear_cover_init(mut p: Parser) {
+    p.has_cover_init_err = false
+}
+
+// ============================================================================
+// Token classification helpers
+// ============================================================================
+
+/// True if token is `Ident` or ANY ECMAScript keyword (valid as IdentifierName / property key).
+priv fn is_ident_name_kind(k: TokKind) -> bool {
+    match k {
+        TokKind.Ident => true,
+        TokKind.KwBreak => true,
+        TokKind.KwCase => true,
+        TokKind.KwCatch => true,
+        TokKind.KwClass => true,
+        TokKind.KwConst => true,
+        TokKind.KwContinue => true,
+        TokKind.KwDebugger => true,
+        TokKind.KwDefault => true,
+        TokKind.KwDelete => true,
+        TokKind.KwDo => true,
+        TokKind.KwElse => true,
+        TokKind.KwExport => true,
+        TokKind.KwExtends => true,
+        TokKind.KwFalse => true,
+        TokKind.KwFinally => true,
+        TokKind.KwFor => true,
+        TokKind.KwFunction => true,
+        TokKind.KwIf => true,
+        TokKind.KwImport => true,
+        TokKind.KwIn => true,
+        TokKind.KwInstanceof => true,
+        TokKind.KwLet => true,
+        TokKind.KwNew => true,
+        TokKind.KwNull => true,
+        TokKind.KwReturn => true,
+        TokKind.KwSuper => true,
+        TokKind.KwSwitch => true,
+        TokKind.KwThis => true,
+        TokKind.KwThrow => true,
+        TokKind.KwTrue => true,
+        TokKind.KwTry => true,
+        TokKind.KwTypeof => true,
+        TokKind.KwVar => true,
+        TokKind.KwVoid => true,
+        TokKind.KwWhile => true,
+        TokKind.KwWith => true,
+        TokKind.KwYield => true,
+        TokKind.KwAsync => true,
+        TokKind.KwAwait => true,
+        TokKind.KwOf => true,
+        TokKind.KwStatic => true,
+        TokKind.KwGet => true,
+        TokKind.KwSet => true,
+        TokKind.KwFrom => true,
+        TokKind.KwAs => true,
+        TokKind.KwTarget => true,
+        _ => false,
+    }
+}
+
+/// True if token is a valid identifier in the current parser context (respecting contextual keywords).
+priv fn is_ident_tok(p: Parser, tok: Token) -> bool {
+    match tok.kind {
+        TokKind.Ident => true,
+        TokKind.KwAsync => true,
+        TokKind.KwOf => true,
+        TokKind.KwGet => true,
+        TokKind.KwSet => true,
+        TokKind.KwFrom => true,
+        TokKind.KwAs => true,
+        TokKind.KwTarget => true,
+        TokKind.KwAwait => !p.in_async && !p.is_module,
+        TokKind.KwYield => !p.in_generator && !p.is_strict,
+        TokKind.KwLet => !p.is_strict,
+        TokKind.KwStatic => !p.is_strict,
+        _ => false,
+    }
+}
+
+/// True if token is a valid identifier in an arrow parameter list (for given `async_arrow`).
+priv fn is_arrow_ident_tok(p: Parser, tok: Token, async_arrow: bool) -> bool {
+    match tok.kind {
+        TokKind.Ident => true,
+        TokKind.KwAsync => true,
+        TokKind.KwOf => true,
+        TokKind.KwGet => true,
+        TokKind.KwSet => true,
+        TokKind.KwFrom => true,
+        TokKind.KwAs => true,
+        TokKind.KwTarget => true,
+        TokKind.KwAwait => !async_arrow && !p.in_async && !p.is_module,
+        TokKind.KwYield => !p.in_generator && !p.is_strict,
+        TokKind.KwLet => !p.is_strict,
+        TokKind.KwStatic => !p.is_strict,
+        _ => false,
+    }
+}
+
+priv fn tok_to_assign_op(k: TokKind) -> Option<AssignOp> {
+    match k {
+        TokKind.Eq => .Some(AssignOp.Assign),
+        TokKind.PlusEq => .Some(AssignOp.AddAssign),
+        TokKind.MinusEq => .Some(AssignOp.SubAssign),
+        TokKind.StarEq => .Some(AssignOp.MulAssign),
+        TokKind.SlashEq => .Some(AssignOp.DivAssign),
+        TokKind.PercentEq => .Some(AssignOp.ModAssign),
+        TokKind.StarStarEq => .Some(AssignOp.ExpAssign),
+        TokKind.LtLtEq => .Some(AssignOp.ShlAssign),
+        TokKind.GtGtEq => .Some(AssignOp.ShrAssign),
+        TokKind.GtGtGtEq => .Some(AssignOp.UshrAssign),
+        TokKind.AmpEq => .Some(AssignOp.BitAndAssign),
+        TokKind.PipeEq => .Some(AssignOp.BitOrAssign),
+        TokKind.CaretEq => .Some(AssignOp.BitXorAssign),
+        TokKind.AmpAmpEq => .Some(AssignOp.LogAndAssign),
+        TokKind.PipePipeEq => .Some(AssignOp.LogOrAssign),
+        TokKind.QuestionQuestionEq => .Some(AssignOp.NullishAssign),
+        _ => .None,
+    }
+}
+
+priv fn binary_prec(k: TokKind, allow_in: bool) -> u8 {
+    match k {
+        TokKind.QuestionQuestion => 4,
+        TokKind.PipePipe => 5,
+        TokKind.AmpAmp => 6,
+        TokKind.Pipe => 7,
+        TokKind.Caret => 8,
+        TokKind.Amp => 9,
+        TokKind.EqEq => 10,
+        TokKind.BangEq => 10,
+        TokKind.EqEqEq => 10,
+        TokKind.BangEqEq => 10,
+        TokKind.Lt => 11,
+        TokKind.Le => 11,
+        TokKind.Gt => 11,
+        TokKind.Ge => 11,
+        TokKind.KwInstanceof => 11,
+        TokKind.KwIn => if allow_in { 11 } else { 0 },
+        TokKind.LtLt => 12,
+        TokKind.GtGt => 12,
+        TokKind.GtGtGt => 12,
+        TokKind.Plus => 13,
+        TokKind.Minus => 13,
+        TokKind.Star => 14,
+        TokKind.Slash => 14,
+        TokKind.Percent => 14,
+        TokKind.StarStar => 15,
+        _ => 0,
+    }
+}
+
+priv fn tok_to_bin_op(k: TokKind) -> BinOp {
+    match k {
+        TokKind.QuestionQuestion => BinOp.NullishCoalesce,
+        TokKind.PipePipe => BinOp.LogOr,
+        TokKind.AmpAmp => BinOp.LogAnd,
+        TokKind.Pipe => BinOp.BitOr,
+        TokKind.Caret => BinOp.BitXor,
+        TokKind.Amp => BinOp.BitAnd,
+        TokKind.EqEq => BinOp.Eq,
+        TokKind.BangEq => BinOp.Ne,
+        TokKind.EqEqEq => BinOp.StrictEq,
+        TokKind.BangEqEq => BinOp.StrictNe,
+        TokKind.Lt => BinOp.Lt,
+        TokKind.Le => BinOp.Le,
+        TokKind.Gt => BinOp.Gt,
+        TokKind.Ge => BinOp.Ge,
+        TokKind.KwIn => BinOp.In,
+        TokKind.KwInstanceof => BinOp.Instanceof,
+        TokKind.LtLt => BinOp.Shl,
+        TokKind.GtGt => BinOp.Shr,
+        TokKind.GtGtGt => BinOp.Ushr,
+        TokKind.Plus => BinOp.Add,
+        TokKind.Minus => BinOp.Sub,
+        TokKind.Star => BinOp.Mul,
+        TokKind.Slash => BinOp.Div,
+        TokKind.Percent => BinOp.Mod,
+        _ => BinOp.Exp,
+    }
+}
+
+// ============================================================================
+// AST Span & Clone helpers
+// ============================================================================
+
+priv fn expr_span(arena: AstArena, id: ExprId) -> Span {
+    if id.is_none() { return EMPTY_SPAN }
+    match arena.expr(id) {
+        Expr.Num { span, .. } => span,
+        Expr.BigInt { span, .. } => span,
+        Expr.Str { span, .. } => span,
+        Expr.Bool { span, .. } => span,
+        Expr.Null { span } => span,
+        Expr.This { span } => span,
+        Expr.Super { span } => span,
+        Expr.Ident { span, .. } => span,
+        Expr.PrivateIdent { span, .. } => span,
+        Expr.Regex { span, .. } => span,
+        Expr.Array { span, .. } => span,
+        Expr.Object { span, .. } => span,
+        Expr.Func { span, .. } => span,
+        Expr.Class { span, .. } => span,
+        Expr.Template { span, .. } => span,
+        Expr.Unary { span, .. } => span,
+        Expr.Update { span, .. } => span,
+        Expr.Binary { span, .. } => span,
+        Expr.Assign { span, .. } => span,
+        Expr.Conditional { span, .. } => span,
+        Expr.Sequence { span, .. } => span,
+        Expr.Member { span, .. } => span,
+        Expr.Call { span, .. } => span,
+        Expr.New { span, .. } => span,
+        Expr.Chain { span, .. } => span,
+        Expr.Spread { span, .. } => span,
+        Expr.Yield { span, .. } => span,
+        Expr.Await { span, .. } => span,
+        Expr.NewTarget { span } => span,
+        Expr.ImportMeta { span } => span,
+        Expr.DynamicImport { span, .. } => span,
+        Expr.V8Intrinsic { span, .. } => span,
+    }
+}
+
+priv fn pat_span(arena: AstArena, id: PatId) -> Span {
+    if id.is_none() { return EMPTY_SPAN }
+    match arena.pat(id) {
+        Pat.Ident { span, .. } => span,
+        Pat.Assign { span, .. } => span,
+        Pat.Rest { span, .. } => span,
+        Pat.Array { span, .. } => span,
+        Pat.Object { span, .. } => span,
+        Pat.Expr { span, .. } => span,
+    }
+}
+
+priv fn clone_prop_key(k: PropKeyAst) -> PropKeyAst {
+    match k {
+        PropKeyAst.Ident { name } => PropKeyAst.Ident { name: name.clone() },
+        PropKeyAst.PrivateIdent { name } => PropKeyAst.PrivateIdent { name: name.clone() },
+        PropKeyAst.Str { value } => PropKeyAst.Str { value: value.clone() },
+        PropKeyAst.Num { value } => PropKeyAst.Num { value },
+        PropKeyAst.Computed { expr } => PropKeyAst.Computed { expr },
+    }
+}
+
+// ============================================================================
+// Cover Grammar: Expression -> Pattern conversion
+// ============================================================================
+
+/// Convert an expression parsed as a cover grammar LHS into a `PatId`.
+/// `allow_default` is true inside destructuring elements (`[a = 1]`, `{x: a = 1}`).
+priv fn expr_to_pat(mut p: Parser, expr_id: ExprId, allow_default: bool) -> PatId fails { ParseErr } {
+    // Extract variant info without holding a borrow on `p.arena` across mutations.
+    let tag: u8 = 0
+    let ident_name: str = ""
+    let span: Span = EMPTY_SPAN
+    let assign_left: PatId = NO_PAT
+    let assign_right: ExprId = NO_EXPR
+    let assign_is_eq: bool = false
+    let arr_elems: Vec<ExprId> = []
+    let obj_props: Vec<ObjProp> = []
+
+    match p.arena.expr(expr_id) {
+        Expr.Ident { name, span: s } => {
+            tag = 1
+            ident_name = name.clone()
+            span = s
+        },
+        Expr.Member { optional, span: s, .. } => {
+            if optional {
+                fail err_at(s.line, 1, "Invalid optional chain on assignment left-hand side")
+            }
+            tag = 2
+            span = s
+        },
+        Expr.Array { elems, span: s } => {
+            tag = 3
+            span = s
+            for i in 0..elems.len() {
+                arr_elems.push(elems[i])
+            }
+        },
+        Expr.Object { props, span: s } => {
+            tag = 4
+            span = s
+            for i in 0..props.len() {
+                obj_props.push(ObjProp {
+                    kind: props[i].kind,
+                    key: clone_prop_key(props[i].key),
+                    value: props[i].value,
+                    shorthand: props[i].shorthand,
+                    is_spread: props[i].is_spread,
+                    span: props[i].span,
+                })
+            }
+        },
+        Expr.Assign { op, left, right, span: s } => {
+            tag = 5
+            span = s
+            assign_is_eq = op == AssignOp.Assign
+            assign_left = left
+            assign_right = right
+        },
+        _ => {
+            span = expr_span(p.arena, expr_id)
+            tag = 0
+        },
+    }
+
+    if tag == 1 {
+        return p.arena.add_pat(Pat.Ident { name: move ident_name, span })
+    }
+    if tag == 2 {
+        return p.arena.add_pat(Pat.Expr { expr: expr_id, span })
+    }
+    if tag == 5 {
+        if !allow_default || !assign_is_eq {
+            fail err_at(span.line, 1, "Invalid assignment target")
+        }
+        return p.arena.add_pat(Pat.Assign { left: assign_left, right: assign_right, span })
+    }
+    if tag == 3 {
+        let pat_elems: Vec<PatId> = Vec.with_capacity(arr_elems.len())
+        let n = arr_elems.len()
+        for i in 0..n {
+            let elem = arr_elems[i]
+            if elem.is_none() {
+                pat_elems.push(NO_PAT)
+                continue
+            }
+            // Check for spread (`...arg`)
+            let is_spread: bool = false
+            let spread_arg: ExprId = NO_EXPR
+            let spread_span: Span = EMPTY_SPAN
+            match p.arena.expr(elem) {
+                Expr.Spread { arg, span: sp } => {
+                    is_spread = true
+                    spread_arg = arg
+                    spread_span = sp
+                },
+                _ => {},
+            }
+            if is_spread {
+                if i + 1 != n {
+                    fail err_at(spread_span.line, 1, "Rest element must be last element")
+                }
+                let inner = expr_to_pat(mut p, spread_arg, false)?
+                let rest = p.arena.add_pat(Pat.Rest { arg: inner, span: spread_span })
+                pat_elems.push(rest)
+            } else {
+                let inner = expr_to_pat(mut p, elem, true)?
+                pat_elems.push(inner)
+            }
+        }
+        return p.arena.add_pat(Pat.Array { elems: move pat_elems, span })
+    }
+    if tag == 4 {
+        let pat_props: Vec<ObjPatProp> = Vec.with_capacity(obj_props.len())
+        let n = obj_props.len()
+        for i in 0..n {
+            let prop_kind = obj_props[i].kind
+            let prop_key = clone_prop_key(obj_props[i].key)
+            let prop_val = obj_props[i].value
+            let prop_short = obj_props[i].shorthand
+            let prop_spread = obj_props[i].is_spread
+            let prop_span = obj_props[i].span
+
+            if prop_spread {
+                if i + 1 != n {
+                    fail err_at(prop_span.line, 1, "Rest element must be last property")
+                }
+                let target = expr_to_pat(mut p, prop_val, false)?
+                pat_props.push(ObjPatProp {
+                    key: PropKeyAst.Ident { name: "" },
+                    value: target,
+                    shorthand: false,
+                    is_rest: true,
+                    span: prop_span,
+                })
+                continue
+            }
+            if prop_kind != PropKind.Init {
+                fail err_at(prop_span.line, 1, "Invalid destructuring assignment target")
+            }
+            let val_pat = expr_to_pat(mut p, prop_val, true)?
+            pat_props.push(ObjPatProp {
+                key: move prop_key,
+                value: val_pat,
+                shorthand: prop_short,
+                is_rest: false,
+                span: prop_span,
+            })
+        }
+        return p.arena.add_pat(Pat.Object { props: move pat_props, span })
+    }
+
+    fail err_at(span.line, 1, "Invalid left-hand side in assignment")
+}
+
+// ============================================================================
+// Binding Pattern Parsing (`var`/`let`/`const`, params, catch)
+// ============================================================================
+
+priv fn parse_binding_ident_pat(mut p: Parser) -> PatId fails { ParseErr } {
+    if !is_ident_tok(p, p.cur) {
+        fail err_cur(p, "Expected binding identifier")
+    }
+    let name = p.cur.str_val.clone()
+    let span = Span.new(p.cur.start, p.cur.end, p.cur.line)
+    advance(mut p)?
+    p.arena.add_pat(Pat.Ident { name: move name, span })
+}
+
+priv fn parse_binding_pat(mut p: Parser) -> PatId fails { ParseErr } {
+    if p.cur.kind == TokKind.LBracket {
+        return parse_array_pat(mut p)?
+    }
+    if p.cur.kind == TokKind.LBrace {
+        return parse_object_pat(mut p)?
+    }
+    parse_binding_ident_pat(mut p)?
+}
+
+priv fn parse_binding_pat_with_default(mut p: Parser) -> PatId fails { ParseErr } {
+    let left = parse_binding_pat(mut p)?
+    if p.cur.kind == TokKind.Eq {
+        let start = pat_span(p.arena, left).start
+        let line = pat_span(p.arena, left).line
+        advance(mut p)?
+        let saved_in = p.allow_in
+        p.allow_in = true
+        let right = parse_assign_expr(mut p)?
+        check_no_cover_init(p)?
+        p.allow_in = saved_in
+        let end = expr_span(p.arena, right).end
+        return p.arena.add_pat(Pat.Assign { left, right, span: Span.new(start, end, line) })
+    }
+    left
+}
+
+priv fn parse_array_pat(mut p: Parser) -> PatId fails { ParseErr } {
+    let start = p.cur.start
+    let line = p.cur.line
+    expect(mut p, TokKind.LBracket, "Expected '['")?
+    let elems: Vec<PatId> = []
+    while p.cur.kind != TokKind.RBracket && p.cur.kind != TokKind.Eof {
+        if p.cur.kind == TokKind.Comma {
+            elems.push(NO_PAT)
+            advance(mut p)?
+            continue
+        }
+        if p.cur.kind == TokKind.DotDotDot {
+            let rstart = p.cur.start
+            let rline = p.cur.line
+            advance(mut p)?
+            let arg = parse_binding_pat(mut p)?
+            let rend = pat_span(p.arena, arg).end
+            let rest = p.arena.add_pat(Pat.Rest { arg, span: Span.new(rstart, rend, rline) })
+            elems.push(rest)
+            if p.cur.kind != TokKind.RBracket {
+                fail err_cur(p, "Rest element must be last element")
+            }
+            break
+        }
+        let elem = parse_binding_pat_with_default(mut p)?
+        elems.push(elem)
+        if !eat(mut p, TokKind.Comma)? {
+            break
+        }
+    }
+    let end = p.cur.end
+    expect(mut p, TokKind.RBracket, "Expected ']'")?
+    p.arena.add_pat(Pat.Array { elems: move elems, span: Span.new(start, end, line) })
+}
+
+priv fn parse_object_pat(mut p: Parser) -> PatId fails { ParseErr } {
+    let start = p.cur.start
+    let line = p.cur.line
+    expect(mut p, TokKind.LBrace, "Expected '{'")?
+    let props: Vec<ObjPatProp> = []
+    while p.cur.kind != TokKind.RBrace && p.cur.kind != TokKind.Eof {
+        let pstart = p.cur.start
+        let pline = p.cur.line
+        if p.cur.kind == TokKind.DotDotDot {
+            advance(mut p)?
+            let arg = parse_binding_pat(mut p)?
+            let pend = pat_span(p.arena, arg).end
+            props.push(ObjPatProp {
+                key: PropKeyAst.Ident { name: "" },
+                value: arg,
+                shorthand: false,
+                is_rest: true,
+                span: Span.new(pstart, pend, pline),
+            })
+            if p.cur.kind != TokKind.RBrace {
+                fail err_cur(p, "Rest element must be last property")
+            }
+            break
+        }
+        // Check shorthand `{ a }` or `{ a = default }`
+        if is_ident_tok(p, p.cur) {
+            let next = peek(mut p)?
+            if next.kind == TokKind.Comma || next.kind == TokKind.RBrace || next.kind == TokKind.Eq {
+                let name = p.cur.str_val.clone()
+                let ispan = Span.new(p.cur.start, p.cur.end, p.cur.line)
+                advance(mut p)?
+                let ident_pat = p.arena.add_pat(Pat.Ident { name: name.clone(), span: ispan })
+                let val_pat = ident_pat
+                let pend = ispan.end
+                if p.cur.kind == TokKind.Eq {
+                    advance(mut p)?
+                    let saved_in = p.allow_in
+                    p.allow_in = true
+                    let right = parse_assign_expr(mut p)?
+                    check_no_cover_init(p)?
+                    p.allow_in = saved_in
+                    pend = expr_span(p.arena, right).end
+                    val_pat = p.arena.add_pat(Pat.Assign {
+                        left: ident_pat,
+                        right,
+                        span: Span.new(pstart, pend, pline),
+                    })
+                }
+                props.push(ObjPatProp {
+                    key: PropKeyAst.Ident { name: move name },
+                    value: val_pat,
+                    shorthand: true,
+                    is_rest: false,
+                    span: Span.new(pstart, pend, pline),
+                })
+                if !eat(mut p, TokKind.Comma)? { break }
+                continue
+            }
+        }
+        // Keyed property `{ key: pat [= default] }`
+        let key = parse_prop_key(mut p, false)?
+        expect(mut p, TokKind.Colon, "Expected ':' in object pattern")?
+        let val_pat = parse_binding_pat_with_default(mut p)?
+        let pend = pat_span(p.arena, val_pat).end
+        props.push(ObjPatProp {
+            key: move key,
+            value: val_pat,
+            shorthand: false,
+            is_rest: false,
+            span: Span.new(pstart, pend, pline),
+        })
+        if !eat(mut p, TokKind.Comma)? { break }
+    }
+    let end = p.cur.end
+    expect(mut p, TokKind.RBrace, "Expected '}'")?
+    p.arena.add_pat(Pat.Object { props: move props, span: Span.new(start, end, line) })
+}
+
+// ============================================================================
+// Property Key Parsing
+// ============================================================================
+
+priv fn parse_prop_key(mut p: Parser, allow_private: bool) -> PropKeyAst fails { ParseErr } {
+    if p.cur.kind == TokKind.LBracket {
+        advance(mut p)?
+        let saved_in = p.allow_in
+        let saved_cov = p.has_cover_init_err
+        let saved_cov_line = p.cover_init_line
+        let saved_cov_col = p.cover_init_col
+        p.allow_in = true
+        p.has_cover_init_err = false
+        let res = try parse_assign_expr(mut p)
+        let expr = match res {
+            .Ok(e) => e,
+            .Err(err) => {
+                p.allow_in = saved_in
+                p.has_cover_init_err = saved_cov
+                p.cover_init_line = saved_cov_line
+                p.cover_init_col = saved_cov_col
+                fail err
+            },
+        }
+        let cov_check = try check_no_cover_init(p)
+        p.allow_in = saved_in
+        p.has_cover_init_err = saved_cov
+        p.cover_init_line = saved_cov_line
+        p.cover_init_col = saved_cov_col
+        if cov_check is .Err(ce) { fail ce }
+        expect(mut p, TokKind.RBracket, "Expected ']' after computed property name")?
+        return PropKeyAst.Computed { expr }
+    }
+    if allow_private && p.cur.kind == TokKind.PrivateIdent {
+        let name = p.cur.str_val.clone()
+        advance(mut p)?
+        return PropKeyAst.PrivateIdent { name: move name }
+    }
+    if p.cur.kind == TokKind.String {
+        let value = p.cur.str_val.clone()
+        advance(mut p)?
+        return PropKeyAst.Str { value: move value }
+    }
+    if p.cur.kind == TokKind.Number {
+        let value = p.cur.num_val
+        advance(mut p)?
+        return PropKeyAst.Num { value }
+    }
+    if p.cur.kind == TokKind.BigInt {
+        let value = p.cur.str_val.clone()
+        advance(mut p)?
+        return PropKeyAst.Str { value: move value }
+    }
+    if is_ident_name_kind(p.cur.kind) {
+        let name = p.cur.str_val.clone()
+        advance(mut p)?
+        return PropKeyAst.Ident { name: move name }
+    }
+    fail err_cur(p, "Expected property name")
+}
+
+// ============================================================================
+// Expressions (Pratt + Recursive Descent)
+// ============================================================================
+
+/// Full expression including comma sequence operator.
+priv fn parse_expr(mut p: Parser) -> ExprId fails { ParseErr } {
+    let first = parse_assign_expr(mut p)?
+    if p.cur.kind != TokKind.Comma {
+        return first
+    }
+    check_no_cover_init(p)?
+    let start = expr_span(p.arena, first).start
+    let line = expr_span(p.arena, first).line
+    let exprs: Vec<ExprId> = [first]
+    while p.cur.kind == TokKind.Comma {
+        advance(mut p)?
+        let next_e = parse_assign_expr(mut p)?
+        check_no_cover_init(p)?
+        exprs.push(next_e)
+    }
+    let end = expr_span(p.arena, exprs[exprs.len() - 1]).end
+    p.arena.add_expr(Expr.Sequence { exprs: move exprs, span: Span.new(start, end, line) })
+}
+
+/// Try to parse `(params)` for an arrow function. Fails quickly on non-param tokens.
+priv fn try_parse_arrow_params(mut p: Parser, async_arrow: bool) -> Vec<PatId> fails { ParseErr } {
+    expect(mut p, TokKind.LParen, "Expected '('")?
+    let params: Vec<PatId> = []
+    if p.cur.kind == TokKind.RParen {
+        advance(mut p)?
+        return params
+    }
+    let saved_async = p.in_async
+    if async_arrow { p.in_async = true }
+    let res = try parse_arrow_param_list(mut p)
+    p.in_async = saved_async
+    match res {
+        .Ok(ps) => ps,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn parse_arrow_param_list(mut p: Parser) -> Vec<PatId> fails { ParseErr } {
+    let params: Vec<PatId> = []
+    while p.cur.kind != TokKind.RParen && p.cur.kind != TokKind.Eof {
+        if p.cur.kind == TokKind.DotDotDot {
+            let rstart = p.cur.start
+            let rline = p.cur.line
+            advance(mut p)?
+            let arg = parse_binding_pat(mut p)?
+            let rend = pat_span(p.arena, arg).end
+            params.push(p.arena.add_pat(Pat.Rest { arg, span: Span.new(rstart, rend, rline) }))
+            if p.cur.kind != TokKind.RParen {
+                fail err_cur(p, "Rest parameter must be last formal parameter")
+            }
+            break
+        }
+        let pat = parse_binding_pat_with_default(mut p)?
+        params.push(pat)
+        if !eat(mut p, TokKind.Comma)? {
+            break
+        }
+    }
+    expect(mut p, TokKind.RParen, "Expected ')'")?
+    params
+}
+
+/// Parse arrow body after `=>` has already been consumed.
+priv fn parse_arrow_body(
+    mut p: Parser,
+    move params: Vec<PatId>,
+    is_async: bool,
+    start: u32,
+    line: u32,
+) -> ExprId fails { ParseErr } {
+    let saved_in_fn = p.in_function
+    let saved_in_async = p.in_async
+    let saved_in_gen = p.in_generator
+    let saved_strict = p.is_strict
+
+    p.in_function = true
+    p.in_async = is_async
+    p.in_generator = false
+
+    let body_stmts: Vec<StmtId> = []
+    let body_expr: ExprId = NO_EXPR
+    let end: u32 = p.prev_end
+    let fn_strict = p.is_strict
+
+    if p.cur.kind == TokKind.LBrace {
+        let saved_in = p.allow_in
+        p.allow_in = true
+        let body_res = try parse_func_body(mut p)
+        p.allow_in = saved_in
+        match body_res {
+            .Ok(res) => {
+                body_stmts = move res.0
+                fn_strict = res.1
+                end = p.prev_end
+            },
+            .Err(e) => {
+                p.in_function = saved_in_fn
+                p.in_async = saved_in_async
+                p.in_generator = saved_in_gen
+                p.is_strict = saved_strict
+                fail e
+            },
+        }
+    } else {
+        let expr_res = try parse_assign_expr(mut p)
+        match expr_res {
+            .Ok(e) => {
+                let cv = try check_no_cover_init(p)
+                if cv is .Err(ce) {
+                    p.in_function = saved_in_fn
+                    p.in_async = saved_in_async
+                    p.in_generator = saved_in_gen
+                    p.is_strict = saved_strict
+                    fail ce
+                }
+                body_expr = e
+                end = expr_span(p.arena, e).end
+            },
+            .Err(e) => {
+                p.in_function = saved_in_fn
+                p.in_async = saved_in_async
+                p.in_generator = saved_in_gen
+                p.is_strict = saved_strict
+                fail e
+            },
+        }
+    }
+
+    p.in_function = saved_in_fn
+    p.in_async = saved_in_async
+    p.in_generator = saved_in_gen
+    p.is_strict = saved_strict
+
+    let span = Span.new(start, end, line)
+    let fid = p.arena.add_func(FuncData {
+        name: "",
+        params: move params,
+        body_stmts: move body_stmts,
+        body_expr,
+        is_arrow: true,
+        is_async,
+        is_generator: false,
+        is_strict: fn_strict,
+        span,
+    })
+    p.arena.add_expr(Expr.Func { id: fid, span })
+}
+
+/// Assignment expression (also handles `yield`, arrow functions, ternary, binary, and assignment).
+priv fn parse_assign_expr(mut p: Parser) -> ExprId fails { ParseErr } {
+    // 1. `yield` / `yield*` inside generator functions
+    if p.in_generator && p.cur.kind == TokKind.KwYield {
+        let start = p.cur.start
+        let line = p.cur.line
+        advance(mut p)?
+        // Restricted production: `[no LineTerminator here]` before `*` or argument
+        if p.cur.had_newline ||
+            p.cur.kind == TokKind.Semi ||
+            p.cur.kind == TokKind.RBrace ||
+            p.cur.kind == TokKind.RParen ||
+            p.cur.kind == TokKind.RBracket ||
+            p.cur.kind == TokKind.Comma ||
+            p.cur.kind == TokKind.Colon ||
+            p.cur.kind == TokKind.Eof
+        {
+            return p.arena.add_expr(Expr.Yield {
+                arg: NO_EXPR,
+                delegate: false,
+                span: Span.new(start, p.prev_end, line),
+            })
+        }
+        let delegate: bool = false
+        if p.cur.kind == TokKind.Star {
+            delegate = true
+            advance(mut p)?
+        }
+        let arg = parse_assign_expr(mut p)?
+        check_no_cover_init(p)?
+        let end = expr_span(p.arena, arg).end
+        return p.arena.add_expr(Expr.Yield { arg, delegate, span: Span.new(start, end, line) })
+    }
+
+    // 2. Arrow function lookahead: `async ... =>` or `ident =>`
+    if is_ident_tok(p, p.cur) {
+        let start = p.cur.start
+        let line = p.cur.line
+        if p.cur.kind == TokKind.KwAsync && !p.cur.has_escape {
+            let t1 = peek(mut p)?
+            if !t1.had_newline {
+                if t1.kind == TokKind.Arrow {
+                    // `async => body` (non-async arrow with parameter named `async`)
+                    let pspan = Span.new(p.cur.start, p.cur.end, p.cur.line)
+                    advance(mut p)?
+                    advance(mut p)?
+                    let param = p.arena.add_pat(Pat.Ident { name: "async", span: pspan })
+                    return parse_arrow_body(mut p, [param], false, start, line)?
+                }
+                if t1.kind == TokKind.LParen {
+                    // Try `async (params) => body`
+                    let cp = save(p)
+                    advance(mut p)?
+                    let attempt = try try_parse_arrow_params(mut p, true)
+                    match attempt {
+                        .Ok(params) => {
+                            if !p.cur.had_newline && p.cur.kind == TokKind.Arrow {
+                                advance(mut p)?
+                                return parse_arrow_body(mut p, move params, true, start, line)?
+                            }
+                            restore(mut p, cp)
+                        },
+                        .Err(_) => {
+                            restore(mut p, cp)
+                        },
+                    }
+                } else if is_arrow_ident_tok(p, t1, true) {
+                    // Try `async x => body`
+                    let cp = save(p)
+                    advance(mut p)?
+                    let t2 = peek(mut p)?
+                    if !t2.had_newline && t2.kind == TokKind.Arrow {
+                        let pname = p.cur.str_val.clone()
+                        let pspan = Span.new(p.cur.start, p.cur.end, p.cur.line)
+                        advance(mut p)?
+                        advance(mut p)?
+                        let param = p.arena.add_pat(Pat.Ident { name: move pname, span: pspan })
+                        return parse_arrow_body(mut p, [param], true, start, line)?
+                    }
+                    restore(mut p, cp)
+                }
+            }
+        } else {
+            let t1 = peek(mut p)?
+            if !t1.had_newline && t1.kind == TokKind.Arrow {
+                let pname = p.cur.str_val.clone()
+                let pspan = Span.new(p.cur.start, p.cur.end, p.cur.line)
+                advance(mut p)?
+                advance(mut p)?
+                let param = p.arena.add_pat(Pat.Ident { name: move pname, span: pspan })
+                return parse_arrow_body(mut p, [param], false, start, line)?
+            }
+        }
+    }
+
+    // 3. Parenthesized arrow function lookahead: `(params) => body`
+    if p.cur.kind == TokKind.LParen {
+        let start = p.cur.start
+        let line = p.cur.line
+        let cp = save(p)
+        let attempt = try try_parse_arrow_params(mut p, false)
+        match attempt {
+            .Ok(params) => {
+                if !p.cur.had_newline && p.cur.kind == TokKind.Arrow {
+                    advance(mut p)?
+                    return parse_arrow_body(mut p, move params, false, start, line)?
+                }
+                restore(mut p, cp)
+            },
+            .Err(_) => {
+                restore(mut p, cp)
+            },
+        }
+    }
+
+    // 4. Parse conditional / binary expression
+    let lhs = parse_cond_expr(mut p)?
+
+    // 5. Check assignment operators (right-associative)
+    let maybe_op = tok_to_assign_op(p.cur.kind)
+    if maybe_op is .Some(op) {
+        let start = expr_span(p.arena, lhs).start
+        let line = expr_span(p.arena, lhs).line
+        if op == AssignOp.Assign {
+            // Destructuring cover grammar allowed only for simple `=`
+            clear_cover_init(mut p)
+        } else {
+            check_no_cover_init(p)?
+        }
+        let left_pat = expr_to_pat(mut p, lhs, false)?
+        // Compound assignment (`+=`, etc.) cannot destructure array/object
+        if op != AssignOp.Assign {
+            let is_simple = match p.arena.pat(left_pat) {
+                Pat.Ident { .. } => true,
+                Pat.Expr { .. } => true,
+                _ => false,
+            }
+            if !is_simple {
+                fail err_cur(p, "Invalid left-hand side in compound assignment")
+            }
+        }
+        advance(mut p)?
+        let right = parse_assign_expr(mut p)?
+        check_no_cover_init(p)?
+        let end = expr_span(p.arena, right).end
+        return p.arena.add_expr(Expr.Assign {
+            op,
+            left: left_pat,
+            right,
+            span: Span.new(start, end, line),
+        })
+    }
+
+    lhs
+}
+
+priv fn parse_cond_expr(mut p: Parser) -> ExprId fails { ParseErr } {
+    let cond = parse_binary_expr(mut p, 1, false)?
+    if p.cur.kind != TokKind.Question {
+        return cond
+    }
+    check_no_cover_init(p)?
+    let start = expr_span(p.arena, cond).start
+    let line = expr_span(p.arena, cond).line
+    advance(mut p)?
+    let saved_in = p.allow_in
+    p.allow_in = true
+    let consequent = parse_assign_expr(mut p)?
+    check_no_cover_init(p)?
+    p.allow_in = saved_in
+    expect(mut p, TokKind.Colon, "Expected ':' in conditional expression")?
+    let alternate = parse_assign_expr(mut p)?
+    check_no_cover_init(p)?
+    let end = expr_span(p.arena, alternate).end
+    p.arena.add_expr(Expr.Conditional {
+        cond,
+        consequent,
+        alternate,
+        span: Span.new(start, end, line),
+    })
+}
+
+/// Pratt binary operator loop.
+priv fn parse_binary_expr(mut p: Parser, min_prec: u8, disallow_logical: bool) -> ExprId fails { ParseErr } {
+    let lhs_was_unary = is_prefix_unary_start(p)
+    let left = parse_unary_expr(mut p)?
+    let seen_nullish: bool = false
+    let seen_logical: bool = false
+
+    loop {
+        let op_tok = p.cur.kind
+        let prec = binary_prec(op_tok, p.allow_in)
+        if prec < min_prec || prec == 0 {
+            break
+        }
+        check_no_cover_init(p)?
+
+        // ES2016: unparenthesized unary on LHS of `**` is a SyntaxError
+        if op_tok == TokKind.StarStar && lhs_was_unary {
+            fail err_cur(p, "Unary operator used immediately before exponentiation expression")
+        }
+
+        // ES2020: cannot mix `??` with `&&` or `||` without parentheses
+        if op_tok == TokKind.QuestionQuestion {
+            if seen_logical {
+                fail err_cur(p, "Cannot mix '??' with '&&' or '||' without parentheses")
+            }
+            seen_nullish = true
+        } else if op_tok == TokKind.AmpAmp || op_tok == TokKind.PipePipe {
+            if seen_nullish || disallow_logical {
+                fail err_cur(p, "Cannot mix '??' with '&&' or '||' without parentheses")
+            }
+            seen_logical = true
+        }
+
+        let op = tok_to_bin_op(op_tok)
+        advance(mut p)?
+
+        // `**` is right-associative; all other binary ops are left-associative
+        let next_min = if op_tok == TokKind.StarStar { prec } else { prec + 1 }
+        let next_disallow = disallow_logical || op_tok == TokKind.QuestionQuestion
+        let right = parse_binary_expr(mut p, next_min, next_disallow)?
+        check_no_cover_init(p)?
+
+        let start = expr_span(p.arena, left).start
+        let line = expr_span(p.arena, left).line
+        let end = expr_span(p.arena, right).end
+        left = p.arena.add_expr(Expr.Binary { op, left, right, span: Span.new(start, end, line) })
+        lhs_was_unary = false
+    }
+
+    left
+}
+
+priv fn is_prefix_unary_start(p: Parser) -> bool {
+    match p.cur.kind {
+        TokKind.Plus => true,
+        TokKind.Minus => true,
+        TokKind.Bang => true,
+        TokKind.Tilde => true,
+        TokKind.KwTypeof => true,
+        TokKind.KwVoid => true,
+        TokKind.KwDelete => true,
+        TokKind.KwAwait => p.in_async,
+        _ => false,
+    }
+}
+
+priv fn parse_unary_expr(mut p: Parser) -> ExprId fails { ParseErr } {
+    let start = p.cur.start
+    let line = p.cur.line
+    let k = p.cur.kind
+
+    // Prefix `await` in async context
+    if k == TokKind.KwAwait && p.in_async {
+        advance(mut p)?
+        let arg = parse_unary_expr(mut p)?
+        check_no_cover_init(p)?
+        let end = expr_span(p.arena, arg).end
+        return p.arena.add_expr(Expr.Await { arg, span: Span.new(start, end, line) })
+    }
+
+    // Prefix `++` / `--`
+    if k == TokKind.PlusPlus || k == TokKind.MinusMinus {
+        let op = if k == TokKind.PlusPlus { UpdateOp.Inc } else { UpdateOp.Dec }
+        advance(mut p)?
+        let arg = parse_unary_expr(mut p)?
+        check_no_cover_init(p)?
+        let end = expr_span(p.arena, arg).end
+        return p.arena.add_expr(Expr.Update {
+            op,
+            arg,
+            prefix: true,
+            span: Span.new(start, end, line),
+        })
+    }
+
+    // Prefix unary operators
+    let maybe_uop: Option<UnaryOp> = match k {
+        TokKind.Plus => .Some(UnaryOp.Plus),
+        TokKind.Minus => .Some(UnaryOp.Minus),
+        TokKind.Bang => .Some(UnaryOp.Bang),
+        TokKind.Tilde => .Some(UnaryOp.Tilde),
+        TokKind.KwTypeof => .Some(UnaryOp.Typeof),
+        TokKind.KwVoid => .Some(UnaryOp.Void),
+        TokKind.KwDelete => .Some(UnaryOp.Delete),
+        _ => .None,
+    }
+    if maybe_uop is .Some(op) {
+        advance(mut p)?
+        let arg = parse_unary_expr(mut p)?
+        check_no_cover_init(p)?
+        let end = expr_span(p.arena, arg).end
+        return p.arena.add_expr(Expr.Unary { op, arg, span: Span.new(start, end, line) })
+    }
+
+    // Left-hand-side expression + optional postfix `++` / `--` (no line terminator!)
+    let expr = parse_lhs_expr(mut p)?
+    if !p.cur.had_newline && (p.cur.kind == TokKind.PlusPlus || p.cur.kind == TokKind.MinusMinus) {
+        check_no_cover_init(p)?
+        let op = if p.cur.kind == TokKind.PlusPlus { UpdateOp.Inc } else { UpdateOp.Dec }
+        let end = p.cur.end
+        advance(mut p)?
+        let es = expr_span(p.arena, expr)
+        return p.arena.add_expr(Expr.Update {
+            op,
+            arg: expr,
+            prefix: false,
+            span: Span.new(es.start, end, es.line),
+        })
+    }
+    expr
+}
+
+/// Left-hand-side expression: `new`, calls, member accesses, optional chaining, tagged templates.
+priv fn parse_lhs_expr(mut p: Parser) -> ExprId fails { ParseErr } {
+    let expr = if p.cur.kind == TokKind.KwNew {
+        parse_new_expr(mut p)?
+    } else {
+        parse_primary_expr(mut p)?
+    }
+
+    let in_chain: bool = false
+    let start = expr_span(p.arena, expr).start
+    let line = expr_span(p.arena, expr).line
+
+    loop {
+        if p.cur.kind == TokKind.Dot {
+            check_no_cover_init(p)?
+            advance(mut p)?
+            expr = parse_dot_member(mut p, expr, false, start, line)?
+        } else if p.cur.kind == TokKind.LBracket {
+            check_no_cover_init(p)?
+            expr = parse_computed_member(mut p, expr, false, start, line)?
+        } else if p.cur.kind == TokKind.LParen {
+            check_no_cover_init(p)?
+            let args = parse_call_args(mut p)?
+            let end = p.prev_end
+            expr = p.arena.add_expr(Expr.Call {
+                callee: expr,
+                args: move args,
+                optional: false,
+                span: Span.new(start, end, line),
+            })
+        } else if p.cur.kind == TokKind.QuestionDot {
+            check_no_cover_init(p)?
+            in_chain = true
+            advance(mut p)?
+            if p.cur.kind == TokKind.LParen {
+                let args = parse_call_args(mut p)?
+                let end = p.prev_end
+                expr = p.arena.add_expr(Expr.Call {
+                    callee: expr,
+                    args: move args,
+                    optional: true,
+                    span: Span.new(start, end, line),
+                })
+            } else if p.cur.kind == TokKind.LBracket {
+                expr = parse_computed_member(mut p, expr, true, start, line)?
+            } else {
+                expr = parse_dot_member(mut p, expr, true, start, line)?
+            }
+        } else if p.cur.kind == TokKind.TemplateNoSub || p.cur.kind == TokKind.TemplateHead {
+            check_no_cover_init(p)?
+            if in_chain {
+                fail err_cur(p, "Tagged template literal cannot be used in an optional chain")
+            }
+            expr = parse_template_literal(mut p, expr)?
+        } else {
+            break
+        }
+    }
+
+    if in_chain {
+        let end = expr_span(p.arena, expr).end
+        return p.arena.add_expr(Expr.Chain { expr, span: Span.new(start, end, line) })
+    }
+    expr
+}
+
+/// Parse `new` expression or `new.target`.
+priv fn parse_new_expr(mut p: Parser) -> ExprId fails { ParseErr } {
+    let start = p.cur.start
+    let line = p.cur.line
+    advance(mut p)?
+
+    // `new.target`
+    if p.cur.kind == TokKind.Dot {
+        advance(mut p)?
+        if p.cur.kind == TokKind.KwTarget && !p.cur.has_escape {
+            let end = p.cur.end
+            advance(mut p)?
+            return p.arena.add_expr(Expr.NewTarget { span: Span.new(start, end, line) })
+        }
+        fail err_cur(p, "Expected 'target' after 'new.'")
+    }
+
+    // Callee of `new` is a MemberExpression (no calls, no optional chains)
+    let callee = if p.cur.kind == TokKind.KwNew {
+        parse_new_expr(mut p)?
+    } else {
+        parse_member_only(mut p)?
+    }
+    check_no_cover_init(p)?
+
+    let args: Vec<ExprId> = []
+    let end = expr_span(p.arena, callee).end
+    if p.cur.kind == TokKind.LParen {
+        args = parse_call_args(mut p)?
+        end = p.prev_end
+    }
+    p.arena.add_expr(Expr.New { callee, args: move args, span: Span.new(start, end, line) })
+}
+
+/// MemberExpression without CallExpression or OptionalChain (used as callee of `new`).
+priv fn parse_member_only(mut p: Parser) -> ExprId fails { ParseErr } {
+    let expr = parse_primary_expr(mut p)?
+    let start = expr_span(p.arena, expr).start
+    let line = expr_span(p.arena, expr).line
+
+    loop {
+        if p.cur.kind == TokKind.Dot {
+            check_no_cover_init(p)?
+            advance(mut p)?
+            expr = parse_dot_member(mut p, expr, false, start, line)?
+        } else if p.cur.kind == TokKind.LBracket {
+            check_no_cover_init(p)?
+            expr = parse_computed_member(mut p, expr, false, start, line)?
+        } else if p.cur.kind == TokKind.TemplateNoSub || p.cur.kind == TokKind.TemplateHead {
+            check_no_cover_init(p)?
+            expr = parse_template_literal(mut p, expr)?
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn parse_dot_member(
+    mut p: Parser,
+    object: ExprId,
+    optional: bool,
+    start: u32,
+    line: u32,
+) -> ExprId fails { ParseErr } {
+    if p.cur.kind == TokKind.PrivateIdent {
+        let name = p.cur.str_val.clone()
+        let end = p.cur.end
+        advance(mut p)?
+        return p.arena.add_expr(Expr.Member {
+            object,
+            prop: move name,
+            computed: false,
+            prop_expr: NO_EXPR,
+            is_private: true,
+            optional,
+            span: Span.new(start, end, line),
+        })
+    }
+    if is_ident_name_kind(p.cur.kind) {
+        let name = p.cur.str_val.clone()
+        let end = p.cur.end
+        advance(mut p)?
+        return p.arena.add_expr(Expr.Member {
+            object,
+            prop: move name,
+            computed: false,
+            prop_expr: NO_EXPR,
+            is_private: false,
+            optional,
+            span: Span.new(start, end, line),
+        })
+    }
+    fail err_cur(p, "Expected property name after '.'")
+}
+
+priv fn parse_computed_member(
+    mut p: Parser,
+    object: ExprId,
+    optional: bool,
+    start: u32,
+    line: u32,
+) -> ExprId fails { ParseErr } {
+    advance(mut p)?
+    let saved_in = p.allow_in
+    p.allow_in = true
+    let prop_expr = parse_expr(mut p)?
+    check_no_cover_init(p)?
+    p.allow_in = saved_in
+    let end = p.cur.end
+    expect(mut p, TokKind.RBracket, "Expected ']' after computed member expression")?
+    p.arena.add_expr(Expr.Member {
+        object,
+        prop: "",
+        computed: true,
+        prop_expr,
+        is_private: false,
+        optional,
+        span: Span.new(start, end, line),
+    })
+}
+
+priv fn parse_call_args(mut p: Parser) -> Vec<ExprId> fails { ParseErr } {
+    expect(mut p, TokKind.LParen, "Expected '('")?
+    let args: Vec<ExprId> = []
+    let saved_in = p.allow_in
+    p.allow_in = true
+    while p.cur.kind != TokKind.RParen && p.cur.kind != TokKind.Eof {
+        if p.cur.kind == TokKind.DotDotDot {
+            let sstart = p.cur.start
+            let sline = p.cur.line
+            advance(mut p)?
+            let arg = parse_assign_expr(mut p)?
+            check_no_cover_init(p)?
+            let send = expr_span(p.arena, arg).end
+            args.push(p.arena.add_expr(Expr.Spread { arg, span: Span.new(sstart, send, sline) }))
+        } else {
+            let arg = parse_assign_expr(mut p)?
+            check_no_cover_init(p)?
+            args.push(arg)
+        }
+        if !eat(mut p, TokKind.Comma)? {
+            break
+        }
+    }
+    p.allow_in = saved_in
+    expect(mut p, TokKind.RParen, "Expected ')' after arguments")?
+    args
+}
+
+// ============================================================================
+// Primary Expressions
+// ============================================================================
+
+priv fn parse_primary_expr(mut p: Parser) -> ExprId fails { ParseErr } {
+    let start = p.cur.start
+    let end = p.cur.end
+    let line = p.cur.line
+    let k = p.cur.kind
+
+    // Numbers
+    if k == TokKind.Number {
+        let value = p.cur.num_val
+        advance(mut p)?
+        return p.arena.add_expr(Expr.Num { value, span: Span.new(start, end, line) })
+    }
+    // BigInt
+    if k == TokKind.BigInt {
+        let raw = p.cur.str_val.clone()
+        advance(mut p)?
+        return p.arena.add_expr(Expr.BigInt { raw: move raw, span: Span.new(start, end, line) })
+    }
+    // Strings
+    if k == TokKind.String {
+        let value = p.cur.str_val.clone()
+        advance(mut p)?
+        return p.arena.add_expr(Expr.Str { value: move value, span: Span.new(start, end, line) })
+    }
+    // Booleans & null & this & super
+    if k == TokKind.KwTrue {
+        advance(mut p)?
+        return p.arena.add_expr(Expr.Bool { value: true, span: Span.new(start, end, line) })
+    }
+    if k == TokKind.KwFalse {
+        advance(mut p)?
+        return p.arena.add_expr(Expr.Bool { value: false, span: Span.new(start, end, line) })
+    }
+    if k == TokKind.KwNull {
+        advance(mut p)?
+        return p.arena.add_expr(Expr.Null { span: Span.new(start, end, line) })
+    }
+    if k == TokKind.KwThis {
+        advance(mut p)?
+        return p.arena.add_expr(Expr.This { span: Span.new(start, end, line) })
+    }
+    if k == TokKind.KwSuper {
+        advance(mut p)?
+        return p.arena.add_expr(Expr.Super { span: Span.new(start, end, line) })
+    }
+    // Private identifier (e.g. `#foo in obj`)
+    if k == TokKind.PrivateIdent {
+        let name = p.cur.str_val.clone()
+        advance(mut p)?
+        return p.arena.add_expr(Expr.PrivateIdent { name: move name, span: Span.new(start, end, line) })
+    }
+    // Regex literal: rescan `/` or `/=` in primary expression position
+    if k == TokKind.Slash || k == TokKind.SlashEq {
+        let rx = p.lex.rescan_regex(start.to_u64(), p.cur.had_newline)?
+        let pattern = rx.str_val.clone()
+        let flags = rx.raw_val.clone()
+        let rx_end = rx.end
+        p.prev_end = rx_end
+        p.prev_line = rx.line
+        p.cur = p.lex.next_token()?
+        return p.arena.add_expr(Expr.Regex {
+            pattern: move pattern,
+            flags: move flags,
+            span: Span.new(start, rx_end, line),
+        })
+    }
+    // Template literal (untagged)
+    if k == TokKind.TemplateNoSub || k == TokKind.TemplateHead {
+        return parse_template_literal(mut p, NO_EXPR)?
+    }
+    // V8 `%Intrinsic(args...)`
+    if k == TokKind.V8Intrinsic {
+        let name = p.cur.str_val.clone()
+        advance(mut p)?
+        let args = parse_call_args(mut p)?
+        return p.arena.add_expr(Expr.V8Intrinsic {
+            name: move name,
+            args: move args,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+    // Array literal
+    if k == TokKind.LBracket {
+        return parse_array_literal(mut p)?
+    }
+    // Object literal
+    if k == TokKind.LBrace {
+        return parse_object_literal(mut p)?
+    }
+    // Parenthesized expression
+    if k == TokKind.LParen {
+        advance(mut p)?
+        let saved_in = p.allow_in
+        p.allow_in = true
+        let inner = parse_expr(mut p)?
+        check_no_cover_init(p)?
+        p.allow_in = saved_in
+        expect(mut p, TokKind.RParen, "Expected ')'")?
+        return inner
+    }
+    // Function expression
+    if k == TokKind.KwFunction {
+        return parse_func_expr(mut p, false, start, line)?
+    }
+    // Async function expression: `async [no LT] function`
+    if k == TokKind.KwAsync && !p.cur.has_escape {
+        let next = peek(mut p)?
+        if !next.had_newline && next.kind == TokKind.KwFunction {
+            advance(mut p)?
+            return parse_func_expr(mut p, true, start, line)?
+        }
+    }
+    // Class expression
+    if k == TokKind.KwClass {
+        let data = parse_class_data(mut p, true, start, line)?
+        let cspan = data.span
+        return p.arena.add_expr(Expr.Class { data: move data, span: cspan })
+    }
+    // `import.meta` or dynamic `import(source, options?)`
+    if k == TokKind.KwImport {
+        advance(mut p)?
+        if p.cur.kind == TokKind.Dot {
+            advance(mut p)?
+            if p.cur.kind == TokKind.Ident && !p.cur.has_escape && p.cur.str_val == "meta" {
+                let mend = p.cur.end
+                advance(mut p)?
+                return p.arena.add_expr(Expr.ImportMeta { span: Span.new(start, mend, line) })
+            }
+            fail err_cur(p, "Expected 'meta' after 'import.'")
+        }
+        if p.cur.kind == TokKind.LParen {
+            advance(mut p)?
+            let saved_in = p.allow_in
+            p.allow_in = true
+            let source = parse_assign_expr(mut p)?
+            check_no_cover_init(p)?
+            let options = NO_EXPR
+            if eat(mut p, TokKind.Comma)? {
+                if p.cur.kind != TokKind.RParen {
+                    options = parse_assign_expr(mut p)?
+                    check_no_cover_init(p)?
+                    let _ = eat(mut p, TokKind.Comma)?
+                }
+            }
+            p.allow_in = saved_in
+            let iend = p.cur.end
+            expect(mut p, TokKind.RParen, "Expected ')' after import()")?
+            return p.arena.add_expr(Expr.DynamicImport {
+                source,
+                options,
+                span: Span.new(start, iend, line),
+            })
+        }
+        fail err_cur(p, "Unexpected 'import' in expression")
+    }
+    // Identifier (including contextual keywords)
+    if is_ident_tok(p, p.cur) {
+        let name = p.cur.str_val.clone()
+        advance(mut p)?
+        return p.arena.add_expr(Expr.Ident { name: move name, span: Span.new(start, end, line) })
+    }
+
+    fail err_cur(p, "Unexpected token in expression")
+}
+
+priv fn parse_template_literal(mut p: Parser, tag: ExprId) -> ExprId fails { ParseErr } {
+    let start = if tag.is_some() { expr_span(p.arena, tag).start } else { p.cur.start }
+    let line = if tag.is_some() { expr_span(p.arena, tag).line } else { p.cur.line }
+    let is_tagged = tag.is_some()
+
+    let quasis_cooked: Vec<str> = []
+    let quasis_raw: Vec<str> = []
+    let quasis_valid: Vec<bool> = []
+    let exprs: Vec<ExprId> = []
+
+    if p.cur.kind == TokKind.TemplateNoSub {
+        if !is_tagged && p.cur.has_invalid_escape {
+            fail err_cur(p, "Invalid escape sequence in template literal")
+        }
+        quasis_cooked.push(p.cur.str_val.clone())
+        quasis_raw.push(p.cur.raw_val.clone())
+        quasis_valid.push(!p.cur.has_invalid_escape)
+        let end = p.cur.end
+        advance(mut p)?
+        return p.arena.add_expr(Expr.Template {
+            tag,
+            quasis_cooked: move quasis_cooked,
+            quasis_raw: move quasis_raw,
+            quasis_valid: move quasis_valid,
+            exprs: move exprs,
+            span: Span.new(start, end, line),
+        })
+    }
+
+    // TemplateHead (`...${`)
+    if !is_tagged && p.cur.has_invalid_escape {
+        fail err_cur(p, "Invalid escape sequence in template literal")
+    }
+    quasis_cooked.push(p.cur.str_val.clone())
+    quasis_raw.push(p.cur.raw_val.clone())
+    quasis_valid.push(!p.cur.has_invalid_escape)
+    advance(mut p)?
+
+    let end: u32 = p.prev_end
+    loop {
+        let saved_in = p.allow_in
+        p.allow_in = true
+        let expr = parse_expr(mut p)?
+        check_no_cover_init(p)?
+        p.allow_in = saved_in
+        exprs.push(expr)
+
+        if p.cur.kind != TokKind.RBrace {
+            fail err_cur(p, "Expected '}' in template expression")
+        }
+        // Resume lexing template tail right after `}`
+        p.prev_end = p.cur.end
+        p.prev_line = p.cur.line
+        p.cur = p.lex.next_template_tail()?
+
+        if !is_tagged && p.cur.has_invalid_escape {
+            fail err_cur(p, "Invalid escape sequence in template literal")
+        }
+        quasis_cooked.push(p.cur.str_val.clone())
+        quasis_raw.push(p.cur.raw_val.clone())
+        quasis_valid.push(!p.cur.has_invalid_escape)
+
+        if p.cur.kind == TokKind.TemplateTail {
+            end = p.cur.end
+            advance(mut p)?
+            break
+        }
+        if p.cur.kind != TokKind.TemplateMiddle {
+            fail err_cur(p, "Unterminated template literal")
+        }
+        advance(mut p)?
+    }
+
+    p.arena.add_expr(Expr.Template {
+        tag,
+        quasis_cooked: move quasis_cooked,
+        quasis_raw: move quasis_raw,
+        quasis_valid: move quasis_valid,
+        exprs: move exprs,
+        span: Span.new(start, end, line),
+    })
+}
+
+priv fn parse_array_literal(mut p: Parser) -> ExprId fails { ParseErr } {
+    let start = p.cur.start
+    let line = p.cur.line
+    expect(mut p, TokKind.LBracket, "Expected '['")?
+    let elems: Vec<ExprId> = []
+    let saved_in = p.allow_in
+    let outer_cov = p.has_cover_init_err
+    let outer_cov_line = p.cover_init_line
+    let outer_cov_col = p.cover_init_col
+    let local_cov: bool = false
+    let local_cov_line: u32 = 0
+    let local_cov_col: u32 = 0
+    p.allow_in = true
+
+    while p.cur.kind != TokKind.RBracket && p.cur.kind != TokKind.Eof {
+        if p.cur.kind == TokKind.Comma {
+            elems.push(NO_EXPR)
+            advance(mut p)?
+            continue
+        }
+        p.has_cover_init_err = false
+        if p.cur.kind == TokKind.DotDotDot {
+            let sstart = p.cur.start
+            let sline = p.cur.line
+            advance(mut p)?
+            let arg = parse_assign_expr(mut p)?
+            let send = expr_span(p.arena, arg).end
+            elems.push(p.arena.add_expr(Expr.Spread { arg, span: Span.new(sstart, send, sline) }))
+        } else {
+            let elem = parse_assign_expr(mut p)?
+            elems.push(elem)
+        }
+        if p.has_cover_init_err && !local_cov {
+            local_cov = true
+            local_cov_line = p.cover_init_line
+            local_cov_col = p.cover_init_col
+        }
+        if !eat(mut p, TokKind.Comma)? {
+            break
+        }
+    }
+
+    p.allow_in = saved_in
+    if outer_cov {
+        p.has_cover_init_err = true
+        p.cover_init_line = outer_cov_line
+        p.cover_init_col = outer_cov_col
+    } else if local_cov {
+        p.has_cover_init_err = true
+        p.cover_init_line = local_cov_line
+        p.cover_init_col = local_cov_col
+    } else {
+        p.has_cover_init_err = false
+    }
+    let end = p.cur.end
+    expect(mut p, TokKind.RBracket, "Expected ']'")?
+    p.arena.add_expr(Expr.Array { elems: move elems, span: Span.new(start, end, line) })
+}
+
+priv fn parse_object_literal(mut p: Parser) -> ExprId fails { ParseErr } {
+    let start = p.cur.start
+    let line = p.cur.line
+    expect(mut p, TokKind.LBrace, "Expected '{'")?
+    let props: Vec<ObjProp> = []
+    let saved_in = p.allow_in
+    let outer_cov = p.has_cover_init_err
+    let outer_cov_line = p.cover_init_line
+    let outer_cov_col = p.cover_init_col
+    let local_cov: bool = false
+    let local_cov_line: u32 = 0
+    let local_cov_col: u32 = 0
+    p.allow_in = true
+
+    while p.cur.kind != TokKind.RBrace && p.cur.kind != TokKind.Eof {
+        let pstart = p.cur.start
+        let pline = p.cur.line
+        p.has_cover_init_err = false
+
+        // Spread property `{ ...expr }`
+        if p.cur.kind == TokKind.DotDotDot {
+            advance(mut p)?
+            let val = parse_assign_expr(mut p)?
+            check_no_cover_init(p)?
+            let pend = expr_span(p.arena, val).end
+            props.push(ObjProp {
+                kind: PropKind.Init,
+                key: PropKeyAst.Ident { name: "" },
+                value: val,
+                shorthand: false,
+                is_spread: true,
+                span: Span.new(pstart, pend, pline),
+            })
+            if !eat(mut p, TokKind.Comma)? { break }
+            continue
+        }
+
+        // Check modifiers: `async`, `*`, `get`, `set`
+        let is_async: bool = false
+        let is_gen: bool = false
+        let is_get: bool = false
+        let is_set: bool = false
+
+        if p.cur.kind == TokKind.KwAsync && !p.cur.has_escape {
+            let next = peek(mut p)?
+            if !next.had_newline &&
+                next.kind != TokKind.Colon &&
+                next.kind != TokKind.Comma &&
+                next.kind != TokKind.RBrace &&
+                next.kind != TokKind.LParen &&
+                next.kind != TokKind.Eq
+            {
+                is_async = true
+                advance(mut p)?
+            }
+        }
+        if p.cur.kind == TokKind.Star {
+            is_gen = true
+            advance(mut p)?
+        }
+        if !is_async && !is_gen && (p.cur.kind == TokKind.KwGet || p.cur.kind == TokKind.KwSet) && !p.cur.has_escape {
+            let next = peek(mut p)?
+            if next.kind != TokKind.Colon &&
+                next.kind != TokKind.Comma &&
+                next.kind != TokKind.RBrace &&
+                next.kind != TokKind.LParen &&
+                next.kind != TokKind.Eq
+            {
+                if p.cur.kind == TokKind.KwGet { is_get = true } else { is_set = true }
+                advance(mut p)?
+            }
+        }
+
+        // Track whether the key token is an uncomputed valid identifier for shorthand
+        let key_was_ident = !is_async && !is_gen && !is_get && !is_set && is_ident_tok(p, p.cur)
+        let key_ident_name = if key_was_ident { p.cur.str_val.clone() } else { "" }
+        let key_span = Span.new(p.cur.start, p.cur.end, p.cur.line)
+        let key = parse_prop_key(mut p, false)?
+
+        // Method / getter / setter
+        if p.cur.kind == TokKind.LParen || is_async || is_gen || is_get || is_set {
+            let mfunc = parse_method_func(mut p, is_async, is_gen, false, pstart, pline)?
+            let mend = p.prev_end
+            let mspan = Span.new(pstart, mend, pline)
+            let val = p.arena.add_expr(Expr.Func { id: mfunc, span: mspan })
+            let pkind = if is_get {
+                PropKind.Get
+            } else if is_set {
+                PropKind.Set
+            } else {
+                PropKind.Method
+            }
+            props.push(ObjProp {
+                kind: pkind,
+                key: move key,
+                value: val,
+                shorthand: false,
+                is_spread: false,
+                span: mspan,
+            })
+        } else if p.cur.kind == TokKind.Colon {
+            advance(mut p)?
+            let val = parse_assign_expr(mut p)?
+            if p.has_cover_init_err && !local_cov {
+                local_cov = true
+                local_cov_line = p.cover_init_line
+                local_cov_col = p.cover_init_col
+            }
+            let pend = expr_span(p.arena, val).end
+            props.push(ObjProp {
+                kind: PropKind.Init,
+                key: move key,
+                value: val,
+                shorthand: false,
+                is_spread: false,
+                span: Span.new(pstart, pend, pline),
+            })
+        } else if key_was_ident && p.cur.kind == TokKind.Eq {
+            // CoverInitializedName: `{ a = defaultVal }` (only valid if later destructured!)
+            let eq_line = p.cur.line
+            let eq_col: u32 = if p.cur.start.to_u64() >= p.lex.line_start {
+                (p.cur.start.to_u64() - p.lex.line_start + 1).to_u32()
+            } else {
+                1
+            }
+            if !local_cov {
+                local_cov = true
+                local_cov_line = eq_line
+                local_cov_col = eq_col
+            }
+            advance(mut p)?
+            p.has_cover_init_err = false
+            let right = parse_assign_expr(mut p)?
+            check_no_cover_init(p)?
+            let pend = expr_span(p.arena, right).end
+            let left_pat = p.arena.add_pat(Pat.Ident { name: move key_ident_name, span: key_span })
+            let val = p.arena.add_expr(Expr.Assign {
+                op: AssignOp.Assign,
+                left: left_pat,
+                right,
+                span: Span.new(pstart, pend, pline),
+            })
+            props.push(ObjProp {
+                kind: PropKind.Init,
+                key: move key,
+                value: val,
+                shorthand: true,
+                is_spread: false,
+                span: Span.new(pstart, pend, pline),
+            })
+        } else if key_was_ident {
+            // Shorthand property `{ a }`
+            let val = p.arena.add_expr(Expr.Ident { name: move key_ident_name, span: key_span })
+            props.push(ObjProp {
+                kind: PropKind.Init,
+                key: move key,
+                value: val,
+                shorthand: true,
+                is_spread: false,
+                span: key_span,
+            })
+        } else {
+            fail err_cur(p, "Expected ':' after property name")
+        }
+
+        if !eat(mut p, TokKind.Comma)? {
+            break
+        }
+    }
+
+    p.allow_in = saved_in
+    if outer_cov {
+        p.has_cover_init_err = true
+        p.cover_init_line = outer_cov_line
+        p.cover_init_col = outer_cov_col
+    } else if local_cov {
+        p.has_cover_init_err = true
+        p.cover_init_line = local_cov_line
+        p.cover_init_col = local_cov_col
+    } else {
+        p.has_cover_init_err = false
+    }
+    let end = p.cur.end
+    expect(mut p, TokKind.RBrace, "Expected '}'")?
+    p.arena.add_expr(Expr.Object { props: move props, span: Span.new(start, end, line) })
+}
+
+// ============================================================================
+// Functions & Classes
+// ============================================================================
+
+priv fn parse_func_params(mut p: Parser) -> Vec<PatId> fails { ParseErr } {
+    expect(mut p, TokKind.LParen, "Expected '(' for parameter list")?
+    let params: Vec<PatId> = []
+    let saved_in = p.allow_in
+    p.allow_in = true
+
+    while p.cur.kind != TokKind.RParen && p.cur.kind != TokKind.Eof {
+        if p.cur.kind == TokKind.DotDotDot {
+            let rstart = p.cur.start
+            let rline = p.cur.line
+            advance(mut p)?
+            let arg = parse_binding_pat(mut p)?
+            let rend = pat_span(p.arena, arg).end
+            params.push(p.arena.add_pat(Pat.Rest { arg, span: Span.new(rstart, rend, rline) }))
+            if p.cur.kind != TokKind.RParen {
+                fail err_cur(p, "Rest parameter must be last formal parameter")
+            }
+            break
+        }
+        let pat = parse_binding_pat_with_default(mut p)?
+        params.push(pat)
+        if !eat(mut p, TokKind.Comma)? {
+            break
+        }
+    }
+
+    p.allow_in = saved_in
+    expect(mut p, TokKind.RParen, "Expected ')' after parameter list")?
+    params
+}
+
+/// Check if current token starts a standalone directive literal `"use strict"` (unescaped, not followed by ops).
+priv fn is_directive_prologue_tok(mut p: Parser) -> (bool, bool) fails { ParseErr } {
+    if p.cur.kind != TokKind.String {
+        return (false, false)
+    }
+    let next = peek(mut p)?
+    let standalone = next.kind == TokKind.Semi ||
+        next.kind == TokKind.RBrace ||
+        next.kind == TokKind.Eof ||
+        next.had_newline
+    if !standalone {
+        return (false, false)
+    }
+    let is_use_strict = !p.cur.has_escape && p.cur.str_val == "use strict"
+    (true, is_use_strict)
+}
+
+/// Parse `{ stmt* }` function body, detecting `"use strict"` directive prologue.
+/// Returns `(stmts, is_strict)`.
+priv fn parse_func_body(mut p: Parser) -> (Vec<StmtId>, bool) fails { ParseErr } {
+    expect(mut p, TokKind.LBrace, "Expected '{' for function body")?
+    let stmts: Vec<StmtId> = []
+    let in_prologue: bool = true
+
+    while p.cur.kind != TokKind.RBrace && p.cur.kind != TokKind.Eof {
+        if in_prologue {
+            let dir = is_directive_prologue_tok(mut p)?
+            if dir.0 {
+                if dir.1 {
+                    p.is_strict = true
+                }
+            } else {
+                in_prologue = false
+            }
+        }
+        let stmt = parse_stmt_list_item(mut p)?
+        stmts.push(stmt)
+    }
+
+    let strict_after = p.is_strict
+    expect(mut p, TokKind.RBrace, "Expected '}' after function body")?
+    (move stmts, strict_after)
+}
+
+priv fn parse_method_func(
+    mut p: Parser,
+    is_async: bool,
+    is_generator: bool,
+    force_strict: bool,
+    start: u32,
+    line: u32,
+) -> FuncId fails { ParseErr } {
+    let saved_fn = p.in_function
+    let saved_async = p.in_async
+    let saved_gen = p.in_generator
+    let saved_strict = p.is_strict
+
+    p.in_function = true
+    p.in_async = is_async
+    p.in_generator = is_generator
+    if force_strict { p.is_strict = true }
+
+    let res = try parse_method_func_inner(mut p, is_async, is_generator, start, line)
+
+    p.in_function = saved_fn
+    p.in_async = saved_async
+    p.in_generator = saved_gen
+    p.is_strict = saved_strict
+
+    match res {
+        .Ok(fid) => fid,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn parse_method_func_inner(
+    mut p: Parser,
+    is_async: bool,
+    is_generator: bool,
+    start: u32,
+    line: u32,
+) -> FuncId fails { ParseErr } {
+    let params = parse_func_params(mut p)?
+    let body = parse_func_body(mut p)?
+    let end = p.prev_end
+    let span = Span.new(start, end, line)
+    p.arena.add_func(FuncData {
+        name: "",
+        params: move params,
+        body_stmts: move body.0,
+        body_expr: NO_EXPR,
+        is_arrow: false,
+        is_async,
+        is_generator,
+        is_strict: body.1,
+        span,
+    })
+}
+
+priv fn parse_func_data(
+    mut p: Parser,
+    is_async: bool,
+    allow_anon: bool,
+    start: u32,
+    line: u32,
+) -> FuncId fails { ParseErr } {
+    expect(mut p, TokKind.KwFunction, "Expected 'function'")?
+    let is_generator = eat(mut p, TokKind.Star)?
+
+    let name: str = ""
+    if is_ident_tok(p, p.cur) {
+        name = p.cur.str_val.clone()
+        advance(mut p)?
+    } else if !allow_anon {
+        fail err_cur(p, "Expected function name")
+    }
+
+    let saved_fn = p.in_function
+    let saved_async = p.in_async
+    let saved_gen = p.in_generator
+    let saved_strict = p.is_strict
+    let saved_in = p.allow_in
+
+    p.in_function = true
+    p.in_async = is_async
+    p.in_generator = is_generator
+    p.allow_in = true
+
+    let res = try parse_func_params_and_body(mut p, move name, is_async, is_generator, start, line)
+
+    p.in_function = saved_fn
+    p.in_async = saved_async
+    p.in_generator = saved_gen
+    p.is_strict = saved_strict
+    p.allow_in = saved_in
+
+    match res {
+        .Ok(fid) => fid,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn parse_func_params_and_body(
+    mut p: Parser,
+    move name: str,
+    is_async: bool,
+    is_generator: bool,
+    start: u32,
+    line: u32,
+) -> FuncId fails { ParseErr } {
+    let params = parse_func_params(mut p)?
+    let body = parse_func_body(mut p)?
+    let end = p.prev_end
+    let span = Span.new(start, end, line)
+    p.arena.add_func(FuncData {
+        name: move name,
+        params: move params,
+        body_stmts: move body.0,
+        body_expr: NO_EXPR,
+        is_arrow: false,
+        is_async,
+        is_generator,
+        is_strict: body.1,
+        span,
+    })
+}
+
+priv fn parse_func_expr(mut p: Parser, is_async: bool, start: u32, line: u32) -> ExprId fails { ParseErr } {
+    let fid = parse_func_data(mut p, is_async, true, start, line)?
+    let span = p.arena.func(fid).span
+    p.arena.add_expr(Expr.Func { id: fid, span })
+}
+
+priv fn parse_class_data(
+    mut p: Parser,
+    allow_anon: bool,
+    start: u32,
+    line: u32,
+) -> ClassData fails { ParseErr } {
+    expect(mut p, TokKind.KwClass, "Expected 'class'")?
+
+    let saved_strict = p.is_strict
+    p.is_strict = true
+
+    let res = try parse_class_data_inner(mut p, allow_anon, start, line)
+    p.is_strict = saved_strict
+
+    match res {
+        .Ok(data) => data,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn parse_class_data_inner(
+    mut p: Parser,
+    allow_anon: bool,
+    start: u32,
+    line: u32,
+) -> ClassData fails { ParseErr } {
+    let name: str = ""
+    if p.cur.kind != TokKind.KwExtends && p.cur.kind != TokKind.LBrace && is_ident_tok(p, p.cur) {
+        name = p.cur.str_val.clone()
+        advance(mut p)?
+    } else if !allow_anon {
+        fail err_cur(p, "Expected class name")
+    }
+
+    let super_class = NO_EXPR
+    if eat(mut p, TokKind.KwExtends)? {
+        super_class = parse_lhs_expr(mut p)?
+        check_no_cover_init(p)?
+    }
+
+    expect(mut p, TokKind.LBrace, "Expected '{' before class body")?
+    let members: Vec<ClassMember> = []
+
+    while p.cur.kind != TokKind.RBrace && p.cur.kind != TokKind.Eof {
+        if eat(mut p, TokKind.Semi)? {
+            continue
+        }
+        let mstart = p.cur.start
+        let mline = p.cur.line
+
+        // Check `static { ... }` static initialization block
+        if p.cur.kind == TokKind.KwStatic && !p.cur.has_escape {
+            let next = peek(mut p)?
+            if next.kind == TokKind.LBrace {
+                advance(mut p)?
+                let saved_fn = p.in_function
+                let saved_async = p.in_async
+                let saved_gen = p.in_generator
+                let saved_in = p.allow_in
+                p.in_function = false
+                p.in_async = false
+                p.in_generator = false
+                p.allow_in = true
+                let blk_res = try parse_block_stmts(mut p)
+                p.in_function = saved_fn
+                p.in_async = saved_async
+                p.in_generator = saved_gen
+                p.allow_in = saved_in
+                let stmts = match blk_res {
+                    .Ok(s) => s,
+                    .Err(e) => fail e,
+                }
+                let mend = p.prev_end
+                members.push(ClassMember {
+                    kind: ClassMemberKind.StaticBlock,
+                    key: PropKeyAst.Ident { name: "" },
+                    value: NO_EXPR,
+                    func_id: NO_FUNC,
+                    static_block: move stmts,
+                    is_static: true,
+                    is_private: false,
+                    span: Span.new(mstart, mend, mline),
+                })
+                continue
+            }
+        }
+
+        let is_static: bool = false
+        let is_async: bool = false
+        let is_gen: bool = false
+        let is_get: bool = false
+        let is_set: bool = false
+
+        // Optional `static` modifier (only if not followed by `(`, `=`, `;`, `}`)
+        if p.cur.kind == TokKind.KwStatic && !p.cur.has_escape {
+            let next = peek(mut p)?
+            if next.kind != TokKind.LParen &&
+                next.kind != TokKind.Eq &&
+                next.kind != TokKind.Semi &&
+                next.kind != TokKind.RBrace
+            {
+                is_static = true
+                advance(mut p)?
+            }
+        }
+
+        // Optional `async` modifier (`async [no LT]`)
+        if p.cur.kind == TokKind.KwAsync && !p.cur.has_escape {
+            let next = peek(mut p)?
+            if !next.had_newline &&
+                next.kind != TokKind.LParen &&
+                next.kind != TokKind.Eq &&
+                next.kind != TokKind.Semi &&
+                next.kind != TokKind.RBrace
+            {
+                is_async = true
+                advance(mut p)?
+            }
+        }
+
+        // Optional `*` generator modifier
+        if p.cur.kind == TokKind.Star {
+            is_gen = true
+            advance(mut p)?
+        }
+
+        // Optional `get` / `set` modifier
+        if !is_async && !is_gen && (p.cur.kind == TokKind.KwGet || p.cur.kind == TokKind.KwSet) && !p.cur.has_escape {
+            let next = peek(mut p)?
+            if next.kind != TokKind.LParen &&
+                next.kind != TokKind.Eq &&
+                next.kind != TokKind.Semi &&
+                next.kind != TokKind.RBrace
+            {
+                if p.cur.kind == TokKind.KwGet { is_get = true } else { is_set = true }
+                advance(mut p)?
+            }
+        }
+
+        let is_private = p.cur.kind == TokKind.PrivateIdent
+        let key = parse_prop_key(mut p, true)?
+
+        if p.cur.kind == TokKind.LParen || is_async || is_gen || is_get || is_set {
+            let fid = parse_method_func(mut p, is_async, is_gen, true, mstart, mline)?
+            let mend = p.prev_end
+            let is_ctor = !is_static && !is_private && !is_async && !is_gen && !is_get && !is_set &&
+                match key {
+                    PropKeyAst.Ident { name: kn } => kn == "constructor",
+                    PropKeyAst.Str { value: kv } => kv == "constructor",
+                    _ => false,
+                }
+            let mkind = if is_get {
+                ClassMemberKind.Get
+            } else if is_set {
+                ClassMemberKind.Set
+            } else if is_ctor {
+                ClassMemberKind.Constructor
+            } else {
+                ClassMemberKind.Method
+            }
+            members.push(ClassMember {
+                kind: mkind,
+                key: move key,
+                value: NO_EXPR,
+                func_id: fid,
+                static_block: [],
+                is_static,
+                is_private,
+                span: Span.new(mstart, mend, mline),
+            })
+        } else {
+            // Class field
+            let value = NO_EXPR
+            if eat(mut p, TokKind.Eq)? {
+                let saved_in = p.allow_in
+                p.allow_in = true
+                value = parse_assign_expr(mut p)?
+                check_no_cover_init(p)?
+                p.allow_in = saved_in
+            }
+            expect_semi(mut p)?
+            let mend = p.prev_end
+            members.push(ClassMember {
+                kind: ClassMemberKind.Field,
+                key: move key,
+                value,
+                func_id: NO_FUNC,
+                static_block: [],
+                is_static,
+                is_private,
+                span: Span.new(mstart, mend, mline),
+            })
+        }
+    }
+
+    let end = p.cur.end
+    expect(mut p, TokKind.RBrace, "Expected '}' after class body")?
+    ClassData {
+        name: move name,
+        super_class,
+        members: move members,
+        span: Span.new(start, end, line),
+    }
+}
+
+// ============================================================================
+// Statements & Module Items
+// ============================================================================
+
+priv fn parse_block_stmts(mut p: Parser) -> Vec<StmtId> fails { ParseErr } {
+    expect(mut p, TokKind.LBrace, "Expected '{'")?
+    let stmts: Vec<StmtId> = []
+    while p.cur.kind != TokKind.RBrace && p.cur.kind != TokKind.Eof {
+        let s = parse_stmt_list_item(mut p)?
+        stmts.push(s)
+    }
+    expect(mut p, TokKind.RBrace, "Expected '}'")?
+    stmts
+}
+
+/// True if `let` at statement list position begins a `let` lexical declaration.
+priv fn is_let_decl_start(mut p: Parser) -> bool fails { ParseErr } {
+    if p.cur.kind != TokKind.KwLet || p.cur.has_escape {
+        return false
+    }
+    let next = peek(mut p)?
+    if next.kind == TokKind.LBracket || next.kind == TokKind.LBrace {
+        return true
+    }
+    if is_ident_tok(p, next) {
+        if !next.had_newline || p.is_strict {
+            return true
+        }
+    }
+    false
+}
+
+/// True if `let` inside `for (` begins a `let` lexical declaration.
+priv fn is_for_let_decl(mut p: Parser) -> bool fails { ParseErr } {
+    if p.cur.kind != TokKind.KwLet || p.cur.has_escape {
+        return false
+    }
+    let next = peek(mut p)?
+    if next.kind == TokKind.LBracket || next.kind == TokKind.LBrace {
+        return true
+    }
+    if next.kind == TokKind.KwIn {
+        return false
+    }
+    if is_ident_tok(p, next) {
+        return true
+    }
+    false
+}
+
+priv fn parse_stmt_list_item(mut p: Parser) -> StmtId fails { ParseErr } {
+    let k = p.cur.kind
+    let start = p.cur.start
+    let line = p.cur.line
+
+    if k == TokKind.KwConst {
+        return parse_var_decl_stmt(mut p, VarKind.Const)?
+    }
+    if k == TokKind.KwLet && is_let_decl_start(mut p)? {
+        return parse_var_decl_stmt(mut p, VarKind.Let)?
+    }
+    if k == TokKind.KwFunction {
+        let fid = parse_func_data(mut p, false, false, start, line)?
+        let fspan = p.arena.func(fid).span
+        return p.arena.add_stmt(Stmt.FuncDecl { id: fid, span: fspan })
+    }
+    if k == TokKind.KwAsync && !p.cur.has_escape {
+        let next = peek(mut p)?
+        if !next.had_newline && next.kind == TokKind.KwFunction {
+            advance(mut p)?
+            let fid = parse_func_data(mut p, true, false, start, line)?
+            let fspan = p.arena.func(fid).span
+            return p.arena.add_stmt(Stmt.FuncDecl { id: fid, span: fspan })
+        }
+    }
+    if k == TokKind.KwClass {
+        let data = parse_class_data(mut p, false, start, line)?
+        let cspan = data.span
+        return p.arena.add_stmt(Stmt.ClassDecl { data: move data, span: cspan })
+    }
+    if k == TokKind.KwImport {
+        let next = peek(mut p)?
+        if next.kind != TokKind.LParen && next.kind != TokKind.Dot {
+            return parse_import_decl(mut p)?
+        }
+    }
+    if k == TokKind.KwExport {
+        return parse_export_decl(mut p)?
+    }
+
+    parse_stmt(mut p)?
+}
+
+priv fn parse_stmt(mut p: Parser) -> StmtId fails { ParseErr } {
+    let start = p.cur.start
+    let line = p.cur.line
+    let k = p.cur.kind
+
+    // Empty statement `;`
+    if k == TokKind.Semi {
+        let end = p.cur.end
+        advance(mut p)?
+        return p.arena.add_stmt(Stmt.Empty { span: Span.new(start, end, line) })
+    }
+
+    // Block `{ ... }`
+    if k == TokKind.LBrace {
+        let stmts = parse_block_stmts(mut p)?
+        return p.arena.add_stmt(Stmt.Block {
+            stmts: move stmts,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `var` declaration
+    if k == TokKind.KwVar {
+        return parse_var_decl_stmt(mut p, VarKind.Var)?
+    }
+
+    // Annex B sloppy-mode function declaration in statement position (e.g. `if (c) function f() {}`)
+    if k == TokKind.KwFunction && !p.is_strict {
+        let fid = parse_func_data(mut p, false, false, start, line)?
+        let fspan = p.arena.func(fid).span
+        return p.arena.add_stmt(Stmt.FuncDecl { id: fid, span: fspan })
+    }
+
+    // `if`
+    if k == TokKind.KwIf {
+        advance(mut p)?
+        expect(mut p, TokKind.LParen, "Expected '(' after 'if'")?
+        let cond = parse_expr(mut p)?
+        check_no_cover_init(p)?
+        expect(mut p, TokKind.RParen, "Expected ')' after if condition")?
+        let consequent = parse_stmt(mut p)?
+        let alternate = NO_STMT
+        if eat(mut p, TokKind.KwElse)? {
+            alternate = parse_stmt(mut p)?
+        }
+        return p.arena.add_stmt(Stmt.If {
+            cond,
+            consequent,
+            alternate,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `while`
+    if k == TokKind.KwWhile {
+        advance(mut p)?
+        expect(mut p, TokKind.LParen, "Expected '(' after 'while'")?
+        let cond = parse_expr(mut p)?
+        check_no_cover_init(p)?
+        expect(mut p, TokKind.RParen, "Expected ')' after while condition")?
+        let body = parse_stmt(mut p)?
+        return p.arena.add_stmt(Stmt.While {
+            cond,
+            body,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `do ... while (cond)`
+    if k == TokKind.KwDo {
+        advance(mut p)?
+        let body = parse_stmt(mut p)?
+        expect(mut p, TokKind.KwWhile, "Expected 'while' after 'do' body")?
+        expect(mut p, TokKind.LParen, "Expected '(' after 'while'")?
+        let cond = parse_expr(mut p)?
+        check_no_cover_init(p)?
+        expect(mut p, TokKind.RParen, "Expected ')' after do-while condition")?
+        // ES6+: semicolon after do-while is always optional even without newline
+        let _ = eat(mut p, TokKind.Semi)?
+        return p.arena.add_stmt(Stmt.DoWhile {
+            body,
+            cond,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `for` / `for..in` / `for..of` / `for await..of`
+    if k == TokKind.KwFor {
+        return parse_for_stmt(mut p)?
+    }
+
+    // `switch`
+    if k == TokKind.KwSwitch {
+        advance(mut p)?
+        expect(mut p, TokKind.LParen, "Expected '(' after 'switch'")?
+        let discriminant = parse_expr(mut p)?
+        check_no_cover_init(p)?
+        expect(mut p, TokKind.RParen, "Expected ')' after switch discriminant")?
+        expect(mut p, TokKind.LBrace, "Expected '{' before switch cases")?
+        let cases: Vec<SwitchCase> = []
+        while p.cur.kind != TokKind.RBrace && p.cur.kind != TokKind.Eof {
+            let cstart = p.cur.start
+            let cline = p.cur.line
+            let cond = NO_EXPR
+            if eat(mut p, TokKind.KwCase)? {
+                cond = parse_expr(mut p)?
+                check_no_cover_init(p)?
+            } else if eat(mut p, TokKind.KwDefault)? {
+                cond = NO_EXPR
+            } else {
+                fail err_cur(p, "Expected 'case' or 'default' in switch statement")
+            }
+            expect(mut p, TokKind.Colon, "Expected ':' after switch case")?
+            let consequent: Vec<StmtId> = []
+            while p.cur.kind != TokKind.KwCase &&
+                p.cur.kind != TokKind.KwDefault &&
+                p.cur.kind != TokKind.RBrace &&
+                p.cur.kind != TokKind.Eof
+            {
+                consequent.push(parse_stmt_list_item(mut p)?)
+            }
+            cases.push(SwitchCase {
+                cond,
+                consequent: move consequent,
+                span: Span.new(cstart, p.prev_end, cline),
+            })
+        }
+        expect(mut p, TokKind.RBrace, "Expected '}' after switch body")?
+        return p.arena.add_stmt(Stmt.Switch {
+            discriminant,
+            cases: move cases,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `return [no LT] [expr]`
+    if k == TokKind.KwReturn {
+        advance(mut p)?
+        let arg = NO_EXPR
+        if p.cur.kind == TokKind.Semi {
+            advance(mut p)?
+        } else if !p.cur.had_newline && p.cur.kind != TokKind.RBrace && p.cur.kind != TokKind.Eof {
+            arg = parse_expr(mut p)?
+            check_no_cover_init(p)?
+            expect_semi(mut p)?
+        }
+        return p.arena.add_stmt(Stmt.Return { arg, span: Span.new(start, p.prev_end, line) })
+    }
+
+    // `throw [no LT] expr`
+    if k == TokKind.KwThrow {
+        advance(mut p)?
+        if p.cur.had_newline {
+            fail err_cur(p, "Illegal newline after 'throw'")
+        }
+        let arg = parse_expr(mut p)?
+        check_no_cover_init(p)?
+        expect_semi(mut p)?
+        return p.arena.add_stmt(Stmt.Throw { arg, span: Span.new(start, p.prev_end, line) })
+    }
+
+    // `break [no LT] [label]`
+    if k == TokKind.KwBreak {
+        advance(mut p)?
+        let label: str = ""
+        if !p.cur.had_newline && is_ident_tok(p, p.cur) {
+            label = p.cur.str_val.clone()
+            advance(mut p)?
+        }
+        expect_semi(mut p)?
+        return p.arena.add_stmt(Stmt.Break {
+            label: move label,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `continue [no LT] [label]`
+    if k == TokKind.KwContinue {
+        advance(mut p)?
+        let label: str = ""
+        if !p.cur.had_newline && is_ident_tok(p, p.cur) {
+            label = p.cur.str_val.clone()
+            advance(mut p)?
+        }
+        expect_semi(mut p)?
+        return p.arena.add_stmt(Stmt.Continue {
+            label: move label,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `try { ... } [catch [(pat)] { ... }] [finally { ... }]`
+    if k == TokKind.KwTry {
+        advance(mut p)?
+        let block = parse_block_stmts(mut p)?
+        let has_catch: bool = false
+        let catch_param = NO_PAT
+        let catch_body: Vec<StmtId> = []
+        let has_finally: bool = false
+        let finally_body: Vec<StmtId> = []
+
+        if eat(mut p, TokKind.KwCatch)? {
+            has_catch = true
+            if eat(mut p, TokKind.LParen)? {
+                catch_param = parse_binding_pat(mut p)?
+                expect(mut p, TokKind.RParen, "Expected ')' after catch parameter")?
+            }
+            catch_body = parse_block_stmts(mut p)?
+        }
+        if eat(mut p, TokKind.KwFinally)? {
+            has_finally = true
+            finally_body = parse_block_stmts(mut p)?
+        }
+        if !has_catch && !has_finally {
+            fail err_cur(p, "Missing 'catch' or 'finally' after 'try'")
+        }
+        return p.arena.add_stmt(Stmt.Try {
+            block: move block,
+            has_catch,
+            catch_param,
+            catch_body: move catch_body,
+            has_finally,
+            finally_body: move finally_body,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `with (obj) body`
+    if k == TokKind.KwWith {
+        if p.is_strict {
+            fail err_cur(p, "Strict mode code may not include a 'with' statement")
+        }
+        advance(mut p)?
+        expect(mut p, TokKind.LParen, "Expected '(' after 'with'")?
+        let object = parse_expr(mut p)?
+        check_no_cover_init(p)?
+        expect(mut p, TokKind.RParen, "Expected ')' after with object")?
+        let body = parse_stmt(mut p)?
+        return p.arena.add_stmt(Stmt.With {
+            object,
+            body,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `debugger`
+    if k == TokKind.KwDebugger {
+        advance(mut p)?
+        expect_semi(mut p)?
+        return p.arena.add_stmt(Stmt.Debugger { span: Span.new(start, p.prev_end, line) })
+    }
+
+    // Labeled statement: `ident : stmt`
+    if is_ident_tok(p, p.cur) {
+        let next = peek(mut p)?
+        if next.kind == TokKind.Colon {
+            let label = p.cur.str_val.clone()
+            advance(mut p)?
+            advance(mut p)?
+            let body = parse_stmt(mut p)?
+            return p.arena.add_stmt(Stmt.Labeled {
+                label: move label,
+                body,
+                span: Span.new(start, p.prev_end, line),
+            })
+        }
+    }
+
+    // Expression statement
+    let expr = parse_expr(mut p)?
+    check_no_cover_init(p)?
+    expect_semi(mut p)?
+    p.arena.add_stmt(Stmt.Expr { expr, span: Span.new(start, p.prev_end, line) })
+}
+
+priv fn parse_var_decl_stmt(mut p: Parser, kind: VarKind) -> StmtId fails { ParseErr } {
+    let start = p.cur.start
+    let line = p.cur.line
+    advance(mut p)?
+    let decls = parse_var_declarators(mut p, kind, true)?
+    expect_semi(mut p)?
+    p.arena.add_stmt(Stmt.VarDecl {
+        kind,
+        decls: move decls,
+        span: Span.new(start, p.prev_end, line),
+    })
+}
+
+priv fn parse_var_declarators(
+    mut p: Parser,
+    kind: VarKind,
+    require_const_init: bool,
+) -> Vec<VarDeclarator> fails { ParseErr } {
+    let decls: Vec<VarDeclarator> = []
+    loop {
+        let dstart = p.cur.start
+        let dline = p.cur.line
+        let pat = parse_binding_pat(mut p)?
+        let init = NO_EXPR
+        let dend = pat_span(p.arena, pat).end
+        if eat(mut p, TokKind.Eq)? {
+            init = parse_assign_expr(mut p)?
+            check_no_cover_init(p)?
+            dend = expr_span(p.arena, init).end
+        } else if require_const_init && kind == VarKind.Const {
+            fail err_cur(p, "Missing initializer in 'const' declaration")
+        }
+        decls.push(VarDeclarator { pat, init, span: Span.new(dstart, dend, dline) })
+        if !eat(mut p, TokKind.Comma)? {
+            break
+        }
+    }
+    decls
+}
+
+priv fn parse_for_stmt(mut p: Parser) -> StmtId fails { ParseErr } {
+    let start = p.cur.start
+    let line = p.cur.line
+    expect(mut p, TokKind.KwFor, "Expected 'for'")?
+
+    let is_await = eat(mut p, TokKind.KwAwait)?
+    expect(mut p, TokKind.LParen, "Expected '(' after 'for'")?
+
+    // Case 1: Empty init `for (; ...)`
+    if p.cur.kind == TokKind.Semi {
+        if is_await {
+            fail err_cur(p, "'for await' requires 'of'")
+        }
+        advance(mut p)?
+        return parse_c_for_rest(mut p, ForInit.None, start, line)?
+    }
+
+    // Case 2: Variable declaration init (`var` / `const` / `let`)
+    let is_var_init = p.cur.kind == TokKind.KwVar ||
+        p.cur.kind == TokKind.KwConst ||
+        is_for_let_decl(mut p)?
+
+    if is_var_init {
+        let kind = if p.cur.kind == TokKind.KwVar {
+            VarKind.Var
+        } else if p.cur.kind == TokKind.KwConst {
+            VarKind.Const
+        } else {
+            VarKind.Let
+        }
+        advance(mut p)?
+
+        let saved_in = p.allow_in
+        p.allow_in = false
+        let dstart = p.cur.start
+        let dline = p.cur.line
+        let first_pat = parse_binding_pat(mut p)?
+        let first_init = NO_EXPR
+        let dend = pat_span(p.arena, first_pat).end
+        if eat(mut p, TokKind.Eq)? {
+            first_init = parse_assign_expr(mut p)?
+            check_no_cover_init(p)?
+            dend = expr_span(p.arena, first_init).end
+        }
+        p.allow_in = saved_in
+
+        // Check `for (var/let/const x in right)`
+        if p.cur.kind == TokKind.KwIn {
+            if is_await {
+                fail err_cur(p, "'for await' cannot be used with 'in'")
+            }
+            advance(mut p)?
+            let right = parse_expr(mut p)?
+            check_no_cover_init(p)?
+            expect(mut p, TokKind.RParen, "Expected ')' after for-in expression")?
+            let body = parse_stmt(mut p)?
+            return p.arena.add_stmt(Stmt.ForIn {
+                left: ForEachLeft.Var { kind, pat: first_pat },
+                right,
+                body,
+                span: Span.new(start, p.prev_end, line),
+            })
+        }
+
+        // Check `for [await] (var/let/const x of right)`
+        if p.cur.kind == TokKind.KwOf {
+            advance(mut p)?
+            let right = parse_assign_expr(mut p)?
+            check_no_cover_init(p)?
+            expect(mut p, TokKind.RParen, "Expected ')' after for-of expression")?
+            let body = parse_stmt(mut p)?
+            return p.arena.add_stmt(Stmt.ForOf {
+                left: ForEachLeft.Var { kind, pat: first_pat },
+                right,
+                body,
+                is_await,
+                span: Span.new(start, p.prev_end, line),
+            })
+        }
+
+        // Otherwise C-style `for (var/let/const ...; cond; update)`
+        if is_await {
+            fail err_cur(p, "'for await' requires 'of'")
+        }
+        if kind == VarKind.Const && first_init.is_none() {
+            fail err_cur(p, "Missing initializer in 'const' declaration")
+        }
+        let decls: Vec<VarDeclarator> = [
+            VarDeclarator { pat: first_pat, init: first_init, span: Span.new(dstart, dend, dline) },
+        ]
+        if eat(mut p, TokKind.Comma)? {
+            let saved_in2 = p.allow_in
+            p.allow_in = false
+            let more = parse_var_declarators(mut p, kind, true)?
+            p.allow_in = saved_in2
+            for i in 0..more.len() {
+                decls.push(more[i])
+            }
+        }
+        expect(mut p, TokKind.Semi, "Expected ';' after for-loop initializer")?
+        return parse_c_for_rest(mut p, ForInit.Var { kind, decls: move decls }, start, line)?
+    }
+
+    // Case 3: Expression init (may be `for (pat in right)`, `for [await] (pat of right)`, or C-style)
+    let saved_in = p.allow_in
+    p.allow_in = false
+    let init_expr = parse_expr(mut p)?
+    p.allow_in = saved_in
+
+    if p.cur.kind == TokKind.KwIn {
+        if is_await {
+            fail err_cur(p, "'for await' cannot be used with 'in'")
+        }
+        clear_cover_init(mut p)
+        let pat = expr_to_pat(mut p, init_expr, false)?
+        advance(mut p)?
+        let right = parse_expr(mut p)?
+        check_no_cover_init(p)?
+        expect(mut p, TokKind.RParen, "Expected ')' after for-in expression")?
+        let body = parse_stmt(mut p)?
+        return p.arena.add_stmt(Stmt.ForIn {
+            left: ForEachLeft.Pat { pat },
+            right,
+            body,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    if p.cur.kind == TokKind.KwOf {
+        clear_cover_init(mut p)
+        let pat = expr_to_pat(mut p, init_expr, false)?
+        advance(mut p)?
+        let right = parse_assign_expr(mut p)?
+        check_no_cover_init(p)?
+        expect(mut p, TokKind.RParen, "Expected ')' after for-of expression")?
+        let body = parse_stmt(mut p)?
+        return p.arena.add_stmt(Stmt.ForOf {
+            left: ForEachLeft.Pat { pat },
+            right,
+            body,
+            is_await,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    if is_await {
+        fail err_cur(p, "'for await' requires 'of'")
+    }
+    check_no_cover_init(p)?
+    expect(mut p, TokKind.Semi, "Expected ';' after for-loop initializer")?
+    parse_c_for_rest(mut p, ForInit.Expr { expr: init_expr }, start, line)?
+}
+
+priv fn parse_c_for_rest(
+    mut p: Parser,
+    move init: ForInit,
+    start: u32,
+    line: u32,
+) -> StmtId fails { ParseErr } {
+    let cond = NO_EXPR
+    if p.cur.kind != TokKind.Semi {
+        cond = parse_expr(mut p)?
+        check_no_cover_init(p)?
+    }
+    expect(mut p, TokKind.Semi, "Expected ';' after for-loop condition")?
+    let update = NO_EXPR
+    if p.cur.kind != TokKind.RParen {
+        update = parse_expr(mut p)?
+        check_no_cover_init(p)?
+    }
+    expect(mut p, TokKind.RParen, "Expected ')' after for-loop header")?
+    let body = parse_stmt(mut p)?
+    p.arena.add_stmt(Stmt.For {
+        init: move init,
+        cond,
+        update,
+        body,
+        span: Span.new(start, p.prev_end, line),
+    })
+}
+
+// ============================================================================
+// ES Module `import` & `export` Declarations
+// ============================================================================
+
+priv fn parse_module_export_name(mut p: Parser) -> str fails { ParseErr } {
+    if p.cur.kind == TokKind.String {
+        let s = p.cur.str_val.clone()
+        advance(mut p)?
+        return s
+    }
+    if is_ident_name_kind(p.cur.kind) {
+        let s = p.cur.str_val.clone()
+        advance(mut p)?
+        return s
+    }
+    fail err_cur(p, "Expected module export name")
+}
+
+/// Skip optional ES2025 import attributes `with { ... }` or legacy `assert { ... }`.
+priv fn skip_import_attributes(mut p: Parser) fails { ParseErr } {
+    if !p.cur.had_newline &&
+        (p.cur.kind == TokKind.KwWith || (p.cur.kind == TokKind.Ident && p.cur.str_val == "assert"))
+    {
+        let next = peek(mut p)?
+        if next.kind == TokKind.LBrace {
+            advance(mut p)?
+            advance(mut p)?
+            while p.cur.kind != TokKind.RBrace && p.cur.kind != TokKind.Eof {
+                let _ = parse_module_export_name(mut p)?
+                expect(mut p, TokKind.Colon, "Expected ':' in import attribute")?
+                expect(mut p, TokKind.String, "Expected string value in import attribute")?
+                if !eat(mut p, TokKind.Comma)? { break }
+            }
+            expect(mut p, TokKind.RBrace, "Expected '}' after import attributes")?
+        }
+    }
+}
+
+priv fn parse_import_decl(mut p: Parser) -> StmtId fails { ParseErr } {
+    if !p.is_module {
+        fail err_cur(p, "'import' declaration is only allowed in a module")
+    }
+    let start = p.cur.start
+    let line = p.cur.line
+    expect(mut p, TokKind.KwImport, "Expected 'import'")?
+
+    let specifiers: Vec<ImportSpecifier> = []
+
+    // Side-effect import: `import "mod";`
+    if p.cur.kind == TokKind.String {
+        let source = p.cur.str_val.clone()
+        advance(mut p)?
+        skip_import_attributes(mut p)?
+        expect_semi(mut p)?
+        return p.arena.add_stmt(Stmt.ImportDecl {
+            source: move source,
+            specifiers: move specifiers,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // Default specifier: `import foo ...`
+    if is_ident_tok(p, p.cur) {
+        let sstart = p.cur.start
+        let sline = p.cur.line
+        let local = p.cur.str_val.clone()
+        let send = p.cur.end
+        advance(mut p)?
+        specifiers.push(ImportSpecifier {
+            imported: "default",
+            local: move local,
+            is_default: true,
+            is_namespace: false,
+            span: Span.new(sstart, send, sline),
+        })
+        if eat(mut p, TokKind.Comma)? {
+            parse_import_clause_rest(mut p, mut specifiers)?
+        }
+    } else {
+        parse_import_clause_rest(mut p, mut specifiers)?
+    }
+
+    expect(mut p, TokKind.KwFrom, "Expected 'from' in import declaration")?
+    if p.cur.kind != TokKind.String {
+        fail err_cur(p, "Expected module specifier string")
+    }
+    let source = p.cur.str_val.clone()
+    advance(mut p)?
+    skip_import_attributes(mut p)?
+    expect_semi(mut p)?
+    p.arena.add_stmt(Stmt.ImportDecl {
+        source: move source,
+        specifiers: move specifiers,
+        span: Span.new(start, p.prev_end, line),
+    })
+}
+
+priv fn parse_import_clause_rest(mut p: Parser, mut specifiers: Vec<ImportSpecifier>) fails { ParseErr } {
+    if p.cur.kind == TokKind.Star {
+        let sstart = p.cur.start
+        let sline = p.cur.line
+        advance(mut p)?
+        expect(mut p, TokKind.KwAs, "Expected 'as' after '*'")?
+        if !is_ident_tok(p, p.cur) {
+            fail err_cur(p, "Expected namespace identifier")
+        }
+        let local = p.cur.str_val.clone()
+        let send = p.cur.end
+        advance(mut p)?
+        specifiers.push(ImportSpecifier {
+            imported: "*",
+            local: move local,
+            is_default: false,
+            is_namespace: true,
+            span: Span.new(sstart, send, sline),
+        })
+        return
+    }
+    if eat(mut p, TokKind.LBrace)? {
+        while p.cur.kind != TokKind.RBrace && p.cur.kind != TokKind.Eof {
+            let sstart = p.cur.start
+            let sline = p.cur.line
+            let imported = parse_module_export_name(mut p)?
+            let local = imported.clone()
+            let send = p.prev_end
+            if eat(mut p, TokKind.KwAs)? {
+                if !is_ident_tok(p, p.cur) {
+                    fail err_cur(p, "Expected local binding identifier after 'as'")
+                }
+                local = p.cur.str_val.clone()
+                send = p.cur.end
+                advance(mut p)?
+            }
+            specifiers.push(ImportSpecifier {
+                imported: move imported,
+                local: move local,
+                is_default: false,
+                is_namespace: false,
+                span: Span.new(sstart, send, sline),
+            })
+            if !eat(mut p, TokKind.Comma)? { break }
+        }
+        expect(mut p, TokKind.RBrace, "Expected '}' after import specifiers")?
+        return
+    }
+    fail err_cur(p, "Expected '*' or '{' in import declaration")
+}
+
+priv fn parse_export_decl(mut p: Parser) -> StmtId fails { ParseErr } {
+    if !p.is_module {
+        fail err_cur(p, "'export' declaration is only allowed in a module")
+    }
+    let start = p.cur.start
+    let line = p.cur.line
+    expect(mut p, TokKind.KwExport, "Expected 'export'")?
+
+    // `export default ...`
+    if eat(mut p, TokKind.KwDefault)? {
+        let dstart = p.cur.start
+        let dline = p.cur.line
+        if p.cur.kind == TokKind.KwFunction {
+            let fid = parse_func_data(mut p, false, true, dstart, dline)?
+            let fspan = p.arena.func(fid).span
+            let decl = p.arena.add_stmt(Stmt.FuncDecl { id: fid, span: fspan })
+            return p.arena.add_stmt(Stmt.ExportDefault {
+                expr: NO_EXPR,
+                decl,
+                span: Span.new(start, p.prev_end, line),
+            })
+        }
+        if p.cur.kind == TokKind.KwAsync && !p.cur.has_escape {
+            let next = peek(mut p)?
+            if !next.had_newline && next.kind == TokKind.KwFunction {
+                advance(mut p)?
+                let fid = parse_func_data(mut p, true, true, dstart, dline)?
+                let fspan = p.arena.func(fid).span
+                let decl = p.arena.add_stmt(Stmt.FuncDecl { id: fid, span: fspan })
+                return p.arena.add_stmt(Stmt.ExportDefault {
+                    expr: NO_EXPR,
+                    decl,
+                    span: Span.new(start, p.prev_end, line),
+                })
+            }
+        }
+        if p.cur.kind == TokKind.KwClass {
+            let data = parse_class_data(mut p, true, dstart, dline)?
+            let cspan = data.span
+            let decl = p.arena.add_stmt(Stmt.ClassDecl { data: move data, span: cspan })
+            return p.arena.add_stmt(Stmt.ExportDefault {
+                expr: NO_EXPR,
+                decl,
+                span: Span.new(start, p.prev_end, line),
+            })
+        }
+        let expr = parse_assign_expr(mut p)?
+        check_no_cover_init(p)?
+        expect_semi(mut p)?
+        return p.arena.add_stmt(Stmt.ExportDefault {
+            expr,
+            decl: NO_STMT,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `export * [as ns] from "mod";`
+    if eat(mut p, TokKind.Star)? {
+        let exported: str = ""
+        if eat(mut p, TokKind.KwAs)? {
+            exported = parse_module_export_name(mut p)?
+        }
+        expect(mut p, TokKind.KwFrom, "Expected 'from' in export-all declaration")?
+        if p.cur.kind != TokKind.String {
+            fail err_cur(p, "Expected module specifier string")
+        }
+        let source = p.cur.str_val.clone()
+        advance(mut p)?
+        skip_import_attributes(mut p)?
+        expect_semi(mut p)?
+        return p.arena.add_stmt(Stmt.ExportAll {
+            source: move source,
+            exported: move exported,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `export { a, b as c } [from "mod"];`
+    if eat(mut p, TokKind.LBrace)? {
+        let specifiers: Vec<ExportSpecifier> = []
+        while p.cur.kind != TokKind.RBrace && p.cur.kind != TokKind.Eof {
+            let sstart = p.cur.start
+            let sline = p.cur.line
+            let local = parse_module_export_name(mut p)?
+            let exported = local.clone()
+            let send = p.prev_end
+            if eat(mut p, TokKind.KwAs)? {
+                exported = parse_module_export_name(mut p)?
+                send = p.prev_end
+            }
+            specifiers.push(ExportSpecifier {
+                local: move local,
+                exported: move exported,
+                span: Span.new(sstart, send, sline),
+            })
+            if !eat(mut p, TokKind.Comma)? { break }
+        }
+        expect(mut p, TokKind.RBrace, "Expected '}' after export specifiers")?
+        let source: str = ""
+        if eat(mut p, TokKind.KwFrom)? {
+            if p.cur.kind != TokKind.String {
+                fail err_cur(p, "Expected module specifier string")
+            }
+            source = p.cur.str_val.clone()
+            advance(mut p)?
+            skip_import_attributes(mut p)?
+        }
+        expect_semi(mut p)?
+        return p.arena.add_stmt(Stmt.ExportNamed {
+            decl: NO_STMT,
+            specifiers: move specifiers,
+            source: move source,
+            span: Span.new(start, p.prev_end, line),
+        })
+    }
+
+    // `export var / let / const / function / async function / class ...`
+    let decl_start = p.cur.start
+    let decl_line = p.cur.line
+    let decl = if p.cur.kind == TokKind.KwVar {
+        parse_var_decl_stmt(mut p, VarKind.Var)?
+    } else if p.cur.kind == TokKind.KwLet {
+        parse_var_decl_stmt(mut p, VarKind.Let)?
+    } else if p.cur.kind == TokKind.KwConst {
+        parse_var_decl_stmt(mut p, VarKind.Const)?
+    } else if p.cur.kind == TokKind.KwFunction {
+        let fid = parse_func_data(mut p, false, false, decl_start, decl_line)?
+        let fspan = p.arena.func(fid).span
+        p.arena.add_stmt(Stmt.FuncDecl { id: fid, span: fspan })
+    } else if p.cur.kind == TokKind.KwAsync && !p.cur.has_escape {
+        let next = peek(mut p)?
+        if !next.had_newline && next.kind == TokKind.KwFunction {
+            advance(mut p)?
+            let fid = parse_func_data(mut p, true, false, decl_start, decl_line)?
+            let fspan = p.arena.func(fid).span
+            p.arena.add_stmt(Stmt.FuncDecl { id: fid, span: fspan })
+        } else {
+            fail err_cur(p, "Expected declaration after 'export'")
+        }
+    } else if p.cur.kind == TokKind.KwClass {
+        let data = parse_class_data(mut p, false, decl_start, decl_line)?
+        let cspan = data.span
+        p.arena.add_stmt(Stmt.ClassDecl { data: move data, span: cspan })
+    } else {
+        fail err_cur(p, "Expected declaration after 'export'")
+    }
+
+    p.arena.add_stmt(Stmt.ExportNamed {
+        decl,
+        specifiers: [],
+        source: "",
+        span: Span.new(start, p.prev_end, line),
+    })
+}
+
+// ============================================================================
+// Program Entry Points
+// ============================================================================
+
+priv fn parse_program(source: str, is_module: bool, allow_natives: bool) -> (AstArena, Program) fails { ParseErr } {
+    let p = Parser.new(source, is_module, allow_natives)?
+    let body: Vec<StmtId> = []
+    let in_prologue: bool = !is_module
+
+    while p.cur.kind != TokKind.Eof {
+        if in_prologue {
+            let dir = is_directive_prologue_tok(mut p)?
+            if dir.0 {
+                if dir.1 {
+                    p.is_strict = true
+                }
+            } else {
+                in_prologue = false
+            }
+        }
+        let stmt = parse_stmt_list_item(mut p)?
+        body.push(stmt)
+    }
+
+    let prog = Program {
+        body: move body,
+        is_module,
+        is_strict: p.is_strict,
+    }
+    (move p.arena, move prog)
+}
+
+/// Parse an ECMAScript 2024 Script.
+pub fn parse_script(source: str, allow_natives: bool) -> (AstArena, Program) fails { ParseErr } {
+    parse_program(source, false, allow_natives)?
+}
+
+/// Parse an ECMAScript 2024 Module.
+pub fn parse_module(source: str, allow_natives: bool) -> (AstArena, Program) fails { ParseErr } {
+    parse_program(source, true, allow_natives)?
+}
