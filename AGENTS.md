@@ -5,10 +5,14 @@ Aorta is an ECMAScript (JavaScript) engine written in Blood (`v0.0.23`), targeti
 2. **V8-level compliance**, continuously tracked against V8's `mjsunit` suite (`~/src/v8-tests/test/mjsunit`).
 3. **10x lower memory (peak RSS / footprint) and CPU utilization** than JSCore via compact arena-indexed `Vec` heaps, zero-RC Blood data structures, and lean startup.
 
-## Blood v0.0.23 Quick Reference (Critical Rules)
-- Compiler binary: `~/.local/bin/blood` (ensure `export PATH="$HOME/.local/bin:$PATH"`).
-- **Inner loop:** `blood test -k <filter>` (incremental, fast!).
-- **Release binary:** `BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta`.
+## Blood v0.0.23 Quick Reference & Daytona Offloading (CRITICAL!)
+- **OFFLOAD BUILDS & TESTS TO DAYTONA VIA `offrig`!** The local Mac is under heavy load. Always run heavy `blood test`, `blood check`, `blood build`, and V8 `mjsunit` runs remotely on Daytona using:
+  - `offrig --rig daytona --ro -- blood test src/<file>_tests.blood`
+  - `offrig --rig daytona --ro -- blood check`
+  - `offrig --rig daytona --ro -- sh -c 'blood build --opt 3 -o target/aorta && python3 tools/v8_runner.py --binary target/aorta --suite core'`
+- Only run locally on Mac (with `BLOOD_JOBS=2`) for Apple Silicon ARM64 JIT native execution tests (`arm64_asm_tests.blood`, `jit_arm64_tests.blood`) or head-to-head `jsc` benchmarks.
+- Local compiler binary (when needed): `~/.local/bin/blood` (`export PATH="$HOME/.local/bin:$PATH"`).
+- **Release binary (Mac ARM64):** `BLOOD_JOBS=2 BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta`.
 - **Syntax rules:**
   - `//` and `///` comments ONLY (`/* */` is a syntax error!).
   - NO `let mut` — `let x: u64 = 0` is mutable by default! `mut` is only for params (`mut vm: Vm`) and call sites (`foo(mut vm)`).

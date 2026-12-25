@@ -12,7 +12,11 @@ import sys
 import time
 from collections import Counter, defaultdict
 
-MJSUNIT_ROOT = os.path.expanduser("~/src/v8-tests/test/mjsunit")
+MJSUNIT_ROOT = os.path.join(
+    os.environ.get("V8_TESTS_DIR")
+    or ("/opt/v8-tests" if os.path.isdir("/opt/v8-tests/test/mjsunit") else os.path.expanduser("~/src/v8-tests")),
+    "test/mjsunit",
+)
 MJSUNIT_JS = os.path.join(MJSUNIT_ROOT, "mjsunit.js")
 
 V8_INTERNAL_DIRS = {
