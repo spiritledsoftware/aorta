@@ -142,6 +142,7 @@ def main():
     ap.add_argument("--json-out", default=None)
     ap.add_argument("--show-failures", type=int, default=20)
     args = ap.parse_args()
+    args.binary = os.path.abspath(args.binary)
 
     tests = discover_tests(args.suite, args.pattern)
     if args.limit > 0:
