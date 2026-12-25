@@ -47,6 +47,8 @@ priv const NATIVE_ID_OBJ_LOOKUP_GETTER: u32 = 0xFFFF_0026
 priv const NATIVE_ID_OBJ_LOOKUP_SETTER: u32 = 0xFFFF_0027
 priv const NATIVE_ID_JSON_PARSE: u32 = 0xFFFF_0028
 priv const NATIVE_ID_POISON_PILL: u32 = 0xFFFF_0029
+priv const NATIVE_ID_ESM_REEXPORT_GET: u32 = 0xFFFF_002A
+priv const NATIVE_ID_ESM_META_RESOLVE: u32 = 0xFFFF_002B
 
 /// Execution status of a suspended/active ECMAScript Generator object.
 @derive(Copy, Eq)
@@ -145,11 +147,48 @@ pub struct TryEntry {
     pub with_depth: u64
 }
 
+/// Monomorphic property inline cache supporting own-property slots and 1-hop / 2-hop
+/// prototype-holder method lookups (automatically invalidated on shape or prototype changes).
+@derive(Copy, Eq)
+pub struct VmPropIc {
+    pub shape_id: u32
+    pub slot: u32
+    pub proto_obj: u32
+    pub holder_obj: u32
+    pub holder_shape_id: u32
+    pub mid_obj: u32
+    pub mid_shape_id: u32
+}
+
+pub fn VmPropIc.empty() -> VmPropIc {
+    VmPropIc {
+        shape_id: NO_SHAPE
+        slot: 0
+        proto_obj: NO_OBJ
+        holder_obj: NO_OBJ
+        holder_shape_id: NO_SHAPE
+        mid_obj: NO_OBJ
+        mid_shape_id: NO_SHAPE
+    }
+}
+
+pub fn VmPropIc.own(shape_id: u32, slot: u32) -> VmPropIc {
+    VmPropIc {
+        shape_id
+        slot
+        proto_obj: NO_OBJ
+        holder_obj: NO_OBJ
+        holder_shape_id: NO_SHAPE
+        mid_obj: NO_OBJ
+        mid_shape_id: NO_SHAPE
+    }
+}
+
 /// Register-based ECMAScript bytecode virtual machine.
 pub struct Vm {
     pub heap: Heap
     pub funcs: Vec<BytecodeFunc>
-    pub ics: Vec<Vec<InlineCache>>
+    pub ics: Vec<Vec<VmPropIc>>
     pub regs: Vec<Val>
     pub frames: Vec<CallFrame>
     pub try_stack: Vec<TryEntry>
@@ -257,7 +296,7 @@ pub fn Vm.new() -> Vm {
     let vm = Vm {
         heap: move h
         funcs: Vec.with_capacity<BytecodeFunc>(16)
-        ics: Vec.with_capacity<Vec<InlineCache>>(16)
+        ics: Vec.with_capacity<Vec<VmPropIc>>(16)
         regs: Vec.with_capacity<Val>(128)
         frames: Vec.with_capacity<CallFrame>(16)
         try_stack: Vec.with_capacity<TryEntry>(4)
@@ -597,7 +636,7 @@ priv fn vm_compile_osr_loop(
                 continue
             }
             let ic = vm.ics[func_idx][ic_idx]
-            if ic.shape_id == NO_SHAPE {
+            if ic.shape_id == NO_SHAPE || ic.holder_obj != NO_OBJ {
                 continue
             }
             let key_id = vm.funcs[func_idx].ic_keys[ic_idx]
@@ -1082,7 +1121,7 @@ priv fn vm_relocate_program(mut vm: Vm, move prog: CompiledProgram) -> u32 {
             }
         }
         let ic_count = f.ic_keys.len()
-        let func_ics = Vec.filled<InlineCache>(ic_count, InlineCache.empty())
+        let func_ics = Vec.filled<VmPropIc>(ic_count, VmPropIc.empty())
         vm.funcs.push(move f)
         vm.ics.push(move func_ics)
         vm.jit_fns.push(.None)
@@ -1100,6 +1139,7 @@ pub fn Vm.eval_script_jit(mut vm: Vm, source: str) -> Val needs { std.sys.Host, 
             fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "${pe.message} (line ${pe.line})")
         }
     }
+    esm_rewrite_dynamic_imports(mut arena, vm.node.current_file.clone())
     let compiled = try compile_program(arena, prog, mut vm.heap.strings)
     let cprog = match compiled {
         .Ok(cp) => cp
@@ -1131,41 +1171,73 @@ pub fn Vm.eval_script_jit(mut vm: Vm, source: str) -> Val needs { std.sys.Host, 
     res
 }
 
-/// Parses, compiles, and executes an ES module in `vm` with ARM64 JIT & OSR enabled.
-pub fn Vm.eval_module_jit(mut vm: Vm, source: str) -> Val needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
-    let parsed = try parse_module(source, vm.allow_natives)
-    let (arena, prog) = match parsed {
-        .Ok(p) => p
-        .Err(pe) => {
-            fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "${pe.message} (line ${pe.line})")
+/// Parses, links, compiles, and executes an ES module with full `import`/`export`/`import.meta`/dynamic `import()`
+/// support and ARM64 JIT & OSR enabled.
+pub fn Vm.eval_module_with_path_jit(
+    mut vm: Vm,
+    source: str,
+    file_path: str,
+) -> Val needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
+    let abs_path = if file_path.len() > 0 {
+        std.sys.Fs.resolve(file_path) ?? esm_normalize_path(file_path)
+    } else {
+        ""
+    }
+    let ns_oid = vm.heap.alloc_obj(NO_OBJ, .Plain)
+    let path_sid = if abs_path.len() > 0 { vm.heap.strings.intern(abs_path) } else { STR_EMPTY }
+    if abs_path.len() > 0 {
+        vm.node.esm_cache.insert(path_sid, ns_oid)
+    }
+    let prev_file = vm.node.current_file.clone()
+    if abs_path.len() > 0 {
+        vm.node.current_file = abs_path.clone()
+    }
+    let prep_res = try esm_prepare_module(mut vm, source, abs_path, ns_oid)
+    let entry_idx = match prep_res {
+        .Ok(idx) => idx
+        .Err(e) => {
+            vm.node.current_file = prev_file
+            if abs_path.len() > 0 {
+                let _ = vm.node.esm_cache.remove(path_sid)
+            }
+            fail e
         }
     }
-    let compiled = try compile_program(arena, prog, mut vm.heap.strings)
-    let cprog = match compiled {
-        .Ok(cp) => cp
-        .Err(ce) => {
-            fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "${ce.message} (line ${ce.line})")
-        }
-    }
-    let entry_idx = vm_relocate_program(mut vm, move cprog)
     let entry_depth = vm.frames.len()
     let prev_eval = vm.in_eval
     vm.in_eval = false
     let push_res = try vm_push_js_frame(mut vm, entry_idx, NO_OBJ, Val.undefined(), Val.undefined(), [], false, 0)
     if push_res is .Err(e) {
         vm.in_eval = prev_eval
+        vm.node.current_file = prev_file
+        if abs_path.len() > 0 {
+            let _ = vm.node.esm_cache.remove(path_sid)
+        }
         fail e
     }
     let run_res = try vm_run_frames_jit(mut vm, entry_depth)
     vm.in_eval = prev_eval
+    vm.node.current_file = prev_file
     let res = match run_res {
         .Ok(v) => v
-        .Err(e) => fail e
+        .Err(e) => {
+            if abs_path.len() > 0 {
+                let _ = vm.node.esm_cache.remove(path_sid)
+            }
+            fail e
+        }
     }
+    esm_finalize_namespace(mut vm, ns_oid)
     if entry_depth == 0 {
         vm.drain_microtasks()
     }
     res
+}
+
+/// Parses, compiles, and executes an ES module in `vm` with ARM64 JIT & OSR enabled.
+pub fn Vm.eval_module_jit(mut vm: Vm, source: str) -> Val needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
+    let cur = vm.node.current_file.clone()
+    vm.eval_module_with_path_jit(source, cur)?
 }
 
 /// Parses, compiles, and executes a JavaScript script in `vm`, then drains the microtask queue.
@@ -1177,6 +1249,7 @@ pub fn Vm.eval_script(mut vm: Vm, source: str) -> Val needs { std.sys.Host } fai
             fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "${pe.message} (line ${pe.line})")
         }
     }
+    esm_rewrite_dynamic_imports(mut arena, vm.node.current_file.clone())
     let compiled = try compile_program(arena, prog, mut vm.heap.strings)
     let cprog = match compiled {
         .Ok(cp) => cp
@@ -1208,41 +1281,1202 @@ pub fn Vm.eval_script(mut vm: Vm, source: str) -> Val needs { std.sys.Host } fai
     res
 }
 
-/// Parses, compiles, and executes an ES module in `vm`, then drains the microtask queue.
-pub fn Vm.eval_module(mut vm: Vm, source: str) -> Val needs { std.sys.Host } fails { JsThrow } {
-    let parsed = try parse_module(source, vm.allow_natives)
-    let (arena, prog) = match parsed {
-        .Ok(p) => p
-        .Err(pe) => {
-            fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "${pe.message} (line ${pe.line})")
+/// Parses, links, compiles, and executes an ES module with full `import`/`export`/`import.meta`/dynamic `import()` support.
+pub fn Vm.eval_module_with_path(
+    mut vm: Vm,
+    source: str,
+    file_path: str,
+) -> Val needs { std.sys.Host } fails { JsThrow } {
+    let abs_path = if file_path.len() > 0 {
+        std.sys.Fs.resolve(file_path) ?? esm_normalize_path(file_path)
+    } else {
+        ""
+    }
+    let ns_oid = vm.heap.alloc_obj(NO_OBJ, .Plain)
+    let path_sid = if abs_path.len() > 0 { vm.heap.strings.intern(abs_path) } else { STR_EMPTY }
+    if abs_path.len() > 0 {
+        vm.node.esm_cache.insert(path_sid, ns_oid)
+    }
+    let prev_file = vm.node.current_file.clone()
+    if abs_path.len() > 0 {
+        vm.node.current_file = abs_path.clone()
+    }
+    let prep_res = try esm_prepare_module(mut vm, source, abs_path, ns_oid)
+    let entry_idx = match prep_res {
+        .Ok(idx) => idx
+        .Err(e) => {
+            vm.node.current_file = prev_file
+            if abs_path.len() > 0 {
+                let _ = vm.node.esm_cache.remove(path_sid)
+            }
+            fail e
         }
     }
-    let compiled = try compile_program(arena, prog, mut vm.heap.strings)
-    let cprog = match compiled {
-        .Ok(cp) => cp
-        .Err(ce) => {
-            fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "${ce.message} (line ${ce.line})")
-        }
-    }
-    let entry_idx = vm_relocate_program(mut vm, move cprog)
     let entry_depth = vm.frames.len()
     let prev_eval = vm.in_eval
     vm.in_eval = false
     let push_res = try vm_push_js_frame(mut vm, entry_idx, NO_OBJ, Val.undefined(), Val.undefined(), [], false, 0)
     if push_res is .Err(e) {
         vm.in_eval = prev_eval
+        vm.node.current_file = prev_file
+        if abs_path.len() > 0 {
+            let _ = vm.node.esm_cache.remove(path_sid)
+        }
         fail e
     }
     let run_res = try vm_run_frames(mut vm, entry_depth)
     vm.in_eval = prev_eval
+    vm.node.current_file = prev_file
     let res = match run_res {
         .Ok(v) => v
-        .Err(e) => fail e
+        .Err(e) => {
+            if abs_path.len() > 0 {
+                let _ = vm.node.esm_cache.remove(path_sid)
+            }
+            fail e
+        }
     }
+    esm_finalize_namespace(mut vm, ns_oid)
     if entry_depth == 0 {
         vm.drain_microtasks()
     }
     res
+}
+
+/// Parses, compiles, and executes an ES module in `vm`, then drains the microtask queue.
+pub fn Vm.eval_module(mut vm: Vm, source: str) -> Val needs { std.sys.Host } fails { JsThrow } {
+    let cur = vm.node.current_file.clone()
+    vm.eval_module_with_path(source, cur)?
+}
+
+// ============================================================================
+// ES Module Loader (Resolution, AST Lowering, Live Bindings, CJS<->ESM Interop)
+// ============================================================================
+
+priv enum EsmExportPlanKind {
+    Local { local: str }
+    FromDep { dep_idx: u32, imported: str }
+    FromDepNs { dep_idx: u32 }
+}
+
+priv struct EsmExportPlan {
+    pub exported: str
+    pub kind: EsmExportPlanKind
+}
+
+priv fn esm_strip_shebang(src: str) -> str {
+    if !src.starts_with("#!") {
+        return src.clone()
+    }
+    let n = src.len()
+    let i: u64 = 2
+    while i < n && src.byte(i) != '\n' {
+        i += 1
+    }
+    if i < n {
+        src[i..n].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn esm_is_regular_file(p: str) -> bool needs { std.sys.Host } {
+    match try std.sys.Fs.stat(p) {
+        .Ok(st) => {
+            if st.kind == .File {
+                return true
+            }
+            if st.kind == .Symlink {
+                if (try std.sys.Fs.resolve(p)) is .Ok(target) {
+                    if (try std.sys.Fs.stat(target)) is .Ok(tst) {
+                        return tst.kind == .File
+                    }
+                }
+            }
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn esm_dirname(p: str) -> str {
+    let n = p.len()
+    if n == 0 { return "." }
+    let end = n
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 && p.byte(i - 1) != '/' {
+        i -= 1
+    }
+    if i == 0 { return "." }
+    if i == 1 { return "/" }
+    p[0..i - 1].clone()
+}
+
+priv fn esm_normalize_path(p: str) -> str {
+    let n = p.len()
+    if n == 0 { return "." }
+    let is_abs = p.byte(0) == '/'
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        while i < n && p.byte(i) == '/' {
+            i += 1
+        }
+        let start = i
+        while i < n && p.byte(i) != '/' {
+            i += 1
+        }
+        if i > start {
+            let seg = p[start..i].clone()
+            if seg == "." {
+                // skip
+            } else if seg == ".." {
+                if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                    let _ = parts.pop() catch { std.NotFound => "" }
+                } else if !is_abs {
+                    parts.push("..")
+                }
+            } else {
+                parts.push(move seg)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 2)
+    if is_abs {
+        out.push_byte('/')
+    }
+    for k in 0..parts.len() {
+        if k > 0 {
+            out.push_byte('/')
+        }
+        out.push_str(parts[k])
+    }
+    let res = out.to_str() ?? ""
+    if res.len() == 0 {
+        return if is_abs { "/" } else { "." }
+    }
+    res
+}
+
+priv fn esm_join_two(base: str, rel: str) -> str {
+    if rel.len() == 0 { return esm_normalize_path(base) }
+    if rel.byte(0) == '/' { return esm_normalize_path(rel) }
+    if base.len() == 0 || base == "." { return esm_normalize_path(rel) }
+    if base.ends_with("/") {
+        return esm_normalize_path("${base}${rel}")
+    }
+    esm_normalize_path("${base}/${rel}")
+}
+
+priv fn esm_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_i32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_i32() }
+    -1
+}
+
+priv fn esm_file_url_to_path(url: str) -> str {
+    let raw = std.text.strip_prefix(url, "file://") ?? url
+    let raw2 = if raw.starts_with("localhost/") {
+        raw[9..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    let n = raw2.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = raw2.byte(i)
+        if ch == '%' && i + 2 < n {
+            let hi = esm_hex_val(raw2.byte(i + 1))
+            let lo = esm_hex_val(raw2.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    out.to_str() ?? raw2
+}
+
+priv fn esm_path_to_file_url(abs_path: str) -> str {
+    if abs_path.len() == 0 {
+        return ""
+    }
+    let hex_digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(abs_path.len() + 16)
+    out.push_str("file://")
+    if abs_path.byte(0) != '/' {
+        out.push_byte('/')
+    }
+    for i in 0..abs_path.len() {
+        let b = abs_path.byte(i)
+        if b == ' ' || b == '%' || b == '#' || b == '?' {
+            out.push_byte('%')
+            out.push_byte(hex_digits.byte(((b >> 4) & 0xF).to_u64()))
+            out.push_byte(hex_digits.byte((b & 0xF).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? "file://${abs_path}"
+}
+
+priv fn esm_read_pkg_json(mut vm: Vm, pkg_path: str) -> Option<Val> needs { std.sys.Host } {
+    if !esm_is_regular_file(pkg_path) {
+        return .None
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(pkg_path)
+    let .Some(txt) = raw_opt else { return .None }
+    match try json_parse_str(mut vm.heap, txt) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn esm_get_own_data(h: Heap, oid: u32, key: u64) -> Option<Val> {
+    if h.get_own_prop_entry(oid, key) is .Some(entry) {
+        if (entry.attrs & ATTR_ACCESSOR) == 0 && entry.slot.to_u64() < h.objects[oid.to_u64()].slots.len() {
+            return .Some(h.objects[oid.to_u64()].slots[entry.slot.to_u64()])
+        }
+    }
+    .None
+}
+
+priv fn esm_resolve_pkg_exports_target(mut vm: Vm, val: Val) -> Option<str> {
+    if val.is_string() {
+        return .Some(vm.heap.strings.to_utf8(val.as_id()))
+    }
+    if val.is_object() {
+        let oid = val.as_id()
+        let conds: [str; 3] = ["import", "node", "default"]
+        for i in 0..3u64 {
+            let sid = vm.heap.strings.intern(conds[i])
+            if esm_get_own_data(vm.heap, oid, prop_key_str(sid)) is .Some(cv) {
+                if esm_resolve_pkg_exports_target(mut vm, cv) is .Some(t) {
+                    return .Some(t)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn esm_resolve_pkg_exports(mut vm: Vm, exp_val: Val, subpath: str) -> Option<str> {
+    if exp_val.is_string() {
+        if subpath == "." {
+            return .Some(vm.heap.strings.to_utf8(exp_val.as_id()))
+        }
+        return .None
+    }
+    if exp_val.is_object() {
+        let oid = exp_val.as_id()
+        let sub_sid = vm.heap.strings.intern(subpath)
+        if esm_get_own_data(vm.heap, oid, prop_key_str(sub_sid)) is .Some(sv) {
+            return esm_resolve_pkg_exports_target(mut vm, sv)
+        }
+        if subpath == "." {
+            return esm_resolve_pkg_exports_target(mut vm, exp_val)
+        }
+    }
+    .None
+}
+
+priv fn esm_try_file(base: str) -> Option<str> needs { std.sys.Host } {
+    if esm_is_regular_file(base) {
+        return .Some(std.sys.Fs.resolve(base) ?? esm_normalize_path(base))
+    }
+    let exts: [str; 4] = [".mjs", ".js", ".cjs", ".json"]
+    for i in 0..4u64 {
+        let cand = "${base}${exts[i]}"
+        if esm_is_regular_file(cand) {
+            return .Some(std.sys.Fs.resolve(cand) ?? esm_normalize_path(cand))
+        }
+    }
+    .None
+}
+
+priv fn esm_try_dir(mut vm: Vm, dir: str) -> Option<str> needs { std.sys.Host } {
+    let pkg_path = esm_join_two(dir, "package.json")
+    if esm_read_pkg_json(mut vm, pkg_path) is .Some(pkg) {
+        if pkg.is_object() {
+            let poid = pkg.as_id()
+            let exp_sid = vm.heap.strings.intern("exports")
+            if esm_get_own_data(vm.heap, poid, prop_key_str(exp_sid)) is .Some(ev) {
+                if esm_resolve_pkg_exports(mut vm, ev, ".") is .Some(target) {
+                    let joined = esm_join_two(dir, target)
+                    if esm_try_file(joined) is .Some(f) {
+                        return .Some(f)
+                    }
+                }
+            }
+            let mod_sid = vm.heap.strings.intern("module")
+            if esm_get_own_data(vm.heap, poid, prop_key_str(mod_sid)) is .Some(mv) {
+                if mv.is_string() {
+                    let joined = esm_join_two(dir, vm.heap.strings.to_utf8(mv.as_id()))
+                    if esm_try_file(joined) is .Some(f) {
+                        return .Some(f)
+                    }
+                }
+            }
+            let main_sid = vm.heap.strings.intern("main")
+            if esm_get_own_data(vm.heap, poid, prop_key_str(main_sid)) is .Some(mv) {
+                if mv.is_string() {
+                    let joined = esm_join_two(dir, vm.heap.strings.to_utf8(mv.as_id()))
+                    if esm_try_file(joined) is .Some(f) {
+                        return .Some(f)
+                    }
+                    let idx_mjs = esm_join_two(joined, "index.mjs")
+                    if esm_is_regular_file(idx_mjs) {
+                        return .Some(std.sys.Fs.resolve(idx_mjs) ?? idx_mjs)
+                    }
+                    let idx_js = esm_join_two(joined, "index.js")
+                    if esm_is_regular_file(idx_js) {
+                        return .Some(std.sys.Fs.resolve(idx_js) ?? idx_js)
+                    }
+                }
+            }
+        }
+    }
+    let idxs: [str; 4] = ["index.mjs", "index.js", "index.cjs", "index.json"]
+    for i in 0..4u64 {
+        let cand = esm_join_two(dir, idxs[i])
+        if esm_is_regular_file(cand) {
+            return .Some(std.sys.Fs.resolve(cand) ?? cand)
+        }
+    }
+    .None
+}
+
+priv fn esm_split_pkg_spec(spec: str) -> (str, str) {
+    let n = spec.len()
+    if n == 0 { return ("", "") }
+    if spec.byte(0) == '@' {
+        let s1: u64 = 0
+        while s1 < n && spec.byte(s1) != '/' { s1 += 1 }
+        if s1 >= n { return (spec.clone(), "") }
+        let s2 = s1 + 1
+        while s2 < n && spec.byte(s2) != '/' { s2 += 1 }
+        if s2 >= n { return (spec.clone(), "") }
+        return (spec[0..s2].clone(), spec[s2 + 1..n].clone())
+    }
+    let s1: u64 = 0
+    while s1 < n && spec.byte(s1) != '/' { s1 += 1 }
+    if s1 >= n { return (spec.clone(), "") }
+    (spec[0..s1].clone(), spec[s1 + 1..n].clone())
+}
+
+priv fn esm_resolve_specifier(mut vm: Vm, spec: str, referrer_file: str) -> Option<str> needs { std.sys.Host } {
+    if spec.len() == 0 {
+        return .None
+    }
+    let base_dir = if referrer_file.len() > 0 {
+        esm_dirname(referrer_file)
+    } else if vm.node.cwd.len() > 0 {
+        vm.node.cwd.clone()
+    } else {
+        std.sys.Fs.resolve(".") ?? "."
+    }
+
+    if spec.starts_with("file://") {
+        let fp = esm_file_url_to_path(spec)
+        if esm_try_file(fp) is .Some(f) { return .Some(f) }
+        return esm_try_dir(mut vm, fp)
+    }
+
+    let is_abs = spec.byte(0) == '/'
+    let is_rel = spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")
+    if is_abs || is_rel {
+        let target = if is_abs { esm_normalize_path(spec) } else { esm_join_two(base_dir, spec) }
+        if esm_try_file(target) is .Some(f) { return .Some(f) }
+        return esm_try_dir(mut vm, target)
+    }
+
+    // Bare specifier: search node_modules upward from base_dir.
+    let (pkg_name, subpath) = esm_split_pkg_spec(spec)
+    let cur = esm_normalize_path(base_dir)
+    let guard: u32 = 0
+    while guard < 128 {
+        guard += 1
+        let nm_dir = esm_join_two(cur, "node_modules")
+        let pkg_dir = esm_join_two(nm_dir, pkg_name)
+        if subpath.len() > 0 {
+            let pkg_json = esm_join_two(pkg_dir, "package.json")
+            if esm_read_pkg_json(mut vm, pkg_json) is .Some(pkg) {
+                if pkg.is_object() {
+                    let exp_sid = vm.heap.strings.intern("exports")
+                    if esm_get_own_data(vm.heap, pkg.as_id(), prop_key_str(exp_sid)) is .Some(ev) {
+                        if esm_resolve_pkg_exports(mut vm, ev, "./${subpath}") is .Some(target) {
+                            let joined = esm_join_two(pkg_dir, target)
+                            if esm_try_file(joined) is .Some(f) { return .Some(f) }
+                        }
+                    }
+                }
+            }
+            let full = esm_join_two(nm_dir, spec)
+            if esm_try_file(full) is .Some(f) { return .Some(f) }
+            if esm_try_dir(mut vm, full) is .Some(f) { return .Some(f) }
+        } else {
+            if esm_try_file(pkg_dir) is .Some(f) { return .Some(f) }
+            if esm_try_dir(mut vm, pkg_dir) is .Some(f) { return .Some(f) }
+        }
+        let parent = esm_dirname(cur)
+        if parent == cur { break }
+        cur = parent
+    }
+    .None
+}
+
+priv fn esm_nearest_pkg_type(mut vm: Vm, start_dir: str) -> str needs { std.sys.Host } {
+    let cur = esm_normalize_path(start_dir)
+    let guard: u32 = 0
+    while guard < 64 {
+        guard += 1
+        let pkg_path = esm_join_two(cur, "package.json")
+        if esm_is_regular_file(pkg_path) {
+            if esm_read_pkg_json(mut vm, pkg_path) is .Some(pkg) {
+                if pkg.is_object() {
+                    let type_sid = vm.heap.strings.intern("type")
+                    if esm_get_own_data(vm.heap, pkg.as_id(), prop_key_str(type_sid)) is .Some(tv) {
+                        if tv.is_string() {
+                            return vm.heap.strings.to_utf8(tv.as_id())
+                        }
+                    }
+                }
+            }
+            return ""
+        }
+        let parent = esm_dirname(cur)
+        if parent == cur { break }
+        cur = parent
+    }
+    ""
+}
+
+priv fn esm_str_cmp_ascii(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let m = if al < bl { al } else { bl }
+    for i in 0..m {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
+}
+
+priv fn esm_finalize_namespace(mut vm: Vm, ns_oid: u32) {
+    let mod_str = vm.heap.strings.intern("Module")
+    let _ = vm.heap.define_own_data_prop(ns_oid, prop_key_sym(SYM_TO_STRING_TAG), Val.string(mod_str), ATTR_CONST)
+    vm.heap.objects[ns_oid.to_u64()].extensible = false
+}
+
+priv fn esm_make_namespace_from_value(mut vm: Vm, exports_val: Val) -> u32 needs { std.sys.Host } fails { JsThrow } {
+    let ns_oid = vm.heap.alloc_obj(NO_OBJ, .Plain)
+    let names: Vec<str> = ["default"]
+    let vals: Vec<Val> = [exports_val]
+    if exports_val.is_object() {
+        let eoid = exports_val.as_id()
+        let is_fn = val_is_callable(vm.heap, exports_val)
+        // Include non-enumerable own string keys so built-in methods defined with `ATTR_METHOD`
+        // (e.g. `node:path` `basename`, `node:fs` `readFileSync`) are exposed as named ESM exports!
+        let keys = vm.heap.own_keys(eoid, true, false)
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if !prop_key_is_sym(k) {
+                let kstr = vm.heap.strings.to_utf8(prop_key_id(k))
+                if kstr != "default" && kstr != "__esModule"
+                    && !(is_fn && (kstr == "prototype" || kstr == "length" || kstr == "name"))
+                {
+                    let v = vm_get_prop_on_obj(mut vm, eoid, exports_val, k)?
+                    names.push(move kstr)
+                    vals.push(v)
+                }
+            }
+        }
+    }
+    // Sort keys alphabetically (ECMA-262 ModuleNamespaceCreate order).
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(names.len())
+    for i in 0..names.len() { idxs.push(i) }
+    idxs.sort_by { a, b => esm_str_cmp_ascii(names[a], names[b]) }
+    for i in 0..idxs.len() {
+        let idx = idxs[i]
+        let ksid = vm.heap.strings.intern(names[idx])
+        let _ = vm.heap.define_own_data_prop(ns_oid, prop_key_str(ksid), vals[idx], ATTR_ENUMERABLE)
+    }
+    esm_finalize_namespace(mut vm, ns_oid)
+    ns_oid
+}
+
+priv fn esm_make_import_meta(mut vm: Vm, abs_path: str) -> u32 {
+    let meta_oid = vm.heap.alloc_obj(NO_OBJ, .Plain)
+    let url_str = esm_path_to_file_url(abs_path)
+    let dir_str = if abs_path.len() > 0 {
+        esm_dirname(abs_path)
+    } else if vm.node.cwd.len() > 0 {
+        vm.node.cwd.clone()
+    } else {
+        "."
+    }
+    let url_sid = vm.heap.strings.intern(url_str)
+    let fn_sid = vm.heap.strings.intern(abs_path)
+    let dn_sid = vm.heap.strings.intern(dir_str)
+    let _ = vm.heap.define_own_data_prop(meta_oid, prop_key_str(vm.heap.strings.intern("url")), Val.string(url_sid), ATTR_DEFAULT)
+    let _ = vm.heap.define_own_data_prop(meta_oid, prop_key_str(vm.heap.strings.intern("filename")), Val.string(fn_sid), ATTR_DEFAULT)
+    let _ = vm.heap.define_own_data_prop(meta_oid, prop_key_str(vm.heap.strings.intern("dirname")), Val.string(dn_sid), ATTR_DEFAULT)
+    let res_base = vm.heap.alloc_native_fn(NATIVE_ID_ESM_META_RESOLVE, vm.heap.strings.intern("resolve"), 1, false)
+    let res_fn = vm.heap.alloc_bound_fn(res_base, Val.string(fn_sid), [])
+    let _ = vm.heap.define_own_data_prop(meta_oid, prop_key_str(vm.heap.strings.intern("resolve")), Val.object(res_fn), ATTR_DEFAULT)
+    meta_oid
+}
+
+priv fn esm_rewrite_dynamic_imports(mut arena: AstArena, referrer_path: str) {
+    let n = arena.exprs.len()
+    for i in 0..n {
+        let dyn_info: Option<(ExprId, ExprId, Span)> = match arena.exprs[i] {
+            .DynamicImport { source, options, span } => .Some((source, options, span))
+            _ => .None
+        }
+        if dyn_info is .Some((source, options, span)) {
+            let ref_expr = arena.add_expr(Expr.Str { value: referrer_path.clone(), span })
+            let args: Vec<ExprId> = if ExprId.is_some(options) {
+                [source, ref_expr, options]
+            } else {
+                [source, ref_expr]
+            }
+            arena.exprs[i] = Expr.V8Intrinsic {
+                name: "__aorta_dynamic_import__"
+                args: move args
+                span
+            }
+        }
+    }
+}
+
+priv fn esm_rewrite_meta_and_dynamic(mut arena: AstArena, mod_slot: u32, referrer_path: str) {
+    let n = arena.exprs.len()
+    for i in 0..n {
+        let meta_span: Option<Span> = match arena.exprs[i] {
+            .ImportMeta { span } => .Some(span)
+            _ => .None
+        }
+        if meta_span is .Some(span) {
+            let slot_expr = arena.add_expr(Expr.Num { value: mod_slot.to_f64(), span })
+            arena.exprs[i] = Expr.V8Intrinsic {
+                name: "__aorta_import_meta__"
+                args: [slot_expr]
+                span
+            }
+            continue
+        }
+        let dyn_info: Option<(ExprId, ExprId, Span)> = match arena.exprs[i] {
+            .DynamicImport { source, options, span } => .Some((source, options, span))
+            _ => .None
+        }
+        if dyn_info is .Some((source, options, span)) {
+            let ref_expr = arena.add_expr(Expr.Str { value: referrer_path.clone(), span })
+            let args: Vec<ExprId> = if ExprId.is_some(options) {
+                [source, ref_expr, options]
+            } else {
+                [source, ref_expr]
+            }
+            arena.exprs[i] = Expr.V8Intrinsic {
+                name: "__aorta_dynamic_import__"
+                args: move args
+                span
+            }
+        }
+    }
+}
+
+priv fn esm_collect_pat_names(arena: AstArena, pid: PatId, mut out: Vec<str>) {
+    if PatId.is_none(pid) { return }
+    match arena.pat(pid) {
+        .Ident { name, .. } => {
+            if name.len() > 0 { out.push(name.clone()) }
+        }
+        .Assign { left, .. } => {
+            esm_collect_pat_names(arena, left, mut out)
+        }
+        .Rest { arg, .. } => {
+            esm_collect_pat_names(arena, arg, mut out)
+        }
+        .Array { elems, .. } => {
+            for i in 0..elems.len() {
+                esm_collect_pat_names(arena, elems[i], mut out)
+            }
+        }
+        .Object { props, .. } => {
+            for i in 0..props.len() {
+                esm_collect_pat_names(arena, props[i].value, mut out)
+            }
+        }
+        .Expr { .. } => {}
+    }
+}
+
+priv fn esm_find_or_add_dep(mut dep_specs: Vec<str>, spec: str) -> u32 {
+    for i in 0..dep_specs.len() {
+        if dep_specs[i] == spec {
+            return i.to_u32()
+        }
+    }
+    let idx = dep_specs.len().to_u32()
+    dep_specs.push(spec.clone())
+    idx
+}
+
+priv fn esm_export_plan_has(plans: Vec<EsmExportPlan>, name: str) -> bool {
+    for i in 0..plans.len() {
+        if plans[i].exported == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn esm_load_cjs_via_require(mut vm: Vm, abs_path: str, referrer_file: str) -> Val needs { std.sys.Host } fails { JsThrow } {
+    let mod_builtin = node_load_builtin(mut vm, "node:module")?
+    if mod_builtin is .Some(mod_ctor) && mod_ctor.is_object() {
+        let cr_sid = vm.heap.strings.intern("createRequire")
+        let cr_fn = vm_get_prop_on_obj(mut vm, mod_ctor.as_id(), mod_ctor, prop_key_str(cr_sid))?
+        if val_is_callable(vm.heap, cr_fn) {
+            let base = if referrer_file.len() > 0 { referrer_file } else { abs_path }
+            let base_val = Val.string(vm.heap.strings.intern(base))
+            let req_fn = vm.call_val(cr_fn, mod_ctor, [base_val])?
+            let target_val = Val.string(vm.heap.strings.intern(abs_path))
+            return vm.call_val(req_fn, Val.undefined(), [target_val])?
+        }
+    }
+    fail vm.throw_error(vm.heap.error_proto, "Error", "Unable to load CommonJS module '${abs_path}'")
+}
+
+/// Resolves, loads (with caching and CJS<->ESM interop), and returns the Module Namespace Object ID.
+priv fn esm_load_module_ns(mut vm: Vm, spec: str, referrer_file: str) -> u32 needs { std.sys.Host } fails { JsThrow } {
+    // 1. Node built-in modules (`node:*` or bare built-in name).
+    if node_load_builtin(mut vm, spec)? is .Some(builtin_exports) {
+        let canon = std.text.strip_prefix(spec, "node:") ?? spec
+        let cache_sid = vm.heap.strings.intern("node:${canon}")
+        if vm.node.esm_cache.lookup(cache_sid) is .Some(cached_ns) {
+            return cached_ns
+        }
+        let ns_oid = esm_make_namespace_from_value(mut vm, builtin_exports)?
+        vm.node.esm_cache.insert(cache_sid, ns_oid)
+        return ns_oid
+    }
+    if spec.starts_with("node:") {
+        let err = vm.throw_error(vm.heap.error_proto, "Error", "No such built-in module: ${spec}")
+        if err.value.is_object() {
+            let code_sid = vm.heap.strings.intern("ERR_UNKNOWN_BUILTIN_MODULE")
+            let _ = vm.heap.define_own_data_prop(err.value.as_id(), prop_key_str(vm.heap.strings.intern("code")), Val.string(code_sid), ATTR_DEFAULT)
+        }
+        fail err
+    }
+
+    // 2. File / package specifier resolution.
+    let resolved_opt = esm_resolve_specifier(mut vm, spec, referrer_file)
+    let .Some(abs_path) = resolved_opt else {
+        let err = vm.throw_error(vm.heap.error_proto, "Error", "Cannot find module '${spec}' imported from '${referrer_file}'")
+        if err.value.is_object() {
+            let code_sid = vm.heap.strings.intern("ERR_MODULE_NOT_FOUND")
+            let _ = vm.heap.define_own_data_prop(err.value.as_id(), prop_key_str(vm.heap.strings.intern("code")), Val.string(code_sid), ATTR_DEFAULT)
+        }
+        fail err
+    }
+
+    let path_sid = vm.heap.strings.intern(abs_path)
+    if vm.node.esm_cache.lookup(path_sid) is .Some(cached_ns) {
+        return cached_ns
+    }
+
+    // 3. JSON module.
+    if abs_path.ends_with(".json") {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(abs_path)
+        let .Some(txt) = raw_opt else {
+            fail vm.throw_error(vm.heap.error_proto, "Error", "Cannot read JSON module '${abs_path}'")
+        }
+        let parsed = match try json_parse_str(mut vm.heap, txt) {
+            .Ok(v) => v
+            .Err(je) => fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "${abs_path}: ${je.message}")
+        }
+        let ns_oid = vm.heap.alloc_obj(NO_OBJ, .Plain)
+        let _ = vm.heap.define_own_data_prop(ns_oid, prop_key_str(STR_DEFAULT), parsed, ATTR_ENUMERABLE)
+        esm_finalize_namespace(mut vm, ns_oid)
+        vm.node.esm_cache.insert(path_sid, ns_oid)
+        return ns_oid
+    }
+
+    // 4. Determine ESM vs CJS format.
+    let dir = esm_dirname(abs_path)
+    let is_cjs = abs_path.ends_with(".cjs")
+    let is_esm = abs_path.ends_with(".mjs")
+    if !is_cjs && !is_esm {
+        let pkg_type = esm_nearest_pkg_type(mut vm, dir)
+        if pkg_type == "module" {
+            is_esm = true
+        } else if pkg_type == "commonjs" {
+            is_cjs = true
+        } else {
+            // Detect ES module syntax in extensionless / untyped `.js` files.
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(abs_path)
+            if raw_opt is .Some(raw_src) {
+                let clean = esm_strip_shebang(raw_src)
+                if (try parse_module(clean, vm.allow_natives)) is .Ok((peek_arena, peek_prog)) {
+                    let has_esm = false
+                    for si in 0..peek_prog.body.len() {
+                        match peek_arena.stmt(peek_prog.body[si]) {
+                            .ImportDecl { .. } | .ExportNamed { .. } | .ExportDefault { .. } | .ExportAll { .. } => {
+                                has_esm = true
+                                break
+                            }
+                            _ => {}
+                        }
+                    }
+                    if has_esm {
+                        is_esm = true
+                    } else {
+                        is_cjs = true
+                    }
+                } else {
+                    is_cjs = true
+                }
+            } else {
+                is_cjs = true
+            }
+        }
+    }
+
+    // 5. CJS -> ESM interop.
+    if is_cjs {
+        let cjs_exports = esm_load_cjs_via_require(mut vm, abs_path, referrer_file)?
+        let ns_oid = esm_make_namespace_from_value(mut vm, cjs_exports)?
+        vm.node.esm_cache.insert(path_sid, ns_oid)
+        return ns_oid
+    }
+
+    // 6. Native ESM evaluation.
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(abs_path)
+    let .Some(raw_src) = raw_opt else {
+        fail vm.throw_error(vm.heap.error_proto, "Error", "Cannot read ES module '${abs_path}'")
+    }
+    let _ = vm.eval_module_with_path(raw_src, abs_path)?
+    if vm.node.esm_cache.lookup(path_sid) is .Some(ns_oid) {
+        return ns_oid
+    }
+    let empty_ns = vm.heap.alloc_obj(NO_OBJ, .Plain)
+    esm_finalize_namespace(mut vm, empty_ns)
+    empty_ns
+}
+
+/// Parses, resolves dependencies, lowers all ESM syntax in the AST, compiles, and relocates the module.
+priv fn esm_prepare_module(
+    mut vm: Vm,
+    source: str,
+    abs_path: str,
+    ns_oid: u32,
+) -> u32 needs { std.sys.Host } fails { JsThrow } {
+    let clean_src = esm_strip_shebang(source)
+    let parsed = try parse_module(clean_src, vm.allow_natives)
+    let (arena, prog) = match parsed {
+        .Ok(p) => p
+        .Err(pe) => {
+            fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "${pe.message} (line ${pe.line})")
+        }
+    }
+
+    let mod_slot: u32 = vm.node.esm_namespaces.len().to_u32()
+    let meta_oid = esm_make_import_meta(mut vm, abs_path)
+    vm.node.esm_namespaces.push(ns_oid)
+    vm.node.esm_metas.push(meta_oid)
+    vm.node.esm_dep_lists.push([])
+
+    // 1. Collect all static dependency specifiers in source order.
+    let dep_specs: Vec<str> = []
+    for i in 0..prog.body.len() {
+        let sid = prog.body[i]
+        match arena.stmt(sid) {
+            .ImportDecl { source: src_spec, .. } => {
+                let _ = esm_find_or_add_dep(mut dep_specs, src_spec.clone())
+            }
+            .ExportNamed { source: src_spec, .. } => {
+                if src_spec.len() > 0 {
+                    let _ = esm_find_or_add_dep(mut dep_specs, src_spec.clone())
+                }
+            }
+            .ExportAll { source: src_spec, .. } => {
+                let _ = esm_find_or_add_dep(mut dep_specs, src_spec.clone())
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Recursively resolve & load every static dependency module.
+    let dep_ns_ids: Vec<u32> = Vec.with_capacity<u32>(dep_specs.len())
+    for i in 0..dep_specs.len() {
+        let dep_ns = esm_load_module_ns(mut vm, dep_specs[i], abs_path)?
+        dep_ns_ids.push(dep_ns)
+    }
+    vm.node.esm_dep_lists[mod_slot.to_u64()] = dep_ns_ids.clone()
+
+    // 3. Rewrite `import.meta` and dynamic `import(...)` everywhere in the AST.
+    esm_rewrite_meta_and_dynamic(mut arena, mod_slot, abs_path)
+
+    // 4. Lower static `import` / `export` statements into a strict module wrapper function.
+    let prologue_stmts: Vec<StmtId> = []
+    let body_stmts: Vec<StmtId> = []
+    let export_plans: Vec<EsmExportPlan> = []
+    let star_deps: Vec<u32> = []
+    let mod_slot_f = mod_slot.to_f64()
+
+    for i in 0..prog.body.len() {
+        let stmt_id = prog.body[i]
+        let tag: u8 = match arena.stmt(stmt_id) {
+            .ImportDecl { .. } => 1
+            .ExportNamed { .. } => 2
+            .ExportDefault { .. } => 3
+            .ExportAll { .. } => 4
+            _ => 0
+        }
+
+        if tag == 0 {
+            body_stmts.push(stmt_id)
+            continue
+        }
+
+        if tag == 1 {
+            // `import ... from 'spec'`
+            let src_spec = ""
+            let spec_count: u64 = 0
+            let imp_locals: Vec<str> = []
+            let imp_names: Vec<str> = []
+            let imp_is_ns: Vec<bool> = []
+            let imp_spans: Vec<Span> = []
+            if arena.stmt(stmt_id) is .ImportDecl { source: s, specifiers, .. } {
+                src_spec = s.clone()
+                spec_count = specifiers.len()
+                for k in 0..spec_count {
+                    imp_locals.push(specifiers[k].local.clone())
+                    imp_names.push(if specifiers[k].is_default { "default" } else { specifiers[k].imported.clone() })
+                    imp_is_ns.push(specifiers[k].is_namespace)
+                    imp_spans.push(specifiers[k].span)
+                }
+            }
+            let dep_idx = esm_find_or_add_dep(mut dep_specs, src_spec)
+            for k in 0..spec_count {
+                let sp = imp_spans[k]
+                let e_slot = arena.add_expr(Expr.Num { value: mod_slot_f, span: sp })
+                let e_dep = arena.add_expr(Expr.Num { value: dep_idx.to_f64(), span: sp })
+                let init_expr = if imp_is_ns[k] {
+                    arena.add_expr(Expr.V8Intrinsic {
+                        name: "__aorta_esm_dep__"
+                        args: [e_slot, e_dep]
+                        span: sp
+                    })
+                } else {
+                    let e_key = arena.add_expr(Expr.Str { value: imp_names[k].clone(), span: sp })
+                    arena.add_expr(Expr.V8Intrinsic {
+                        name: "__aorta_esm_get__"
+                        args: [e_slot, e_dep, e_key]
+                        span: sp
+                    })
+                }
+                let pat = arena.add_pat(Pat.Ident { name: imp_locals[k].clone(), span: sp })
+                let vd = VarDeclarator { pat, init: init_expr, span: sp }
+                let st = arena.add_stmt(Stmt.VarDecl { kind: VarKind.Const, decls: [vd], span: sp })
+                prologue_stmts.push(st)
+            }
+            continue
+        }
+
+        if tag == 2 {
+            // `export ...` (declaration, local export list, or re-export from dep)
+            let decl_id = NO_STMT
+            let src_spec = ""
+            let locals: Vec<str> = []
+            let exporteds: Vec<str> = []
+            if arena.stmt(stmt_id) is .ExportNamed { decl, specifiers, source: s, .. } {
+                decl_id = decl
+                src_spec = s.clone()
+                for k in 0..specifiers.len() {
+                    locals.push(specifiers[k].local.clone())
+                    exporteds.push(specifiers[k].exported.clone())
+                }
+            }
+            if src_spec.len() > 0 {
+                let dep_idx = esm_find_or_add_dep(mut dep_specs, src_spec)
+                for k in 0..locals.len() {
+                    export_plans.push(EsmExportPlan {
+                        exported: exporteds[k].clone()
+                        kind: .FromDep { dep_idx, imported: locals[k].clone() }
+                    })
+                }
+            } else if StmtId.is_some(decl_id) {
+                let decl_names: Vec<str> = []
+                match arena.stmt(decl_id) {
+                    .VarDecl { decls, .. } => {
+                        for k in 0..decls.len() {
+                            esm_collect_pat_names(arena, decls[k].pat, mut decl_names)
+                        }
+                    }
+                    .FuncDecl { id, .. } => {
+                        let fname = arena.func(id).name.clone()
+                        if fname.len() > 0 { decl_names.push(move fname) }
+                    }
+                    .ClassDecl { data, .. } => {
+                        if data.name.len() > 0 { decl_names.push(data.name.clone()) }
+                    }
+                    _ => {}
+                }
+                for k in 0..decl_names.len() {
+                    export_plans.push(EsmExportPlan {
+                        exported: decl_names[k].clone()
+                        kind: .Local { local: decl_names[k].clone() }
+                    })
+                }
+                body_stmts.push(decl_id)
+            } else {
+                for k in 0..locals.len() {
+                    export_plans.push(EsmExportPlan {
+                        exported: exporteds[k].clone()
+                        kind: .Local { local: locals[k].clone() }
+                    })
+                }
+            }
+            continue
+        }
+
+        if tag == 3 {
+            // `export default ...`
+            let def_expr = NO_EXPR
+            let def_decl = NO_STMT
+            let def_span = EMPTY_SPAN
+            if arena.stmt(stmt_id) is .ExportDefault { expr, decl, span } {
+                def_expr = expr
+                def_decl = decl
+                def_span = span
+            }
+            if StmtId.is_some(def_decl) {
+                let is_named = false
+                let named_ident = ""
+                let anon_func_id = NO_FUNC
+                let is_anon_class = false
+                match arena.stmt(def_decl) {
+                    .FuncDecl { id, .. } => {
+                        let fn_name = arena.func(id).name.clone()
+                        if fn_name.len() > 0 {
+                            is_named = true
+                            named_ident = move fn_name
+                        } else {
+                            anon_func_id = id
+                        }
+                    }
+                    .ClassDecl { data, .. } => {
+                        if data.name.len() > 0 {
+                            is_named = true
+                            named_ident = data.name.clone()
+                        } else {
+                            is_anon_class = true
+                        }
+                    }
+                    _ => {}
+                }
+                if is_named {
+                    body_stmts.push(def_decl)
+                    export_plans.push(EsmExportPlan {
+                        exported: "default"
+                        kind: .Local { local: move named_ident }
+                    })
+                } else if FuncId.is_some(anon_func_id) {
+                    let fexpr = arena.add_expr(Expr.Func { id: anon_func_id, span: def_span })
+                    let pat = arena.add_pat(Pat.Ident { name: "__aorta_esm_default__", span: def_span })
+                    let vd = VarDeclarator { pat, init: fexpr, span: def_span }
+                    let st = arena.add_stmt(Stmt.VarDecl { kind: VarKind.Const, decls: [vd], span: def_span })
+                    body_stmts.push(st)
+                    export_plans.push(EsmExportPlan {
+                        exported: "default"
+                        kind: .Local { local: "__aorta_esm_default__" }
+                    })
+                } else if is_anon_class {
+                    // Bind anonymous default class under `__aorta_esm_default__`.
+                    let new_stmt_opt: Option<Stmt> = match arena.stmt(def_decl) {
+                        .ClassDecl { data, span: cspan } => {
+                            let renamed = ClassData {
+                                name: "__aorta_esm_default__"
+                                super_class: data.super_class
+                                members: data.members.clone()
+                                span: data.span
+                            }
+                            .Some(Stmt.ClassDecl { data: move renamed, span: cspan })
+                        }
+                        _ => .None
+                    }
+                    if new_stmt_opt is .Some(ns) {
+                        let st = arena.add_stmt(move ns)
+                        body_stmts.push(st)
+                    }
+                    export_plans.push(EsmExportPlan {
+                        exported: "default"
+                        kind: .Local { local: "__aorta_esm_default__" }
+                    })
+                }
+            } else if ExprId.is_some(def_expr) {
+                let pat = arena.add_pat(Pat.Ident { name: "__aorta_esm_default__", span: def_span })
+                let vd = VarDeclarator { pat, init: def_expr, span: def_span }
+                let st = arena.add_stmt(Stmt.VarDecl { kind: VarKind.Const, decls: [vd], span: def_span })
+                body_stmts.push(st)
+                export_plans.push(EsmExportPlan {
+                    exported: "default"
+                    kind: .Local { local: "__aorta_esm_default__" }
+                })
+            }
+            continue
+        }
+
+        if tag == 4 {
+            // `export * [as ns] from 'spec'`
+            let src_spec = ""
+            let exp_ns = ""
+            if arena.stmt(stmt_id) is .ExportAll { source: s, exported, .. } {
+                src_spec = s.clone()
+                exp_ns = exported.clone()
+            }
+            let dep_idx = esm_find_or_add_dep(mut dep_specs, src_spec)
+            if exp_ns.len() > 0 {
+                export_plans.push(EsmExportPlan {
+                    exported: move exp_ns
+                    kind: .FromDepNs { dep_idx }
+                })
+            } else {
+                star_deps.push(dep_idx)
+            }
+        }
+    }
+
+    // 5. Expand `export * from '...'` keys (excluding `"default"` and explicitly exported names).
+    for si in 0..star_deps.len() {
+        let dep_idx = star_deps[si]
+        let dep_ns = dep_ns_ids[dep_idx.to_u64()]
+        let keys = vm.heap.own_keys(dep_ns, false, false)
+        for ki in 0..keys.len() {
+            let k = keys[ki]
+            if !prop_key_is_sym(k) {
+                let kstr = vm.heap.strings.to_utf8(prop_key_id(k))
+                if kstr != "default" && !esm_export_plan_has(export_plans, kstr) {
+                    export_plans.push(EsmExportPlan {
+                        exported: kstr.clone()
+                        kind: .FromDep { dep_idx, imported: move kstr }
+                    })
+                }
+            }
+        }
+    }
+
+    // 6. Sort all export plans alphabetically and emit live-getter registrations in prologue!
+    export_plans.sort_by { a, b => esm_str_cmp_ascii(a.exported, b.exported) }
+    for i in 0..export_plans.len() {
+        let exp_name = export_plans[i].exported.clone()
+        let e_slot = arena.add_expr(Expr.Num { value: mod_slot_f, span: EMPTY_SPAN })
+        let e_exp = arena.add_expr(Expr.Str { value: exp_name, span: EMPTY_SPAN })
+        let reg_expr = match export_plans[i].kind {
+            .Local { local } => {
+                let id_expr = arena.add_expr(Expr.Ident { name: local.clone(), span: EMPTY_SPAN })
+                let getter_fid = arena.add_func(FuncData {
+                    name: ""
+                    params: []
+                    body_stmts: []
+                    body_expr: id_expr
+                    is_arrow: true
+                    is_async: false
+                    is_generator: false
+                    is_strict: true
+                    span: EMPTY_SPAN
+                })
+                let getter_expr = arena.add_expr(Expr.Func { id: getter_fid, span: EMPTY_SPAN })
+                arena.add_expr(Expr.V8Intrinsic {
+                    name: "__aorta_esm_export_getter__"
+                    args: [e_slot, e_exp, getter_expr]
+                    span: EMPTY_SPAN
+                })
+            }
+            .FromDep { dep_idx, imported } => {
+                let e_dep = arena.add_expr(Expr.Num { value: dep_idx.to_f64(), span: EMPTY_SPAN })
+                let e_imp = arena.add_expr(Expr.Str { value: imported.clone(), span: EMPTY_SPAN })
+                arena.add_expr(Expr.V8Intrinsic {
+                    name: "__aorta_esm_reexport__"
+                    args: [e_slot, e_exp, e_dep, e_imp]
+                    span: EMPTY_SPAN
+                })
+            }
+            .FromDepNs { dep_idx } => {
+                let e_dep = arena.add_expr(Expr.Num { value: dep_idx.to_f64(), span: EMPTY_SPAN })
+                arena.add_expr(Expr.V8Intrinsic {
+                    name: "__aorta_esm_reexport_ns__"
+                    args: [e_slot, e_exp, e_dep]
+                    span: EMPTY_SPAN
+                })
+            }
+        }
+        let st = arena.add_stmt(Stmt.Expr { expr: reg_expr, span: EMPTY_SPAN })
+        prologue_stmts.push(st)
+    }
+
+    // 7. Preserve completion value if the last body statement is an expression statement.
+    if body_stmts.len() > 0 {
+        let last_idx = body_stmts.len() - 1
+        let last_expr_opt: Option<(ExprId, Span)> = match arena.stmt(body_stmts[last_idx]) {
+            .Expr { expr, span } => .Some((expr, span))
+            _ => .None
+        }
+        if last_expr_opt is .Some((lexpr, lspan)) {
+            body_stmts[last_idx] = arena.add_stmt(Stmt.Return { arg: lexpr, span: lspan })
+        }
+    }
+
+    // 8. Wrap inside a strict isolated module function IIFE so top-level bindings never leak to globalThis.
+    let combined: Vec<StmtId> = Vec.with_capacity<StmtId>(prologue_stmts.len() + body_stmts.len())
+    for i in 0..prologue_stmts.len() { combined.push(prologue_stmts[i]) }
+    for i in 0..body_stmts.len() { combined.push(body_stmts[i]) }
+
+    let mod_fid = arena.add_func(FuncData {
+        name: "<module>"
+        params: []
+        body_stmts: move combined
+        body_expr: NO_EXPR
+        is_arrow: false
+        is_async: false
+        is_generator: false
+        is_strict: true
+        span: EMPTY_SPAN
+    })
+    let mod_fn_expr = arena.add_expr(Expr.Func { id: mod_fid, span: EMPTY_SPAN })
+    let mod_call_expr = arena.add_expr(Expr.Call {
+        callee: mod_fn_expr
+        args: []
+        optional: false
+        span: EMPTY_SPAN
+    })
+    let root_stmt = arena.add_stmt(Stmt.Expr { expr: mod_call_expr, span: EMPTY_SPAN })
+    let lowered_prog = Program {
+        body: [root_stmt]
+        is_module: false
+        is_strict: true
+    }
+
+    let compiled = try compile_program(arena, lowered_prog, mut vm.heap.strings)
+    let cprog = match compiled {
+        .Ok(cp) => cp
+        .Err(ce) => {
+            fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "${ce.message} (line ${ce.line})")
+        }
+    }
+    vm_relocate_program(mut vm, move cprog)
 }
 
 /// Parses, compiles, and returns a JS function created via `new Function(params, body)`.
@@ -4416,6 +5650,26 @@ priv fn vm_dispatch_vm_hook_inner(mut vm: Vm, fn_id: u32, this_val: Val, args: [
         return Val.object(vm.heap.alloc_array(move out))
     }
 
+    if fn_id == NATIVE_ID_ESM_REEXPORT_GET {
+        if this_val.is_object() && a0.is_string() {
+            return vm_get_prop_on_obj(mut vm, this_val.as_id(), this_val, prop_key_str(a0.as_id()))?
+        }
+        return Val.undefined()
+    }
+    if fn_id == NATIVE_ID_ESM_META_RESOLVE {
+        let spec_sid = vm_to_string(mut vm, a0)?
+        let spec_str = vm.heap.strings.to_utf8(spec_sid)
+        let ref_path = if this_val.is_string() { vm.heap.strings.to_utf8(this_val.as_id()) } else { "" }
+        if node_load_builtin(mut vm, spec_str)? is .Some(_) {
+            let canon = std.text.strip_prefix(spec_str, "node:") ?? spec_str
+            return Val.string(vm.heap.strings.intern("node:${canon}"))
+        }
+        if esm_resolve_specifier(mut vm, spec_str, ref_path) is .Some(resolved) {
+            return Val.string(vm.heap.strings.intern(esm_path_to_file_url(resolved)))
+        }
+        fail vm.throw_error(vm.heap.error_proto, "Error", "Cannot find module '${spec_str}'")
+    }
+
     Val.undefined()
 }
 
@@ -4461,13 +5715,65 @@ priv fn vm_call_val_inner(mut vm: Vm, callee: Val, this_val: Val, args: [Val]) -
         .Function => {
             let cid = vm.heap.objects[oidx].extra_id.to_u64()
             let fidx = vm.heap.closures[cid].func_idx
-            if vm.class_ctors.contains(fidx) {
+            if vm.class_ctors.len() > 0 && vm.class_ctors.contains(fidx) {
                 fail vm.throw_error(vm.heap.type_error_proto, "TypeError", "Class constructor cannot be invoked without 'new'")
             }
-            if vm.funcs[fidx.to_u64()].is_generator {
+            let fu = fidx.to_u64()
+            if vm.funcs[fu].is_generator {
                 return vm_create_generator(mut vm, fidx, oid, this_val, args)
             }
             let entry_depth = vm.frames.len()
+            if args.len() <= 4 && !vm.funcs[fu].is_async {
+                if vm.frames.len() >= VM_MAX_CALL_DEPTH {
+                    fail vm.throw_error(vm.heap.range_error_proto, "RangeError", "Maximum call stack size exceeded")
+                }
+                let param_count = vm.funcs[fu].param_count.to_u64()
+                let reg_count = vm.funcs[fu].reg_count.to_u64()
+                let is_arrow = vm.funcs[fu].is_arrow
+                let is_strict = vm.funcs[fu].is_strict
+                vm.funcs[fu].call_count += 1
+                let bound_this = if is_arrow || is_strict {
+                    this_val
+                } else if this_val.is_nullish() {
+                    Val.object(vm.heap.global_obj)
+                } else if !this_val.is_object() {
+                    Val.object(vm.heap.alloc_boxed(this_val))
+                } else {
+                    this_val
+                }
+                let regs_restore = vm.regs.len()
+                let argc = args.len()
+                let arg_vals_start = regs_restore
+                for i in 0..argc {
+                    vm.regs.push(args[i])
+                }
+                let base_reg = vm.regs.len()
+                for i in 0..reg_count {
+                    if i < param_count && i < argc {
+                        vm.regs.push(args[i])
+                    } else {
+                        vm.regs.push(Val.undefined())
+                    }
+                }
+                vm.frames.push(CallFrame {
+                    func_idx: fidx
+                    closure_obj: oid
+                    base_reg
+                    regs_restore
+                    pc: 0
+                    this_val: bound_this
+                    new_target: Val.undefined()
+                    argc: argc.to_u32()
+                    arg_vals_start
+                    is_ctor: false
+                    ret_reg: 0
+                    try_base: vm.try_stack.len()
+                    with_base: vm.with_stack.len()
+                    arguments_obj: NO_OBJ
+                })
+                vm.frame_super_called.push(false)
+                return vm_run_frames(mut vm, entry_depth)?
+            }
             vm_push_js_frame(mut vm, fidx, oid, this_val, Val.undefined(), args, false, 0)?
             vm_run_frames(mut vm, entry_depth)?
         }
@@ -4673,21 +5979,151 @@ priv fn vm_construct_val_inner(mut vm: Vm, callee: Val, new_target: Val, args: [
 // ============================================================================
 
 priv fn vm_truncate_regs(mut vm: Vm, new_len: u64) {
-    while vm.regs.len() > new_len {
-        let _ = vm.regs.pop() catch { std.NotFound => Val.undefined() }
+    if vm.regs.len() > new_len {
+        vm.regs.truncate(new_len)
     }
 }
 
 priv fn vm_truncate_with(mut vm: Vm, new_len: u64) {
-    while vm.with_stack.len() > new_len {
-        let _ = vm.with_stack.pop() catch { std.NotFound => 0 }
+    if vm.with_stack.len() > new_len {
+        vm.with_stack.truncate(new_len)
     }
 }
 
 priv fn vm_truncate_try(mut vm: Vm, new_len: u64) {
-    while vm.try_stack.len() > new_len {
-        let _ = vm.try_stack.pop() catch { std.NotFound => break }
+    if vm.try_stack.len() > new_len {
+        vm.try_stack.truncate(new_len)
     }
+}
+
+/// Zero-allocation fast call helper for `OP_CALL` / `OP_CALL_METHOD` (stack-allocated arg slice for argc <= 8).
+priv fn vm_call_from_regs(
+    mut vm: Vm,
+    callee: Val,
+    this_val: Val,
+    arg_base: u64,
+    argc: u32,
+) -> Val needs { std.sys.Host } fails { JsThrow } {
+    let a64 = argc.to_u64()
+    if callee.is_object() {
+        let oid = callee.as_id()
+        let oidx = oid.to_u64()
+        if vm.heap.objects[oidx].kind == .NativeFn {
+            if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+                fail vm.throw_error(vm.heap.range_error_proto, "RangeError", "Maximum call stack size exceeded")
+            }
+            let nid = vm.heap.objects[oidx].extra_id.to_u64()
+            let fn_id = vm.heap.native_fns[nid].fn_id
+            vm.native_depth += 1
+            let res: Result<Val, JsThrow> = if fn_id >= 0xFFFF_0000 {
+                if a64 == 0 {
+                    try vm_dispatch_vm_hook(mut vm, fn_id, this_val, [])
+                } else if a64 == 1 {
+                    let a0 = vm.regs[arg_base]
+                    try vm_dispatch_vm_hook(mut vm, fn_id, this_val, [a0])
+                } else if a64 == 2 {
+                    let a0 = vm.regs[arg_base]
+                    let a1 = vm.regs[arg_base + 1]
+                    try vm_dispatch_vm_hook(mut vm, fn_id, this_val, [a0, a1])
+                } else if a64 == 3 {
+                    let a0 = vm.regs[arg_base]
+                    let a1 = vm.regs[arg_base + 1]
+                    let a2 = vm.regs[arg_base + 2]
+                    try vm_dispatch_vm_hook(mut vm, fn_id, this_val, [a0, a1, a2])
+                } else if a64 <= 8 {
+                    let sargs: [Val; 8] = [Val.undefined(); 8]
+                    for i in 0..a64 { sargs[i] = vm.regs[arg_base + i] }
+                    try vm_dispatch_vm_hook(mut vm, fn_id, this_val, sargs[0..a64])
+                } else {
+                    let arg_vec: Vec<Val> = Vec.with_capacity<Val>(a64)
+                    for i in 0..a64 { arg_vec.push(vm.regs[arg_base + i]) }
+                    try vm_dispatch_vm_hook(mut vm, fn_id, this_val, arg_vec.view_of())
+                }
+            } else {
+                if a64 == 0 {
+                    try dispatch_native(mut vm, fn_id, this_val, [], false)
+                } else if a64 == 1 {
+                    let a0 = vm.regs[arg_base]
+                    try dispatch_native(mut vm, fn_id, this_val, [a0], false)
+                } else if a64 == 2 {
+                    let a0 = vm.regs[arg_base]
+                    let a1 = vm.regs[arg_base + 1]
+                    try dispatch_native(mut vm, fn_id, this_val, [a0, a1], false)
+                } else if a64 == 3 {
+                    let a0 = vm.regs[arg_base]
+                    let a1 = vm.regs[arg_base + 1]
+                    let a2 = vm.regs[arg_base + 2]
+                    try dispatch_native(mut vm, fn_id, this_val, [a0, a1, a2], false)
+                } else if a64 == 4 {
+                    let a0 = vm.regs[arg_base]
+                    let a1 = vm.regs[arg_base + 1]
+                    let a2 = vm.regs[arg_base + 2]
+                    let a3 = vm.regs[arg_base + 3]
+                    try dispatch_native(mut vm, fn_id, this_val, [a0, a1, a2, a3], false)
+                } else if a64 <= 8 {
+                    let sargs: [Val; 8] = [Val.undefined(); 8]
+                    for i in 0..a64 { sargs[i] = vm.regs[arg_base + i] }
+                    try dispatch_native(mut vm, fn_id, this_val, sargs[0..a64], false)
+                } else {
+                    let arg_vec: Vec<Val> = Vec.with_capacity<Val>(a64)
+                    for i in 0..a64 { arg_vec.push(vm.regs[arg_base + i]) }
+                    try dispatch_native(mut vm, fn_id, this_val, arg_vec.view_of(), false)
+                }
+            }
+            vm.native_depth -= 1
+            return match res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+        }
+    }
+    if a64 == 0 {
+        return vm.call_val(callee, this_val, [])?
+    } else if a64 == 1 {
+        let a0 = vm.regs[arg_base]
+        return vm.call_val(callee, this_val, [a0])?
+    } else if a64 == 2 {
+        let a0 = vm.regs[arg_base]
+        let a1 = vm.regs[arg_base + 1]
+        return vm.call_val(callee, this_val, [a0, a1])?
+    } else if a64 == 3 {
+        let a0 = vm.regs[arg_base]
+        let a1 = vm.regs[arg_base + 1]
+        let a2 = vm.regs[arg_base + 2]
+        return vm.call_val(callee, this_val, [a0, a1, a2])?
+    } else if a64 <= 8 {
+        let sargs: [Val; 8] = [Val.undefined(); 8]
+        for i in 0..a64 { sargs[i] = vm.regs[arg_base + i] }
+        return vm.call_val(callee, this_val, sargs[0..a64])?
+    }
+    let arg_vec: Vec<Val> = Vec.with_capacity<Val>(a64)
+    for i in 0..a64 {
+        arg_vec.push(vm.regs[arg_base + i])
+    }
+    vm.call_val(callee, this_val, arg_vec.view_of())?
+}
+
+/// Zero-allocation fast construct helper for `OP_NEW` (stack-allocated arg slice for argc <= 8).
+priv fn vm_construct_from_regs(
+    mut vm: Vm,
+    callee: Val,
+    new_target: Val,
+    arg_base: u64,
+    argc: u32,
+) -> Val needs { std.sys.Host } fails { JsThrow } {
+    let a64 = argc.to_u64()
+    if a64 <= 8 {
+        let sargs: [Val; 8] = [Val.undefined(); 8]
+        for i in 0..a64 {
+            sargs[i] = vm.regs[arg_base + i]
+        }
+        return vm.construct_val(callee, new_target, sargs[0..a64])?
+    }
+    let arg_vec: Vec<Val> = Vec.with_capacity<Val>(a64)
+    for i in 0..a64 {
+        arg_vec.push(vm.regs[arg_base + i])
+    }
+    vm.construct_val(callee, new_target, arg_vec.view_of())?
 }
 
 /// Attempts to unwind `err_val` to a `try` handler at or above `entry_frame_depth`.
@@ -4730,6 +6166,14 @@ priv fn vm_op_add_slow(mut vm: Vm, lhs: Val, rhs: Val) -> Val needs { std.sys.Ho
     if lhs.is_string() && rhs.is_string() {
         let sid = vm.heap.strings.concat(lhs.as_id(), rhs.as_id())
         return Val.string(sid)
+    }
+    if lhs.is_string() && rhs.is_int32() {
+        let sr = val_to_string_prim(mut vm.heap, rhs)
+        return Val.string(vm.heap.strings.concat(lhs.as_id(), sr))
+    }
+    if lhs.is_int32() && rhs.is_string() {
+        let sl = val_to_string_prim(mut vm.heap, lhs)
+        return Val.string(vm.heap.strings.concat(sl, rhs.as_id()))
     }
     let pl = vm_to_primitive(mut vm, lhs, VM_HINT_DEFAULT)?
     let pr = vm_to_primitive(mut vm, rhs, VM_HINT_DEFAULT)?
@@ -4844,6 +6288,114 @@ priv fn vm_op_num_binop_slow(mut vm: Vm, op: u8, lhs: Val, rhs: Val) -> Val need
 
 priv fn vm_call_v8_intrinsic(mut vm: Vm, name_sid: u32, args: [Val]) -> Val needs { std.sys.Host } fails { JsThrow } {
     let name = vm.heap.strings.to_utf8(name_sid)
+    // --- Internal ES Module Runtime Hooks ---
+    if name == "__aorta_import_meta__" {
+        if args.len() > 0 && args[0].is_number() {
+            let idx = args[0].as_number().to_u64()
+            if idx < vm.node.esm_metas.len() {
+                return Val.object(vm.node.esm_metas[idx])
+            }
+        }
+        return Val.object(vm.heap.alloc_obj(NO_OBJ, .Plain))
+    }
+    if name == "__aorta_dynamic_import__" {
+        vm_ensure_group(mut vm, LAZY_GRP_PROMISE_MISC)
+        let prom_oid = vm.heap.alloc_promise()
+        let spec_val = if args.len() > 0 { args[0] } else { Val.undefined() }
+        let ref_path = if args.len() > 1 && args[1].is_string() {
+            vm.heap.strings.to_utf8(args[1].as_id())
+        } else {
+            vm.node.current_file.clone()
+        }
+        let str_res = try vm_to_string(mut vm, spec_val)
+        match str_res {
+            .Err(e) => {
+                vm.reject_promise(prom_oid, e.value)
+            }
+            .Ok(spec_sid) => {
+                let spec_str = vm.heap.strings.to_utf8(spec_sid)
+                let load_res = try esm_load_module_ns(mut vm, spec_str, ref_path)
+                match load_res {
+                    .Ok(ns_oid) => { vm.resolve_promise(prom_oid, Val.object(ns_oid)) }
+                    .Err(e) => { vm.reject_promise(prom_oid, e.value) }
+                }
+            }
+        }
+        return Val.object(prom_oid)
+    }
+    if name == "__aorta_esm_dep__" {
+        if args.len() >= 2 && args[0].is_number() && args[1].is_number() {
+            let mslot = args[0].as_number().to_u64()
+            let didx = args[1].as_number().to_u64()
+            if mslot < vm.node.esm_dep_lists.len() && didx < vm.node.esm_dep_lists[mslot].len() {
+                return Val.object(vm.node.esm_dep_lists[mslot][didx])
+            }
+        }
+        return Val.undefined()
+    }
+    if name == "__aorta_esm_get__" {
+        if args.len() >= 3 && args[0].is_number() && args[1].is_number() && args[2].is_string() {
+            let mslot = args[0].as_number().to_u64()
+            let didx = args[1].as_number().to_u64()
+            let key_sid = args[2].as_id()
+            if mslot < vm.node.esm_dep_lists.len() && didx < vm.node.esm_dep_lists[mslot].len() {
+                let dep_ns = vm.node.esm_dep_lists[mslot][didx]
+                let key = prop_key_str(key_sid)
+                if vm.heap.get_own_prop_entry(dep_ns, key) is .None {
+                    let kname = vm.heap.strings.to_utf8(key_sid)
+                    fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "The requested module does not provide an export named '${kname}'")
+                }
+                return vm_get_prop_on_obj(mut vm, dep_ns, Val.object(dep_ns), key)?
+            }
+        }
+        return Val.undefined()
+    }
+    if name == "__aorta_esm_export_getter__" {
+        if args.len() >= 3 && args[0].is_number() && args[1].is_string() {
+            let mslot = args[0].as_number().to_u64()
+            let exp_sid = args[1].as_id()
+            let getter = args[2]
+            if mslot < vm.node.esm_namespaces.len() {
+                let ns_oid = vm.node.esm_namespaces[mslot]
+                let _ = vm.heap.define_own_accessor(ns_oid, prop_key_str(exp_sid), getter, Val.undefined(), ATTR_ENUMERABLE)
+            }
+        }
+        return Val.undefined()
+    }
+    if name == "__aorta_esm_reexport__" {
+        if args.len() >= 4 && args[0].is_number() && args[1].is_string() && args[2].is_number() && args[3].is_string() {
+            let mslot = args[0].as_number().to_u64()
+            let exp_sid = args[1].as_id()
+            let didx = args[2].as_number().to_u64()
+            let imp_sid = args[3].as_id()
+            if mslot < vm.node.esm_namespaces.len() && mslot < vm.node.esm_dep_lists.len() && didx < vm.node.esm_dep_lists[mslot].len() {
+                let ns_oid = vm.node.esm_namespaces[mslot]
+                let dep_ns = vm.node.esm_dep_lists[mslot][didx]
+                if vm.heap.get_own_prop_entry(dep_ns, prop_key_str(imp_sid)) is .None {
+                    let kname = vm.heap.strings.to_utf8(imp_sid)
+                    fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "The requested module does not provide an export named '${kname}'")
+                }
+                let base_fn = vm.heap.alloc_native_fn(NATIVE_ID_ESM_REEXPORT_GET, STR_EMPTY, 0, false)
+                let bound = vm.heap.alloc_bound_fn(base_fn, Val.object(dep_ns), [Val.string(imp_sid)])
+                let _ = vm.heap.define_own_accessor(ns_oid, prop_key_str(exp_sid), Val.object(bound), Val.undefined(), ATTR_ENUMERABLE)
+            }
+        }
+        return Val.undefined()
+    }
+    if name == "__aorta_esm_reexport_ns__" {
+        if args.len() >= 3 && args[0].is_number() && args[1].is_string() && args[2].is_number() {
+            let mslot = args[0].as_number().to_u64()
+            let exp_sid = args[1].as_id()
+            let didx = args[2].as_number().to_u64()
+            if mslot < vm.node.esm_namespaces.len() && mslot < vm.node.esm_dep_lists.len() && didx < vm.node.esm_dep_lists[mslot].len() {
+                let ns_oid = vm.node.esm_namespaces[mslot]
+                let dep_ns = vm.node.esm_dep_lists[mslot][didx]
+                let _ = vm.heap.define_own_data_prop(ns_oid, prop_key_str(exp_sid), Val.object(dep_ns), ATTR_ENUMERABLE)
+            }
+        }
+        return Val.undefined()
+    }
+
     if name == "OptimizeFunctionOnNextCall"
         || name == "PrepareFunctionForOptimization"
         || name == "DeoptimizeFunction"
@@ -4951,7 +6503,7 @@ priv fn vm_get_global_slow(mut vm: Vm, str_id: u32, func_idx: u64, ic_idx: u64) 
             return Val.undefined()
         }
         if vm.with_stack.len() == 0 && ic_idx < vm.ics[func_idx].len() {
-            vm.ics[func_idx][ic_idx] = InlineCache { shape_id: gshape, slot: entry.slot }
+            vm.ics[func_idx][ic_idx] = VmPropIc.own(gshape, entry.slot)
         }
         return sv
     }
@@ -5003,7 +6555,7 @@ priv fn vm_set_global_slow(mut vm: Vm, str_id: u32, val: Val, func_idx: u64, ic_
     if vm.with_stack.len() == 0 && ic_idx < vm.ics[func_idx].len() {
         if vm.heap.shapes.find(gshape, key) is .Some(entry) {
             if (entry.attrs & ATTR_ACCESSOR) == 0 && (entry.attrs & ATTR_WRITABLE) != 0 {
-                vm.ics[func_idx][ic_idx] = InlineCache { shape_id: gshape, slot: entry.slot }
+                vm.ics[func_idx][ic_idx] = VmPropIc.own(gshape, entry.slot)
             }
         }
     }
@@ -5469,6 +7021,17 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 vm.regs[base + ins.a().to_u64()] = Val.number(lhs.as_number() + rhs.as_number())
                 continue
             }
+            if lhs.is_string() {
+                if rhs.is_string() {
+                    vm.regs[base + ins.a().to_u64()] = Val.string(vm.heap.strings.concat(lhs.as_id(), rhs.as_id()))
+                    continue
+                }
+                if rhs.is_int32() {
+                    let sr = val_to_string_prim(mut vm.heap, rhs)
+                    vm.regs[base + ins.a().to_u64()] = Val.string(vm.heap.strings.concat(lhs.as_id(), sr))
+                    continue
+                }
+            }
             let res = try vm_op_add_slow(mut vm, lhs, rhs)
             match res {
                 .Ok(v) => { vm.regs[base + ins.a().to_u64()] = v }
@@ -5537,9 +7100,35 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 let oidx = oid.to_u64()
                 let ic = vm.ics[func_idx][ic_idx]
                 let shape_id = vm.heap.objects[oidx].shape_id
-                if ic.shape_id == shape_id && ic.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
-                    vm.regs[base + ins.a().to_u64()] = vm.heap.objects[oidx].slots[ic.slot.to_u64()]
-                    continue
+                if ic.shape_id == shape_id {
+                    if ic.holder_obj == NO_OBJ {
+                        if ic.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
+                            vm.regs[base + ins.a().to_u64()] = vm.heap.objects[oidx].slots[ic.slot.to_u64()]
+                            continue
+                        }
+                    } else if vm.heap.objects[oidx].proto == ic.proto_obj {
+                        let hidx = ic.holder_obj.to_u64()
+                        if hidx < vm.heap.objects.len()
+                            && vm.heap.objects[hidx].alive
+                            && vm.heap.objects[hidx].shape_id == ic.holder_shape_id
+                            && ic.slot.to_u64() < vm.heap.objects[hidx].slots.len()
+                        {
+                            if ic.mid_obj == NO_OBJ {
+                                vm.regs[base + ins.a().to_u64()] = vm.heap.objects[hidx].slots[ic.slot.to_u64()]
+                                continue
+                            } else {
+                                let midx = ic.mid_obj.to_u64()
+                                if midx < vm.heap.objects.len()
+                                    && vm.heap.objects[midx].alive
+                                    && vm.heap.objects[midx].shape_id == ic.mid_shape_id
+                                    && vm.heap.objects[midx].proto == ic.holder_obj
+                                {
+                                    vm.regs[base + ins.a().to_u64()] = vm.heap.objects[hidx].slots[ic.slot.to_u64()]
+                                    continue
+                                }
+                            }
+                        }
+                    }
                 }
                 let str_id = vm.funcs[func_idx].ic_keys[ic_idx]
                 let kind = vm.heap.objects[oidx].kind
@@ -5559,14 +7148,76 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         }
                     }
                 }
-                if kind != .Proxy && kind != .BoxedStr && kind != .TypedArray {
-                    if vm.heap.shapes.find(shape_id, prop_key_str(str_id)) is .Some(entry) {
+                if kind != .Proxy && kind != .BoxedStr {
+                    let pkey = prop_key_str(str_id)
+                    if kind != .TypedArray && vm.heap.shapes.find(shape_id, pkey) is .Some(entry) {
                         if (entry.attrs & ATTR_ACCESSOR) == 0 && entry.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
-                            vm.ics[func_idx][ic_idx] = InlineCache { shape_id, slot: entry.slot }
+                            vm.ics[func_idx][ic_idx] = VmPropIc.own(shape_id, entry.slot)
                             vm.regs[base + ins.a().to_u64()] = vm.heap.objects[oidx].slots[entry.slot.to_u64()]
                             continue
                         }
+                    } else if oid >= 64
+                        && !(kind == .Array && str_id == STR_LENGTH)
+                        && !((kind == .Function || kind == .NativeFn || kind == .BoundFn)
+                            && (str_id == STR_PROTOTYPE || str_id == STR_LENGTH || str_id == STR_NAME))
+                        && vm.heap.shapes.find(shape_id, pkey) is .None
+                        && vm.heap.strings.parse_array_index(str_id) is .None
+                    {
+                        // 1-hop / 2-hop prototype-holder IC population (e.g. ee.emit, buf.toString, sp.get).
+                        let p1 = vm.heap.objects[oidx].proto
+                        if p1 != NO_OBJ && p1.to_u64() < vm.heap.objects.len() {
+                            let p1_idx = p1.to_u64()
+                            let p1_kind = vm.heap.objects[p1_idx].kind
+                            if p1_kind != .Proxy && p1_kind != .BoxedStr {
+                                let p1_shape = vm.heap.objects[p1_idx].shape_id
+                                if vm.heap.shapes.find(p1_shape, pkey) is .Some(p1_entry) {
+                                    if (p1_entry.attrs & ATTR_ACCESSOR) == 0 && p1_entry.slot.to_u64() < vm.heap.objects[p1_idx].slots.len() {
+                                        vm.ics[func_idx][ic_idx] = VmPropIc {
+                                            shape_id
+                                            slot: p1_entry.slot
+                                            proto_obj: p1
+                                            holder_obj: p1
+                                            holder_shape_id: p1_shape
+                                            mid_obj: NO_OBJ
+                                            mid_shape_id: NO_SHAPE
+                                        }
+                                        vm.regs[base + ins.a().to_u64()] = vm.heap.objects[p1_idx].slots[p1_entry.slot.to_u64()]
+                                        continue
+                                    }
+                                } else if p1 >= 64 || vm.lazy_inited == LAZY_GRP_ALL {
+                                    let p2 = vm.heap.objects[p1_idx].proto
+                                    if p2 != NO_OBJ && p2.to_u64() < vm.heap.objects.len() {
+                                        let p2_idx = p2.to_u64()
+                                        let p2_kind = vm.heap.objects[p2_idx].kind
+                                        if p2_kind != .Proxy && p2_kind != .BoxedStr {
+                                            let p2_shape = vm.heap.objects[p2_idx].shape_id
+                                            if vm.heap.shapes.find(p2_shape, pkey) is .Some(p2_entry) {
+                                                if (p2_entry.attrs & ATTR_ACCESSOR) == 0 && p2_entry.slot.to_u64() < vm.heap.objects[p2_idx].slots.len() {
+                                                    vm.ics[func_idx][ic_idx] = VmPropIc {
+                                                        shape_id
+                                                        slot: p2_entry.slot
+                                                        proto_obj: p1
+                                                        holder_obj: p2
+                                                        holder_shape_id: p2_shape
+                                                        mid_obj: p1
+                                                        mid_shape_id: p1_shape
+                                                    }
+                                                    vm.regs[base + ins.a().to_u64()] = vm.heap.objects[p2_idx].slots[p2_entry.slot.to_u64()]
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+            } else if obj_val.is_string() {
+                let str_id = vm.funcs[func_idx].ic_keys[ic_idx]
+                if str_id == STR_LENGTH {
+                    vm.regs[base + ins.a().to_u64()] = Val.int32(vm.heap.strings.items[obj_val.as_id().to_u64()].utf16_len.to_i32())
+                    continue
                 }
             }
             let str_id = vm.funcs[func_idx].ic_keys[ic_idx]
@@ -5587,7 +7238,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 let oidx = oid.to_u64()
                 let ic = vm.ics[func_idx][ic_idx]
                 let shape_id = vm.heap.objects[oidx].shape_id
-                if ic.shape_id == shape_id && ic.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
+                if ic.shape_id == shape_id && ic.holder_obj == NO_OBJ && ic.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
                     vm.heap.objects[oidx].slots[ic.slot.to_u64()] = val
                     continue
                 }
@@ -5605,7 +7256,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             if vm.heap.shapes.find(new_shape, prop_key_str(str_id)) is .Some(entry) {
                                 if (entry.attrs & ATTR_ACCESSOR) == 0 && (entry.attrs & ATTR_WRITABLE) != 0 {
                                     if entry.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
-                                        vm.ics[func_idx][ic_idx] = InlineCache { shape_id: new_shape, slot: entry.slot }
+                                        vm.ics[func_idx][ic_idx] = VmPropIc.own(new_shape, entry.slot)
                                     }
                                 }
                             }
@@ -5701,7 +7352,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 if vm.heap.objects[oidx].kind == .Function {
                     let cid = vm.heap.objects[oidx].extra_id.to_u64()
                     let target_fidx = vm.heap.closures[cid].func_idx
-                    if vm.class_ctors.contains(target_fidx) {
+                    if vm.class_ctors.len() > 0 && vm.class_ctors.contains(target_fidx) {
                         let e = vm.throw_error(vm.heap.type_error_proto, "TypeError", "Class constructor cannot be invoked without 'new'")
                         if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
                         continue
@@ -5735,13 +7386,12 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     continue
                 }
             }
-            let arg_vec: Vec<Val> = Vec.with_capacity<Val>(argc.to_u64())
-            for i in 0..argc.to_u64() {
-                arg_vec.push(vm.regs[arg_base + i])
-            }
-            let res = try vm.call_val(callee, Val.undefined(), arg_vec.view_of())
+            let res = try vm_call_from_regs(mut vm, callee, Val.undefined(), arg_base, argc)
             match res {
-                .Ok(v) => { vm.regs[base + dst.to_u64()] = v }
+                .Ok(v) => {
+                    vm.regs[base + dst.to_u64()] = v
+                    vm_maybe_gc(mut vm)
+                }
                 .Err(e) => { if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e } }
             }
             continue
@@ -5790,10 +7440,11 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     }
                 }
                 let oidx = oid.to_u64()
-                if vm.heap.objects[oidx].kind == .Function {
+                let ckind = vm.heap.objects[oidx].kind
+                if ckind == .Function {
                     let cid = vm.heap.objects[oidx].extra_id.to_u64()
                     let target_fidx = vm.heap.closures[cid].func_idx
-                    if vm.class_ctors.contains(target_fidx) {
+                    if vm.class_ctors.len() > 0 && vm.class_ctors.contains(target_fidx) {
                         let e = vm.throw_error(vm.heap.type_error_proto, "TypeError", "Class constructor cannot be invoked without 'new'")
                         if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
                         continue
@@ -5826,14 +7477,40 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     }
                     continue
                 }
+                // Direct JS frame push for `fn.call(thisArg, ...args)`: keeps native_depth == 0
+                // so GC and ARM64 JIT/OSR stay fully active inside CJS wrappers and `.call()` chains!
+                if ckind == .NativeFn && this_val.is_object() {
+                    let nid = vm.heap.objects[oidx].extra_id.to_u64()
+                    if vm.heap.native_fns[nid].fn_id == BI_FN_CALL {
+                        let target_oid = this_val.as_id()
+                        let target_oidx = target_oid.to_u64()
+                        if vm.heap.objects[target_oidx].kind == .Function {
+                            let cid = vm.heap.objects[target_oidx].extra_id.to_u64()
+                            let target_fidx = vm.heap.closures[cid].func_idx
+                            if !vm.funcs[target_fidx.to_u64()].is_generator
+                                && !(vm.class_ctors.len() > 0 && vm.class_ctors.contains(target_fidx))
+                            {
+                                let call_this = if argc > 0 { vm.regs[arg_base] } else { Val.undefined() }
+                                let call_arg_base = if argc > 0 { arg_base + 1 } else { arg_base }
+                                let call_argc = if argc > 0 { argc - 1 } else { 0 }
+                                let push_res = try vm_push_js_frame_from_regs(
+                                    mut vm, target_fidx, target_oid, call_this, Val.undefined(), call_arg_base, call_argc, false, dst
+                                )
+                                if push_res is .Err(e) {
+                                    if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
+                                }
+                                continue
+                            }
+                        }
+                    }
+                }
             }
-            let arg_vec: Vec<Val> = Vec.with_capacity<Val>(argc.to_u64())
-            for i in 0..argc.to_u64() {
-                arg_vec.push(vm.regs[arg_base + i])
-            }
-            let res = try vm.call_val(callee, this_val, arg_vec.view_of())
+            let res = try vm_call_from_regs(mut vm, callee, this_val, arg_base, argc)
             match res {
-                .Ok(v) => { vm.regs[base + dst.to_u64()] = v }
+                .Ok(v) => {
+                    vm.regs[base + dst.to_u64()] = v
+                    vm_maybe_gc(mut vm)
+                }
                 .Err(e) => { if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e } }
             }
             continue
@@ -5842,8 +7519,8 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
         if op == OP_RETURN {
             let ret_val = vm.regs[base + ins.a().to_u64()]
             let frame = vm.frames[cur_fidx]
-            let super_called = if cur_fidx < vm.frame_super_called.len() { vm.frame_super_called[cur_fidx] } else { true }
-            if frame.is_ctor && vm.derived_ctors.contains(frame.func_idx) {
+            if frame.is_ctor && vm.derived_ctors.len() > 0 && vm.derived_ctors.contains(frame.func_idx) {
+                let super_called = if cur_fidx < vm.frame_super_called.len() { vm.frame_super_called[cur_fidx] } else { true }
                 if !ret_val.is_object() && !ret_val.is_undefined() {
                     let err = vm.throw_error(vm.heap.type_error_proto, "TypeError", "Derived constructors may only return object or undefined")
                     if !vm_unwind_exception(mut vm, err.value, entry_frame_depth) { fail err }
@@ -5856,10 +7533,10 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 }
             }
             let final_ret = if frame.is_ctor && !ret_val.is_object() { frame.this_val } else { ret_val }
-            vm_close_upvals(mut vm, frame.base_reg)
-            vm_truncate_try(mut vm, frame.try_base)
-            vm_truncate_with(mut vm, frame.with_base)
-            vm_truncate_regs(mut vm, frame.regs_restore)
+            if vm.open_upvals.len() > 0 { vm_close_upvals(mut vm, frame.base_reg) }
+            if vm.try_stack.len() > frame.try_base { vm.try_stack.truncate(frame.try_base) }
+            if vm.with_stack.len() > frame.with_base { vm.with_stack.truncate(frame.with_base) }
+            if vm.regs.len() > frame.regs_restore { vm.regs.truncate(frame.regs_restore) }
             let _ = vm.frames.pop() catch { std.NotFound => break }
             let _ = vm.frame_super_called.pop() catch { std.NotFound => false }
             if vm.frames.len() == entry_frame_depth {
@@ -5873,17 +7550,19 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
 
         if op == OP_RETURN_UNDEF {
             let frame = vm.frames[cur_fidx]
-            let super_called = if cur_fidx < vm.frame_super_called.len() { vm.frame_super_called[cur_fidx] } else { true }
-            if frame.is_ctor && vm.derived_ctors.contains(frame.func_idx) && !super_called {
-                let err = vm.throw_error(vm.heap.ref_error_proto, "ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
-                if !vm_unwind_exception(mut vm, err.value, entry_frame_depth) { fail err }
-                continue
+            if frame.is_ctor && vm.derived_ctors.len() > 0 && vm.derived_ctors.contains(frame.func_idx) {
+                let super_called = if cur_fidx < vm.frame_super_called.len() { vm.frame_super_called[cur_fidx] } else { true }
+                if !super_called {
+                    let err = vm.throw_error(vm.heap.ref_error_proto, "ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+                    if !vm_unwind_exception(mut vm, err.value, entry_frame_depth) { fail err }
+                    continue
+                }
             }
             let final_ret = if frame.is_ctor { frame.this_val } else { Val.undefined() }
-            vm_close_upvals(mut vm, frame.base_reg)
-            vm_truncate_try(mut vm, frame.try_base)
-            vm_truncate_with(mut vm, frame.with_base)
-            vm_truncate_regs(mut vm, frame.regs_restore)
+            if vm.open_upvals.len() > 0 { vm_close_upvals(mut vm, frame.base_reg) }
+            if vm.try_stack.len() > frame.try_base { vm.try_stack.truncate(frame.try_base) }
+            if vm.with_stack.len() > frame.with_base { vm.with_stack.truncate(frame.with_base) }
+            if vm.regs.len() > frame.regs_restore { vm.regs.truncate(frame.regs_restore) }
             let _ = vm.frames.pop() catch { std.NotFound => break }
             let _ = vm.frame_super_called.pop() catch { std.NotFound => false }
             if vm.frames.len() == entry_frame_depth {
@@ -6582,13 +8261,12 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         }
                     }
                 }
-                let arg_vec: Vec<Val> = Vec.with_capacity<Val>(argc.to_u64())
-                for i in 0..argc.to_u64() {
-                    arg_vec.push(vm.regs[arg_base + i])
-                }
-                let res = try vm.construct_val(callee, callee, arg_vec.view_of())
+                let res = try vm_construct_from_regs(mut vm, callee, callee, arg_base, argc)
                 match res {
-                    .Ok(v) => { vm.regs[base + dst.to_u64()] = v }
+                    .Ok(v) => {
+                        vm.regs[base + dst.to_u64()] = v
+                        vm_maybe_gc(mut vm)
+                    }
                     .Err(e) => { if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e } }
                 }
             }
