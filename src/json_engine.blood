@@ -1,0 +1,1032 @@
+namespace aorta
+
+// ============================================================================
+// Ultra-Fast ECMAScript / RFC 8259 JSON.parse & JSON.stringify Engine
+// ============================================================================
+
+/// Error produced by JSON parsing (`is_type_error = false`, i.e. `SyntaxError`)
+/// or JSON serialization (`is_type_error = true`, i.e. `TypeError` for circular
+/// references and BigInt values).
+pub struct JsonErr {
+    pub message: str
+    pub is_type_error: bool
+}
+
+priv const MAX_JSON_PARSE_DEPTH: u32 = 1024
+priv const MAX_JSON_STRINGIFY_DEPTH: u32 = 1024
+
+// ============================================================================
+// Shared Helpers
+// ============================================================================
+
+priv fn json_syntax_err(msg: str) -> JsonErr {
+    JsonErr { message: msg.clone(), is_type_error: false }
+}
+
+priv fn json_type_err(msg: str) -> JsonErr {
+    JsonErr { message: msg.clone(), is_type_error: true }
+}
+
+priv fn json_hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10
+    } else {
+        255
+    }
+}
+
+priv fn json_hex_lower(nibble: u8) -> u8 {
+    if nibble < 10 {
+        '0' + nibble
+    } else {
+        'a' + (nibble - 10)
+    }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn push_unicode_escape_u16(mut out: std.bytes.Bytes, u: u16) {
+    out.push_byte('\\')
+    out.push_byte('u')
+    out.push_byte(json_hex_lower(((u >> 12) & 0xF).to_u8()))
+    out.push_byte(json_hex_lower(((u >> 8) & 0xF).to_u8()))
+    out.push_byte(json_hex_lower(((u >> 4) & 0xF).to_u8()))
+    out.push_byte(json_hex_lower((u & 0xF).to_u8()))
+}
+
+@overflow(wrap)
+priv fn push_i32_bytes(mut out: std.bytes.Bytes, v: i32) {
+    if v < 0 {
+        out.push_byte('-')
+        let mag: u64 = (0i64 - v.to_i64()).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+// ============================================================================
+// JSON.parse — Direct Zero-DOM RFC 8259 / ECMA-262 Parser
+// ============================================================================
+
+@overflow(wrap)
+priv fn skip_json_ws(b: [u8], mut pos: u64) {
+    let n: u64 = b.len()
+    while pos < n {
+        let c: u8 = b[pos]
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            pos += 1
+        } else {
+            return
+        }
+    }
+}
+
+priv fn parse_hex4(b: [u8], pos: u64) -> Option<u16> {
+    if pos + 4 > b.len() {
+        return .None
+    }
+    let d0: u8 = json_hex_val(b[pos])
+    let d1: u8 = json_hex_val(b[pos + 1])
+    let d2: u8 = json_hex_val(b[pos + 2])
+    let d3: u8 = json_hex_val(b[pos + 3])
+    if (d0 | d1 | d2 | d3) >= 16 {
+        return .None
+    }
+    let v: u16 = (d0.to_u16() << 12) | (d1.to_u16() << 8) | (d2.to_u16() << 4) | d3.to_u16()
+    .Some(v)
+}
+
+/// Parses a JSON string starting at the opening `'"'` byte and interns/allocates it
+/// directly into `h.strings`.
+///
+/// Fast path: unescaped strings perform a single scan and intern `b[start..end]` with
+/// zero intermediate buffer allocation.
+priv fn parse_json_string(mut h: Heap, src: str, b: [u8], mut pos: u64) -> u32 fails { JsonErr } {
+    let n: u64 = b.len()
+    // Caller verified b[pos] == '"'
+    pos += 1
+    let start: u64 = pos
+
+    // Fast path: scan unescaped characters until '"', '\\', or illegal control byte < 0x20.
+    while pos < n {
+        let c: u8 = b[pos]
+        if c == '"' {
+            let end: u64 = pos
+            pos += 1
+            if end == start {
+                return STR_EMPTY
+            }
+            return h.strings.intern_bytes(b[start..end])
+        }
+        if c == '\\' {
+            break
+        }
+        if c < 0x20 {
+            fail json_syntax_err("Unescaped control character in JSON string")
+        }
+        pos += 1
+    }
+
+    if pos >= n {
+        fail json_syntax_err("Unterminated JSON string")
+    }
+
+    // Escaped string path: copy unescaped prefix into UTF-8 buffer, switching to UTF-16
+    // only if a lone surrogate escape is encountered.
+    let prefix_len: u64 = pos - start
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix_len + 32)
+    if prefix_len > 0 {
+        buf.push_bytes(b[start..pos])
+    }
+    let use_utf16: bool = false
+    let units: Vec<u16> = []
+
+    while pos < n {
+        let c: u8 = b[pos]
+        if c == '"' {
+            pos += 1
+            if use_utf16 {
+                return h.strings.alloc_utf16(units)
+            }
+            let slice = buf.view_of()
+            if slice.len() == 0 {
+                return STR_EMPTY
+            }
+            return h.strings.intern_bytes(slice)
+        }
+        if c < 0x20 {
+            fail json_syntax_err("Unescaped control character in JSON string")
+        }
+        if c == '\\' {
+            pos += 1
+            if pos >= n {
+                fail json_syntax_err("Incomplete escape sequence in JSON string")
+            }
+            let esc: u8 = b[pos]
+            pos += 1
+            if esc == '"' {
+                if use_utf16 { units.push(0x22) } else { buf.push_byte('"') }
+            } else if esc == '\\' {
+                if use_utf16 { units.push(0x5C) } else { buf.push_byte('\\') }
+            } else if esc == '/' {
+                if use_utf16 { units.push(0x2F) } else { buf.push_byte('/') }
+            } else if esc == 'b' {
+                if use_utf16 { units.push(0x08) } else { buf.push_byte(0x08) }
+            } else if esc == 'f' {
+                if use_utf16 { units.push(0x0C) } else { buf.push_byte(0x0C) }
+            } else if esc == 'n' {
+                if use_utf16 { units.push(0x0A) } else { buf.push_byte('\n') }
+            } else if esc == 'r' {
+                if use_utf16 { units.push(0x0D) } else { buf.push_byte('\r') }
+            } else if esc == 't' {
+                if use_utf16 { units.push(0x09) } else { buf.push_byte('\t') }
+            } else if esc == 'u' {
+                let .Some(u) = parse_hex4(b, pos) else {
+                    fail json_syntax_err("Invalid Unicode escape sequence in JSON string")
+                }
+                pos += 4
+                if use_utf16 {
+                    units.push(u)
+                } else if std.utf16.is_high_surrogate(u) {
+                    // Combine valid surrogate pair immediately when followed by \uDC00..\uDFFF.
+                    let paired: bool = false
+                    if pos + 6 <= n && b[pos] == '\\' && b[pos + 1] == 'u' {
+                        if parse_hex4(b, pos + 2) is .Some(lo) {
+                            if std.utf16.is_low_surrogate(lo) {
+                                pos += 6
+                                let cp: u32 = std.utf16.surrogate_scalar(u, lo)
+                                push_utf8_scalar(mut buf, cp)
+                                paired = true
+                            }
+                        }
+                    }
+                    if !paired {
+                        // Switch to UTF-16 mode to preserve lone high surrogate losslessly.
+                        let prefix_str: str = buf.to_str() ?? ""
+                        units = std.utf16.utf8_to_utf16(prefix_str)
+                        units.push(u)
+                        use_utf16 = true
+                    }
+                } else if std.utf16.is_low_surrogate(u) {
+                    // Switch to UTF-16 mode to preserve lone low surrogate losslessly.
+                    let prefix_str: str = buf.to_str() ?? ""
+                    units = std.utf16.utf8_to_utf16(prefix_str)
+                    units.push(u)
+                    use_utf16 = true
+                } else {
+                    push_utf8_scalar(mut buf, u.to_u32())
+                }
+            } else {
+                fail json_syntax_err("Invalid escape character in JSON string")
+            }
+        } else if !use_utf16 {
+            // Bulk-copy run of unescaped bytes until next '"', '\\', or control byte.
+            let run_start: u64 = pos
+            pos += 1
+            while pos < n {
+                let nc: u8 = b[pos]
+                if nc == '"' || nc == '\\' || nc < 0x20 {
+                    break
+                }
+                pos += 1
+            }
+            buf.push_bytes(b[run_start..pos])
+        } else {
+            // UTF-16 mode: push ASCII directly or decode UTF-8 scalar into 1-2 UTF-16 units.
+            if c < 0x80 {
+                units.push(c.to_u16())
+                pos += 1
+            } else {
+                let d = std.text.decode_char(src, pos)
+                pos += d.len
+                let cp: u32 = d.c
+                if cp <= 0xFFFF {
+                    units.push(cp.to_u16())
+                } else {
+                    let adj: u32 = cp - 0x10000
+                    units.push((0xD800 | (adj >> 10)).to_u16())
+                    units.push((0xDC00 | (adj & 0x3FF)).to_u16())
+                }
+            }
+        }
+    }
+
+    fail json_syntax_err("Unterminated JSON string")
+}
+
+/// Parses a strict RFC 8259 JSON number with a zero-allocation fast path for integers.
+@overflow(wrap)
+priv fn parse_json_number(src: str, b: [u8], mut pos: u64) -> Val fails { JsonErr } {
+    let n: u64 = b.len()
+    let start: u64 = pos
+    let neg: bool = false
+
+    if pos < n && b[pos] == '-' {
+        neg = true
+        pos += 1
+    }
+    if pos >= n {
+        fail json_syntax_err("Unexpected end of JSON number")
+    }
+
+    let first: u8 = b[pos]
+    let int_acc: u64 = 0
+    let int_digits: u64 = 0
+
+    if first == '0' {
+        pos += 1
+        int_digits = 1
+        // RFC 8259 forbids leading zeros like 01 or -00.
+        if pos < n && b[pos] >= '0' && b[pos] <= '9' {
+            fail json_syntax_err("Leading zero in JSON number")
+        }
+    } else if first >= '1' && first <= '9' {
+        int_acc = (first - '0').to_u64()
+        int_digits = 1
+        pos += 1
+        while pos < n {
+            let d: u8 = b[pos]
+            if d >= '0' && d <= '9' {
+                if int_digits < 15 {
+                    int_acc = int_acc * 10 + (d - '0').to_u64()
+                }
+                int_digits += 1
+                pos += 1
+            } else {
+                break
+            }
+        }
+    } else {
+        fail json_syntax_err("Invalid JSON number")
+    }
+
+    let is_float: bool = false
+
+    // Optional fractional part: '.' DIGIT+
+    if pos < n && b[pos] == '.' {
+        is_float = true
+        pos += 1
+        if pos >= n || b[pos] < '0' || b[pos] > '9' {
+            fail json_syntax_err("Unterminated fractional part in JSON number")
+        }
+        pos += 1
+        while pos < n && b[pos] >= '0' && b[pos] <= '9' {
+            pos += 1
+        }
+    }
+
+    // Optional exponent part: ('e' | 'E') ['+' | '-'] DIGIT+
+    if pos < n && (b[pos] == 'e' || b[pos] == 'E') {
+        is_float = true
+        pos += 1
+        if pos < n && (b[pos] == '+' || b[pos] == '-') {
+            pos += 1
+        }
+        if pos >= n || b[pos] < '0' || b[pos] > '9' {
+            fail json_syntax_err("Missing exponent digits in JSON number")
+        }
+        pos += 1
+        while pos < n && b[pos] >= '0' && b[pos] <= '9' {
+            pos += 1
+        }
+    }
+
+    // Fast path: exact integers up to 15 digits (always exact in IEEE-754 f64).
+    if !is_float && int_digits <= 15 {
+        if neg {
+            if int_acc == 0 {
+                return Val.f64(-0.0)
+            }
+            if int_acc <= 2_147_483_648 {
+                let sv: i32 = (0i64 - int_acc.to_i64()).to_i32()
+                return Val.int32(sv)
+            }
+            return Val.f64(-(int_acc.to_f64()))
+        }
+        if int_acc <= 2_147_483_647 {
+            return Val.int32(int_acc.to_i32())
+        }
+        return Val.f64(int_acc.to_f64())
+    }
+
+    let num_slice: view str = src[start..pos]
+    let parsed: f64 = std.num.parse_f64(num_slice) catch {
+        std.Malformed => {
+            fail json_syntax_err("Failed to parse JSON number")
+        }
+    }
+    Val.number(parsed)
+}
+
+priv fn parse_json_value(mut h: Heap, src: str, b: [u8], mut pos: u64, depth: u32) -> Val fails { JsonErr } {
+    skip_json_ws(b, mut pos)
+    let n: u64 = b.len()
+    if pos >= n {
+        fail json_syntax_err("Unexpected end of JSON input")
+    }
+
+    let c: u8 = b[pos]
+
+    if c == '"' {
+        let sid: u32 = parse_json_string(mut h, src, b, mut pos)?
+        return Val.string(sid)
+    }
+
+    if c == '{' {
+        if depth >= MAX_JSON_PARSE_DEPTH {
+            fail json_syntax_err("Maximum JSON nesting depth exceeded")
+        }
+        pos += 1
+        skip_json_ws(b, mut pos)
+        let obj_id: u32 = h.alloc_plain()
+        if pos < n && b[pos] == '}' {
+            pos += 1
+            return Val.object(obj_id)
+        }
+        loop {
+            skip_json_ws(b, mut pos)
+            if pos >= n || b[pos] != '"' {
+                fail json_syntax_err("Expected property name in JSON object")
+            }
+            let key_sid: u32 = parse_json_string(mut h, src, b, mut pos)?
+            skip_json_ws(b, mut pos)
+            if pos >= n || b[pos] != ':' {
+                fail json_syntax_err("Expected ':' after property name in JSON object")
+            }
+            pos += 1
+            let val: Val = parse_json_value(mut h, src, b, mut pos, depth + 1)?
+            let _ = h.define_own_data_prop(obj_id, prop_key_str(key_sid), val, ATTR_DEFAULT)
+            skip_json_ws(b, mut pos)
+            if pos >= n {
+                fail json_syntax_err("Unterminated JSON object")
+            }
+            let sep: u8 = b[pos]
+            if sep == ',' {
+                pos += 1
+            } else if sep == '}' {
+                pos += 1
+                return Val.object(obj_id)
+            } else {
+                fail json_syntax_err("Expected ',' or '}' in JSON object")
+            }
+        }
+    }
+
+    if c == '[' {
+        if depth >= MAX_JSON_PARSE_DEPTH {
+            fail json_syntax_err("Maximum JSON nesting depth exceeded")
+        }
+        pos += 1
+        skip_json_ws(b, mut pos)
+        if pos < n && b[pos] == ']' {
+            pos += 1
+            return Val.object(h.alloc_array([]))
+        }
+        let elems: Vec<Val> = Vec.with_capacity<Val>(8)
+        loop {
+            let elem: Val = parse_json_value(mut h, src, b, mut pos, depth + 1)?
+            elems.push(elem)
+            skip_json_ws(b, mut pos)
+            if pos >= n {
+                fail json_syntax_err("Unterminated JSON array")
+            }
+            let sep: u8 = b[pos]
+            if sep == ',' {
+                pos += 1
+            } else if sep == ']' {
+                pos += 1
+                return Val.object(h.alloc_array(move elems))
+            } else {
+                fail json_syntax_err("Expected ',' or ']' in JSON array")
+            }
+        }
+    }
+
+    if c == 't' {
+        if pos + 4 <= n && b[pos + 1] == 'r' && b[pos + 2] == 'u' && b[pos + 3] == 'e' {
+            pos += 4
+            return Val.bool(true)
+        }
+        fail json_syntax_err("Invalid literal in JSON")
+    }
+
+    if c == 'f' {
+        if pos + 5 <= n && b[pos + 1] == 'a' && b[pos + 2] == 'l' && b[pos + 3] == 's' && b[pos + 4] == 'e' {
+            pos += 5
+            return Val.bool(false)
+        }
+        fail json_syntax_err("Invalid literal in JSON")
+    }
+
+    if c == 'n' {
+        if pos + 4 <= n && b[pos + 1] == 'u' && b[pos + 2] == 'l' && b[pos + 3] == 'l' {
+            pos += 4
+            return Val.null()
+        }
+        fail json_syntax_err("Invalid literal in JSON")
+    }
+
+    if c == '-' || (c >= '0' && c <= '9') {
+        return parse_json_number(src, b, mut pos)?
+    }
+
+    fail json_syntax_err("Unexpected token in JSON")
+}
+
+/// Strictly parses RFC 8259 / ECMA-262 JSON directly into Aorta `Heap` values with
+/// zero intermediate DOM allocation.
+pub fn json_parse_str(mut h: Heap, src: str) -> Val fails { JsonErr } {
+    let b: [u8] = src
+    let pos: u64 = 0
+    let val: Val = parse_json_value(mut h, src, b, mut pos, 0)?
+    skip_json_ws(b, mut pos)
+    if pos != b.len() {
+        fail json_syntax_err("Unexpected trailing characters after JSON value")
+    }
+    val
+}
+
+// ============================================================================
+// JSON.stringify — Single-Buffer ECMA-262 Serializer
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct JsonObjProp {
+    idx: u32
+    key_str_id: u32
+    use_idx_key: bool
+    val: Val
+}
+
+priv fn is_json_omitted(h: Heap, v: Val) -> bool {
+    v.is_undefined() || v.is_hole() || v.is_symbol() || val_is_callable(h, v)
+}
+
+/// Computes the UTF-8 byte length of the ECMA-262 JSON indent `gap` (at most 10 UTF-16 code units).
+priv fn json_space_prefix_len(space: str) -> u64 {
+    let len: u64 = space.len()
+    if len == 0 {
+        return 0
+    }
+    if std.bytes.find_non_ascii(space, 0, len) == len {
+        return if len > 10 { 10 } else { len }
+    }
+    let pos: u64 = 0
+    let units: u64 = 0
+    while pos < len && units < 10 {
+        let d = std.text.decode_char(space, pos)
+        let cost: u64 = if d.c >= 0x10000 { 2 } else { 1 }
+        if units + cost > 10 {
+            break
+        }
+        units += cost
+        pos += d.len
+    }
+    pos
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, gap: [u8], depth: u32) {
+    for _ in 0..depth.to_u64() {
+        out.push_bytes(gap)
+    }
+}
+
+priv fn quote_ascii_byte(mut out: std.bytes.Bytes, c: u8) {
+    if c == '"' {
+        out.push_byte('\\')
+        out.push_byte('"')
+    } else if c == '\\' {
+        out.push_byte('\\')
+        out.push_byte('\\')
+    } else if c == 0x08 {
+        out.push_byte('\\')
+        out.push_byte('b')
+    } else if c == 0x09 {
+        out.push_byte('\\')
+        out.push_byte('t')
+    } else if c == 0x0A {
+        out.push_byte('\\')
+        out.push_byte('n')
+    } else if c == 0x0C {
+        out.push_byte('\\')
+        out.push_byte('f')
+    } else if c == 0x0D {
+        out.push_byte('\\')
+        out.push_byte('r')
+    } else if c < 0x20 {
+        push_unicode_escape_u16(mut out, c.to_u16())
+    } else {
+        out.push_byte(c)
+    }
+}
+
+/// Serializes `JsString` `sid` per ECMA-262 `QuoteJSONString` (including ES2019
+/// well-formed lone-surrogate escaping).
+priv fn quote_js_string(h: Heap, mut out: std.bytes.Bytes, sid: u32) {
+    let js = h.strings.items[sid.to_u64()]
+    out.push_byte('"')
+
+    if js.is_ascii {
+        let raw = js.bytes.view_of()
+        let n: u64 = raw.len()
+        let i: u64 = 0
+        while i < n {
+            let chunk_start: u64 = i
+            while i < n {
+                let c: u8 = raw[i]
+                if c < 0x20 || c == '"' || c == '\\' {
+                    break
+                }
+                i += 1
+            }
+            if i > chunk_start {
+                out.push_bytes(raw[chunk_start..i])
+            }
+            if i < n {
+                quote_ascii_byte(mut out, raw[i])
+                i += 1
+            }
+        }
+        out.push_byte('"')
+        return
+    }
+
+    // Non-ASCII path: walk UTF-16 code units to handle valid surrogate pairs vs lone surrogates.
+    let units = js.utf16.view_of()
+    let n: u64 = units.len()
+    let i: u64 = 0
+    while i < n {
+        let u: u16 = units[i]
+        if u < 0x80 {
+            quote_ascii_byte(mut out, u.to_u8())
+            i += 1
+        } else if std.utf16.is_high_surrogate(u) {
+            if i + 1 < n && std.utf16.is_low_surrogate(units[i + 1]) {
+                let cp: u32 = std.utf16.surrogate_scalar(u, units[i + 1])
+                push_utf8_scalar(mut out, cp)
+                i += 2
+            } else {
+                push_unicode_escape_u16(mut out, u)
+                i += 1
+            }
+        } else if std.utf16.is_low_surrogate(u) {
+            push_unicode_escape_u16(mut out, u)
+            i += 1
+        } else {
+            push_utf8_scalar(mut out, u.to_u32())
+            i += 1
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_visiting(mut visiting: Vec<u32>, obj_id: u32) fails { JsonErr } {
+    for i in 0..visiting.len() {
+        if visiting[i] == obj_id {
+            fail json_type_err("Converting circular structure to JSON")
+        }
+    }
+    if visiting.len() >= MAX_JSON_STRINGIFY_DEPTH.to_u64() {
+        fail json_type_err("Maximum JSON stringify depth exceeded")
+    }
+    visiting.push(obj_id)
+}
+
+priv fn pop_visiting(mut visiting: Vec<u32>) {
+    let _ = visiting.pop() catch { NotFound => 0 }
+}
+
+priv fn stringify_array(
+    h: Heap,
+    obj_id: u32,
+    gap: [u8],
+    depth: u32,
+    mut visiting: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) fails { JsonErr } {
+    let oidx: u64 = obj_id.to_u64()
+    let arr_len: u64 = h.objects[oidx].array_len.to_u64()
+    if arr_len == 0 {
+        out.push_byte('[')
+        out.push_byte(']')
+        return
+    }
+
+    push_visiting(mut visiting, obj_id)?
+
+    // Rare sparse-array tail stored in shape entries.
+    let shape_id: u32 = h.objects[oidx].shape_id
+    let has_sparse_shape: bool = false
+    let sparse_map: Map<u32, Val> = Map.new()
+    if shape_id != SHAPE_EMPTY {
+        let entries = h.shapes.shapes[shape_id.to_u64()].entries.view_of()
+        for i in 0..entries.len() {
+            let e: PropEntry = entries[i]
+            if !prop_key_is_sym(e.key) && (e.attrs & ATTR_ACCESSOR) == 0 {
+                if h.strings.parse_array_index(prop_key_id(e.key)) is .Some(arr_idx) {
+                    let sidx: u64 = e.slot.to_u64()
+                    let v: Val = if sidx < h.objects[oidx].slots.len() {
+                        h.objects[oidx].slots[sidx]
+                    } else {
+                        Val.undefined()
+                    }
+                    sparse_map.insert(arr_idx, v)
+                    has_sparse_shape = true
+                }
+            }
+        }
+    }
+
+    let pretty: bool = gap.len() > 0
+    let elem_len: u64 = h.objects[oidx].elements.len()
+    out.push_byte('[')
+
+    for i in 0..arr_len {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        if pretty {
+            out.push_byte('\n')
+            push_indent(mut out, gap, depth + 1)
+        }
+
+        let elem: Val = if i < elem_len {
+            let v: Val = h.objects[oidx].elements[i]
+            if !v.is_hole() {
+                v
+            } else if has_sparse_shape {
+                sparse_map.lookup(i.to_u32()) ?? Val.hole()
+            } else {
+                Val.hole()
+            }
+        } else if has_sparse_shape {
+            sparse_map.lookup(i.to_u32()) ?? Val.hole()
+        } else {
+            Val.hole()
+        }
+
+        if is_json_omitted(h, elem) {
+            out.push_str("null")
+        } else {
+            stringify_val_inner(h, elem, gap, depth + 1, mut visiting, mut out)?
+        }
+    }
+
+    if pretty {
+        out.push_byte('\n')
+        push_indent(mut out, gap, depth)
+    }
+    out.push_byte(']')
+    pop_visiting(mut visiting)
+}
+
+priv fn stringify_object(
+    h: Heap,
+    obj_id: u32,
+    gap: [u8],
+    depth: u32,
+    mut visiting: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) fails { JsonErr } {
+    push_visiting(mut visiting, obj_id)?
+
+    let oidx: u64 = obj_id.to_u64()
+    let shape_id: u32 = h.objects[oidx].shape_id
+    let elem_len: u64 = h.objects[oidx].elements.len()
+    let entry_count: u64 = h.shapes.shapes[shape_id.to_u64()].entries.len()
+    let pretty: bool = gap.len() > 0
+
+    // Detect if we need OrdinaryOwnPropertyKeys array-index sorting.
+    let needs_idx_sort: bool = elem_len > 0
+    if !needs_idx_sort {
+        for i in 0..entry_count {
+            let e: PropEntry = h.shapes.shapes[shape_id.to_u64()].entries[i]
+            if !prop_key_is_sym(e.key) && (e.attrs & ATTR_ENUMERABLE) != 0 {
+                if h.strings.parse_array_index(prop_key_id(e.key)) is .Some(_) {
+                    needs_idx_sort = true
+                    break
+                }
+            }
+        }
+    }
+
+    out.push_byte('{')
+    let wrote_any: bool = false
+
+    if !needs_idx_sort {
+        // Fast path: zero intermediate Vec allocations, single pass over shape entries.
+        for i in 0..entry_count {
+            let e: PropEntry = h.shapes.shapes[shape_id.to_u64()].entries[i]
+            if prop_key_is_sym(e.key) || (e.attrs & ATTR_ENUMERABLE) == 0 || (e.attrs & ATTR_ACCESSOR) != 0 {
+                continue
+            }
+            let sidx: u64 = e.slot.to_u64()
+            let v: Val = if sidx < h.objects[oidx].slots.len() {
+                h.objects[oidx].slots[sidx]
+            } else {
+                Val.undefined()
+            }
+            if is_json_omitted(h, v) {
+                continue
+            }
+            if wrote_any {
+                out.push_byte(',')
+            }
+            if pretty {
+                out.push_byte('\n')
+                push_indent(mut out, gap, depth + 1)
+            }
+            wrote_any = true
+            quote_js_string(h, mut out, prop_key_id(e.key))
+            out.push_byte(':')
+            if pretty {
+                out.push_byte(' ')
+            }
+            stringify_val_inner(h, v, gap, depth + 1, mut visiting, mut out)?
+        }
+    } else {
+        // General path: exact OrdinaryOwnPropertyKeys order
+        // (1. ascending array-index keys, 2. non-index string keys in creation order).
+        let idx_props: Vec<JsonObjProp> = []
+        let shadowed: Map<u32, bool> = Map.new()
+
+        for i in 0..entry_count {
+            let e: PropEntry = h.shapes.shapes[shape_id.to_u64()].entries[i]
+            if !prop_key_is_sym(e.key) {
+                let sid: u32 = prop_key_id(e.key)
+                if h.strings.parse_array_index(sid) is .Some(arr_idx) {
+                    if elem_len > 0 {
+                        shadowed.insert(arr_idx, true)
+                    }
+                    if (e.attrs & ATTR_ENUMERABLE) != 0 && (e.attrs & ATTR_ACCESSOR) == 0 {
+                        let sidx: u64 = e.slot.to_u64()
+                        let v: Val = if sidx < h.objects[oidx].slots.len() {
+                            h.objects[oidx].slots[sidx]
+                        } else {
+                            Val.undefined()
+                        }
+                        idx_props.push(JsonObjProp { idx: arr_idx, key_str_id: sid, use_idx_key: false, val: v })
+                    }
+                }
+            }
+        }
+
+        for i in 0..elem_len {
+            let ev: Val = h.objects[oidx].elements[i]
+            if !ev.is_hole() {
+                let idx_u32: u32 = i.to_u32()
+                if shadowed.lookup(idx_u32) is .None {
+                    idx_props.push(JsonObjProp { idx: idx_u32, key_str_id: 0, use_idx_key: true, val: ev })
+                }
+            }
+        }
+
+        idx_props.sort_by { a, b =>
+            if a.idx < b.idx {
+                .Less
+            } else if a.idx > b.idx {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+
+        for i in 0..idx_props.len() {
+            let p: JsonObjProp = idx_props[i]
+            if is_json_omitted(h, p.val) {
+                continue
+            }
+            if wrote_any {
+                out.push_byte(',')
+            }
+            if pretty {
+                out.push_byte('\n')
+                push_indent(mut out, gap, depth + 1)
+            }
+            wrote_any = true
+            if p.use_idx_key {
+                out.push_byte('"')
+                out.push_u64(p.idx.to_u64())
+                out.push_byte('"')
+            } else {
+                quote_js_string(h, mut out, p.key_str_id)
+            }
+            out.push_byte(':')
+            if pretty {
+                out.push_byte(' ')
+            }
+            stringify_val_inner(h, p.val, gap, depth + 1, mut visiting, mut out)?
+        }
+
+        for i in 0..entry_count {
+            let e: PropEntry = h.shapes.shapes[shape_id.to_u64()].entries[i]
+            if prop_key_is_sym(e.key) || (e.attrs & ATTR_ENUMERABLE) == 0 || (e.attrs & ATTR_ACCESSOR) != 0 {
+                continue
+            }
+            let sid: u32 = prop_key_id(e.key)
+            if h.strings.parse_array_index(sid) is .Some(_) {
+                continue
+            }
+            let sidx: u64 = e.slot.to_u64()
+            let v: Val = if sidx < h.objects[oidx].slots.len() {
+                h.objects[oidx].slots[sidx]
+            } else {
+                Val.undefined()
+            }
+            if is_json_omitted(h, v) {
+                continue
+            }
+            if wrote_any {
+                out.push_byte(',')
+            }
+            if pretty {
+                out.push_byte('\n')
+                push_indent(mut out, gap, depth + 1)
+            }
+            wrote_any = true
+            quote_js_string(h, mut out, sid)
+            out.push_byte(':')
+            if pretty {
+                out.push_byte(' ')
+            }
+            stringify_val_inner(h, v, gap, depth + 1, mut visiting, mut out)?
+        }
+    }
+
+    if wrote_any && pretty {
+        out.push_byte('\n')
+        push_indent(mut out, gap, depth)
+    }
+    out.push_byte('}')
+    pop_visiting(mut visiting)
+}
+
+priv fn stringify_val_inner(
+    h: Heap,
+    val: Val,
+    gap: [u8],
+    depth: u32,
+    mut visiting: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) fails { JsonErr } {
+    if val.is_null() {
+        out.push_str("null")
+        return
+    }
+    if val.is_bool() {
+        if val.as_bool() {
+            out.push_str("true")
+        } else {
+            out.push_str("false")
+        }
+        return
+    }
+    if val.is_int32() {
+        push_i32_bytes(mut out, val.as_int32())
+        return
+    }
+    if val.is_f64() {
+        let x: f64 = val.as_f64()
+        if x.is_nan() || x.is_infinite() {
+            out.push_str("null")
+        } else if x == 0.0 {
+            out.push_byte('0')
+        } else {
+            out.push_str(js_number_to_string(x))
+        }
+        return
+    }
+    if val.is_string() {
+        quote_js_string(h, mut out, val.as_id())
+        return
+    }
+    if val.is_bigint() {
+        fail json_type_err("Do not know how to serialize a BigInt")
+    }
+    if val.is_object() {
+        let obj_id: u32 = val.as_id()
+        let oidx: u64 = obj_id.to_u64()
+        if oidx >= h.objects.len() {
+            out.push_str("null")
+            return
+        }
+        let kind: ObjKind = h.objects[oidx].kind
+        // Unwrap boxed Boolean / Number / String primitives per ECMA-262 25.5.2.1.
+        if kind == .BoxedBool || kind == .BoxedNum || kind == .BoxedStr {
+            let ex: u32 = h.objects[oidx].extra_id
+            if ex != NO_OBJ && ex.to_u64() < h.boxed.len() {
+                let inner: Val = h.boxed[ex.to_u64()].value
+                stringify_val_inner(h, inner, gap, depth, mut visiting, mut out)?
+                return
+            }
+        }
+        if kind == .Array {
+            stringify_array(h, obj_id, gap, depth, mut visiting, mut out)?
+            return
+        }
+        stringify_object(h, obj_id, gap, depth, mut visiting, mut out)?
+        return
+    }
+    out.push_str("null")
+}
+
+priv fn estimate_initial_capacity(h: Heap, val: Val, gap_len: u64) -> u64 {
+    if val.is_object() {
+        let oidx: u64 = val.as_id().to_u64()
+        if oidx < h.objects.len() {
+            if h.objects[oidx].kind == .Array {
+                let alen: u64 = h.objects[oidx].array_len.to_u64()
+                let est: u64 = alen * (48 + gap_len * 2) + 64
+                return if est > 1_048_576 { 1_048_576 } else if est < 128 { 128 } else { est }
+            }
+            let pcnt: u64 = h.shapes.shapes[h.objects[oidx].shape_id.to_u64()].entries.len()
+            let est: u64 = pcnt * (24 + gap_len * 2) + 64
+            return if est > 65_536 { 65_536 } else if est < 128 { 128 } else { est }
+        }
+    }
+    128
+}
+
+/// Serializes an Aorta `Val` into a JSON string using a single pre-sized `Bytes` buffer.
+/// Returns `.None` when the top-level value is `undefined`, a `Symbol`, or callable.
+/// Fails with `JsonErr { is_type_error: true, ... }` on circular references or `BigInt`.
+pub fn json_stringify_val(h: Heap, val: Val, space: str) -> Option<str> fails { JsonErr } {
+    if is_json_omitted(h, val) {
+        return .None
+    }
+    if val.is_bigint() {
+        fail json_type_err("Do not know how to serialize a BigInt")
+    }
+
+    let gap_len: u64 = json_space_prefix_len(space)
+    let space_bytes: [u8] = space
+    let gap: [u8] = space_bytes[0..gap_len]
+
+    let cap: u64 = estimate_initial_capacity(h, val, gap_len)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    let visiting: Vec<u32> = Vec.with_capacity<u32>(16)
+
+    stringify_val_inner(h, val, gap, 0, mut visiting, mut out)?
+    .Some(out.to_str() ?? "")
+}
