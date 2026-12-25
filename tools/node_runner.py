@@ -81,12 +81,14 @@ def _limit_mem():
         pass
 
 
-def run_one(binary: str, test_file: str, timeout: float, include_internals: bool) -> dict:
+def run_one(binary: str, test_file: str, timeout: float, include_internals: bool, worker_id: int) -> dict:
     rel = os.path.relpath(test_file, NODE_TESTS_ROOT)
     flags, is_internal = parse_test_meta(test_file)
     if is_internal and not include_internals:
         return {"test": rel, "status": "skipped_internal", "rc": 0, "dt": 0.0, "err": ""}
     cmd = [binary, *flags, test_file]
+    env = os.environ.copy()
+    env["TEST_PARALLEL_ID"] = str(worker_id)
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
@@ -97,6 +99,7 @@ def run_one(binary: str, test_file: str, timeout: float, include_internals: bool
             text=True,
             errors="replace",
             cwd=NODE_TESTS_ROOT,
+            env=env,
             preexec_fn=_limit_mem,
         )
         dt = time.monotonic() - t0
@@ -142,7 +145,7 @@ def main():
     t0 = time.monotonic()
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futs = [ex.submit(run_one, args.binary, t, args.timeout, args.include_internals) for t in tests]
+        futs = [ex.submit(run_one, args.binary, t, args.timeout, args.include_internals, idx) for idx, t in enumerate(tests)]
         for fut in concurrent.futures.as_completed(futs):
             results.append(fut.result())
 
