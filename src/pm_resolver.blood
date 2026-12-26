@@ -1,0 +1,2602 @@
+namespace aorta
+
+// Pure-Blood npm/pnpm Dependency Graph Resolver:
+// - Workspaces (`workspace:*`, `^`, `~`, semver), catalogs (`catalog:`, `catalog:<name>`),
+//   `npm:` aliases, `pnpm.overrides` (global & nested selectors)
+// - Platform (`os`/`cpu`) optional dependency filtering, peerDependencies + auto-install-peers
+//   + pnpm v9 peer-context snapshot IDs, cycle safety
+// - `--min-release-age` enforcement, `--frozen-lockfile` strict zero-network validation
+// - Parallel BFS frontier packument prefetch via `pm_registry`
+// - Deterministic bottom-up Tarjan-SCC GVS hashing, `why`, `outdated`, and workspace topo sort
+
+pub struct ResolvedDepEdge {
+    pub alias_name: str,
+    pub target_node_idx: u64,
+    pub workspace_rel: Option<str>,
+    pub kind: DepKind,
+}
+
+pub struct ResolvedNode {
+    pub snapshot_key: str,
+    pub pkg_key: str,
+    pub name: str,
+    pub version: str,
+    pub integrity: str,
+    pub tarball_url: str,
+    pub has_bin: bool,
+    pub bins: Vec<BinEntry>,
+    pub optional: bool,
+    pub edges: Vec<ResolvedDepEdge>,
+    pub gvs_hash64: u64,
+    pub gvs_dir_name: str,
+}
+
+pub struct ResolvedImporter {
+    pub rel_dir: str,
+    pub abs_dir: str,
+    pub name: str,
+    pub edges: Vec<ResolvedDepEdge>,
+}
+
+pub struct ResolvedGraph {
+    pub importers: Vec<ResolvedImporter>,
+    pub nodes: Vec<ResolvedNode>,
+    pub graph_hash: u64,
+}
+
+pub struct ResolveOptions {
+    pub include_prod: bool,
+    pub include_dev: bool,
+    pub include_optional: bool,
+    pub update_targets: Vec<str>,
+    pub update_latest: bool,
+}
+
+pub fn ResolveOptions.default() -> ResolveOptions {
+    ResolveOptions {
+        include_prod: true,
+        include_dev: true,
+        include_optional: true,
+        update_targets: [],
+        update_latest: false,
+    }
+}
+
+pub struct OutdatedEntry {
+    pub pkg_name: str,
+    pub importer_rel: str,
+    pub current: str,
+    pub wanted: str,
+    pub latest: str,
+    pub kind: DepKind,
+}
+
+pub struct WhyChain {
+    pub importer_rel: str,
+    pub steps: Vec<str>,
+}
+
+priv const PM_RES_GVS_SEED: u64 = 0xA0B3_6750_0001_CAFEu64
+priv const PM_RES_GRAPH_SEED: u64 = 0xA0B3_6750_0002_BEEFu64
+priv const PM_RES_MAX_WHY_PER_IMPORTER: u64 = 64u64
+priv const PM_RES_MAX_DEPTH: u64 = 64u64
+
+// --- Private string, path & sorting helpers ---
+
+priv fn pm_res_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let hi = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+priv fn pm_res_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pm_res_cmp_str(a: str, b: str) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 }
+    else if a.len() > b.len() { 1i32 }
+    else { 0i32 }
+}
+
+@overflow(wrap)
+priv fn pm_res_u64_to_hex16(v: u64) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    for shift_i in 0..16u64 {
+        let shift = (15u64 - shift_i) * 4u64
+        let nib = (v >> shift) & 0x0Fu64
+        b.push_byte(hex.byte(nib))
+    }
+    b.into_str_lossy()
+}
+
+priv fn pm_res_sanitize_name(name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '/' {
+            b.push_byte('+')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn pm_res_strip_peer_suffix(key: str) -> str {
+    for i in 0..key.len() {
+        if key.byte(i) == '(' {
+            return pm_res_slice(key, 0, i)
+        }
+    }
+    key.clone()
+}
+
+priv fn pm_res_str_in_list(list: [str], target: str) -> bool {
+    for i in 0..list.len {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pm_res_push_unique_str(mut v: Vec<str>, s: str) {
+    for i in 0..v.len() {
+        if v[i] == s {
+            return
+        }
+    }
+    v.push(s.clone())
+}
+
+priv fn pm_res_sort_strs(mut v: Vec<str>) {
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = v[i].clone()
+        let j = i
+        while j > 0 && pm_res_cmp_str(v[j - 1], cur) > 0 {
+            v[j] = v[j - 1].clone()
+            j -= 1
+        }
+        v[j] = cur
+        i += 1
+    }
+}
+
+priv fn pm_res_sort_pairs(mut v: Vec<(str, str)>) {
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = v[i].clone()
+        let (ck, _) = cur
+        let j = i
+        while j > 0 {
+            let (pk, _) = v[j - 1]
+            if pm_res_cmp_str(pk, ck) <= 0 { break }
+            v[j] = v[j - 1].clone()
+            j -= 1
+        }
+        v[j] = cur
+        i += 1
+    }
+}
+
+priv fn pm_res_sort_edges(mut v: Vec<ResolvedDepEdge>) {
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = v[i].clone()
+        let j = i
+        while j > 0 && pm_res_cmp_str(v[j - 1].alias_name, cur.alias_name) > 0 {
+            v[j] = v[j - 1].clone()
+            j -= 1
+        }
+        v[j] = cur
+        i += 1
+    }
+}
+
+// --- Host OS / CPU Detection & Platform Compatibility ---
+
+priv fn pm_res_host_os() -> str {
+    if std.os.macos() {
+        "darwin"
+    } else if std.os.windows() {
+        "win32"
+    } else {
+        "linux"
+    }
+}
+
+priv fn pm_res_host_cpu_pure() -> str {
+    if std.os.macos() {
+        "arm64"
+    } else if std.os.windows() {
+        "x64"
+    } else {
+        "x64"
+    }
+}
+
+priv fn pm_res_host_cpu_fs() -> str needs { std.sys.Fs } {
+    if std.os.macos() {
+        return "arm64"
+    }
+    if std.os.windows() {
+        return "x64"
+    }
+    let opt: Option<str> = try std.sys.Fs.read_text("/proc/cpuinfo")
+    if opt is .Some(txt) {
+        if std.bytes.find(txt, 0u64, txt.len(), "aarch64") < txt.len()
+            || std.bytes.find(txt, 0u64, txt.len(), "CPU architecture: 8") < txt.len()
+        {
+            return "arm64"
+        }
+    }
+    "x64"
+}
+
+priv fn pm_res_platform_list_matches(list: [str], current: str) -> bool {
+    if list.len == 0u64 {
+        return true
+    }
+    let has_positive = false
+    let matched_positive = false
+    for i in 0..list.len {
+        let item = list[i]
+        if item.len() == 0 { continue }
+        if item.byte(0) == '!' {
+            let neg = pm_res_slice(item, 1, item.len())
+            if neg == current {
+                return false
+            }
+        } else {
+            has_positive = true
+            if item == current {
+                matched_positive = true
+            }
+        }
+    }
+    if has_positive {
+        matched_positive
+    } else {
+        true
+    }
+}
+
+priv fn pm_res_is_platform_compatible(os_list: [str], cpu_list: [str], host_os: str, host_cpu: str) -> bool {
+    pm_res_platform_list_matches(os_list, host_os) && pm_res_platform_list_matches(cpu_list, host_cpu)
+}
+
+// --- Relative Path Helper for Workspace Links ---
+
+priv fn pm_res_split_rel_segs(rel: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    if rel == "." || rel.len() == 0 {
+        return segs
+    }
+    let n = rel.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && rel.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let s = i
+        while i < n && rel.byte(i) != '/' { i += 1 }
+        let seg = pm_res_slice(rel, s, i)
+        if seg.len() > 0 && seg != "." {
+            segs.push(seg)
+        }
+    }
+    segs
+}
+
+priv fn pm_res_relative_dir(from_rel: str, to_rel: str) -> str {
+    let from_segs = pm_res_split_rel_segs(from_rel)
+    let to_segs = pm_res_split_rel_segs(to_rel)
+    let common: u64 = 0
+    while common < from_segs.len() && common < to_segs.len() && from_segs[common] == to_segs[common] {
+        common += 1
+    }
+    let parts: Vec<str> = []
+    for _ in common..from_segs.len() {
+        parts.push("..")
+    }
+    for j in common..to_segs.len() {
+        parts.push(to_segs[j].clone())
+    }
+    if parts.len() == 0 {
+        return "."
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('/') }
+        out.push_str(parts[i])
+    }
+    out.into_str_lossy()
+}
+
+// --- Dep Kind Filtering ---
+
+priv fn pm_res_kind_included(kind: DepKind, opts: ResolveOptions) -> bool {
+    match kind {
+        .Prod => opts.include_prod,
+        .Dev => opts.include_dev,
+        .Optional => opts.include_optional,
+        .Peer => false,
+        .PeerOptional => false,
+    }
+}
+
+// --- Snapshot Key Helpers ---
+
+priv fn pm_res_snapshot_key_from_dep(dep_name: str, ver_field: str) -> str {
+    let base = pm_res_strip_peer_suffix(ver_field)
+    let start: u64 = if base.len() > 0 && base.byte(0) == '@' { 1u64 } else { 0u64 }
+    let has_at = false
+    for i in start..base.len() {
+        if base.byte(i) == '@' {
+            has_at = true
+            break
+        }
+    }
+    if has_at {
+        ver_field.clone()
+    } else {
+        "${dep_name}@${ver_field}"
+    }
+}
+
+priv fn pm_res_dep_version_field(alias_name: str, target_node: ResolvedNode) -> str {
+    if target_node.name == alias_name {
+        let prefix = "${target_node.name}@"
+        if pm_res_starts_with(target_node.snapshot_key, prefix) {
+            return pm_res_slice(target_node.snapshot_key, prefix.len(), target_node.snapshot_key.len())
+        }
+        return target_node.version.clone()
+    }
+    target_node.snapshot_key.clone()
+}
+
+priv fn pm_res_make_snapshot_key(name: str, version: str, peers: [(str, str)]) -> str {
+    if peers.len == 0u64 {
+        return "${name}@${version}"
+    }
+    let sorted: Vec<(str, str)> = []
+    for i in 0..peers.len {
+        let (pn, pv) = peers[i]
+        sorted.push((pn.clone(), pv.clone()))
+    }
+    pm_res_sort_pairs(mut sorted)
+    let out = std.bytes.Bytes.with_capacity(name.len() + version.len() + 32)
+    out.push_str(name)
+    out.push_byte('@')
+    out.push_str(version)
+    for i in 0..sorted.len() {
+        let (pn, pv) = sorted[i]
+        out.push_byte('(')
+        out.push_str(pn)
+        out.push_byte('@')
+        out.push_str(pv)
+        out.push_byte(')')
+    }
+    out.into_str_lossy()
+}
+
+// --- Overrides Engine (`pnpm.overrides`: global, versioned, nested `a>b`, `$dep`) ---
+
+priv fn pm_res_merge_workspace_config(cfg: PmConfig, manifests: [Manifest]) -> WorkspaceConfig {
+    let ws = cfg.workspace.clone()
+    // Find root manifest (rel_dir == ".") to merge pnpm.overrides & workspaces.catalog(s)
+    for i in 0..manifests.len {
+        if manifests[i].rel_dir == "." {
+            let root = manifests[i]
+            for j in 0..root.pnpm_overrides.len() {
+                let (k, v) = root.pnpm_overrides[j]
+                let exists = false
+                for e in 0..ws.overrides.len() {
+                    let (ek, _) = ws.overrides[e]
+                    if ek == k {
+                        exists = true
+                        break
+                    }
+                }
+                if !exists {
+                    ws.overrides.push((k.clone(), v.clone()))
+                }
+            }
+            if ws.catalog.len() == 0 && root.workspaces_catalog.len() > 0 {
+                ws.catalog = root.workspaces_catalog.clone()
+            }
+            if ws.catalogs.len() == 0 && root.workspaces_catalogs.len() > 0 {
+                ws.catalogs = root.workspaces_catalogs.clone()
+            }
+            break
+        }
+    }
+    ws
+}
+
+priv fn pm_res_split_selector(sel: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = sel.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if sel.byte(i) == '>' {
+            let p = pm_res_trim_str(pm_res_slice(sel, start, i))
+            if p.len() > 0 { parts.push(p) }
+            start = i + 1
+        }
+    }
+    let tail = pm_res_trim_str(pm_res_slice(sel, start, n))
+    if tail.len() > 0 { parts.push(tail) }
+    parts
+}
+
+priv fn pm_res_trim_str(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0
+    while lo < n && (s.byte(lo) == ' ' || s.byte(lo) == '\t') { lo += 1 }
+    let hi = n
+    while hi > lo && (s.byte(hi - 1) == ' ' || s.byte(hi - 1) == '\t') { hi -= 1 }
+    pm_res_slice(s, lo, hi)
+}
+
+priv fn pm_res_split_selector_atom(atom: str) -> (str, str) {
+    let start: u64 = if atom.len() > 0 && atom.byte(0) == '@' { 1u64 } else { 0u64 }
+    for i in start..atom.len() {
+        if atom.byte(i) == '@' {
+            return (pm_res_slice(atom, 0, i), pm_res_slice(atom, i + 1, atom.len()))
+        }
+    }
+    (atom.clone(), "")
+}
+
+priv fn pm_res_selector_atom_matches_node(atom: str, pkg_name: str, pkg_ver: str) -> bool {
+    let (aname, arange) = pm_res_split_selector_atom(atom)
+    if aname != pkg_name {
+        return false
+    }
+    if arange.len() == 0 {
+        return true
+    }
+    if arange == pkg_ver {
+        return true
+    }
+    if pm_semver_parse(pkg_ver) is .Ok(sv) {
+        if pm_semver_parse_range(arange) is .Ok(sr) {
+            return pm_semver_satisfies(sv, sr)
+        }
+    }
+    false
+}
+
+priv fn pm_res_selector_atom_matches_dep(atom: str, dep_name: str, dep_spec: str) -> bool {
+    let (aname, arange) = pm_res_split_selector_atom(atom)
+    if aname != dep_name {
+        return false
+    }
+    if arange.len() == 0 {
+        return true
+    }
+    if arange == dep_spec {
+        return true
+    }
+    // Also match if dep_spec is an exact version satisfying arange
+    if pm_semver_parse(dep_spec) is .Ok(sv) {
+        if pm_semver_parse_range(arange) is .Ok(sr) {
+            return pm_semver_satisfies(sv, sr)
+        }
+    }
+    false
+}
+
+priv fn pm_res_expand_override_val(val: str, root_manifest: Option<Manifest>) -> str {
+    if val.len() > 1 && val.byte(0) == '$' {
+        let ref_pkg = pm_res_slice(val, 1, val.len())
+        if root_manifest is .Some(rm) {
+            for i in 0..rm.deps.len() {
+                if rm.deps[i].name == ref_pkg {
+                    return rm.deps[i].specifier.clone()
+                }
+            }
+        }
+    }
+    val.clone()
+}
+
+priv fn pm_res_apply_overrides(
+    overrides: [(str, str)],
+    ancestors: [(str, str)], // (pkg_name, pkg_version) stack from root down to direct parent
+    dep_name: str,
+    dep_spec: str,
+    root_manifest: Option<Manifest>,
+) -> str {
+    if overrides.len == 0u64 {
+        return dep_spec.clone()
+    }
+    let best_specificity: u64 = 0u64
+    let best_val: Option<str> = .None
+
+    for i in 0..overrides.len {
+        let (sel, raw_val) = overrides[i]
+        let segs = pm_res_split_selector(sel)
+        let slen = segs.len()
+        if slen == 0u64 { continue }
+        let leaf = segs[slen - 1u64]
+        if !pm_res_selector_atom_matches_dep(leaf, dep_name, dep_spec) {
+            continue
+        }
+        let parent_segs = slen - 1u64
+        if parent_segs == 0u64 {
+            // Global override (specificity = 1, or 2 if version-qualified)
+            let (_, lr) = pm_res_split_selector_atom(leaf)
+            let spec_score: u64 = if lr.len() > 0 { 2u64 } else { 1u64 }
+            if spec_score >= best_specificity {
+                best_specificity = spec_score
+                best_val = .Some(raw_val.clone())
+            }
+        } else if ancestors.len >= parent_segs {
+            // Match suffix of ancestor stack against segs[0..parent_segs]
+            let ok = true
+            let base = ancestors.len - parent_segs
+            for k in 0..parent_segs {
+                let (an, av) = ancestors[base + k]
+                if !pm_res_selector_atom_matches_node(segs[k], an, av) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                let spec_score = 10u64 + parent_segs * 2u64
+                if spec_score >= best_specificity {
+                    best_specificity = spec_score
+                    best_val = .Some(raw_val.clone())
+                }
+            }
+        }
+    }
+
+    match best_val {
+        .Some(v) => pm_res_expand_override_val(v, root_manifest),
+        .None => dep_spec.clone(),
+    }
+}
+
+// --- Deterministic Bottom-Up Tarjan-SCC GVS Key Computation & Graph Hash ---
+
+priv struct PmTarjanState {
+    pub index_counter: u64,
+    pub indices: Vec<u64>,
+    pub lowlinks: Vec<u64>,
+    pub on_stack: Vec<bool>,
+    pub stack: Vec<u64>,
+    pub sccs: Vec<Vec<u64>>,
+}
+
+priv fn pm_res_tarjan_strongconnect(
+    v: u64,
+    nodes: [ResolvedNode],
+    mut st: PmTarjanState,
+) {
+    st.indices[v] = st.index_counter
+    st.lowlinks[v] = st.index_counter
+    st.index_counter += 1u64
+    st.stack.push(v)
+    st.on_stack[v] = true
+
+    let edges = nodes[v].edges
+    for i in 0..edges.len() {
+        let w = edges[i].target_node_idx
+        if w == std.u64.MAX || w >= nodes.len {
+            continue
+        }
+        if st.indices[w] == std.u64.MAX {
+            pm_res_tarjan_strongconnect(w, nodes, mut st)
+            if st.lowlinks[w] < st.lowlinks[v] {
+                st.lowlinks[v] = st.lowlinks[w]
+            }
+        } else if st.on_stack[w] {
+            if st.indices[w] < st.lowlinks[v] {
+                st.lowlinks[v] = st.indices[w]
+            }
+        }
+    }
+
+    if st.lowlinks[v] == st.indices[v] {
+        let comp: Vec<u64> = []
+        while st.stack.len() > 0u64 {
+            let w_res = try st.stack.pop()
+            let .Ok(w) = w_res else { break }
+            st.on_stack[w] = false
+            comp.push(w)
+            if w == v {
+                break
+            }
+        }
+        st.sccs.push(comp)
+    }
+}
+
+priv fn pm_res_in_u64_list(list: [u64], val: u64) -> bool {
+    for i in 0..list.len {
+        if list[i] == val { return true }
+    }
+    false
+}
+
+priv fn pm_res_sort_u64_by_snap(mut ids: Vec<u64>, nodes: [ResolvedNode]) {
+    let n = ids.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = ids[i]
+        let j = i
+        while j > 0 && pm_res_cmp_str(nodes[ids[j - 1]].snapshot_key, nodes[cur].snapshot_key) > 0 {
+            ids[j] = ids[j - 1]
+            j -= 1
+        }
+        ids[j] = cur
+        i += 1
+    }
+}
+
+@overflow(wrap)
+pub fn pm_compute_gvs_keys(mut graph: ResolvedGraph) {
+    let n = graph.nodes.len()
+    if n == 0u64 {
+        return
+    }
+    let indices: Vec<u64> = []
+    let lowlinks: Vec<u64> = []
+    let on_stack: Vec<bool> = []
+    for _ in 0..n {
+        indices.push(std.u64.MAX)
+        lowlinks.push(0u64)
+        on_stack.push(false)
+    }
+    let st = PmTarjanState {
+        index_counter: 0u64,
+        indices: indices,
+        lowlinks: lowlinks,
+        on_stack: on_stack,
+        stack: [],
+        sccs: [],
+    }
+    for v in 0..n {
+        if st.indices[v] == std.u64.MAX {
+            pm_res_tarjan_strongconnect(v, graph.nodes.view_of(), mut st)
+        }
+    }
+
+    // Tarjan emits SCCs in reverse topological order (leaves first)
+    for si in 0..st.sccs.len() {
+        let comp = st.sccs[si].clone()
+        if comp.len() == 1u64 {
+            let u = comp[0]
+            let has_self = false
+            for ei in 0..graph.nodes[u].edges.len() {
+                if graph.nodes[u].edges[ei].target_node_idx == u {
+                    has_self = true
+                    break
+                }
+            }
+            if !has_self {
+                let dep_pairs: Vec<(str, str)> = []
+                for ei in 0..graph.nodes[u].edges.len() {
+                    let e = graph.nodes[u].edges[ei]
+                    if e.target_node_idx != std.u64.MAX && e.target_node_idx < n {
+                        let child_h = pm_res_u64_to_hex16(graph.nodes[e.target_node_idx].gvs_hash64)
+                        dep_pairs.push((e.alias_name.clone(), child_h))
+                    }
+                }
+                pm_res_sort_pairs(mut dep_pairs)
+                let buf = std.bytes.Bytes.with_capacity(128u64)
+                buf.push_str(graph.nodes[u].pkg_key)
+                buf.push_byte(0u8)
+                buf.push_str(graph.nodes[u].integrity)
+                buf.push_byte(0u8)
+                for di in 0..dep_pairs.len() {
+                    let (dn, dh) = dep_pairs[di]
+                    buf.push_str(dn)
+                    buf.push_byte('=')
+                    buf.push_str(dh)
+                    buf.push_byte(0u8)
+                }
+                let h = std.hash.wyhash(buf.view_of(), PM_RES_GVS_SEED)
+                graph.nodes[u].gvs_hash64 = h
+                let san = pm_res_sanitize_name(graph.nodes[u].name)
+                graph.nodes[u].gvs_dir_name = "${san}@${graph.nodes[u].version}-${pm_res_u64_to_hex16(h)}"
+                continue
+            }
+        }
+
+        // Cyclic SCC (|comp| > 1 or self-loop): sort members canonically by snapshot_key
+        pm_res_sort_u64_by_snap(mut comp, graph.nodes.view_of())
+        let scc_buf = std.bytes.Bytes.with_capacity(256u64)
+        scc_buf.push_str("SCC:")
+        for ci in 0..comp.len() {
+            let u = comp[ci]
+            scc_buf.push_str(graph.nodes[u].snapshot_key)
+            scc_buf.push_byte(0u8)
+            scc_buf.push_str(graph.nodes[u].pkg_key)
+            scc_buf.push_byte(0u8)
+            scc_buf.push_str(graph.nodes[u].integrity)
+            scc_buf.push_byte(0u8)
+
+            let edge_tags: Vec<(str, str)> = []
+            for ei in 0..graph.nodes[u].edges.len() {
+                let e = graph.nodes[u].edges[ei]
+                if e.target_node_idx != std.u64.MAX && e.target_node_idx < n {
+                    if pm_res_in_u64_list(comp.view_of(), e.target_node_idx) {
+                        edge_tags.push((e.alias_name.clone(), "INT:${graph.nodes[e.target_node_idx].snapshot_key}"))
+                    } else {
+                        edge_tags.push((e.alias_name.clone(), "EXT:${pm_res_u64_to_hex16(graph.nodes[e.target_node_idx].gvs_hash64)}"))
+                    }
+                }
+            }
+            pm_res_sort_pairs(mut edge_tags)
+            for ti in 0..edge_tags.len() {
+                let (k, v) = edge_tags[ti]
+                scc_buf.push_str(k)
+                scc_buf.push_byte('=')
+                scc_buf.push_str(v)
+                scc_buf.push_byte(0u8)
+            }
+        }
+        let scc_h = std.hash.wyhash(scc_buf.view_of(), PM_RES_GVS_SEED)
+        let scc_hex = pm_res_u64_to_hex16(scc_h)
+        for ci in 0..comp.len() {
+            let u = comp[ci]
+            let mbuf = std.bytes.Bytes.with_capacity(64u64)
+            mbuf.push_str(graph.nodes[u].snapshot_key)
+            mbuf.push_byte(0u8)
+            mbuf.push_str(scc_hex)
+            let h = std.hash.wyhash(mbuf.view_of(), PM_RES_GVS_SEED)
+            graph.nodes[u].gvs_hash64 = h
+            let san = pm_res_sanitize_name(graph.nodes[u].name)
+            graph.nodes[u].gvs_dir_name = "${san}@${graph.nodes[u].version}-${pm_res_u64_to_hex16(h)}"
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn pm_compute_graph_hash(graph: ResolvedGraph) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    let imp_order: Vec<u64> = []
+    for i in 0..graph.importers.len() { imp_order.push(i) }
+    // Sort importer indices by rel_dir
+    let i: u64 = 1
+    while i < imp_order.len() {
+        let cur = imp_order[i]
+        let j = i
+        while j > 0 && pm_res_cmp_str(graph.importers[imp_order[j - 1]].rel_dir, graph.importers[cur].rel_dir) > 0 {
+            imp_order[j] = imp_order[j - 1]
+            j -= 1
+        }
+        imp_order[j] = cur
+        i += 1
+    }
+
+    for k in 0..imp_order.len() {
+        let imp = graph.importers[imp_order[k]]
+        buf.push_str("IMP:")
+        buf.push_str(imp.rel_dir)
+        buf.push_byte(0u8)
+        let edges = imp.edges.clone()
+        pm_res_sort_edges(mut edges)
+        for ei in 0..edges.len() {
+            let e = edges[ei]
+            buf.push_str(e.alias_name)
+            buf.push_byte('=')
+            match e.workspace_rel {
+                .Some(wr) => {
+                    buf.push_str("link:")
+                    buf.push_str(wr)
+                },
+                .None => {
+                    if e.target_node_idx < graph.nodes.len() {
+                        buf.push_str(pm_res_u64_to_hex16(graph.nodes[e.target_node_idx].gvs_hash64))
+                    }
+                },
+            }
+            buf.push_byte(0u8)
+        }
+    }
+
+    let node_order: Vec<u64> = []
+    for ni in 0..graph.nodes.len() { node_order.push(ni) }
+    pm_res_sort_u64_by_snap(mut node_order, graph.nodes.view_of())
+    for k in 0..node_order.len() {
+        let nd = graph.nodes[node_order[k]]
+        buf.push_str("NODE:")
+        buf.push_str(nd.snapshot_key)
+        buf.push_byte('=')
+        buf.push_str(pm_res_u64_to_hex16(nd.gvs_hash64))
+        buf.push_byte(0u8)
+    }
+
+    std.hash.wyhash(buf.view_of(), PM_RES_GRAPH_SEED)
+}
+
+// --- Fast Zero-Network Lockfile -> ResolvedGraph Conversion ---
+
+priv fn pm_res_find_lock_pkg(lock: Lockfile, pkg_key: str) -> Option<u64> {
+    for i in 0..lock.packages.len() {
+        if lock.packages[i].key == pkg_key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pm_res_find_lock_snap(lock: Lockfile, snap_key: str) -> Option<u64> {
+    for i in 0..lock.snapshots.len() {
+        if lock.snapshots[i].key == snap_key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pm_res_find_node_by_snap(nodes: [ResolvedNode], snap_key: str) -> Option<u64> {
+    for i in 0..nodes.len {
+        if nodes[i].snapshot_key == snap_key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pm_res_from_lockfile_inner(
+    cfg: PmConfig,
+    manifests: [Manifest],
+    lock: Lockfile,
+    opts: ResolveOptions,
+    host_os: str,
+    host_cpu: str,
+) -> Result<ResolvedGraph, PmError> {
+    let nodes: Vec<ResolvedNode> = []
+    let importers: Vec<ResolvedImporter> = []
+    let queue: Vec<u64> = []
+
+    // Helper closure-free loop: first seed importers and enqueue their reachable snapshots
+    for mi in 0..manifests.len {
+        let m = manifests[mi]
+        let edges: Vec<ResolvedDepEdge> = []
+        // Find matching lockfile importer
+        let lock_imp_idx: u64 = std.u64.MAX
+        for li in 0..lock.importers.len() {
+            if lock.importers[li].rel_dir == m.rel_dir {
+                lock_imp_idx = li
+                break
+            }
+        }
+        if lock_imp_idx != std.u64.MAX {
+            let limp = lock.importers[lock_imp_idx]
+            for di in 0..limp.deps.len() {
+                let ld = limp.deps[di]
+                if !pm_res_kind_included(ld.kind, opts) {
+                    continue
+                }
+                if pm_res_starts_with(ld.version, "link:") {
+                    let wrel = pm_res_slice(ld.version, 5, ld.version.len())
+                    edges.push(ResolvedDepEdge {
+                        alias_name: ld.name.clone(),
+                        target_node_idx: std.u64.MAX,
+                        workspace_rel: .Some(wrel),
+                        kind: ld.kind,
+                    })
+                    continue
+                }
+                let snap_key = pm_res_snapshot_key_from_dep(ld.name, ld.version)
+                let pkg_key = pm_res_strip_peer_suffix(snap_key)
+                // Check platform compatibility for optional deps
+                let pkg_opt = pm_res_find_lock_pkg(lock, pkg_key)
+                if ld.kind == DepKind.Optional {
+                    if pkg_opt is .Some(pi) {
+                        let lp = lock.packages[pi]
+                        if !pm_res_is_platform_compatible(lp.os_list.view_of(), lp.cpu_list.view_of(), host_os, host_cpu) {
+                            continue
+                        }
+                    }
+                }
+                let node_idx = match pm_res_find_node_by_snap(nodes.view_of(), snap_key) {
+                    .Some(idx) => idx,
+                    .None => {
+                        let (pname, pver) = match pm_lockfile_parse_pkg_key(pkg_key) {
+                            .Ok((n, v)) => (n, v),
+                            .Err(_) => (ld.name.clone(), ld.version.clone()),
+                        }
+                        let integrity = ""
+                        let tarball_url = ""
+                        let has_bin = false
+                        let is_opt = ld.kind == DepKind.Optional
+                        if pkg_opt is .Some(pi) {
+                            let lp = lock.packages[pi]
+                            integrity = lp.integrity.clone()
+                            tarball_url = lp.tarball_url.clone()
+                            has_bin = lp.has_bin
+                            is_opt = is_opt || lp.optional
+                        }
+                        if tarball_url.len() == 0 {
+                            let reg = pm_config_registry_for_pkg(cfg, pname)
+                            tarball_url = pm_registry_default_tarball_url(reg, pname, pver)
+                        }
+                        let idx = nodes.len()
+                        nodes.push(ResolvedNode {
+                            snapshot_key: snap_key.clone(),
+                            pkg_key: pkg_key,
+                            name: pname,
+                            version: pver,
+                            integrity: integrity,
+                            tarball_url: tarball_url,
+                            has_bin: has_bin,
+                            bins: [],
+                            optional: is_opt,
+                            edges: [],
+                            gvs_hash64: 0u64,
+                            gvs_dir_name: "",
+                        })
+                        queue.push(idx)
+                        idx
+                    },
+                }
+                edges.push(ResolvedDepEdge {
+                    alias_name: ld.name.clone(),
+                    target_node_idx: node_idx,
+                    workspace_rel: .None,
+                    kind: ld.kind,
+                })
+            }
+        }
+        pm_res_sort_edges(mut edges)
+        importers.push(ResolvedImporter {
+            rel_dir: m.rel_dir.clone(),
+            abs_dir: m.dir.clone(),
+            name: m.name.clone(),
+            edges: edges,
+        })
+    }
+
+    // BFS expand snapshots from lockfile (cycle-safe because nodes are added once by snapshot_key)
+    let q_head: u64 = 0u64
+    while q_head < queue.len() {
+        let u = queue[q_head]
+        q_head += 1u64
+        let snap_key = nodes[u].snapshot_key.clone()
+        let .Some(si) = pm_res_find_lock_snap(lock, snap_key) else {
+            continue
+        }
+        let snap = lock.snapshots[si]
+        let out_edges: Vec<ResolvedDepEdge> = []
+
+        // Regular dependencies
+        for di in 0..snap.dependencies.len() {
+            let (dname, dver) = snap.dependencies[di]
+            if pm_res_starts_with(dver, "link:") {
+                let wrel = pm_res_slice(dver, 5, dver.len())
+                out_edges.push(ResolvedDepEdge {
+                    alias_name: dname.clone(),
+                    target_node_idx: std.u64.MAX,
+                    workspace_rel: .Some(wrel),
+                    kind: DepKind.Prod,
+                })
+                continue
+            }
+            let csnap = pm_res_snapshot_key_from_dep(dname, dver)
+            let cpkg = pm_res_strip_peer_suffix(csnap)
+            let pkg_opt = pm_res_find_lock_pkg(lock, cpkg)
+            let cidx = match pm_res_find_node_by_snap(nodes.view_of(), csnap) {
+                .Some(idx) => idx,
+                .None => {
+                    let (cname, cver) = match pm_lockfile_parse_pkg_key(cpkg) {
+                        .Ok((n, v)) => (n, v),
+                        .Err(_) => (dname.clone(), dver.clone()),
+                    }
+                    let integrity = ""
+                    let tarball_url = ""
+                    let has_bin = false
+                    let is_opt = false
+                    if pkg_opt is .Some(pi) {
+                        let lp = lock.packages[pi]
+                        integrity = lp.integrity.clone()
+                        tarball_url = lp.tarball_url.clone()
+                        has_bin = lp.has_bin
+                        is_opt = lp.optional
+                    }
+                    if tarball_url.len() == 0 {
+                        let reg = pm_config_registry_for_pkg(cfg, cname)
+                        tarball_url = pm_registry_default_tarball_url(reg, cname, cver)
+                    }
+                    let idx = nodes.len()
+                    nodes.push(ResolvedNode {
+                        snapshot_key: csnap.clone(),
+                        pkg_key: cpkg,
+                        name: cname,
+                        version: cver,
+                        integrity: integrity,
+                        tarball_url: tarball_url,
+                        has_bin: has_bin,
+                        bins: [],
+                        optional: is_opt,
+                        edges: [],
+                        gvs_hash64: 0u64,
+                        gvs_dir_name: "",
+                    })
+                    queue.push(idx)
+                    idx
+                },
+            }
+            out_edges.push(ResolvedDepEdge {
+                alias_name: dname.clone(),
+                target_node_idx: cidx,
+                workspace_rel: .None,
+                kind: DepKind.Prod,
+            })
+        }
+
+        // Optional dependencies (filtered by opts.include_optional and host os/cpu)
+        if opts.include_optional {
+            for di in 0..snap.optional_dependencies.len() {
+                let (dname, dver) = snap.optional_dependencies[di]
+                let csnap = pm_res_snapshot_key_from_dep(dname, dver)
+                let cpkg = pm_res_strip_peer_suffix(csnap)
+                let pkg_opt = pm_res_find_lock_pkg(lock, cpkg)
+                if pkg_opt is .Some(pi) {
+                    let lp = lock.packages[pi]
+                    if !pm_res_is_platform_compatible(lp.os_list.view_of(), lp.cpu_list.view_of(), host_os, host_cpu) {
+                        continue
+                    }
+                }
+                let cidx = match pm_res_find_node_by_snap(nodes.view_of(), csnap) {
+                    .Some(idx) => idx,
+                    .None => {
+                        let (cname, cver) = match pm_lockfile_parse_pkg_key(cpkg) {
+                            .Ok((n, v)) => (n, v),
+                            .Err(_) => (dname.clone(), dver.clone()),
+                        }
+                        let integrity = ""
+                        let tarball_url = ""
+                        let has_bin = false
+                        if pkg_opt is .Some(pi) {
+                            let lp = lock.packages[pi]
+                            integrity = lp.integrity.clone()
+                            tarball_url = lp.tarball_url.clone()
+                            has_bin = lp.has_bin
+                        }
+                        if tarball_url.len() == 0 {
+                            let reg = pm_config_registry_for_pkg(cfg, cname)
+                            tarball_url = pm_registry_default_tarball_url(reg, cname, cver)
+                        }
+                        let idx = nodes.len()
+                        nodes.push(ResolvedNode {
+                            snapshot_key: csnap.clone(),
+                            pkg_key: cpkg,
+                            name: cname,
+                            version: cver,
+                            integrity: integrity,
+                            tarball_url: tarball_url,
+                            has_bin: has_bin,
+                            bins: [],
+                            optional: true,
+                            edges: [],
+                            gvs_hash64: 0u64,
+                            gvs_dir_name: "",
+                        })
+                        queue.push(idx)
+                        idx
+                    },
+                }
+                out_edges.push(ResolvedDepEdge {
+                    alias_name: dname.clone(),
+                    target_node_idx: cidx,
+                    workspace_rel: .None,
+                    kind: DepKind.Optional,
+                })
+            }
+        }
+
+        pm_res_sort_edges(mut out_edges)
+        nodes[u].edges = out_edges
+    }
+
+    let graph = ResolvedGraph {
+        importers: importers,
+        nodes: nodes,
+        graph_hash: 0u64,
+    }
+    pm_compute_gvs_keys(mut graph)
+    graph.graph_hash = pm_compute_graph_hash(graph)
+    .Ok(graph)
+}
+
+pub fn pm_resolve_from_lockfile(
+    cfg: PmConfig,
+    manifests: [Manifest],
+    lock: Lockfile,
+    opts: ResolveOptions,
+) -> Result<ResolvedGraph, PmError> {
+    let host_os = pm_res_host_os()
+    let host_cpu = pm_res_host_cpu_pure()
+    pm_res_from_lockfile_inner(cfg, manifests, lock, opts, host_os, host_cpu)
+}
+
+// --- Full Graph Resolution Engine with Parallel Frontier Prefetch ---
+
+priv struct PmResPackCache {
+    pub items: Vec<PackumentSummary>,
+}
+
+priv fn pm_res_cache_find(cache: PmResPackCache, name: str) -> Option<u64> {
+    for i in 0..cache.items.len() {
+        if cache.items[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pm_res_cache_prefetch(
+    cfg: PmConfig,
+    roots: TlsRootCache,
+    mut cache: PmResPackCache,
+    wanted_names: [str],
+) -> Result<(), PmError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+{
+    let missing: Vec<str> = []
+    for i in 0..wanted_names.len {
+        let nm = wanted_names[i]
+        if nm.len() == 0 { continue }
+        if pm_res_cache_find(cache, nm) is .None {
+            pm_res_push_unique_str(mut missing, nm.clone())
+        }
+    }
+    if missing.len() == 0u64 {
+        return .Ok(())
+    }
+    let need_time = cfg.min_release_age_sec > 0u64
+    let fetched = match pm_registry_fetch_packuments_parallel(cfg, roots, missing.view_of(), need_time) {
+        .Ok(list) => list,
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..fetched.len() {
+        let sum = fetched[i]
+        if pm_res_cache_find(cache, sum.name) is .None {
+            cache.items.push(sum.clone())
+        }
+    }
+    .Ok(())
+}
+
+// Prefetches optional packages gracefully (missing 404s don't fail the whole install)
+priv fn pm_res_cache_prefetch_optional(
+    cfg: PmConfig,
+    roots: TlsRootCache,
+    mut cache: PmResPackCache,
+    wanted_names: [str],
+)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+{
+    let missing: Vec<str> = []
+    for i in 0..wanted_names.len {
+        let nm = wanted_names[i]
+        if nm.len() == 0 { continue }
+        if pm_res_cache_find(cache, nm) is .None {
+            pm_res_push_unique_str(mut missing, nm.clone())
+        }
+    }
+    if missing.len() == 0u64 {
+        return
+    }
+    let need_time = cfg.min_release_age_sec > 0u64
+    // Try parallel batch first; if one optional fails, fall back individually
+    if pm_registry_fetch_packuments_parallel(cfg, roots, missing.view_of(), need_time) is .Ok(fetched) {
+        for i in 0..fetched.len() {
+            if pm_res_cache_find(cache, fetched[i].name) is .None {
+                cache.items.push(fetched[i].clone())
+            }
+        }
+        return
+    }
+    for i in 0..missing.len() {
+        if pm_registry_fetch_packument(cfg, roots, missing[i], need_time) is .Ok(sum) {
+            if pm_res_cache_find(cache, sum.name) is .None {
+                cache.items.push(sum)
+            }
+        }
+    }
+}
+
+priv fn pm_res_find_dist_tag(pack: PackumentSummary, tag: str) -> Option<str> {
+    for i in 0..pack.dist_tags.len() {
+        let (k, v) = pack.dist_tags[i]
+        if k == tag {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn pm_res_find_preferred_locked_ver(
+    existing_lock: Option<Lockfile>,
+    pkg_name: str,
+    opts: ResolveOptions,
+) -> Option<str> {
+    if opts.update_latest {
+        return .None
+    }
+    if pm_res_str_in_list(opts.update_targets.view_of(), pkg_name) {
+        return .None
+    }
+    let .Some(lock) = existing_lock else {
+        return .None
+    }
+    for i in 0..lock.packages.len() {
+        if lock.packages[i].name == pkg_name {
+            return .Some(lock.packages[i].version.clone())
+        }
+    }
+    .None
+}
+
+priv fn pm_res_select_version(
+    pack: PackumentSummary,
+    spec: str,
+    cfg: PmConfig,
+    now_unix_sec: i64,
+    preferred_ver: Option<str>,
+) -> Result<u64, PmError> {
+    let eff_spec = pm_res_trim_str(spec)
+    // Handle dist-tag (e.g. "latest", "next")
+    if pm_semver_is_dist_tag(eff_spec) {
+        let .Some(tag_ver) = pm_res_find_dist_tag(pack, eff_spec) else {
+            return .Err(PmError.new(.Resolution, "ERR_PM_DIST_TAG", "dist-tag '${eff_spec}' not found on package '${pack.name}'"))
+        }
+        for i in 0..pack.versions.len() {
+            if pack.versions[i].version == tag_ver {
+                if pm_check_release_age(
+                    pack.name,
+                    pack.versions[i].version,
+                    pack.versions[i].published_iso,
+                    now_unix_sec,
+                    cfg.min_release_age_sec,
+                    cfg.min_release_age_excludes.view_of(),
+                ) is .Err(ae) {
+                    return .Err(ae)
+                }
+                return .Ok(i)
+            }
+        }
+        return .Err(PmError.new(.Resolution, "ERR_PM_NO_VERSION", "version '${tag_ver}' for tag '${eff_spec}' missing in '${pack.name}'"))
+    }
+
+    let range = match pm_semver_parse_range(eff_spec) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+
+    let best_idx: u64 = std.u64.MAX
+    let best_sv: Option<SemverVersion> = .None
+    let last_age_err: Option<PmError> = .None
+
+    // Check preferred locked version first if it satisfies range & release age
+    if preferred_ver is .Some(pv) {
+        for i in 0..pack.versions.len() {
+            if pack.versions[i].version == pv {
+                if pm_semver_parse(pv) is .Ok(sv) && pm_semver_satisfies(sv, range) {
+                    if pm_check_release_age(
+                        pack.name,
+                        pv,
+                        pack.versions[i].published_iso,
+                        now_unix_sec,
+                        cfg.min_release_age_sec,
+                        cfg.min_release_age_excludes.view_of(),
+                    ) is .Ok(_) {
+                        return .Ok(i)
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    for i in 0..pack.versions.len() {
+        let vm = pack.versions[i]
+        let .Ok(sv) = pm_semver_parse(vm.version) else {
+            continue
+        }
+        if !pm_semver_satisfies(sv, range) {
+            continue
+        }
+        if pm_check_release_age(
+            pack.name,
+            vm.version,
+            vm.published_iso,
+            now_unix_sec,
+            cfg.min_release_age_sec,
+            cfg.min_release_age_excludes.view_of(),
+        ) is .Err(ae) {
+            last_age_err = .Some(ae)
+            continue
+        }
+        match best_sv {
+            .None => {
+                best_idx = i
+                best_sv = .Some(sv)
+            },
+            .Some(cur_best) => {
+                if pm_semver_cmp(sv, cur_best) > 0i32 {
+                    best_idx = i
+                    best_sv = .Some(sv)
+                }
+            },
+        }
+    }
+
+    if best_idx != std.u64.MAX {
+        return .Ok(best_idx)
+    }
+    if last_age_err is .Some(ae) {
+        return .Err(ae)
+    }
+    .Err(PmError.new(
+        .Resolution,
+        "ERR_PM_NO_MATCHING_VERSION",
+        "no version of '${pack.name}' satisfies '${eff_spec}'",
+    ))
+}
+
+priv fn pm_res_find_workspace_manifest(manifests: [Manifest], pkg_name: str) -> Option<u64> {
+    for i in 0..manifests.len {
+        if manifests[i].name == pkg_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pm_res_resolve_dep_spec_target(
+    ws: WorkspaceConfig,
+    dep_name: str,
+    raw_spec: str,
+    ancestors: [(str, str)],
+    root_manifest: Option<Manifest>,
+) -> Result<(str, str, Option<str>), PmError> {
+    // Returns (real_pkg_name, effective_spec, catalog_name_if_used)
+    let eff = raw_spec.clone()
+    let used_cat: Option<str> = .None
+    if pm_res_starts_with(eff, "catalog:") {
+        let resolved_cat = match pm_workspace_resolve_catalog(ws, eff, dep_name) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        let cname = pm_res_slice(eff, 8, eff.len())
+        used_cat = .Some(if cname.len() == 0 { "default" } else { cname })
+        eff = resolved_cat
+    }
+
+    let real_name = dep_name.clone()
+    if pm_semver_parse_npm_alias(eff) is .Some((target_pkg, target_range)) {
+        real_name = target_pkg
+        eff = target_range
+    }
+
+    // Apply overrides BEFORE range matching (for non-workspace deps)
+    if !pm_res_starts_with(eff, "workspace:") {
+        let overridden = pm_res_apply_overrides(ws.overrides.view_of(), ancestors, real_name, eff, root_manifest)
+        if overridden != eff {
+            if pm_semver_parse_npm_alias(overridden) is .Some((tp, tr)) {
+                real_name = tp
+                eff = tr
+            } else {
+                eff = overridden
+            }
+        }
+    }
+
+    .Ok((real_name, eff, used_cat))
+}
+
+priv struct PmResWaveWork {
+    pub node_idx: u64,
+    pub pack_idx: u64,
+    pub ver_idx: u64,
+    pub ancestors: Vec<(str, str)>,
+    pub peer_ctx: Vec<(str, str)>,
+    pub depth: u64,
+}
+
+priv struct PmResCatalogRecord {
+    pub catalog_name: str,
+    pub pkg_name: str,
+    pub specifier: str,
+    pub version: str,
+}
+
+priv struct PmResNodeMeta {
+    pub engines_node: str,
+    pub os_list: Vec<str>,
+    pub cpu_list: Vec<str>,
+    pub deprecated: str,
+    pub peer_deps: Vec<(str, str)>,
+    pub peer_deps_optional: Vec<str>,
+    pub transitive_peers: Vec<str>,
+}
+
+priv fn pm_res_peer_ctx_lookup(ctx: [(str, str)], peer_name: str) -> Option<str> {
+    for i in 0..ctx.len {
+        let (k, v) = ctx[i]
+        if k == peer_name {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn pm_res_peer_ctx_set(mut ctx: Vec<(str, str)>, name: str, ver: str) {
+    for i in 0..ctx.len() {
+        let (k, _) = ctx[i]
+        if k == name {
+            ctx[i] = (name.clone(), ver.clone())
+            return
+        }
+    }
+    ctx.push((name.clone(), ver.clone()))
+}
+
+// Resolves a single package target, including its peer dependencies & snapshot key,
+// and creates or reuses its ResolvedNode (enqueuing onto `next_wave` if newly created).
+priv fn pm_res_materialize_node(
+    cfg: PmConfig,
+    roots: TlsRootCache,
+    ws: WorkspaceConfig,
+    root_manifest: Option<Manifest>,
+    existing_lock: Option<Lockfile>,
+    opts: ResolveOptions,
+    now_unix_sec: i64,
+    host_os: str,
+    host_cpu: str,
+    real_name: str,
+    eff_spec: str,
+    is_optional: bool,
+    ancestors: [(str, str)],
+    parent_peer_ctx: [(str, str)],
+    depth: u64,
+    mut cache: PmResPackCache,
+    mut nodes: Vec<ResolvedNode>,
+    mut node_metas: Vec<PmResNodeMeta>,
+    mut next_wave: Vec<PmResWaveWork>,
+) -> Result<Option<u64>, PmError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+{
+    let pack_idx = match pm_res_cache_find(cache, real_name) {
+        .Some(pi) => pi,
+        .None => {
+            if is_optional {
+                return .Ok(.None)
+            }
+            // Fetch on demand if missed
+            if pm_res_cache_prefetch(cfg, roots, mut cache, [real_name.clone()]) is .Err(e) {
+                return .Err(e)
+            }
+            match pm_res_cache_find(cache, real_name) {
+                .Some(pi) => pi,
+                .None => return .Err(PmError.new(.NotFound, "ERR_PM_NOT_FOUND", "package '${real_name}' not found")),
+            }
+        },
+    }
+
+    let pref = pm_res_find_preferred_locked_ver(existing_lock, real_name, opts)
+    let ver_idx = match pm_res_select_version(cache.items[pack_idx], eff_spec, cfg, now_unix_sec, pref) {
+        .Ok(vi) => vi,
+        .Err(e) => {
+            if is_optional {
+                return .Ok(.None)
+            }
+            return .Err(e)
+        },
+    }
+
+    let vm = cache.items[pack_idx].versions[ver_idx].clone()
+
+    // Platform os/cpu filtering for optional deps
+    if is_optional && !pm_res_is_platform_compatible(vm.os_list.view_of(), vm.cpu_list.view_of(), host_os, host_cpu) {
+        return .Ok(.None)
+    }
+
+    // Resolve peer dependencies (from parent_peer_ctx or auto-install-peers)
+    let resolved_peers: Vec<(str, str)> = []
+    let auto_peer_edges: Vec<(str, str, u64)> = [] // (peer_name, peer_ver, peer_node_idx)
+
+    if vm.peer_deps.len() > 0 && depth < PM_RES_MAX_DEPTH {
+        // Prefetch any missing auto-install peer packuments in parallel first
+        if cfg.auto_install_peers {
+            let missing_peers: Vec<str> = []
+            for pi in 0..vm.peer_deps.len() {
+                let (pname, _) = vm.peer_deps[pi]
+                if pname == real_name { continue }
+                if pm_res_peer_ctx_lookup(parent_peer_ctx, pname) is .None {
+                    if !pm_res_str_in_list(vm.peer_deps_optional.view_of(), pname) {
+                        if pm_res_cache_find(cache, pname) is .None {
+                            pm_res_push_unique_str(mut missing_peers, pname.clone())
+                        }
+                    }
+                }
+            }
+            if missing_peers.len() > 0u64 {
+                let _ = pm_res_cache_prefetch(cfg, roots, mut cache, missing_peers.view_of())
+            }
+        }
+
+        for pi in 0..vm.peer_deps.len() {
+            let (pname, prange) = vm.peer_deps[pi]
+            if pname == real_name { continue }
+            match pm_res_peer_ctx_lookup(parent_peer_ctx, pname) {
+                .Some(pver) => {
+                    resolved_peers.push((pname.clone(), pver.clone()))
+                },
+                .None => {
+                    if pm_res_str_in_list(vm.peer_deps_optional.view_of(), pname) {
+                        continue
+                    }
+                    if cfg.auto_install_peers {
+                        // Auto-install peer dependency
+                        let pspec = pm_res_apply_overrides(ws.overrides.view_of(), ancestors, pname, prange, root_manifest)
+                        let p_real = pname.clone()
+                        let p_eff = pspec
+                        if pm_semver_parse_npm_alias(p_eff) is .Some((tp, tr)) {
+                            p_real = tp
+                            p_eff = tr
+                        }
+                        if pm_res_cache_find(cache, p_real) is .Some(p_pack_idx) {
+                            let ppref = pm_res_find_preferred_locked_ver(existing_lock, p_real, opts)
+                            if pm_res_select_version(cache.items[p_pack_idx], p_eff, cfg, now_unix_sec, ppref) is .Ok(p_ver_idx) {
+                                let pvm = cache.items[p_pack_idx].versions[p_ver_idx].clone()
+                                let p_snap = "${p_real}@${pvm.version}"
+                                let p_pkg_key = "${p_real}@${pvm.version}"
+                                let p_node_idx = match pm_res_find_node_by_snap(nodes.view_of(), p_snap) {
+                                    .Some(existing_idx) => existing_idx,
+                                    .None => {
+                                        let reg = pm_config_registry_for_pkg(cfg, p_real)
+                                        let turl = if pvm.tarball_url.len() > 0 {
+                                            pvm.tarball_url.clone()
+                                        } else {
+                                            pm_registry_default_tarball_url(reg, p_real, pvm.version)
+                                        }
+                                        let new_idx = nodes.len()
+                                        nodes.push(ResolvedNode {
+                                            snapshot_key: p_snap.clone(),
+                                            pkg_key: p_pkg_key,
+                                            name: p_real.clone(),
+                                            version: pvm.version.clone(),
+                                            integrity: pvm.integrity.clone(),
+                                            tarball_url: turl,
+                                            has_bin: pvm.bins.len() > 0,
+                                            bins: pvm.bins.clone(),
+                                            optional: false,
+                                            edges: [],
+                                            gvs_hash64: 0u64,
+                                            gvs_dir_name: "",
+                                        })
+                                        node_metas.push(PmResNodeMeta {
+                                            engines_node: pvm.engines_node.clone(),
+                                            os_list: pvm.os_list.clone(),
+                                            cpu_list: pvm.cpu_list.clone(),
+                                            deprecated: pvm.deprecated.clone(),
+                                            peer_deps: pvm.peer_deps.clone(),
+                                            peer_deps_optional: pvm.peer_deps_optional.clone(),
+                                            transitive_peers: [],
+                                        })
+                                        let p_anc: Vec<(str, str)> = []
+                                        for ai in 0..ancestors.len { p_anc.push(ancestors[ai].clone()) }
+                                        p_anc.push((p_real.clone(), pvm.version.clone()))
+                                        next_wave.push(PmResWaveWork {
+                                            node_idx: new_idx,
+                                            pack_idx: p_pack_idx,
+                                            ver_idx: p_ver_idx,
+                                            ancestors: p_anc,
+                                            peer_ctx: [],
+                                            depth: depth + 1u64,
+                                        })
+                                        new_idx
+                                    },
+                                }
+                                resolved_peers.push((pname.clone(), pvm.version.clone()))
+                                auto_peer_edges.push((pname.clone(), pvm.version.clone(), p_node_idx))
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    let snap_key = pm_res_make_snapshot_key(real_name, vm.version, resolved_peers.view_of())
+    let pkg_key = pm_lockfile_make_pkg_key(real_name, vm.version)
+
+    // Cycle / deduplication check: if snapshot already exists, reuse immediately!
+    if pm_res_find_node_by_snap(nodes.view_of(), snap_key) is .Some(existing_idx) {
+        return .Ok(.Some(existing_idx))
+    }
+
+    let reg = pm_config_registry_for_pkg(cfg, real_name)
+    let turl = if vm.tarball_url.len() > 0 {
+        vm.tarball_url.clone()
+    } else {
+        pm_registry_default_tarball_url(reg, real_name, vm.version)
+    }
+
+    let init_edges: Vec<ResolvedDepEdge> = []
+    // Link peer edges (both from parent context if node exists and auto-installed peers)
+    for ai in 0..auto_peer_edges.len() {
+        let (pn, _, pidx) = auto_peer_edges[ai]
+        init_edges.push(ResolvedDepEdge {
+            alias_name: pn.clone(),
+            target_node_idx: pidx,
+            workspace_rel: .None,
+            kind: DepKind.Peer,
+        })
+    }
+    for pi in 0..resolved_peers.len() {
+        let (pn, pv) = resolved_peers[pi]
+        let already = false
+        for ei in 0..init_edges.len() {
+            if init_edges[ei].alias_name == pn {
+                already = true
+                break
+            }
+        }
+        if !already {
+            let psnap = pm_res_snapshot_key_from_dep(pn, pv)
+            if pm_res_find_node_by_snap(nodes.view_of(), psnap) is .Some(pidx) {
+                init_edges.push(ResolvedDepEdge {
+                    alias_name: pn.clone(),
+                    target_node_idx: pidx,
+                    workspace_rel: .None,
+                    kind: DepKind.Peer,
+                })
+            }
+        }
+    }
+
+    let new_idx = nodes.len()
+    nodes.push(ResolvedNode {
+        snapshot_key: snap_key,
+        pkg_key: pkg_key,
+        name: real_name.clone(),
+        version: vm.version.clone(),
+        integrity: vm.integrity.clone(),
+        tarball_url: turl,
+        has_bin: vm.bins.len() > 0,
+        bins: vm.bins.clone(),
+        optional: is_optional,
+        edges: init_edges,
+        gvs_hash64: 0u64,
+        gvs_dir_name: "",
+    })
+
+    let tpeers: Vec<str> = []
+    for pi in 0..resolved_peers.len() {
+        let (pn, _) = resolved_peers[pi]
+        pm_res_push_unique_str(mut tpeers, pn.clone())
+    }
+    node_metas.push(PmResNodeMeta {
+        engines_node: vm.engines_node.clone(),
+        os_list: vm.os_list.clone(),
+        cpu_list: vm.cpu_list.clone(),
+        deprecated: vm.deprecated.clone(),
+        peer_deps: vm.peer_deps.clone(),
+        peer_deps_optional: vm.peer_deps_optional.clone(),
+        transitive_peers: tpeers,
+    })
+
+    let child_anc: Vec<(str, str)> = []
+    for ai in 0..ancestors.len {
+        child_anc.push(ancestors[ai].clone())
+    }
+    child_anc.push((real_name.clone(), vm.version.clone()))
+
+    let child_peer_ctx: Vec<(str, str)> = []
+    for ci in 0..parent_peer_ctx.len {
+        child_peer_ctx.push(parent_peer_ctx[ci].clone())
+    }
+    for pi in 0..resolved_peers.len() {
+        let (pn, pv) = resolved_peers[pi]
+        pm_res_peer_ctx_set(mut child_peer_ctx, pn, pv)
+    }
+
+    next_wave.push(PmResWaveWork {
+        node_idx: new_idx,
+        pack_idx: pack_idx,
+        ver_idx: ver_idx,
+        ancestors: child_anc,
+        peer_ctx: child_peer_ctx,
+        depth: depth + 1u64,
+    })
+
+    .Ok(.Some(new_idx))
+}
+
+priv fn pm_res_build_lockfile(
+    cfg: PmConfig,
+    ws: WorkspaceConfig,
+    manifests: [Manifest],
+    graph: ResolvedGraph,
+    node_metas: [PmResNodeMeta],
+    cat_records: [PmResCatalogRecord],
+    existing_fmt: LockfileFormat,
+) -> Lockfile {
+    let importers: Vec<LockImporter> = []
+    for mi in 0..manifests.len {
+        let m = manifests[mi]
+        let gimp = graph.importers[mi]
+        let ldeps: Vec<LockDepEntry> = []
+        for di in 0..m.deps.len() {
+            let md = m.deps[di]
+            if md.kind == DepKind.Peer || md.kind == DepKind.PeerOptional {
+                continue
+            }
+            // Find resolved edge matching alias name & kind
+            let edge_idx: u64 = std.u64.MAX
+            for ei in 0..gimp.edges.len() {
+                if gimp.edges[ei].alias_name == md.name && gimp.edges[ei].kind == md.kind {
+                    edge_idx = ei
+                    break
+                }
+            }
+            if edge_idx == std.u64.MAX {
+                continue
+            }
+            let e = gimp.edges[edge_idx]
+            let ver_str = match e.workspace_rel {
+                .Some(wr) => "link:${wr}",
+                .None => {
+                    if e.target_node_idx < graph.nodes.len() {
+                        pm_res_dep_version_field(md.name, graph.nodes[e.target_node_idx])
+                    } else {
+                        ""
+                    }
+                },
+            }
+            ldeps.push(LockDepEntry {
+                name: md.name.clone(),
+                specifier: md.specifier.clone(),
+                version: ver_str,
+                kind: md.kind,
+            })
+        }
+        importers.push(LockImporter {
+            rel_dir: m.rel_dir.clone(),
+            deps: ldeps,
+        })
+    }
+
+    // Deduplicate LockPackage by pkg_key
+    let packages: Vec<LockPackage> = []
+    let snapshots: Vec<LockSnapshot> = []
+    for ni in 0..graph.nodes.len() {
+        let nd = graph.nodes[ni]
+        let meta = node_metas[ni]
+        let pkg_exists = false
+        for pi in 0..packages.len() {
+            if packages[pi].key == nd.pkg_key {
+                pkg_exists = true
+                break
+            }
+        }
+        if !pkg_exists {
+            let reg = pm_config_registry_for_pkg(cfg, nd.name)
+            let def_url = pm_registry_default_tarball_url(reg, nd.name, nd.version)
+            let custom_url = if nd.tarball_url != def_url { nd.tarball_url.clone() } else { "" }
+            packages.push(LockPackage {
+                key: nd.pkg_key.clone(),
+                name: nd.name.clone(),
+                version: nd.version.clone(),
+                integrity: nd.integrity.clone(),
+                tarball_url: custom_url,
+                engines_node: meta.engines_node.clone(),
+                os_list: meta.os_list.clone(),
+                cpu_list: meta.cpu_list.clone(),
+                has_bin: nd.has_bin,
+                deprecated: meta.deprecated.clone(),
+                peer_deps: meta.peer_deps.clone(),
+                peer_deps_optional: meta.peer_deps_optional.clone(),
+                optional: nd.optional,
+            })
+        }
+
+        let sdeps: Vec<(str, str)> = []
+        let sopt: Vec<(str, str)> = []
+        for ei in 0..nd.edges.len() {
+            let e = nd.edges[ei]
+            let target_ver = match e.workspace_rel {
+                .Some(wr) => "link:${wr}",
+                .None => {
+                    if e.target_node_idx < graph.nodes.len() {
+                        pm_res_dep_version_field(e.alias_name, graph.nodes[e.target_node_idx])
+                    } else {
+                        ""
+                    }
+                },
+            }
+            if e.kind == DepKind.Optional {
+                sopt.push((e.alias_name.clone(), target_ver))
+            } else {
+                sdeps.push((e.alias_name.clone(), target_ver))
+            }
+        }
+        pm_res_sort_pairs(mut sdeps)
+        pm_res_sort_pairs(mut sopt)
+        snapshots.push(LockSnapshot {
+            key: nd.snapshot_key.clone(),
+            pkg_key: nd.pkg_key.clone(),
+            dependencies: sdeps,
+            optional_dependencies: sopt,
+            transitive_peer_deps: meta.transitive_peers.clone(),
+            gvs_hash64: nd.gvs_hash64,
+        })
+    }
+
+    // Group catalog records into Lockfile.catalogs
+    let catalogs: Vec<(str, Vec<(str, str, str)>)> = []
+    for ci in 0..cat_records.len {
+        let rec = cat_records[ci]
+        let found_cat: u64 = std.u64.MAX
+        for k in 0..catalogs.len() {
+            let (cn, _) = catalogs[k]
+            if cn == rec.catalog_name {
+                found_cat = k
+                break
+            }
+        }
+        if found_cat == std.u64.MAX {
+            catalogs.push((rec.catalog_name.clone(), [(rec.pkg_name.clone(), rec.specifier.clone(), rec.version.clone())]))
+        } else {
+            let (cn, items) = catalogs[found_cat].clone()
+            let has_item = false
+            for j in 0..items.len() {
+                let (pk, _, _) = items[j]
+                if pk == rec.pkg_name {
+                    has_item = true
+                    break
+                }
+            }
+            if !has_item {
+                items.push((rec.pkg_name.clone(), rec.specifier.clone(), rec.version.clone()))
+                catalogs[found_cat] = (cn, items)
+            }
+        }
+    }
+
+    let lock_ver = match existing_fmt {
+        .PnpmV9 => "9.0",
+        .AubeV9 => "9.0",
+        .PnpmV6 => "6.0",
+        .NpmV3 => "3",
+        .BunV2 => "2",
+        .AortaBin => "9.0",
+    }
+
+    Lockfile {
+        format: existing_fmt,
+        lockfile_version: lock_ver,
+        settings: LockfileSettings {
+            auto_install_peers: cfg.auto_install_peers,
+            exclude_links_from_lockfile: false,
+        },
+        catalogs: catalogs,
+        overrides: ws.overrides.clone(),
+        importers: importers,
+        packages: packages,
+        snapshots: snapshots,
+    }
+}
+
+pub fn pm_resolve_graph(
+    cfg: PmConfig,
+    roots: TlsRootCache,
+    manifests: [Manifest],
+    existing_lock: Option<Lockfile>,
+    opts: ResolveOptions,
+) -> Result<(ResolvedGraph, Lockfile), PmError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+{
+    let ws = pm_res_merge_workspace_config(cfg, manifests)
+    let host_os = pm_res_host_os()
+    let host_cpu = pm_res_host_cpu_fs()
+
+    // Strict --frozen-lockfile check (zero network!)
+    if cfg.frozen_lockfile {
+        let .Some(lock) = existing_lock else {
+            return .Err(PmError.new(
+                .FrozenLockfile,
+                "ERR_PM_FROZEN_LOCKFILE",
+                "cannot install with --frozen-lockfile because no lockfile was found",
+            ))
+        }
+        if !pm_lockfile_matches_manifests(lock, manifests, ws) {
+            return .Err(PmError.new(
+                .FrozenLockfile,
+                "ERR_PM_FROZEN_LOCKFILE",
+                "lockfile is out of date with package.json or workspace configuration (--frozen-lockfile)",
+            ))
+        }
+        let graph = match pm_res_from_lockfile_inner(cfg, manifests, lock, opts, host_os, host_cpu) {
+            .Ok(g) => g,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok((graph, lock.clone()))
+    }
+
+    // Fast lockfile reuse when up to date and no updates or release-age check requested
+    if cfg.prefer_frozen_lockfile
+        && opts.update_targets.len() == 0u64
+        && !opts.update_latest
+        && cfg.min_release_age_sec == 0u64
+    {
+        if existing_lock is .Some(lock) {
+            if pm_lockfile_matches_manifests(lock, manifests, ws) {
+                if pm_res_from_lockfile_inner(cfg, manifests, lock, opts, host_os, host_cpu) is .Ok(graph) {
+                    return .Ok((graph, lock.clone()))
+                }
+            }
+        }
+    }
+
+    let now_unix_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let root_manifest: Option<Manifest> = .None
+    for i in 0..manifests.len {
+        if manifests[i].rel_dir == "." {
+            root_manifest = .Some(manifests[i].clone())
+            break
+        }
+    }
+
+    let cache = PmResPackCache { items: [] }
+    let nodes: Vec<ResolvedNode> = []
+    let node_metas: Vec<PmResNodeMeta> = []
+    let importers: Vec<ResolvedImporter> = []
+    let cat_records: Vec<PmResCatalogRecord> = []
+    let current_wave: Vec<PmResWaveWork> = []
+
+    // Wave 0 prefetch: gather all direct external package names across all manifests
+    let wave0_req: Vec<str> = []
+    let wave0_opt: Vec<str> = []
+    for mi in 0..manifests.len {
+        let m = manifests[mi]
+        for di in 0..m.deps.len() {
+            let d = m.deps[di]
+            if !pm_res_kind_included(d.kind, opts) {
+                continue
+            }
+            let (real_name, eff_spec, _) = match pm_res_resolve_dep_spec_target(ws, d.name, d.specifier, [], root_manifest) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            if pm_res_starts_with(eff_spec, "workspace:") {
+                continue
+            }
+            if d.kind == DepKind.Optional {
+                pm_res_push_unique_str(mut wave0_opt, real_name)
+            } else {
+                pm_res_push_unique_str(mut wave0_req, real_name)
+            }
+        }
+    }
+    if pm_res_cache_prefetch(cfg, roots, mut cache, wave0_req.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    pm_res_cache_prefetch_optional(cfg, roots, mut cache, wave0_opt.view_of())
+
+    // Resolve each importer's direct deps (two-pass per importer so sibling direct deps feed peer_ctx!)
+    for mi in 0..manifests.len {
+        let m = manifests[mi]
+        let imp_edges: Vec<ResolvedDepEdge> = []
+
+        // Pass 1: pre-compute importer's direct resolved versions so sibling peers see each other
+        let imp_peer_ctx: Vec<(str, str)> = []
+        for di in 0..m.deps.len() {
+            let d = m.deps[di]
+            if !pm_res_kind_included(d.kind, opts) {
+                continue
+            }
+            let (real_name, eff_spec, _) = match pm_res_resolve_dep_spec_target(ws, d.name, d.specifier, [], root_manifest) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            if pm_res_starts_with(eff_spec, "workspace:") {
+                if pm_res_find_workspace_manifest(manifests, real_name) is .Some(widx) {
+                    pm_res_peer_ctx_set(mut imp_peer_ctx, d.name, manifests[widx].version)
+                }
+                continue
+            }
+            if pm_res_cache_find(cache, real_name) is .Some(pi) {
+                let pref = pm_res_find_preferred_locked_ver(existing_lock, real_name, opts)
+                if pm_res_select_version(cache.items[pi], eff_spec, cfg, now_unix_sec, pref) is .Ok(vi) {
+                    let ver = cache.items[pi].versions[vi].version
+                    pm_res_peer_ctx_set(mut imp_peer_ctx, d.name, ver)
+                }
+            }
+        }
+
+        // Pass 2: materialize importer edges
+        for di in 0..m.deps.len() {
+            let d = m.deps[di]
+            if !pm_res_kind_included(d.kind, opts) {
+                continue
+            }
+            let (real_name, eff_spec, used_cat) = match pm_res_resolve_dep_spec_target(ws, d.name, d.specifier, [], root_manifest) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            if pm_res_starts_with(eff_spec, "workspace:") {
+                let .Some(widx) = pm_res_find_workspace_manifest(manifests, real_name) else {
+                    return .Err(PmError.new(.Resolution, "ERR_PM_WORKSPACE_PKG", "workspace package '${real_name}' not found in workspace"))
+                }
+                let target_m = manifests[widx]
+                // Validate workspace:<semver> if explicit range given
+                let ws_spec = pm_res_slice(eff_spec, 10, eff_spec.len())
+                if ws_spec != "*" && ws_spec != "^" && ws_spec != "~" && ws_spec.len() > 0 {
+                    let sv = match pm_semver_parse(target_m.version) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(e),
+                    }
+                    let sr = match pm_semver_parse_range(ws_spec) {
+                        .Ok(r) => r,
+                        .Err(e) => return .Err(e),
+                    }
+                    if !pm_semver_satisfies(sv, sr) {
+                        return .Err(PmError.new(
+                            .Resolution,
+                            "ERR_PM_WORKSPACE_RANGE",
+                            "workspace package '${target_m.name}@${target_m.version}' does not satisfy '${eff_spec}'",
+                        ))
+                    }
+                }
+                let rel_link = pm_res_relative_dir(m.rel_dir, target_m.rel_dir)
+                imp_edges.push(ResolvedDepEdge {
+                    alias_name: d.name.clone(),
+                    target_node_idx: std.u64.MAX,
+                    workspace_rel: .Some(rel_link),
+                    kind: d.kind,
+                })
+                continue
+            }
+
+            let node_opt = match pm_res_materialize_node(
+                cfg,
+                roots,
+                ws,
+                root_manifest,
+                existing_lock,
+                opts,
+                now_unix_sec,
+                host_os,
+                host_cpu,
+                real_name,
+                eff_spec,
+                d.kind == DepKind.Optional,
+                [],
+                imp_peer_ctx.view_of(),
+                0u64,
+                mut cache,
+                mut nodes,
+                mut node_metas,
+                mut current_wave,
+            ) {
+                .Ok(opt) => opt,
+                .Err(e) => return .Err(e),
+            }
+
+            if node_opt is .Some(nidx) {
+                if used_cat is .Some(cat_name) {
+                    cat_records.push(PmResCatalogRecord {
+                        catalog_name: cat_name,
+                        pkg_name: d.name.clone(),
+                        specifier: eff_spec.clone(),
+                        version: nodes[nidx].version.clone(),
+                    })
+                }
+                imp_edges.push(ResolvedDepEdge {
+                    alias_name: d.name.clone(),
+                    target_node_idx: nidx,
+                    workspace_rel: .None,
+                    kind: d.kind,
+                })
+            }
+        }
+
+        pm_res_sort_edges(mut imp_edges)
+        importers.push(ResolvedImporter {
+            rel_dir: m.rel_dir.clone(),
+            abs_dir: m.dir.clone(),
+            name: m.name.clone(),
+            edges: imp_edges,
+        })
+    }
+
+    // BFS transitive expansion waves with parallel frontier packument prefetch!
+    while current_wave.len() > 0u64 {
+        // 1. Collect all unique package names referenced by current_wave nodes
+        let next_req: Vec<str> = []
+        let next_opt: Vec<str> = []
+        for wi in 0..current_wave.len() {
+            let work = current_wave[wi]
+            let vm = cache.items[work.pack_idx].versions[work.ver_idx]
+            for di in 0..vm.deps.len() {
+                let (dn, ds) = vm.deps[di]
+                if pm_res_resolve_dep_spec_target(ws, dn, ds, work.ancestors.view_of(), root_manifest) is .Ok((rn, es, _)) {
+                    if !pm_res_starts_with(es, "workspace:") {
+                        pm_res_push_unique_str(mut next_req, rn)
+                    }
+                }
+            }
+            if opts.include_optional {
+                for di in 0..vm.optional_deps.len() {
+                    let (dn, ds) = vm.optional_deps[di]
+                    if pm_res_resolve_dep_spec_target(ws, dn, ds, work.ancestors.view_of(), root_manifest) is .Ok((rn, es, _)) {
+                        if !pm_res_starts_with(es, "workspace:") {
+                            pm_res_push_unique_str(mut next_opt, rn)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Parallel batch prefetch of all missing packuments for this BFS frontier
+        if pm_res_cache_prefetch(cfg, roots, mut cache, next_req.view_of()) is .Err(e) {
+            return .Err(e)
+        }
+        pm_res_cache_prefetch_optional(cfg, roots, mut cache, next_opt.view_of())
+
+        // 3. Expand every node in current_wave into next_wave
+        let next_wave: Vec<PmResWaveWork> = []
+        for wi in 0..current_wave.len() {
+            let work = current_wave[wi]
+            if work.depth >= PM_RES_MAX_DEPTH {
+                continue
+            }
+            let vm = cache.items[work.pack_idx].versions[work.ver_idx].clone()
+
+            // Augment peer context with this node's own direct deps so sibling deps share peer resolution
+            let local_peer_ctx = work.peer_ctx.clone()
+            for di in 0..vm.deps.len() {
+                let (dn, ds) = vm.deps[di]
+                if pm_res_resolve_dep_spec_target(ws, dn, ds, work.ancestors.view_of(), root_manifest) is .Ok((rn, es, _)) {
+                    if pm_res_cache_find(cache, rn) is .Some(pi) {
+                        let pref = pm_res_find_preferred_locked_ver(existing_lock, rn, opts)
+                        if pm_res_select_version(cache.items[pi], es, cfg, now_unix_sec, pref) is .Ok(vi) {
+                            pm_res_peer_ctx_set(mut local_peer_ctx, dn, cache.items[pi].versions[vi].version)
+                        }
+                    }
+                }
+            }
+
+            let out_edges = nodes[work.node_idx].edges.clone()
+
+            // Regular deps
+            for di in 0..vm.deps.len() {
+                let (dn, ds) = vm.deps[di]
+                let (rn, es, _) = match pm_res_resolve_dep_spec_target(ws, dn, ds, work.ancestors.view_of(), root_manifest) {
+                    .Ok(r) => r,
+                    .Err(e) => return .Err(e),
+                }
+                let child_opt = match pm_res_materialize_node(
+                    cfg,
+                    roots,
+                    ws,
+                    root_manifest,
+                    existing_lock,
+                    opts,
+                    now_unix_sec,
+                    host_os,
+                    host_cpu,
+                    rn,
+                    es,
+                    false,
+                    work.ancestors.view_of(),
+                    local_peer_ctx.view_of(),
+                    work.depth,
+                    mut cache,
+                    mut nodes,
+                    mut node_metas,
+                    mut next_wave,
+                ) {
+                    .Ok(opt) => opt,
+                    .Err(e) => return .Err(e),
+                }
+                if child_opt is .Some(cidx) {
+                    let replaced = false
+                    for ei in 0..out_edges.len() {
+                        if out_edges[ei].alias_name == dn {
+                            out_edges[ei].target_node_idx = cidx
+                            out_edges[ei].kind = DepKind.Prod
+                            replaced = true
+                            break
+                        }
+                    }
+                    if !replaced {
+                        out_edges.push(ResolvedDepEdge {
+                            alias_name: dn.clone(),
+                            target_node_idx: cidx,
+                            workspace_rel: .None,
+                            kind: DepKind.Prod,
+                        })
+                    }
+                }
+            }
+
+            // Optional deps (filtered by opts.include_optional and os/cpu)
+            if opts.include_optional {
+                for di in 0..vm.optional_deps.len() {
+                    let (dn, ds) = vm.optional_deps[di]
+                    let (rn, es, _) = match pm_res_resolve_dep_spec_target(ws, dn, ds, work.ancestors.view_of(), root_manifest) {
+                        .Ok(r) => r,
+                        .Err(_) => continue,
+                    }
+                    if pm_res_materialize_node(
+                        cfg,
+                        roots,
+                        ws,
+                        root_manifest,
+                        existing_lock,
+                        opts,
+                        now_unix_sec,
+                        host_os,
+                        host_cpu,
+                        rn,
+                        es,
+                        true,
+                        work.ancestors.view_of(),
+                        local_peer_ctx.view_of(),
+                        work.depth,
+                        mut cache,
+                        mut nodes,
+                        mut node_metas,
+                        mut next_wave,
+                    ) is .Ok(.Some(cidx)) {
+                        let exists = false
+                        for ei in 0..out_edges.len() {
+                            if out_edges[ei].alias_name == dn {
+                                exists = true
+                                break
+                            }
+                        }
+                        if !exists {
+                            out_edges.push(ResolvedDepEdge {
+                                alias_name: dn.clone(),
+                                target_node_idx: cidx,
+                                workspace_rel: .None,
+                                kind: DepKind.Optional,
+                            })
+                        }
+                    }
+                }
+            }
+
+            pm_res_sort_edges(mut out_edges)
+            nodes[work.node_idx].edges = out_edges
+        }
+        current_wave = next_wave
+    }
+
+    let graph = ResolvedGraph {
+        importers: importers,
+        nodes: nodes,
+        graph_hash: 0u64,
+    }
+    pm_compute_gvs_keys(mut graph)
+    graph.graph_hash = pm_compute_graph_hash(graph)
+
+    let out_fmt = match cfg.lockfile_format {
+        .Some(f) => f,
+        .None => match existing_lock {
+            .Some(el) => el.format,
+            .None => LockfileFormat.PnpmV9,
+        },
+    }
+    let lock = pm_res_build_lockfile(
+        cfg,
+        ws,
+        manifests,
+        graph,
+        node_metas.view_of(),
+        cat_records.view_of(),
+        out_fmt,
+    )
+    .Ok((graph, lock))
+}
+
+// --- `why` Dependency Path Finder ---
+
+priv fn pm_res_why_dfs(
+    graph: ResolvedGraph,
+    importer_rel: str,
+    target_pkg: str,
+    cur_node_idx: u64,
+    mut path_indices: Vec<u64>,
+    mut path_steps: Vec<str>,
+    mut out: Vec<WhyChain>,
+    mut found_for_imp: u64,
+) {
+    if found_for_imp >= PM_RES_MAX_WHY_PER_IMPORTER || path_steps.len() > PM_RES_MAX_DEPTH {
+        return
+    }
+    let nd = graph.nodes[cur_node_idx]
+    if nd.name == target_pkg {
+        out.push(WhyChain {
+            importer_rel: importer_rel.clone(),
+            steps: path_steps.clone(),
+        })
+        found_for_imp += 1u64
+        return
+    }
+    for ei in 0..nd.edges.len() {
+        let e = nd.edges[ei]
+        if e.target_node_idx == std.u64.MAX || e.target_node_idx >= graph.nodes.len() {
+            continue
+        }
+        if pm_res_in_u64_list(path_indices.view_of(), e.target_node_idx) {
+            continue
+        }
+        let child = graph.nodes[e.target_node_idx]
+        path_indices.push(e.target_node_idx)
+        path_steps.push("${child.name}@${child.version}")
+        pm_res_why_dfs(graph, importer_rel, target_pkg, e.target_node_idx, mut path_indices, mut path_steps, mut out, mut found_for_imp)
+        let _ = try path_steps.pop()
+        let _ = try path_indices.pop()
+    }
+}
+
+pub fn pm_resolve_why(graph: ResolvedGraph, target_pkg: str) -> Vec<WhyChain> {
+    let out: Vec<WhyChain> = []
+    for ii in 0..graph.importers.len() {
+        let imp = graph.importers[ii]
+        let root_label = if imp.name.len() > 0 { imp.name.clone() } else { imp.rel_dir.clone() }
+        let found_for_imp: u64 = 0u64
+        for ei in 0..imp.edges.len() {
+            let e = imp.edges[ei]
+            if e.target_node_idx == std.u64.MAX || e.target_node_idx >= graph.nodes.len() {
+                if e.alias_name == target_pkg {
+                    let link_step = match e.workspace_rel {
+                        .Some(wr) => "${e.alias_name}@link:${wr}",
+                        .None => e.alias_name.clone(),
+                    }
+                    out.push(WhyChain {
+                        importer_rel: imp.rel_dir.clone(),
+                        steps: [root_label.clone(), link_step],
+                    })
+                    found_for_imp += 1u64
+                }
+                continue
+            }
+            let child = graph.nodes[e.target_node_idx]
+            let path_indices: Vec<u64> = [e.target_node_idx]
+            let path_steps: Vec<str> = [root_label.clone(), "${child.name}@${child.version}"]
+            pm_res_why_dfs(graph, imp.rel_dir, target_pkg, e.target_node_idx, mut path_indices, mut path_steps, mut out, mut found_for_imp)
+        }
+    }
+    out
+}
+
+// --- `outdated` Parallel Checker ---
+
+pub fn pm_resolve_outdated(
+    cfg: PmConfig,
+    roots: TlsRootCache,
+    manifests: [Manifest],
+    lock: Option<Lockfile>,
+    filter_pkgs: [str],
+) -> Result<Vec<OutdatedEntry>, PmError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+{
+    let ws = pm_res_merge_workspace_config(cfg, manifests)
+    let root_manifest: Option<Manifest> = .None
+    for i in 0..manifests.len {
+        if manifests[i].rel_dir == "." {
+            root_manifest = .Some(manifests[i].clone())
+            break
+        }
+    }
+
+    let pkg_names: Vec<str> = []
+    for mi in 0..manifests.len {
+        let m = manifests[mi]
+        for di in 0..m.deps.len() {
+            let d = m.deps[di]
+            if d.kind == DepKind.Peer || d.kind == DepKind.PeerOptional {
+                continue
+            }
+            if filter_pkgs.len > 0 && !pm_res_str_in_list(filter_pkgs, d.name) {
+                continue
+            }
+            if pm_res_resolve_dep_spec_target(ws, d.name, d.specifier, [], root_manifest) is .Ok((rn, es, _)) {
+                if !pm_res_starts_with(es, "workspace:") {
+                    pm_res_push_unique_str(mut pkg_names, rn)
+                }
+            }
+        }
+    }
+
+    let cache = PmResPackCache { items: [] }
+    if pm_res_cache_prefetch(cfg, roots, mut cache, pkg_names.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+
+    let now_unix_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let entries: Vec<OutdatedEntry> = []
+
+    for mi in 0..manifests.len {
+        let m = manifests[mi]
+        for di in 0..m.deps.len() {
+            let d = m.deps[di]
+            if d.kind == DepKind.Peer || d.kind == DepKind.PeerOptional {
+                continue
+            }
+            if filter_pkgs.len > 0 && !pm_res_str_in_list(filter_pkgs, d.name) {
+                continue
+            }
+            let .Ok((rn, es, _)) = pm_res_resolve_dep_spec_target(ws, d.name, d.specifier, [], root_manifest) else {
+                continue
+            }
+            if pm_res_starts_with(es, "workspace:") {
+                continue
+            }
+            let .Some(pi) = pm_res_cache_find(cache, rn) else {
+                continue
+            }
+            let pack = cache.items[pi]
+
+            // Current version from lockfile
+            let current = ""
+            if lock is .Some(lk) {
+                for li in 0..lk.importers.len() {
+                    if lk.importers[li].rel_dir == m.rel_dir {
+                        for ldi in 0..lk.importers[li].deps.len() {
+                            if lk.importers[li].deps[ldi].name == d.name {
+                                let raw_v = pm_res_strip_peer_suffix(lk.importers[li].deps[ldi].version)
+                                // Strip alias prefix if "real@ver"
+                                match pm_lockfile_parse_pkg_key(raw_v) {
+                                    .Ok((_, v)) => { current = v },
+                                    .Err(_) => { current = raw_v },
+                                }
+                                break
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+
+            let wanted = match pm_res_select_version(pack, es, cfg, now_unix_sec, .None) {
+                .Ok(vi) => pack.versions[vi].version.clone(),
+                .Err(_) => current.clone(),
+            }
+            let latest = match pm_res_find_dist_tag(pack, "latest") {
+                .Some(lv) => lv,
+                .None => wanted.clone(),
+            }
+
+            if current != wanted || current != latest {
+                entries.push(OutdatedEntry {
+                    pkg_name: d.name.clone(),
+                    importer_rel: m.rel_dir.clone(),
+                    current: current,
+                    wanted: wanted,
+                    latest: latest,
+                    kind: d.kind,
+                })
+            }
+        }
+    }
+    .Ok(entries)
+}
+
+// --- Workspace Topological Sort (Dependencies Before Dependents) ---
+
+pub fn pm_topo_sort_workspace(manifests: [Manifest]) -> Vec<u64> {
+    let n = manifests.len
+    if n == 0u64 {
+        return []
+    }
+
+    // adj[dep_idx] contains dependent_idx (dep_idx must come before dependent_idx)
+    let adj: Vec<Vec<u64>> = []
+    let in_deg: Vec<u64> = []
+    for _ in 0..n {
+        adj.push([])
+        in_deg.push(0u64)
+    }
+
+    for i in 0..n {
+        let m = manifests[i]
+        for di in 0..m.deps.len() {
+            let d = m.deps[di]
+            if d.kind == DepKind.Peer || d.kind == DepKind.PeerOptional {
+                continue
+            }
+            let target_name = d.name.clone()
+            if pm_semver_parse_npm_alias(d.specifier) is .Some((tn, _)) {
+                target_name = tn
+            }
+            if pm_res_find_workspace_manifest(manifests, target_name) is .Some(dep_idx) {
+                if dep_idx != i {
+                    // Only add edge if workspace:* or explicitly references a workspace sibling
+                    let already = false
+                    for k in 0..adj[dep_idx].len() {
+                        if adj[dep_idx][k] == i {
+                            already = true
+                            break
+                        }
+                    }
+                    if !already {
+                        adj[dep_idx].push(i)
+                        in_deg[i] += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    let order: Vec<u64> = []
+    let visited: Vec<bool> = []
+    for _ in 0..n { visited.push(false) }
+
+    while order.len() < n {
+        // Pick smallest rel_dir among unvisited nodes with in_deg == 0
+        let best: u64 = std.u64.MAX
+        for i in 0..n {
+            if !visited[i] && in_deg[i] == 0u64 {
+                if best == std.u64.MAX || pm_res_cmp_str(manifests[i].rel_dir, manifests[best].rel_dir) < 0i32 {
+                    best = i
+                }
+            }
+        }
+        if best == std.u64.MAX {
+            // Cycle fallback: pick smallest rel_dir among remaining unvisited nodes
+            for i in 0..n {
+                if !visited[i] {
+                    if best == std.u64.MAX || pm_res_cmp_str(manifests[i].rel_dir, manifests[best].rel_dir) < 0i32 {
+                        best = i
+                    }
+                }
+            }
+        }
+        if best == std.u64.MAX {
+            break
+        }
+        visited[best] = true
+        order.push(best)
+        for k in 0..adj[best].len() {
+            let nxt = adj[best][k]
+            if in_deg[nxt] > 0u64 {
+                in_deg[nxt] -= 1u64
+            }
+        }
+    }
+    order
+}

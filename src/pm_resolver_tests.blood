@@ -1,0 +1,689 @@
+namespace aorta
+
+// Unit tests for `src/pm_resolver.blood`:
+// Semver ranges, diamond resolution, circular dependencies, optional os/cpu filtering,
+// workspaces (`workspace:*`/`^`/`~`/semver), catalogs (default & named), `npm:` aliases,
+// `pnpm.overrides` (global & nested selectors), peers & auto-install-peers & snapshot keys,
+// `--min-release-age`, `--frozen-lockfile`, GVS key determinism, `why`, `outdated`, topo sort.
+
+priv struct ResMockRoute {
+    pub path: str,
+    pub body: Vec<u8>,
+}
+
+priv struct ResMockServerArg {
+    pub listener_raw: i32,
+    pub routes: Vec<ResMockRoute>,
+    pub stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub req_count: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv struct ResMockClient {
+    pub raw_fd: i32,
+    pub rx_buf: Vec<u8>,
+}
+
+priv fn res_mock_bytes_str(b: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi || lo >= b.len { return "" }
+    let end = if hi > b.len { b.len } else { hi }
+    let out = std.bytes.Bytes.with_capacity(end - lo)
+    for i in lo..end { out.push_byte(b[i]) }
+    out.into_str_lossy()
+}
+
+priv fn res_mock_consume(mut buf: Vec<u8>, n: u64) {
+    if n >= buf.len() {
+        buf.truncate(0u64)
+        return
+    }
+    let rem = buf.len() - n
+    for i in 0..rem { buf[i] = buf[n + i] }
+    buf.truncate(rem)
+}
+
+priv fn res_mock_server_loop(move arg: ResMockServerArg)
+    needs { std.sys.Clock, std.sys.Net }
+{
+    let clients: Vec<ResMockClient> = []
+    let scratch = std.bytes.Bytes.with_capacity(16384u64)
+
+    while true {
+        let stop = std.sync.Shared.with(arg.stop_flag, |a| {
+            std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+        })
+        if stop != 0u64 { break }
+
+        let did_work = false
+        while true {
+            let lfd = std.os.from_raw(arg.listener_raw)
+            let acc = try std.sys.Net.accept_nonblocking(lfd)
+            let _ = std.os.into_raw(move lfd)
+            match acc {
+                .Ok(cfd) => {
+                    let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                    clients.push(ResMockClient { raw_fd: std.os.into_raw(move cfd), rx_buf: [] })
+                    did_work = true
+                },
+                .Err(_) => break,
+            }
+        }
+
+        let ci: u64 = 0
+        while ci < clients.len() {
+            let close_c = false
+            scratch.clear()
+            let cfd = std.os.from_raw(clients[ci].raw_fd)
+            let rr = try std.sys.Net.recv_upto(cfd, mut scratch, 16384u64)
+            let _ = std.os.into_raw(move cfd)
+            match rr {
+                .Ok(0u64) => { close_c = true; did_work = true },
+                .Ok(n) => {
+                    if n > 0u64 {
+                        let sv = scratch.view_of()
+                        for k in 0..sv.len { clients[ci].rx_buf.push(sv[k]) }
+                        did_work = true
+                    }
+                },
+                .Err(e) => {
+                    if e.kind != std.sys.IoKind.WouldBlock { close_c = true }
+                },
+            }
+
+            while !close_c {
+                let .Some(hdr_end) = nnc_find_crlfcrlf(clients[ci].rx_buf.view_of()) else { break }
+                // Parse path from request line
+                let line_end: u64 = 0
+                while line_end < hdr_end && clients[ci].rx_buf[line_end] != 13u8 { line_end += 1 }
+                let sp1: u64 = 0
+                while sp1 < line_end && clients[ci].rx_buf[sp1] != ' ' { sp1 += 1 }
+                while sp1 < line_end && clients[ci].rx_buf[sp1] == ' ' { sp1 += 1 }
+                let sp2 = sp1
+                while sp2 < line_end && clients[ci].rx_buf[sp2] != ' ' { sp2 += 1 }
+                let path = res_mock_bytes_str(clients[ci].rx_buf.view_of(), sp1, sp2)
+                res_mock_consume(mut clients[ci].rx_buf, hdr_end + 4u64)
+                did_work = true
+
+                std.sync.Shared.with(arg.req_count, |a| {
+                    let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+                })
+
+                let body_opt: Option<Vec<u8>> = .None
+                for ri in 0..arg.routes.len() {
+                    if arg.routes[ri].path == path {
+                        body_opt = .Some(arg.routes[ri].body.clone())
+                        break
+                    }
+                }
+
+                let resp = std.bytes.Bytes.with_capacity(512u64)
+                match body_opt {
+                    .Some(b) => {
+                        resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: ${b.len()}\r\n\r\n")
+                        resp.push_bytes(b.view_of())
+                    },
+                    .None => {
+                        resp.push_str("HTTP/1.1 404 Not Found\r\nConnection: keep-alive\r\nContent-Length: 9\r\n\r\nnot found")
+                    },
+                }
+
+                let wfd = std.os.from_raw(clients[ci].raw_fd)
+                let _ = try std.sys.Net.set_nonblocking(wfd, false)
+                let _ = try std.sys.Net.send(wfd, resp.view_of())
+                let _ = try std.sys.Net.set_nonblocking(wfd, true)
+                let _ = std.os.into_raw(move wfd)
+            }
+
+            if close_c {
+                let fd = std.os.from_raw(clients[ci].raw_fd)
+                std.sys.Net.close_quiet(move fd)
+                let last = clients.len() - 1u64
+                if ci != last { clients[ci] = clients[last].clone() }
+                let _ = try clients.pop()
+            } else {
+                ci += 1
+            }
+        }
+
+        if !did_work {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        }
+    }
+
+    for i in 0..clients.len() {
+        let fd = std.os.from_raw(clients[i].raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+    let lfd_end = std.os.from_raw(arg.listener_raw)
+    std.sys.Net.close_quiet(move lfd_end)
+    std.sync.Shared.release_atomic(move arg.stop_flag)
+    std.sync.Shared.release_atomic(move arg.req_count)
+}
+
+priv fn res_mock_start(routes: Vec<ResMockRoute>) -> Option<(
+    u16,
+    std.sync.Shared<std.sync.Atomic<u64>>,
+    std.sync.Shared<std.sync.Atomic<u64>>,
+    std.sys.Thread<()>,
+)> needs { std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 }) else {
+        return .None
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            return .None
+        },
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let raw = std.os.into_raw(move listener)
+    let stop = std.sync.Shared.new_atomic(0u64)
+    let reqs = std.sync.Shared.new_atomic(0u64)
+    let arg = ResMockServerArg {
+        listener_raw: raw,
+        routes: routes.clone(),
+        stop_flag: std.sync.Shared.share(stop),
+        req_count: std.sync.Shared.share(reqs),
+    }
+    let sp = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, res_mock_server_loop)
+    match move sp {
+        .Ok(thr) => .Some((port, move stop, move reqs, move thr)),
+        .Err(sp_err) => {
+            let lfd = std.os.from_raw(sp_err.arg.listener_raw)
+            std.sys.Net.close_quiet(move lfd)
+            std.sync.Shared.release_atomic(move sp_err.arg.stop_flag)
+            std.sync.Shared.release_atomic(move sp_err.arg.req_count)
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Shared.release_atomic(move reqs)
+            .None
+        },
+    }
+}
+
+priv fn res_test_cfg(port: u16) -> PmConfig {
+    PmConfig {
+        project_dir: "/tmp/proj",
+        workspace_root: "/tmp/proj",
+        is_workspace: false,
+        registry: "http://127.0.0.1:${port}",
+        scoped_registries: [],
+        auth_entries: [],
+        store_dir: "/tmp/proj_store",
+        gvs_dir: "/tmp/proj_gvs",
+        cache_dir: "",
+        dlx_dir: "/tmp/proj_dlx",
+        node_linker: NodeLinker.Gvs,
+        import_method: ImportMethod.Auto,
+        shamefully_hoist: false,
+        auto_install_peers: true,
+        frozen_lockfile: false,
+        frozen_lockfile_explicit: false,
+        prefer_frozen_lockfile: true,
+        lockfile_only: false,
+        offline: false,
+        prefer_offline: false,
+        ignore_scripts: true,
+        allow_all_scripts: false,
+        allow_build_pkgs: [],
+        deny_build_pkgs: [],
+        min_release_age_sec: 0u64,
+        min_release_age_excludes: [],
+        concurrency: 4u64,
+        silent: true,
+        is_ci: false,
+        lockfile_format: .None,
+        workspace: WorkspaceConfig {
+            root_dir: "/tmp/proj",
+            config_path: .None,
+            package_globs: [],
+            catalog: [],
+            catalogs: [],
+            overrides: [],
+            only_built_deps: [],
+            ignored_built_deps: [],
+            enable_gvs: .None,
+            node_linker: .None,
+            shamefully_hoist: .None,
+            auto_install_peers: .None,
+            min_release_age_sec: .None,
+            min_release_age_excludes: [],
+        },
+    }
+}
+
+priv fn res_test_manifest(rel_dir: str, name: str, version: str, deps: Vec<DepSpec>) -> Manifest {
+    Manifest {
+        dir: "/tmp/proj/${rel_dir}",
+        rel_dir: rel_dir.clone(),
+        name: name.clone(),
+        version: version.clone(),
+        is_private: true,
+        deps: deps.clone(),
+        scripts: [],
+        bins: [],
+        engines_node: .None,
+        os_list: [],
+        cpu_list: [],
+        trusted_deps: [],
+        pnpm_only_built: [],
+        pnpm_never_built: [],
+        pnpm_overrides: [],
+        workspaces_globs: [],
+        workspaces_catalog: [],
+        workspaces_catalogs: [],
+        raw_json: "{}",
+    }
+}
+
+priv fn res_find_node(graph: ResolvedGraph, name: str) -> Option<ResolvedNode> {
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].name == name {
+            return .Some(graph.nodes[i].clone())
+        }
+    }
+    .None
+}
+
+test "pm_resolver: diamond resolution, circular deps, why chains, and GVS key determinism" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let sri_a = pm_sri_format_sha512([1u8; 64])
+        let sri_b = pm_sri_format_sha512([2u8; 64])
+        let sri_c = pm_sri_format_sha512([3u8; 64])
+        let sri_cyc1 = pm_sri_format_sha512([4u8; 64])
+        let sri_cyc2 = pm_sri_format_sha512([5u8; 64])
+
+        let routes: Vec<ResMockRoute> = [
+            ResMockRoute {
+                path: "/pkg-a",
+                body: std.bytes.of_str("{\"name\":\"pkg-a\",\"dist-tags\":{\"latest\":\"1.2.0\"},\"versions\":{\"1.2.0\":{\"version\":\"1.2.0\",\"dependencies\":{\"shared\":\"^1.0.0\"},\"dist\":{\"integrity\":\"${sri_a}\"}}}}"),
+            },
+            ResMockRoute {
+                path: "/pkg-b",
+                body: std.bytes.of_str("{\"name\":\"pkg-b\",\"dist-tags\":{\"latest\":\"2.0.0\"},\"versions\":{\"2.0.0\":{\"version\":\"2.0.0\",\"dependencies\":{\"shared\":\"^1.1.0\"},\"dist\":{\"integrity\":\"${sri_b}\"}}}}"),
+            },
+            ResMockRoute {
+                path: "/shared",
+                body: std.bytes.of_str("{\"name\":\"shared\",\"dist-tags\":{\"latest\":\"1.5.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"dist\":{\"integrity\":\"${sri_c}\"}},\"1.5.0\":{\"version\":\"1.5.0\",\"dist\":{\"integrity\":\"${sri_c}\"}},\"2.0.0\":{\"version\":\"2.0.0\",\"dist\":{\"integrity\":\"${sri_c}\"}}}}"),
+            },
+            ResMockRoute {
+                path: "/cyc-a",
+                body: std.bytes.of_str("{\"name\":\"cyc-a\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"dependencies\":{\"cyc-b\":\"^1.0.0\"},\"dist\":{\"integrity\":\"${sri_cyc1}\"}}}}"),
+            },
+            ResMockRoute {
+                path: "/cyc-b",
+                body: std.bytes.of_str("{\"name\":\"cyc-b\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"dependencies\":{\"cyc-a\":\"^1.0.0\"},\"dist\":{\"integrity\":\"${sri_cyc2}\"}}}}"),
+            },
+        ]
+
+        let .Some((port, stop, reqs, thr)) = res_mock_start(routes) else {
+            assert false
+            return
+        }
+        let cfg = res_test_cfg(port)
+        let roots = TlsRootCache { roots_der: [], denied_der: [] }
+        let root_m = res_test_manifest(".", "root-app", "1.0.0", [
+            DepSpec { name: "pkg-a", specifier: "^1.0.0", kind: DepKind.Prod },
+            DepSpec { name: "pkg-b", specifier: "^2.0.0", kind: DepKind.Prod },
+            DepSpec { name: "cyc-a", specifier: "^1.0.0", kind: DepKind.Prod },
+        ])
+
+        let res = pm_resolve_graph(cfg, roots, [root_m.clone()], .None, ResolveOptions.default())
+        assert res is .Ok(_)
+        if res is .Ok((graph, lock)) {
+            // 5 unique nodes: pkg-a@1.2.0, pkg-b@2.0.0, shared@1.5.0 (deduplicated!), cyc-a@1.0.0, cyc-b@1.0.0
+            assert graph.nodes.len() == 5u64
+            let sh = res_find_node(graph, "shared")
+            assert sh is .Some(_)
+            if sh is .Some(sn) { assert sn.version == "1.5.0" }
+
+            // All nodes must have non-zero deterministic GVS hashes & dir names
+            for i in 0..graph.nodes.len() {
+                assert graph.nodes[i].gvs_hash64 != 0u64
+                assert graph.nodes[i].gvs_dir_name.len() > 16u64
+            }
+            assert graph.graph_hash != 0u64
+
+            // Re-converting from lockfile must produce identical graph_hash (zero network!)
+            let from_lf = pm_resolve_from_lockfile(cfg, [root_m.clone()], lock.clone(), ResolveOptions.default())
+            assert from_lf is .Ok(_)
+            if from_lf is .Ok(g2) {
+                assert g2.graph_hash == graph.graph_hash
+                assert g2.nodes.len() == 5u64
+            }
+
+            // `why shared` must find BOTH diamond paths (via pkg-a AND pkg-b)
+            let chains = pm_resolve_why(graph, "shared")
+            assert chains.len() == 2u64
+            assert chains[0].steps.len() == 3u64
+            assert chains[1].steps.len() == 3u64
+
+            // `why cyc-b` terminates cleanly without looping
+            let cyc_chains = pm_resolve_why(graph, "cyc-b")
+            assert cyc_chains.len() == 1u64
+        }
+
+        std.sync.Shared.with(stop, |a| { std.sync.Atomic.store(a, 1u64, std.sync.Ordering.Release) })
+        std.sys.Thread.join(move thr)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move reqs)
+    }
+}
+
+test "pm_resolver: workspaces, catalogs, npm aliases, overrides, peers, and topo sort" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+        let routes: Vec<ResMockRoute> = [
+            ResMockRoute {
+                path: "/leaf",
+                body: std.bytes.of_str("{\"name\":\"leaf\",\"dist-tags\":{\"latest\":\"2.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"dist\":{\"integrity\":\"${sri}\"}},\"2.0.0\":{\"version\":\"2.0.0\",\"dist\":{\"integrity\":\"${sri}\"}}}}"),
+            },
+            ResMockRoute {
+                path: "/parent-a",
+                body: std.bytes.of_str("{\"name\":\"parent-a\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"dependencies\":{\"leaf\":\"^1.0.0\"},\"dist\":{\"integrity\":\"${sri}\"}}}}"),
+            },
+            ResMockRoute {
+                path: "/parent-b",
+                body: std.bytes.of_str("{\"name\":\"parent-b\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"dependencies\":{\"leaf\":\"^1.0.0\"},\"dist\":{\"integrity\":\"${sri}\"}}}}"),
+            },
+            ResMockRoute {
+                path: "/real-util",
+                body: std.bytes.of_str("{\"name\":\"real-util\",\"dist-tags\":{\"latest\":\"3.2.1\"},\"versions\":{\"3.2.1\":{\"version\":\"3.2.1\",\"dist\":{\"integrity\":\"${sri}\"}}}}"),
+            },
+            ResMockRoute {
+                path: "/react",
+                body: std.bytes.of_str("{\"name\":\"react\",\"dist-tags\":{\"latest\":\"18.3.1\"},\"versions\":{\"18.3.1\":{\"version\":\"18.3.1\",\"dist\":{\"integrity\":\"${sri}\"}}}}"),
+            },
+            ResMockRoute {
+                path: "/ui-plugin",
+                body: std.bytes.of_str("{\"name\":\"ui-plugin\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"peerDependencies\":{\"react\":\"^18.0.0\",\"opt-peer\":\"^1.0.0\"},\"peerDependenciesMeta\":{\"opt-peer\":{\"optional\":true}},\"dist\":{\"integrity\":\"${sri}\"}}}}"),
+            },
+        ]
+
+        let .Some((port, stop, reqs, thr)) = res_mock_start(routes) else {
+            assert false
+            return
+        }
+        let cfg = res_test_cfg(port)
+        cfg.is_workspace = true
+        cfg.workspace.catalog.push(("parent-a", "^1.0.0"))
+        cfg.workspace.catalogs.push(("react18", [("react", "^18.0.0")]))
+        // Nested override: parent-b>leaf gets 2.0.0 while parent-a>leaf stays 1.0.0!
+        cfg.workspace.overrides.push(("parent-b>leaf", "2.0.0"))
+
+        let m_root = res_test_manifest(".", "mono-root", "0.0.0", [])
+        let m_core = res_test_manifest("packages/core", "@mono/core", "1.2.0", [
+            DepSpec { name: "parent-a", specifier: "catalog:", kind: DepKind.Prod },
+            DepSpec { name: "my-util", specifier: "npm:real-util@^3.0.0", kind: DepKind.Prod },
+        ])
+        let m_app = res_test_manifest("packages/app", "@mono/app", "1.0.0", [
+            DepSpec { name: "@mono/core", specifier: "workspace:^", kind: DepKind.Prod },
+            DepSpec { name: "parent-b", specifier: "^1.0.0", kind: DepKind.Prod },
+            DepSpec { name: "react", specifier: "catalog:react18", kind: DepKind.Prod },
+            DepSpec { name: "ui-plugin", specifier: "^1.0.0", kind: DepKind.Prod },
+        ])
+        let manifests: Vec<Manifest> = [m_root, m_app, m_core] // intentionally out of topo order
+
+        // 1. Workspace topo sort must place core before app!
+        let topo = pm_topo_sort_workspace(manifests.view_of())
+        assert topo.len() == 3u64
+        let pos_core: u64 = 99u64
+        let pos_app: u64 = 99u64
+        for i in 0..topo.len() {
+            if manifests[topo[i]].name == "@mono/core" { pos_core = i }
+            if manifests[topo[i]].name == "@mono/app" { pos_app = i }
+        }
+        assert pos_core < pos_app
+
+        // 2. Full resolution
+        let roots = TlsRootCache { roots_der: [], denied_der: [] }
+        let res = pm_resolve_graph(cfg, roots, manifests.view_of(), .None, ResolveOptions.default())
+        assert res is .Ok(_)
+        if res is .Ok((graph, lock)) {
+            // Verify workspace link relative path from packages/app -> ../core
+            let app_imp = graph.importers[1]
+            let found_ws_link = false
+            for ei in 0..app_imp.edges.len() {
+                if app_imp.edges[ei].alias_name == "@mono/core" {
+                    assert app_imp.edges[ei].workspace_rel is .Some(_)
+                    if app_imp.edges[ei].workspace_rel is .Some(wr) {
+                        assert wr == "../core"
+                    }
+                    found_ws_link = true
+                }
+            }
+            assert found_ws_link
+
+            // Verify npm: alias resolved to real-util@3.2.1 under alias "my-util"
+            let core_imp = graph.importers[2]
+            let found_alias = false
+            for ei in 0..core_imp.edges.len() {
+                if core_imp.edges[ei].alias_name == "my-util" {
+                    let target = graph.nodes[core_imp.edges[ei].target_node_idx]
+                    assert target.name == "real-util"
+                    assert target.version == "3.2.1"
+                    found_alias = true
+                }
+            }
+            assert found_alias
+
+            // Verify nested override: parent-a -> leaf@1.0.0, parent-b -> leaf@2.0.0
+            let pa = res_find_node(graph, "parent-a")
+            let pb = res_find_node(graph, "parent-b")
+            assert pa is .Some(_) && pb is .Some(_)
+            if pa is .Some(pan) && pb is .Some(pbn) {
+                assert graph.nodes[pan.edges[0].target_node_idx].version == "1.0.0"
+                assert graph.nodes[pbn.edges[0].target_node_idx].version == "2.0.0"
+            }
+
+            // Verify pnpm v9 peer-context snapshot key on ui-plugin: "ui-plugin@1.0.0(react@18.3.1)"
+            let ui = res_find_node(graph, "ui-plugin")
+            assert ui is .Some(_)
+            if ui is .Some(uin) {
+                assert uin.snapshot_key == "ui-plugin@1.0.0(react@18.3.1)"
+            }
+
+            // Verify Lockfile.catalogs captured both default and react18 catalogs
+            assert lock.catalogs.len() == 2u64
+        }
+
+        std.sync.Shared.with(stop, |a| { std.sync.Atomic.store(a, 1u64, std.sync.Ordering.Release) })
+        std.sys.Thread.join(move thr)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move reqs)
+    }
+}
+
+test "pm_resolver: optional os/cpu filtering, --prod, --min-release-age, --frozen-lockfile, and outdated" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+        let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+        // Use fixed timestamps: 2020 is always old (>5 years), 2099 is always brand-new / future!
+        let old_iso = "2020-01-01T00:00:00Z"
+        let new_iso = "2099-01-01T00:00:00Z"
+        let _ = now_sec
+
+        let routes: Vec<ResMockRoute> = [
+            ResMockRoute {
+                path: "/main-lib",
+                body: std.bytes.of_str("{\"name\":\"main-lib\",\"dist-tags\":{\"latest\":\"1.2.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"dist\":{\"integrity\":\"${sri}\"}},\"1.2.0\":{\"version\":\"1.2.0\",\"dist\":{\"integrity\":\"${sri}\"}}},\"time\":{\"1.0.0\":\"${old_iso}\",\"1.2.0\":\"${new_iso}\"}}"),
+            },
+            ResMockRoute {
+                path: "/dev-tool",
+                body: std.bytes.of_str("{\"name\":\"dev-tool\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"dist\":{\"integrity\":\"${sri}\"}}},\"time\":{\"1.0.0\":\"${old_iso}\"}}"),
+            },
+            ResMockRoute {
+                path: "/win-only",
+                body: std.bytes.of_str("{\"name\":\"win-only\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"os\":[\"win32\"],\"dist\":{\"integrity\":\"${sri}\"}}},\"time\":{\"1.0.0\":\"${old_iso}\"}}"),
+            },
+            ResMockRoute {
+                path: "/brand-new",
+                body: std.bytes.of_str("{\"name\":\"brand-new\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"dist\":{\"integrity\":\"${sri}\"}}},\"time\":{\"1.0.0\":\"${new_iso}\"}}"),
+            },
+        ]
+
+        let .Some((port, stop, reqs, thr)) = res_mock_start(routes) else {
+            assert false
+            return
+        }
+        let cfg = res_test_cfg(port)
+        let roots = TlsRootCache { roots_der: [], denied_der: [] }
+
+        // 1. Optional incompatible os (win32 on macOS/Linux) gracefully dropped, dev skipped when include_dev=false
+        let m1 = res_test_manifest(".", "app", "1.0.0", [
+            DepSpec { name: "main-lib", specifier: "^1.0.0", kind: DepKind.Prod },
+            DepSpec { name: "dev-tool", specifier: "^1.0.0", kind: DepKind.Dev },
+            DepSpec { name: "win-only", specifier: "^1.0.0", kind: DepKind.Optional },
+        ])
+        let prod_opts = ResolveOptions {
+            include_prod: true,
+            include_dev: false,
+            include_optional: true,
+            update_targets: [],
+            update_latest: false,
+        }
+        let r_prod = pm_resolve_graph(cfg, roots, [m1.clone()], .None, prod_opts)
+        assert r_prod is .Ok(_)
+        if r_prod is .Ok((g, _)) {
+            assert g.nodes.len() == 1u64
+            assert g.nodes[0].name == "main-lib"
+            assert g.nodes[0].version == "1.2.0"
+        }
+
+        // 2. --min-release-age: main-lib 1.2.0 (2099) is skipped, picks 1.0.0 (2020)!
+        let cfg_age = cfg.clone()
+        cfg_age.min_release_age_sec = 86400u64
+        let r_age = pm_resolve_graph(cfg_age, roots, [m1.clone()], .None, ResolveOptions.default())
+        assert r_age is .Ok(_)
+        let lock_age_opt: Option<Lockfile> = .None
+        if r_age is .Ok((g_age, lock_age)) {
+            let ml_node = res_find_node(g_age, "main-lib")
+            assert ml_node is .Some(_)
+            if ml_node is .Some(n) { assert n.version == "1.0.0" }
+            lock_age_opt = .Some(lock_age.clone())
+        }
+
+        // 3. --min-release-age blocks when ALL satisfying versions are too new
+        let m_new = res_test_manifest(".", "new-app", "1.0.0", [
+            DepSpec { name: "brand-new", specifier: "^1.0.0", kind: DepKind.Prod },
+        ])
+        let r_blocked = pm_resolve_graph(cfg_age, roots, [m_new.clone()], .None, ResolveOptions.default())
+        assert r_blocked is .Err(_)
+        if r_blocked is .Err(e) {
+            assert e.kind == PmErrorKind.ReleaseAgeBlocked
+        }
+
+        // 4. --frozen-lockfile succeeds with ZERO network requests when manifest matches lockfile!
+        let m_match = res_test_manifest(".", "app", "1.0.0", [
+            DepSpec { name: "main-lib", specifier: "^1.0.0", kind: DepKind.Prod },
+            DepSpec { name: "dev-tool", specifier: "^1.0.0", kind: DepKind.Dev },
+        ])
+        let r_base = pm_resolve_graph(cfg, roots, [m_match.clone()], .None, ResolveOptions.default())
+        assert r_base is .Ok(_)
+        if r_base is .Ok((_, clean_lock)) {
+            let reqs_before_frozen = std.sync.Shared.with(reqs, |a| { std.sync.Atomic.load(a, std.sync.Ordering.Acquire) })
+            let cfg_frozen = cfg.clone()
+            cfg_frozen.frozen_lockfile = true
+            let r_frozen_ok = pm_resolve_graph(cfg_frozen, roots, [m_match.clone()], .Some(clean_lock.clone()), ResolveOptions.default())
+            assert r_frozen_ok is .Ok(_)
+            let reqs_after_frozen = std.sync.Shared.with(reqs, |a| { std.sync.Atomic.load(a, std.sync.Ordering.Acquire) })
+            assert reqs_after_frozen == reqs_before_frozen // ZERO network calls!
+
+            // Out-of-sync manifest fails with FrozenLockfile without touching network!
+            let m_drift = res_test_manifest(".", "app", "1.0.0", [
+                DepSpec { name: "main-lib", specifier: "^2.0.0", kind: DepKind.Prod },
+                DepSpec { name: "dev-tool", specifier: "^1.0.0", kind: DepKind.Dev },
+            ])
+            let r_frozen_fail = pm_resolve_graph(cfg_frozen, roots, [m_drift], .Some(clean_lock.clone()), ResolveOptions.default())
+            assert r_frozen_fail is .Err(_)
+            if r_frozen_fail is .Err(e) {
+                assert e.kind == PmErrorKind.FrozenLockfile
+            }
+        }
+
+        // 5. `pm_resolve_outdated` detects main-lib locked at 1.0.0 when 1.2.0 is wanted/latest
+        let out_res = pm_resolve_outdated(cfg, roots, [m_match], lock_age_opt, [])
+        assert out_res is .Ok(_)
+        if out_res is .Ok(out_list) {
+            assert out_list.len() == 1u64
+            assert out_list[0].pkg_name == "main-lib"
+            assert out_list[0].current == "1.0.0"
+            assert out_list[0].wanted == "1.2.0"
+            assert out_list[0].latest == "1.2.0"
+        }
+
+        std.sync.Shared.with(stop, |a| { std.sync.Atomic.store(a, 1u64, std.sync.Ordering.Release) })
+        std.sys.Thread.join(move thr)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move reqs)
+    }
+}
+
+test "pm_resolver: auto-install-peers, global overrides, self-loop cycle, and release-age excludes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let sri1 = pm_sri_format_sha512([10u8; 64])
+        let sri2 = pm_sri_format_sha512([11u8; 64])
+        let new_iso = "2099-01-01T00:00:00Z"
+
+        let routes: Vec<ResMockRoute> = [
+            ResMockRoute {
+                path: "/needs-peer",
+                body: std.bytes.of_str("{\"name\":\"needs-peer\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"peerDependencies\":{\"auto-peer\":\"^2.0.0\"},\"dist\":{\"integrity\":\"${sri1}\"}}},\"time\":{\"1.0.0\":\"${new_iso}\"}}"),
+            },
+            ResMockRoute {
+                path: "/auto-peer",
+                body: std.bytes.of_str("{\"name\":\"auto-peer\",\"dist-tags\":{\"latest\":\"2.3.0\"},\"versions\":{\"2.1.0\":{\"version\":\"2.1.0\",\"dist\":{\"integrity\":\"${sri1}\"}},\"2.3.0\":{\"version\":\"2.3.0\",\"dist\":{\"integrity\":\"${sri2}\"}}},\"time\":{\"2.1.0\":\"${new_iso}\",\"2.3.0\":\"${new_iso}\"}}"),
+            },
+            ResMockRoute {
+                path: "/self-cyc",
+                body: std.bytes.of_str("{\"name\":\"self-cyc\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"version\":\"1.0.0\",\"dependencies\":{\"self-cyc\":\"^1.0.0\"},\"dist\":{\"integrity\":\"${sri1}\"}}},\"time\":{\"1.0.0\":\"${new_iso}\"}}"),
+            },
+        ]
+
+        let .Some((port, stop, reqs, thr)) = res_mock_start(routes) else {
+            assert false
+            return
+        }
+        let cfg = res_test_cfg(port)
+        cfg.auto_install_peers = true
+        // Global override pins auto-peer to 2.1.0
+        cfg.workspace.overrides.push(("auto-peer", "2.1.0"))
+        // Release-age enabled, but all 3 packages excluded via wildcard
+        cfg.min_release_age_sec = 86400u64
+        cfg.min_release_age_excludes.push("*")
+
+        let m = res_test_manifest(".", "peer-app", "1.0.0", [
+            DepSpec { name: "needs-peer", specifier: "^1.0.0", kind: DepKind.Prod },
+            DepSpec { name: "self-cyc", specifier: "^1.0.0", kind: DepKind.Prod },
+        ])
+        let roots = TlsRootCache { roots_der: [], denied_der: [] }
+        let r = pm_resolve_graph(cfg, roots, [m.clone()], .None, ResolveOptions.default())
+        assert r is .Ok(_)
+        if r is .Ok((g, _)) {
+            assert g.nodes.len() == 3u64
+            let ap = res_find_node(g, "auto-peer")
+            assert ap is .Some(_)
+            if ap is .Some(apn) { assert apn.version == "2.1.0" }
+            let np = res_find_node(g, "needs-peer")
+            assert np is .Some(_)
+            if np is .Some(npn) { assert npn.snapshot_key == "needs-peer@1.0.0(auto-peer@2.1.0)" }
+            let sc = res_find_node(g, "self-cyc")
+            assert sc is .Some(_)
+            if sc is .Some(scn) { assert scn.gvs_hash64 != 0u64 }
+        }
+
+        // With auto_install_peers = false, auto-peer is NOT installed
+        let cfg_no_peers = cfg.clone()
+        cfg_no_peers.auto_install_peers = false
+        let r2 = pm_resolve_graph(cfg_no_peers, roots, [m], .None, ResolveOptions.default())
+        assert r2 is .Ok(_)
+        if r2 is .Ok((g2, _)) {
+            assert g2.nodes.len() == 2u64
+            assert res_find_node(g2, "auto-peer") is .None
+        }
+
+        std.sync.Shared.with(stop, |a| { std.sync.Atomic.store(a, 1u64, std.sync.Ordering.Release) })
+        std.sys.Thread.join(move thr)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move reqs)
+    }
+}

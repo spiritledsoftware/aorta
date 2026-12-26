@@ -1,0 +1,761 @@
+namespace aorta
+
+// Unit tests for `src/pm_registry.blood`:
+// In-process loopback HTTP/1.1 mock server testing keep-alive reuse, chunked transfer,
+// gzip Content-Encoding, ETag + 304 disk cache, redirects, Authorization header,
+// abbreviated vs full Accept header, stale keep-alive retry, parallel batch worker pool,
+// offline/prefer-offline cache hits, and zero-temp-file streaming tarball SRI verification.
+
+priv struct MockHttpRoute {
+    pub path: str,
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub etag: str,
+    pub chunked: bool,
+    pub gzip_body: bool,
+    pub redirect_location: str,
+    pub force_close: bool,
+    pub drop_first_request: bool,
+}
+
+priv struct MockReqLog {
+    pub path: str,
+    pub auth: str,
+    pub accept: str,
+    pub if_none_match: str,
+}
+
+priv struct MockServerState {
+    pub connections_accepted: u64,
+    pub requests: Vec<MockReqLog>,
+    pub dropped_once: bool,
+}
+
+priv struct MockServerArg {
+    pub listener_raw: i32,
+    pub routes: Vec<MockHttpRoute>,
+    pub stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub state: std.sync.Shared<std.sync.Mutex<MockServerState>>,
+}
+
+priv struct MockClientSlot {
+    pub raw_fd: i32,
+    pub rx_buf: Vec<u8>,
+}
+
+priv fn mock_reg_slice(s: str, lo: u64, hi: u64) -> str {
+    if lo >= hi || lo >= s.len() { return "" }
+    let end = if hi > s.len() { s.len() } else { hi }
+    let b = std.bytes.Bytes.with_capacity(end - lo)
+    for i in lo..end { b.push_byte(s.byte(i)) }
+    b.into_str_lossy()
+}
+
+priv fn mock_reg_bytes_str(b: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi || lo >= b.len { return "" }
+    let end = if hi > b.len { b.len } else { hi }
+    let out = std.bytes.Bytes.with_capacity(end - lo)
+    for i in lo..end { out.push_byte(b[i]) }
+    out.into_str_lossy()
+}
+
+priv fn mock_reg_consume(mut buf: Vec<u8>, n: u64) {
+    if n >= buf.len() {
+        buf.truncate(0u64)
+        return
+    }
+    let rem = buf.len() - n
+    for i in 0..rem {
+        buf[i] = buf[n + i]
+    }
+    buf.truncate(rem)
+}
+
+priv fn mock_reg_parse_req(buf: [u8], hdr_end: u64) -> MockReqLog {
+    let line_end: u64 = 0
+    while line_end < hdr_end && buf[line_end] != 13u8 && buf[line_end] != 10u8 {
+        line_end += 1
+    }
+    let sp1: u64 = 0
+    while sp1 < line_end && buf[sp1] != ' ' { sp1 += 1 }
+    while sp1 < line_end && buf[sp1] == ' ' { sp1 += 1 }
+    let sp2 = sp1
+    while sp2 < line_end && buf[sp2] != ' ' { sp2 += 1 }
+    let path = mock_reg_bytes_str(buf, sp1, sp2)
+
+    let auth = ""
+    let accept = ""
+    let if_none_match = ""
+    let pos = line_end
+    while pos < hdr_end {
+        if buf[pos] == 13u8 { pos += 1 }
+        if pos < hdr_end && buf[pos] == 10u8 { pos += 1 }
+        if pos >= hdr_end { break }
+        let le = pos
+        while le < hdr_end && buf[le] != 13u8 && buf[le] != 10u8 { le += 1 }
+        let colon = pos
+        while colon < le && buf[colon] != ':' { colon += 1 }
+        if colon < le {
+            let (ks, ke) = nnc_bytes_trim_bounds(buf, pos, colon)
+            let (vs, ve) = nnc_bytes_trim_bounds(buf, colon + 1, le)
+            if nnc_bytes_eq_ci(buf, ks, ke, "authorization") {
+                auth = mock_reg_bytes_str(buf, vs, ve)
+            } else if nnc_bytes_eq_ci(buf, ks, ke, "accept") {
+                accept = mock_reg_bytes_str(buf, vs, ve)
+            } else if nnc_bytes_eq_ci(buf, ks, ke, "if-none-match") {
+                if_none_match = mock_reg_bytes_str(buf, vs, ve)
+            }
+        }
+        pos = le
+    }
+    MockReqLog { path: path, auth: auth, accept: accept, if_none_match: if_none_match }
+}
+
+priv fn mock_reg_encode_chunked(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    let step: u64 = 17u64
+    while pos < data.len {
+        let end = if pos + step <= data.len { pos + step } else { data.len }
+        let frame = nnc_http_format_chunk_frame(data[pos..end])
+        for i in 0..frame.len() { out.push(frame[i]) }
+        pos = end
+    }
+    // Final 0 chunk + trailer line + empty CRLF
+    let tail = std.bytes.of_str("0\r\nX-Trailer: ok\r\n\r\n")
+    let tv = tail.view_of()
+    for i in 0..tv.len { out.push(tv[i]) }
+    out
+}
+
+priv fn mock_reg_server_loop(move arg: MockServerArg)
+    needs { std.sys.Clock, std.sys.Net }
+{
+    let clients: Vec<MockClientSlot> = []
+    let scratch = std.bytes.Bytes.with_capacity(16384u64)
+
+    while true {
+        let stop_val = std.sync.Shared.with(arg.stop_flag, |a| {
+            std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+        })
+        if stop_val != 0u64 {
+            break
+        }
+
+        let did_work = false
+
+        // Accept any pending connections
+        while true {
+            let lfd = std.os.from_raw(arg.listener_raw)
+            let acc_r = try std.sys.Net.accept_nonblocking(lfd)
+            let _ = std.os.into_raw(move lfd)
+            match acc_r {
+                .Ok(cfd) => {
+                    let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                    let raw = std.os.into_raw(move cfd)
+                    clients.push(MockClientSlot { raw_fd: raw, rx_buf: [] })
+                    std.sync.Shared.with_mutex(arg.state, |mut st| {
+                        st.connections_accepted += 1u64
+                    })
+                    did_work = true
+                },
+                .Err(_) => break,
+            }
+        }
+
+        // Poll active clients
+        let ci: u64 = 0
+        while ci < clients.len() {
+            let close_client = false
+            scratch.clear()
+            let cfd = std.os.from_raw(clients[ci].raw_fd)
+            let rr = try std.sys.Net.recv_upto(cfd, mut scratch, 16384u64)
+            let _ = std.os.into_raw(move cfd)
+            match rr {
+                .Ok(0u64) => {
+                    close_client = true
+                    did_work = true
+                },
+                .Ok(n) => {
+                    if n > 0u64 {
+                        let sv = scratch.view_of()
+                        for k in 0..sv.len { clients[ci].rx_buf.push(sv[k]) }
+                        did_work = true
+                    }
+                },
+                .Err(io_err) => {
+                    if io_err.kind != std.sys.IoKind.WouldBlock {
+                        close_client = true
+                    }
+                },
+            }
+
+            // Process complete HTTP requests on this client
+            while !close_client {
+                let .Some(hdr_end) = nnc_find_crlfcrlf(clients[ci].rx_buf.view_of()) else {
+                    break
+                }
+                let req = mock_reg_parse_req(clients[ci].rx_buf.view_of(), hdr_end)
+                mock_reg_consume(mut clients[ci].rx_buf, hdr_end + 4u64)
+                did_work = true
+
+                let should_drop = false
+                let route_opt: Option<MockHttpRoute> = .None
+                for ri in 0..arg.routes.len() {
+                    if arg.routes[ri].path == req.path {
+                        route_opt = .Some(arg.routes[ri].clone())
+                        break
+                    }
+                }
+
+                std.sync.Shared.with_mutex(arg.state, |mut st| {
+                    st.requests.push(req.clone())
+                    if route_opt is .Some(rt) && rt.drop_first_request && !st.dropped_once {
+                        st.dropped_once = true
+                        should_drop = true
+                    }
+                })
+
+                if should_drop {
+                    close_client = true
+                    break
+                }
+
+                let resp = std.bytes.Bytes.with_capacity(512u64)
+                match route_opt {
+                    .None => {
+                        resp.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\nnot found")
+                    },
+                    .Some(rt) => {
+                        if rt.etag.len() > 0 && req.if_none_match == rt.etag {
+                            resp.push_str("HTTP/1.1 304 Not Modified\r\nETag: ")
+                            resp.push_str(rt.etag)
+                            resp.push_str("\r\nConnection: keep-alive\r\n\r\n")
+                        } else {
+                            let status_txt = if rt.status == 200u16 { "OK" }
+                                else if rt.status == 302u16 { "Found" }
+                                else if rt.status == 404u16 { "Not Found" }
+                                else { "Status" }
+                            resp.push_str("HTTP/1.1 ${rt.status} ${status_txt}\r\n")
+                            if rt.etag.len() > 0 {
+                                resp.push_str("ETag: ")
+                                resp.push_str(rt.etag)
+                                resp.push_str("\r\n")
+                            }
+                            if rt.redirect_location.len() > 0 {
+                                resp.push_str("Location: ")
+                                resp.push_str(rt.redirect_location)
+                                resp.push_str("\r\n")
+                            }
+                            let wire_body = if rt.gzip_body {
+                                resp.push_str("Content-Encoding: gzip\r\n")
+                                std.compress.gzip.compress(rt.body.view_of())
+                            } else {
+                                rt.body.clone()
+                            }
+                            if rt.force_close {
+                                resp.push_str("Connection: close\r\n")
+                                close_client = true
+                            } else {
+                                resp.push_str("Connection: keep-alive\r\n")
+                            }
+                            if rt.chunked {
+                                resp.push_str("Transfer-Encoding: chunked\r\n\r\n")
+                                let chunked_bytes = mock_reg_encode_chunked(wire_body.view_of())
+                                resp.push_bytes(chunked_bytes.view_of())
+                            } else {
+                                resp.push_str("Content-Length: ${wire_body.len()}\r\n\r\n")
+                                resp.push_bytes(wire_body.view_of())
+                            }
+                        }
+                    },
+                }
+
+                // Blocking write of response (temporarily toggle blocking on send so full payload flushes)
+                let wfd = std.os.from_raw(clients[ci].raw_fd)
+                let _ = try std.sys.Net.set_nonblocking(wfd, false)
+                let _ = try std.sys.Net.send(wfd, resp.view_of())
+                let _ = try std.sys.Net.set_nonblocking(wfd, true)
+                let _ = std.os.into_raw(move wfd)
+            }
+
+            if close_client {
+                let cfd_end = std.os.from_raw(clients[ci].raw_fd)
+                std.sys.Net.close_quiet(move cfd_end)
+                let last_idx = clients.len() - 1u64
+                if ci != last_idx {
+                    clients[ci] = clients[last_idx].clone()
+                }
+                let _ = try clients.pop()
+            } else {
+                ci += 1
+            }
+        }
+
+        if !did_work {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        }
+    }
+
+    for i in 0..clients.len() {
+        let fd = std.os.from_raw(clients[i].raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+    let lfd_end = std.os.from_raw(arg.listener_raw)
+    std.sys.Net.close_quiet(move lfd_end)
+    std.sync.Shared.release_atomic(move arg.stop_flag)
+    std.sync.Shared.release_mutex(move arg.state)
+}
+
+priv fn mock_reg_base_cfg(port: u16, cache_dir: str) -> PmConfig {
+    PmConfig {
+        project_dir: "/tmp",
+        workspace_root: "/tmp",
+        is_workspace: false,
+        registry: "http://127.0.0.1:${port}",
+        scoped_registries: [],
+        auth_entries: [],
+        store_dir: "${cache_dir}/store",
+        gvs_dir: "${cache_dir}/gvs",
+        cache_dir: cache_dir.clone(),
+        dlx_dir: "${cache_dir}/dlx",
+        node_linker: NodeLinker.Gvs,
+        import_method: ImportMethod.Auto,
+        shamefully_hoist: false,
+        auto_install_peers: true,
+        frozen_lockfile: false,
+        frozen_lockfile_explicit: false,
+        prefer_frozen_lockfile: true,
+        lockfile_only: false,
+        offline: false,
+        prefer_offline: false,
+        ignore_scripts: true,
+        allow_all_scripts: false,
+        allow_build_pkgs: [],
+        deny_build_pkgs: [],
+        min_release_age_sec: 0u64,
+        min_release_age_excludes: [],
+        concurrency: 4u64,
+        silent: true,
+        is_ci: false,
+        lockfile_format: .None,
+        workspace: WorkspaceConfig {
+            root_dir: "/tmp",
+            config_path: .None,
+            package_globs: [],
+            catalog: [],
+            catalogs: [],
+            overrides: [],
+            only_built_deps: [],
+            ignored_built_deps: [],
+            enable_gvs: .None,
+            node_linker: .None,
+            shamefully_hoist: .None,
+            auto_install_peers: .None,
+            min_release_age_sec: .None,
+            min_release_age_excludes: [],
+        },
+    }
+}
+
+priv fn mock_reg_packument_json(name: str, ver: str, port: u16, sri: str, pub_iso: str) -> Vec<u8> {
+    let time_part = if pub_iso.len() > 0 {
+        ",\"time\":{\"${ver}\":\"${pub_iso}\"}"
+    } else {
+        ""
+    }
+    let json = "{\"name\":\"${name}\",\"dist-tags\":{\"latest\":\"${ver}\"},\"versions\":{\"${ver}\":{\"name\":\"${name}\",\"version\":\"${ver}\",\"dist\":{\"tarball\":\"http://127.0.0.1:${port}/${name}/-/${name}-${ver}.tgz\",\"integrity\":\"${sri}\"},\"bin\":\"./cli.js\",\"scripts\":{\"postinstall\":\"echo hi\"}}}${time_part}}"
+    std.bytes.of_str(json)
+}
+
+priv fn mock_reg_start(routes: Vec<MockHttpRoute>) -> Option<(
+    u16,
+    std.sync.Shared<std.sync.Atomic<u64>>,
+    std.sync.Shared<std.sync.Mutex<MockServerState>>,
+    std.sys.Thread<()>,
+)> needs { std.sys.Clock, std.sys.Net, std.sys.Threads } {
+    let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 }) else {
+        return .None
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            return .None
+        },
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let raw = std.os.into_raw(move listener)
+    let stop = std.sync.Shared.new_atomic(0u64)
+    let state = std.sync.Shared.new_mutex(MockServerState {
+        connections_accepted: 0u64,
+        requests: [],
+        dropped_once: false,
+    })
+    let arg = MockServerArg {
+        listener_raw: raw,
+        routes: routes.clone(),
+        stop_flag: std.sync.Shared.share(stop),
+        state: std.sync.Shared.share(state),
+    }
+    let sp = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, mock_reg_server_loop)
+    match move sp {
+        .Ok(thr) => .Some((port, move stop, move state, move thr)),
+        .Err(sp_err) => {
+            let lfd = std.os.from_raw(sp_err.arg.listener_raw)
+            std.sys.Net.close_quiet(move lfd)
+            std.sync.Shared.release_atomic(move sp_err.arg.stop_flag)
+            std.sync.Shared.release_mutex(move sp_err.arg.state)
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Shared.release_mutex(move state)
+            .None
+        },
+    }
+}
+
+test "pm_registry: URL encoding, default tarball URL, and system TLS root cache" {
+    provide { std.sys.Host } {
+        assert pm_registry_encode_pkg_name("lodash") == "lodash"
+        assert pm_registry_encode_pkg_name("@scope/pkg") == "@scope%2fpkg"
+        assert pm_registry_encode_pkg_name("@types/node") == "@types%2fnode"
+
+        assert pm_registry_default_tarball_url("https://registry.npmjs.org/", "lodash", "4.17.21")
+            == "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz"
+        assert pm_registry_default_tarball_url("https://registry.npmjs.org", "@scope/pkg", "1.2.3")
+            == "https://registry.npmjs.org/@scope/pkg/-/pkg-1.2.3.tgz"
+
+        let roots_r = pm_tls_roots_load()
+        assert roots_r is .Ok(_)
+    }
+}
+
+test "pm_registry: chunked + gzip + ETag 304 cache + auth + Accept + redirect + offline" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let pid = std.sys.Process.pid()
+        let cache_dir = "/tmp/aorta_pm_reg_test_${pid}_1"
+        let _ = try std.sys.Fs.remove_tree(cache_dir)
+
+        let body_scoped = mock_reg_packument_json("@acme/widget", "2.1.0", 80u16, "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==", "2024-01-15T00:00:00Z")
+        let body_redir_target = mock_reg_packument_json("redir-pkg", "1.0.0", 80u16, "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==", "")
+
+        let routes: Vec<MockHttpRoute> = [
+            MockHttpRoute {
+                path: "/@acme%2fwidget",
+                status: 200u16,
+                body: body_scoped,
+                etag: "\"v210-etag\"",
+                chunked: true,
+                gzip_body: true,
+                redirect_location: "",
+                force_close: false,
+                drop_first_request: false,
+            },
+            MockHttpRoute {
+                path: "/redir-pkg",
+                status: 302u16,
+                body: [],
+                etag: "",
+                chunked: false,
+                gzip_body: false,
+                redirect_location: "/redir-pkg-final",
+                force_close: false,
+                drop_first_request: false,
+            },
+            MockHttpRoute {
+                path: "/redir-pkg-final",
+                status: 200u16,
+                body: body_redir_target,
+                etag: "\"redir-etag\"",
+                chunked: false,
+                gzip_body: false,
+                redirect_location: "",
+                force_close: false,
+                drop_first_request: false,
+            },
+        ]
+
+        let .Some((port, stop, state, thr)) = mock_reg_start(routes) else {
+            assert false
+            return
+        }
+        let cfg = mock_reg_base_cfg(port, cache_dir)
+        cfg.auth_entries.push(RegistryAuth {
+            host_prefix: "//127.0.0.1:${port}/",
+            bearer_token: "secret-tok-123",
+            basic_auth: "",
+        })
+        let roots = TlsRootCache { roots_der: [], denied_der: [] }
+
+        // 1. Fetch scoped package: tests URL encoding, chunked + gzip, Authorization header, abbreviated Accept
+        let r1 = pm_registry_fetch_packument(cfg, roots, "@acme/widget", false)
+        assert r1 is .Ok(_)
+        if r1 is .Ok(sum) {
+            assert sum.name == "@acme/widget"
+            assert sum.etag == "\"v210-etag\""
+            assert sum.versions.len() == 1u64
+            assert sum.versions[0].version == "2.1.0"
+            assert sum.versions[0].bins.len() == 1u64
+            assert sum.versions[0].bins[0].name == "widget"
+            assert sum.versions[0].has_install_script
+        }
+
+        // 2. Fetch again: should send If-None-Match: "v210-etag" and get 304 Not Modified from cache!
+        let r2 = pm_registry_fetch_packument(cfg, roots, "@acme/widget", false)
+        assert r2 is .Ok(_)
+        if r2 is .Ok(sum2) {
+            assert sum2.versions.len() == 1u64
+            assert sum2.versions[0].version == "2.1.0"
+        }
+
+        // 3. Fetch with min_release_age_sec > 0 -> must request Accept: application/json (full packument)
+        let cfg_age = cfg.clone()
+        cfg_age.min_release_age_sec = 86400u64
+        let r3 = pm_registry_fetch_packument(cfg_age, roots, "@acme/widget", false)
+        assert r3 is .Ok(_)
+        if r3 is .Ok(sum3) {
+            assert sum3.versions[0].published_iso == "2024-01-15T00:00:00Z"
+        }
+
+        // 4. 302 redirect test
+        let r4 = pm_registry_fetch_packument(cfg, roots, "redir-pkg", false)
+        assert r4 is .Ok(_)
+        if r4 is .Ok(sum4) {
+            assert sum4.name == "redir-pkg"
+            assert sum4.versions[0].version == "1.0.0"
+        }
+
+        // 5. --offline hit from disk cache & --offline miss error
+        let cfg_off = cfg.clone()
+        cfg_off.offline = true
+        let r_off_hit = pm_registry_fetch_packument(cfg_off, roots, "@acme/widget", false)
+        assert r_off_hit is .Ok(_)
+        let r_off_miss = pm_registry_fetch_packument(cfg_off, roots, "never-cached-pkg", false)
+        assert r_off_miss is .Err(_)
+
+        // Inspect recorded server requests
+        let reqs: Vec<MockReqLog> = std.sync.Shared.with_mutex(state, |mut st| {
+            st.requests.clone()
+        })
+        assert reqs.len() == 5u64 // 1st fetch, 2nd (304), 3rd (full Accept), 4th (302) + 5th (final); offline made 0 requests!
+        assert reqs[0].path == "/@acme%2fwidget"
+        assert reqs[0].auth == "Bearer secret-tok-123"
+        assert reqs[0].accept == "application/vnd.npm.install-v1+json"
+        assert reqs[0].if_none_match == ""
+        assert reqs[1].if_none_match == "\"v210-etag\""
+        assert reqs[2].accept == "application/json"
+        assert reqs[3].path == "/redir-pkg"
+        assert reqs[4].path == "/redir-pkg-final"
+
+        std.sync.Shared.with(stop, |a| { std.sync.Atomic.store(a, 1u64, std.sync.Ordering.Release) })
+        std.sys.Thread.join(move thr)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_mutex(move state)
+        let _ = try std.sys.Fs.remove_tree(cache_dir)
+    }
+}
+
+test "pm_registry: parallel multi-threaded batch fetch + keep-alive reuse" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let pid = std.sys.Process.pid()
+        let cache_dir = "/tmp/aorta_pm_reg_test_${pid}_2"
+        let _ = try std.sys.Fs.remove_tree(cache_dir)
+
+        let pkg_names: Vec<str> = ["pkg-a", "pkg-b", "pkg-c", "pkg-d", "pkg-e", "pkg-f", "pkg-g", "pkg-h"]
+        let routes: Vec<MockHttpRoute> = []
+        for i in 0..pkg_names.len() {
+            let nm = pkg_names[i]
+            routes.push(MockHttpRoute {
+                path: "/${nm}",
+                status: 200u16,
+                body: mock_reg_packument_json(nm, "1.0.${i}", 80u16, "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==", ""),
+                etag: "\"et-${i}\"",
+                chunked: (i % 2u64) == 1u64,
+                gzip_body: (i % 2u64) == 0u64,
+                redirect_location: "",
+                force_close: false,
+                drop_first_request: false,
+            })
+        }
+
+        let .Some((port, stop, state, thr)) = mock_reg_start(routes) else {
+            assert false
+            return
+        }
+        let cfg = mock_reg_base_cfg(port, cache_dir)
+        cfg.concurrency = 3u64
+        let roots = TlsRootCache { roots_der: [], denied_der: [] }
+
+        // Fetch 8 packages across 3 keep-alive worker threads (including a duplicate entry)
+        let req_list: Vec<str> = ["pkg-a", "pkg-b", "pkg-c", "pkg-d", "pkg-e", "pkg-f", "pkg-g", "pkg-h", "pkg-a"]
+        let res = pm_registry_fetch_packuments_parallel(cfg, roots, req_list.view_of(), false)
+        assert res is .Ok(_)
+        if res is .Ok(list) {
+            assert list.len() == 9u64
+            for i in 0..8u64 {
+                assert list[i].name == pkg_names[i]
+                assert list[i].versions[0].version == "1.0.${i}"
+            }
+            assert list[8].name == "pkg-a"
+        }
+
+        // Verify keep-alive reuse: 8 unique requests served over <= 3 worker TCP connections!
+        let (conns, req_count) = std.sync.Shared.with_mutex(state, |mut st| {
+            (st.connections_accepted, st.requests.len())
+        })
+        assert req_count == 8u64
+        assert conns >= 1u64 && conns <= 3u64
+
+        std.sync.Shared.with(stop, |a| { std.sync.Atomic.store(a, 1u64, std.sync.Ordering.Release) })
+        std.sys.Thread.join(move thr)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_mutex(move state)
+        let _ = try std.sys.Fs.remove_tree(cache_dir)
+    }
+}
+
+test "pm_registry: streaming tarball download, keep-alive reuse, stale retry, and SRI mismatch abort" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // Build two real .tgz tarballs in memory via pm_tar_create_gzip
+        let f1 = TarPackFile {
+            rel_path: "package/index.js",
+            mode: 0o644u32,
+            data: std.bytes.of_str("module.exports = 42;\n"),
+        }
+        let f2 = TarPackFile {
+            rel_path: "package/package.json",
+            mode: 0o644u32,
+            data: std.bytes.of_str("{\"name\":\"demo\",\"version\":\"1.0.0\"}"),
+        }
+        let tgz1 = match pm_tar_create_gzip([f1, f2]) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let sri1 = pm_sri_format_sha512(std.crypto.sha512(tgz1.view_of()))
+
+        let f3 = TarPackFile {
+            rel_path: "package/hello.txt",
+            mode: 0o644u32,
+            data: std.bytes.of_str("hello chunked streaming tarball!"),
+        }
+        let tgz2 = match pm_tar_create_gzip([f3]) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let sri2 = pm_sri_format_sha512(std.crypto.sha512(tgz2.view_of()))
+
+        let routes: Vec<MockHttpRoute> = [
+            MockHttpRoute {
+                path: "/demo-1.0.0.tgz",
+                status: 200u16,
+                body: tgz1.clone(),
+                etag: "",
+                chunked: false,
+                gzip_body: false,
+                redirect_location: "",
+                force_close: false,
+                drop_first_request: false,
+            },
+            MockHttpRoute {
+                path: "/chunked-1.0.0.tgz",
+                status: 200u16,
+                body: tgz2.clone(),
+                etag: "",
+                chunked: true,
+                gzip_body: false,
+                redirect_location: "",
+                force_close: false,
+                drop_first_request: false,
+            },
+            MockHttpRoute {
+                path: "/flaky-1.0.0.tgz",
+                status: 200u16,
+                body: tgz2.clone(),
+                etag: "",
+                chunked: false,
+                gzip_body: false,
+                redirect_location: "",
+                force_close: false,
+                drop_first_request: true, // simulates stale keep-alive EOF on first attempt -> triggers auto-retry!
+            },
+        ]
+
+        let .Some((port, stop, state, thr)) = mock_reg_start(routes) else {
+            assert false
+            return
+        }
+        let roots = TlsRootCache { roots_der: [], denied_der: [] }
+        let conn = pm_keepalive_new()
+        let limits = TarExtractLimits.default()
+
+        // 1. Stream tarball 1 (Content-Length) and verify SHA-512 SRI
+        let spec1 = TarballDownloadSpec {
+            pkg_key: "demo@1.0.0",
+            name: "demo",
+            version: "1.0.0",
+            url: "http://127.0.0.1:${port}/demo-1.0.0.tgz",
+            integrity: sri1.clone(),
+            auth_header: .None,
+        }
+        let vt1 = pm_registry_stream_tarball_verified(mut conn, roots, spec1, limits)
+        assert vt1 is .Ok(_)
+        if vt1 is .Ok(t) {
+            assert t.integrity == sri1
+            assert t.entries.len() == 2u64
+            assert t.entries[0].path == "index.js"
+            assert t.compressed_bytes == tgz1.len()
+            assert t.unpacked_bytes > 0u64
+        }
+
+        // 2. Stream tarball 2 (Transfer-Encoding: chunked) on the SAME KeepAliveConn!
+        let spec2 = TarballDownloadSpec {
+            pkg_key: "chunked@1.0.0",
+            name: "chunked",
+            version: "1.0.0",
+            url: "http://127.0.0.1:${port}/chunked-1.0.0.tgz",
+            integrity: sri2.clone(),
+            auth_header: .None,
+        }
+        let vt2 = pm_registry_stream_tarball_verified(mut conn, roots, spec2, limits)
+        assert vt2 is .Ok(_)
+        if vt2 is .Ok(t) {
+            assert t.entries.len() == 1u64
+            assert t.entries[0].path == "hello.txt"
+        }
+
+        let conns_after_two = std.sync.Shared.with_mutex(state, |mut st| { st.connections_accepted })
+        assert conns_after_two == 1u64 // proven single keep-alive TCP socket reused!
+
+        // 3. Stale keep-alive retry once: server drops connection on first try, client reconnects and succeeds!
+        let spec3 = TarballDownloadSpec {
+            pkg_key: "flaky@1.0.0",
+            name: "flaky",
+            version: "1.0.0",
+            url: "http://127.0.0.1:${port}/flaky-1.0.0.tgz",
+            integrity: sri2.clone(),
+            auth_header: .None,
+        }
+        let vt3 = pm_registry_stream_tarball_verified(mut conn, roots, spec3, limits)
+        assert vt3 is .Ok(_)
+
+        // 4. Tampered SRI must fail closed with IntegrityMismatch!
+        let bad_spec = TarballDownloadSpec {
+            pkg_key: "demo@1.0.0",
+            name: "demo",
+            version: "1.0.0",
+            url: "http://127.0.0.1:${port}/demo-1.0.0.tgz",
+            integrity: pm_sri_format_sha512([0x42u8; 64]),
+            auth_header: .None,
+        }
+        let vt_bad = pm_registry_stream_tarball_verified(mut conn, roots, bad_spec, limits)
+        assert vt_bad is .Err(_)
+        if vt_bad is .Err(e) {
+            assert e.kind == PmErrorKind.IntegrityMismatch
+        }
+
+        pm_keepalive_close(mut conn)
+        std.sync.Shared.with(stop, |a| { std.sync.Atomic.store(a, 1u64, std.sync.Ordering.Release) })
+        std.sys.Thread.join(move thr)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_mutex(move state)
+    }
+}
