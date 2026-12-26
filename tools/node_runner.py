@@ -131,8 +131,11 @@ def run_one(binary: str, test_file: str, timeout: float, include_internals: bool
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
         try:
             proc.communicate(timeout=0.5)
         except Exception:
