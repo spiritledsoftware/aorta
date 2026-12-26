@@ -72,6 +72,7 @@ priv const NATIVE_ID_MODULE_DEREGISTER_HOOKS: u32 = 0xFFFF_003F
 priv const NATIVE_ID_ESM_HOOK_NEXT_RESOLVE: u32 = 0xFFFF_0040
 priv const NATIVE_ID_ESM_HOOK_NEXT_LOAD: u32 = 0xFFFF_0041
 priv const NATIVE_ID_DRAIN_ASYNC_DESTROY: u32 = 0xFFFF_0042
+priv const NATIVE_ID_ESM_BUILTIN_LAZY_GET: u32 = 0xFFFF_0043
 
 /// Deferred ES module evaluation state (for `import defer * as ns` and `import.defer()`).
 priv struct EsmDeferredMod {
@@ -313,6 +314,8 @@ pub struct Vm {
     pub last_eval_entry: u32
     pub iter_states: Vec<IterState>
     pub for_in_keys: Vec<Vec<u32>>
+    pub free_for_in_keys: Vec<u32>
+    pub free_for_in_iters: Vec<u32>
     pub regex_cache: Vec<CompiledRegExp>
     pub regex_lookup: Map<u64, u32>
     pub re_scratch: RegExpVmState
@@ -350,6 +353,7 @@ pub struct Vm {
     pub in_eval: bool
     pub derived_ctors: Set<u32>
     pub class_ctors: Set<u32>
+    pub ctor_flags: Vec<u8>
     pub frame_super_called: Vec<bool>
     pub generators: Vec<GeneratorState>
     pub gen_frame_ids: Vec<(u64, u32)>
@@ -435,6 +439,9 @@ pub struct Vm {
     pub esm_pending_async_paths: Set<u32>
     pub unhandled_reported_proms: Set<u32>
     pub pending_rejection_handled: Vec<u32>
+    pub pending_unhandled_promises: Vec<u32>
+    pub esm_builtin_lazy_get_fn: u32
+    pub json_scratch: JsonStringifyScratch
     pub async_destroy_scheduled: bool
     pub esm_skip_hooks_once: bool
     pub bigint_zero_id: u32
@@ -494,6 +501,8 @@ pub fn Vm.new() -> Vm {
         last_eval_entry: NO_OBJ
         iter_states: []
         for_in_keys: []
+        free_for_in_keys: []
+        free_for_in_iters: []
         regex_cache: []
         regex_lookup: Map.new()
         re_scratch: RegExpVmState.new()
@@ -531,6 +540,7 @@ pub fn Vm.new() -> Vm {
         in_eval: false
         derived_ctors: Set.new()
         class_ctors: Set.new()
+        ctor_flags: []
         frame_super_called: Vec.with_capacity<bool>(16)
         generators: []
         gen_frame_ids: []
@@ -614,6 +624,9 @@ pub fn Vm.new() -> Vm {
         esm_pending_async_paths: Set.new()
         unhandled_reported_proms: Set.new()
         pending_rejection_handled: []
+        pending_unhandled_promises: []
+        esm_builtin_lazy_get_fn: NO_OBJ
+        json_scratch: JsonStringifyScratch.new()
         async_destroy_scheduled: false
         esm_skip_hooks_once: false
         bigint_zero_id: NO_OBJ
@@ -1023,7 +1036,7 @@ priv fn vm_try_compile_osr_ee_loop(
         || vm.funcs[lfu].is_async
         || vm.funcs[lfu].is_generator
         || vm.funcs[lfu].handlers.len() > 0
-        || (vm.class_ctors.len() > 0 && vm.class_ctors.contains(lfidx))
+        || (lfidx.to_u64() < vm.ctor_flags.len() && (vm.ctor_flags[lfidx.to_u64()] & 1) != 0)
     {
         return .None
     }
@@ -4338,13 +4351,25 @@ priv fn esm_scan_cjs_static_reexports(mut vm: Vm, cjs_path: str) -> Vec<str> nee
     out
 }
 
-priv fn esm_make_namespace_from_value(mut vm: Vm, exports_val: Val, include_module_exports: bool, extra_undef: [str]) -> u32 needs { std.sys.Host } fails { JsThrow } {
+priv fn esm_make_namespace_from_value(
+    mut vm: Vm,
+    exports_val: Val,
+    include_module_exports: bool,
+    extra_undef: [str],
+    preserve_lazy_accessors: bool,
+) -> u32 needs { std.sys.Host } fails { JsThrow } {
     let ns_oid = vm.heap.alloc_obj(NO_OBJ, .Plain)
-    let names: Vec<str> = ["default"]
+    let sids: Vec<u32> = [STR_DEFAULT]
     let vals: Vec<Val> = [exports_val]
-    if include_module_exports {
-        names.push("module.exports")
+    let is_lazy: Vec<bool> = [false]
+    let mod_exp_sid: u32 = if include_module_exports {
+        let ms = vm.heap.strings.intern("module.exports")
+        sids.push(ms)
         vals.push(exports_val)
+        is_lazy.push(false)
+        ms
+    } else {
+        STR_EMPTY
     }
     if exports_val.is_object() {
         let eoid = exports_val.as_id()
@@ -4357,49 +4382,64 @@ priv fn esm_make_namespace_from_value(mut vm: Vm, exports_val: Val, include_modu
         for i in 0..keys.len() {
             let k = keys[i]
             if !prop_key_is_sym(k) {
+                let entry_is_acc = false
                 if vm.heap.get_own_prop_entry(eoid, k) is .Some(ke) {
-                    if (ke.attrs & ATTR_ENUMERABLE) == 0 && (ke.attrs & ATTR_ACCESSOR) != 0 {
-                        continue
+                    if (ke.attrs & ATTR_ACCESSOR) != 0 {
+                        if (ke.attrs & ATTR_ENUMERABLE) == 0 {
+                            continue
+                        }
+                        entry_is_acc = true
                     }
                 }
                 let ksid = prop_key_id(k)
                 if include_module_exports && esm_str_has_lone_surrogate(vm.heap.strings, ksid) {
                     continue
                 }
-                let kstr = vm.heap.strings.to_utf8(ksid)
-                if kstr != "default"
-                    && !(include_module_exports && kstr == "module.exports")
-                    && !(is_fn && (kstr == "prototype" || kstr == "length" || kstr == "name"))
+                if ksid != STR_DEFAULT
+                    && !(include_module_exports && ksid == mod_exp_sid)
+                    && !(is_fn && (ksid == STR_PROTOTYPE || ksid == STR_LENGTH || ksid == STR_NAME))
                 {
-                    let v = vm_get_prop_on_obj(mut vm, eoid, exports_val, k)?
-                    names.push(move kstr)
-                    vals.push(v)
+                    if preserve_lazy_accessors && entry_is_acc {
+                        sids.push(ksid)
+                        vals.push(Val.undefined())
+                        is_lazy.push(true)
+                    } else {
+                        let v = vm_get_prop_on_obj(mut vm, eoid, exports_val, k)?
+                        sids.push(ksid)
+                        vals.push(v)
+                        is_lazy.push(false)
+                    }
                 }
             }
         }
     }
     for ei in 0..extra_undef.len() {
-        let ek = extra_undef[ei]
+        let ek_sid = vm.heap.strings.intern(extra_undef[ei])
         let found = false
-        for ni in 0..names.len() {
-            if names[ni] == ek { found = true; break }
+        for ni in 0..sids.len() {
+            if sids[ni] == ek_sid { found = true; break }
         }
         if !found {
-            names.push(ek.clone())
+            sids.push(ek_sid)
             vals.push(Val.undefined())
+            is_lazy.push(false)
         }
     }
     // Sort keys by UTF-16 code units (ECMA-262 ModuleNamespaceCreate order).
-    let sids: Vec<u32> = Vec.with_capacity<u32>(names.len())
-    for i in 0..names.len() {
-        sids.push(vm.heap.strings.intern(names[i]))
-    }
-    let idxs: Vec<u64> = Vec.with_capacity<u64>(names.len())
-    for i in 0..names.len() { idxs.push(i) }
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(sids.len())
+    for i in 0..sids.len() { idxs.push(i) }
     idxs.sort_by { a, b => vm.heap.strings.cmp(sids[a], sids[b]) }
     for i in 0..idxs.len() {
         let idx = idxs[i]
-        let _ = vm.heap.define_own_data_prop(ns_oid, prop_key_str(sids[idx]), vals[idx], ATTR_ENUMERABLE)
+        if is_lazy[idx] {
+            if vm.esm_builtin_lazy_get_fn == NO_OBJ {
+                vm.esm_builtin_lazy_get_fn = vm.heap.alloc_native_fn(NATIVE_ID_ESM_BUILTIN_LAZY_GET, STR_EMPTY, 0, false)
+            }
+            let bound = vm.heap.alloc_bound_fn(vm.esm_builtin_lazy_get_fn, exports_val, [Val.string(sids[idx])])
+            let _ = vm.heap.define_own_accessor(ns_oid, prop_key_str(sids[idx]), Val.object(bound), Val.undefined(), ATTR_ENUMERABLE)
+        } else {
+            let _ = vm.heap.define_own_data_prop(ns_oid, prop_key_str(sids[idx]), vals[idx], ATTR_ENUMERABLE)
+        }
     }
     esm_finalize_namespace(mut vm, ns_oid)
     ns_oid
@@ -6217,7 +6257,7 @@ vm.heap.objects[u8_oid.to_u64()].proto = vm.uint8_array_proto
         if vm.node.esm_cache.lookup(cache_sid) is .Some(cached_ns) {
             return cached_ns
         }
-        let ns_oid = esm_make_namespace_from_value(mut vm, builtin_exports, false, [])?
+        let ns_oid = esm_make_namespace_from_value(mut vm, builtin_exports, false, [], true)?
         if builtin_exports.is_object() {
             vm.esm_builtin_live.push((builtin_exports.as_id(), ns_oid))
         }
@@ -6463,7 +6503,7 @@ vm.heap.objects[u8_oid.to_u64()].proto = vm.uint8_array_proto
             noid
         } else {
             let extra_re = esm_scan_cjs_static_reexports(mut vm, abs_path)
-            esm_make_namespace_from_value(mut vm, cjs_exports, true, extra_re.view_of())?
+            esm_make_namespace_from_value(mut vm, cjs_exports, true, extra_re.view_of(), false)?
         }
         vm.node.esm_cache.insert(path_sid, ns_oid)
         return ns_oid
@@ -7855,6 +7895,8 @@ pub fn Vm.reject_promise(mut vm: Vm, prom_obj: u32, reason: Val) {
     let rcount = vm.heap.promises[pid].reactions.len()
     if rcount > 0 {
         vm.heap.promises[pid].handled = true
+    } else if !vm.heap.promises[pid].handled {
+        vm.pending_unhandled_promises.push(prom_obj)
     }
     let reacts: Vec<PromiseReaction> = Vec.with_capacity<PromiseReaction>(rcount)
     for i in 0..rcount {
@@ -7925,58 +7967,71 @@ pub fn Vm.drain_microtasks(mut vm: Vm) needs { std.sys.Host } {
     vm.draining_microtasks = false
     // Emit Node.js `process.emit('unhandledRejection', reason, promise)` for any newly-unhandled rejected Promises
     // ONLY when `globalThis.process` is already materialized (zero overhead / zero pollution for pure-JS V8 tests).
+    // Fast O(1) skip when no unhandled rejections or rejectionHandled events are pending!
     let had_ur_listener = false
-    let proc_pk = prop_key_str(vm.heap.strings.intern("process"))
-    if vm.heap.get_own_prop_entry(vm.heap.global_obj, proc_pk) is .Some(pe) {
-        let pv = vm.heap.objects[vm.heap.global_obj.to_u64()].slots[pe.slot.to_u64()]
-        if pv.is_object() {
-            let unhandled: Vec<(u32, Val)> = []
-            for oi in 0..vm.heap.objects.len() {
-                if vm.heap.objects[oi].alive && vm.heap.objects[oi].kind == .Promise {
-                    let pid = vm.heap.objects[oi].extra_id.to_u64()
-                    if pid < vm.heap.promises.len()
-                        && vm.heap.promises[pid].state == .Rejected
-                        && !vm.heap.promises[pid].handled
-                    {
-                        vm.heap.promises[pid].handled = true
-                        unhandled.push((oi.to_u32(), vm.heap.promises[pid].result))
+    if vm.pending_unhandled_promises.len() > 0 || vm.pending_rejection_handled.len() > 0 {
+        let proc_pk = prop_key_str(vm.heap.strings.intern("process"))
+        if vm.heap.get_own_prop_entry(vm.heap.global_obj, proc_pk) is .Some(pe) {
+            let pv = vm.heap.objects[vm.heap.global_obj.to_u64()].slots[pe.slot.to_u64()]
+            if pv.is_object() {
+                if vm.pending_unhandled_promises.len() > 0 {
+                    let cand = std.mem.replace(mut vm.pending_unhandled_promises, [])
+                    let unhandled: Vec<(u32, Val)> = []
+                    for ci in 0..cand.len() {
+                        let poid = cand[ci]
+                        let oi = poid.to_u64()
+                        if oi < vm.heap.objects.len() && vm.heap.objects[oi].alive && vm.heap.objects[oi].kind == .Promise {
+                            let pid = vm.heap.objects[oi].extra_id.to_u64()
+                            if pid < vm.heap.promises.len()
+                                && vm.heap.promises[pid].state == .Rejected
+                                && !vm.heap.promises[pid].handled
+                            {
+                                vm.heap.promises[pid].handled = true
+                                unhandled.push((poid, vm.heap.promises[pid].result))
+                            }
+                        }
                     }
-                }
-            }
-            if unhandled.len() > 0 {
-                for ui in 0..unhandled.len() {
-                    vm.unhandled_reported_proms.insert(unhandled[ui].0)
-                }
-                let emit_sid = vm.heap.strings.intern("emit")
-                let lc_sid = vm.heap.strings.intern("listenerCount")
-                let ur_sid = vm.heap.strings.intern("unhandledRejection")
-                if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(lc_sid))) is .Ok(lcf) && val_is_callable(vm.heap, lcf) {
-                    if (try vm.call_val(lcf, pv, [Val.string(ur_sid)])) is .Ok(cnt) && cnt.is_number() && cnt.as_number() > 0.0 {
-                        had_ur_listener = true
-                        if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(emit_sid))) is .Ok(ef) && val_is_callable(vm.heap, ef) {
-                            for ui in 0..unhandled.len() {
-                                let _ = try vm.call_val(ef, pv, [Val.string(ur_sid), unhandled[ui].1, Val.object(unhandled[ui].0)])
+                    if unhandled.len() > 0 {
+                        for ui in 0..unhandled.len() {
+                            vm.unhandled_reported_proms.insert(unhandled[ui].0)
+                        }
+                        let emit_sid = vm.heap.strings.intern("emit")
+                        let lc_sid = vm.heap.strings.intern("listenerCount")
+                        let ur_sid = vm.heap.strings.intern("unhandledRejection")
+                        if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(lc_sid))) is .Ok(lcf) && val_is_callable(vm.heap, lcf) {
+                            if (try vm.call_val(lcf, pv, [Val.string(ur_sid)])) is .Ok(cnt) && cnt.is_number() && cnt.as_number() > 0.0 {
+                                had_ur_listener = true
+                                if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(emit_sid))) is .Ok(ef) && val_is_callable(vm.heap, ef) {
+                                    for ui in 0..unhandled.len() {
+                                        let _ = try vm.call_val(ef, pv, [Val.string(ur_sid), unhandled[ui].1, Val.object(unhandled[ui].0)])
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-            if vm.pending_rejection_handled.len() > 0 {
-                let handled_list = vm.pending_rejection_handled.clone()
+                if vm.pending_rejection_handled.len() > 0 {
+                    let handled_list = std.mem.replace(mut vm.pending_rejection_handled, [])
+                    let emit_sid = vm.heap.strings.intern("emit")
+                    let lc_sid = vm.heap.strings.intern("listenerCount")
+                    let rh_sid = vm.heap.strings.intern("rejectionHandled")
+                    if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(lc_sid))) is .Ok(lcf) && val_is_callable(vm.heap, lcf) {
+                        if (try vm.call_val(lcf, pv, [Val.string(rh_sid)])) is .Ok(cnt) && cnt.is_number() && cnt.as_number() > 0.0 {
+                            if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(emit_sid))) is .Ok(ef) && val_is_callable(vm.heap, ef) {
+                                for hi in 0..handled_list.len() {
+                                    let _ = try vm.call_val(ef, pv, [Val.string(rh_sid), Val.object(handled_list[hi])])
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                vm.pending_unhandled_promises.clear()
                 vm.pending_rejection_handled.clear()
-                let emit_sid = vm.heap.strings.intern("emit")
-                let lc_sid = vm.heap.strings.intern("listenerCount")
-                let rh_sid = vm.heap.strings.intern("rejectionHandled")
-                if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(lc_sid))) is .Ok(lcf) && val_is_callable(vm.heap, lcf) {
-                    if (try vm.call_val(lcf, pv, [Val.string(rh_sid)])) is .Ok(cnt) && cnt.is_number() && cnt.as_number() > 0.0 {
-                        if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(emit_sid))) is .Ok(ef) && val_is_callable(vm.heap, ef) {
-                            for hi in 0..handled_list.len() {
-                                let _ = try vm.call_val(ef, pv, [Val.string(rh_sid), Val.object(handled_list[hi])])
-                            }
-                        }
-                    }
-                }
             }
+        } else {
+            vm.pending_unhandled_promises.clear()
+            vm.pending_rejection_handled.clear()
         }
     }
     if vm.esm_unhandled_import_proms.len() > 0 && vm.frames.len() == 0 && !had_ur_listener {
@@ -8000,6 +8055,10 @@ pub fn Vm.drain_microtasks(mut vm: Vm) needs { std.sys.Host } {
             }
         }
     }
+    // Collect garbage at top-level event-loop safe points even when the microtask queue was empty!
+    if vm.native_depth == 0 && vm.frames.len() == 0 && (vm.heap.gc_pending || vm.heap.strings.gc_pending) {
+        vm.gc_collect_vm()
+    }
 }
 
 // ============================================================================
@@ -8015,6 +8074,12 @@ pub fn Vm.expose_gc(mut vm: Vm) {
     let gc_sid = vm.heap.strings.intern("gc")
     let gc_fn = vm.heap.alloc_native_fn(NATIVE_ID_GC, gc_sid, 0, false)
     let _ = vm.heap.define_own_data_prop(vm.heap.global_obj, prop_key_str(gc_sid), Val.object(gc_fn), ATTR_METHOD)
+}
+
+pub fn Vm.maybe_gc(mut vm: Vm) {
+    if vm.native_depth == 0 && vm.frames.len() == 0 && vm.heap.should_gc() {
+        vm.gc_collect_vm()
+    }
 }
 
 priv fn vm_maybe_gc(mut vm: Vm) {
@@ -8035,16 +8100,21 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
         roots.push(f.this_val)
         roots.push(f.new_target)
     }
+    let live_upvals: Vec<u32> = Vec.with_capacity<u32>(vm.open_upvals.len() + 8)
     for i in 0..vm.open_upvals.len() {
-        let uid = vm.open_upvals[i].to_u64()
+        let raw_uid = vm.open_upvals[i]
+        live_upvals.push(raw_uid)
+        let uid = raw_uid.to_u64()
         if uid < vm.heap.upvalues.len() {
             if vm.heap.upvalues[uid] is .Closed { val } {
                 roots.push(val)
             }
         }
     }
+    let has_active_gen = false
     for i in 0..vm.generators.len() {
         if vm.generators[i].status != .Completed {
+            has_active_gen = true
             if vm.generators[i].closure_obj != NO_OBJ { roots.push(Val.object(vm.generators[i].closure_obj)) }
             if vm.generators[i].arguments_obj != NO_OBJ { roots.push(Val.object(vm.generators[i].arguments_obj)) }
             roots.push(vm.generators[i].this_val)
@@ -8064,8 +8134,10 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
         }
     }
     roots.push(vm.gen_yielded_val)
+    let has_active_async = false
     for i in 0..vm.async_states.len() {
         if !vm.async_states[i].completed {
+            has_active_async = true
             if vm.async_states[i].result_promise != NO_OBJ { roots.push(Val.object(vm.async_states[i].result_promise)) }
             if vm.async_states[i].closure_obj != NO_OBJ { roots.push(Val.object(vm.async_states[i].closure_obj)) }
             if vm.async_states[i].arguments_obj != NO_OBJ { roots.push(Val.object(vm.async_states[i].arguments_obj)) }
@@ -8078,7 +8150,9 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
                 roots.push(Val.object(vm.async_states[i].with_objs[j]))
             }
             for j in 0..vm.async_states[i].saved_upvals.len() {
-                let uid = vm.async_states[i].saved_upvals[j].0.to_u64()
+                let raw_uid = vm.async_states[i].saved_upvals[j].0
+                live_upvals.push(raw_uid)
+                let uid = raw_uid.to_u64()
                 if uid < vm.heap.upvalues.len() {
                     if vm.heap.upvalues[uid] is .Closed { val } {
                         roots.push(val)
@@ -8126,11 +8200,21 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
                 roots.push(next_fn)
             }
             .ForIn { list_id, idx } => {
-                let lid = list_id.to_u64()
-                if lid < vm.for_in_keys.len() {
-                    let klen = vm.for_in_keys[lid].len()
-                    for j in idx..klen {
-                        roots.push(Val.string(vm.for_in_keys[lid][j]))
+                if vm.frames.len() == 0 && !has_active_gen && !has_active_async {
+                    let lid = list_id.to_u64()
+                    if lid < vm.for_in_keys.len() {
+                        vm.for_in_keys[lid].clear()
+                        vm.free_for_in_keys.push(list_id)
+                    }
+                    vm.iter_states[i] = .Done
+                    vm.free_for_in_iters.push(i.to_u32())
+                } else {
+                    let lid = list_id.to_u64()
+                    if lid < vm.for_in_keys.len() {
+                        let klen = vm.for_in_keys[lid].len()
+                        for j in idx..klen {
+                            roots.push(Val.string(vm.for_in_keys[lid][j]))
+                        }
                     }
                 }
             }
@@ -8192,6 +8276,12 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
     for hi in 0..vm.pending_rejection_handled.len() {
         roots.push(Val.object(vm.pending_rejection_handled[hi]))
     }
+    for ui in 0..vm.pending_unhandled_promises.len() {
+        roots.push(Val.object(vm.pending_unhandled_promises[ui]))
+    }
+    if vm.esm_builtin_lazy_get_fn != NO_OBJ {
+        roots.push(Val.object(vm.esm_builtin_lazy_get_fn))
+    }
     vm.esm_require_wrappers.for_each { _, woid =>
         roots.push(Val.object(woid))
     }
@@ -8205,7 +8295,7 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
     }
     node_collect_gc_roots(vm.node, mut roots)
 
-    vm.heap.gc_collect(roots.view_of())
+    vm.heap.gc_collect_with_upvals(roots.view_of(), live_upvals.view_of())
 
     // Prune swept promise IDs from unhandled_reported_proms so recycled IDs never alias.
     if vm.unhandled_reported_proms.len() > 0 {
@@ -10476,10 +10566,24 @@ priv fn vm_for_in_init(mut vm: Vm, val: Val) -> u32 fails { JsThrow } {
         cur = vm.heap.objects[cidx].proto
         depth += 1
     }
-    let list_id = vm.for_in_keys.len().to_u32()
-    vm.for_in_keys.push(move keys)
-    let id = vm.iter_states.len().to_u32()
-    vm.iter_states.push(.ForIn { list_id, idx: 0 })
+    let list_id = if vm.free_for_in_keys.len() > 0 {
+        let fid = vm.free_for_in_keys.pop() catch { NotFound => 0 }
+        vm.for_in_keys[fid.to_u64()] = move keys
+        fid
+    } else {
+        let fid = vm.for_in_keys.len().to_u32()
+        vm.for_in_keys.push(move keys)
+        fid
+    }
+    let id = if vm.free_for_in_iters.len() > 0 {
+        let iid = vm.free_for_in_iters.pop() catch { NotFound => 0 }
+        vm.iter_states[iid.to_u64()] = .ForIn { list_id, idx: 0 }
+        iid
+    } else {
+        let iid = vm.iter_states.len().to_u32()
+        vm.iter_states.push(.ForIn { list_id, idx: 0 })
+        iid
+    }
     id
 }
 
@@ -10523,16 +10627,19 @@ priv fn vm_push_js_frame(
     let regs_restore = vm.regs.len()
     let arg_vals_start = regs_restore
     let argc = args.len()
+    vm.regs.reserve(argc + reg_count)
     for i in 0..argc {
         vm.regs.push(args[i])
     }
     let base_reg = vm.regs.len()
-    for i in 0..reg_count {
-        if i < param_count && i < argc {
-            vm.regs.push(args[i])
-        } else {
-            vm.regs.push(Val.undefined())
-        }
+    let copy_n = if argc < param_count { argc } else { param_count }
+    if copy_n > reg_count { copy_n = reg_count }
+    for i in 0..copy_n {
+        vm.regs.push(args[i])
+    }
+    let undef = Val.undefined()
+    for _ in copy_n..reg_count {
+        vm.regs.push(undef)
     }
 
     vm.frames.push(CallFrame {
@@ -10607,13 +10714,16 @@ priv fn vm_push_js_frame_from_regs_ext(
 
     let base_reg = vm.regs.len()
     let argc64 = argc.to_u64()
-    for i in 0..reg_count {
-        if i < param_count && i < argc64 {
-            let av = vm.regs[arg_vals_start + i]
-            vm.regs.push(av)
-        } else {
-            vm.regs.push(Val.undefined())
-        }
+    let copy_n = if argc64 < param_count { argc64 } else { param_count }
+    if copy_n > reg_count { copy_n = reg_count }
+    vm.regs.reserve(reg_count)
+    for i in 0..copy_n {
+        let av = vm.regs[arg_vals_start + i]
+        vm.regs.push(av)
+    }
+    let undef = Val.undefined()
+    for _ in copy_n..reg_count {
+        vm.regs.push(undef)
     }
 
     vm.frames.push(CallFrame {
@@ -12527,6 +12637,24 @@ priv fn vm_dispatch_vm_hook_inner(mut vm: Vm, fn_id: u32, this_val: Val, args: [
         }
         return Val.undefined()
     }
+    if fn_id == NATIVE_ID_ESM_BUILTIN_LAZY_GET {
+        if this_val.is_object() && a0.is_string() {
+            let eoid = this_val.as_id()
+            let pk = prop_key_str(vm.heap.strings.ensure_interned(a0.as_id()))
+            if vm.heap.get_own_prop_entry(eoid, pk) is .Some(ee) {
+                let raw_slot = vm.heap.objects[eoid.to_u64()].slots[ee.slot.to_u64()]
+                if (ee.attrs & ATTR_ACCESSOR) != 0 {
+                    let pair = vm.heap.get_accessor(raw_slot)
+                    if val_is_callable(vm.heap, pair.getter) {
+                        return vm.call_val(pair.getter, this_val, [])?
+                    }
+                    return Val.undefined()
+                }
+                return raw_slot
+            }
+        }
+        return Val.undefined()
+    }
     if fn_id == NATIVE_ID_ESM_NS_RETURN {
         return this_val
     }
@@ -12935,6 +13063,9 @@ priv fn vm_dispatch_esm_module_hook(
                 let k = ns_keys[ki]
                 if prop_key_is_sym(k) { continue }
                 if prop_key_id(k) == STR_DEFAULT { continue }
+                let .Some(nse) = vm.heap.get_own_prop_entry(ns_oid, k) else { continue }
+                // Lazy forwarding accessors already read dynamically from `exp_oid`; do not trigger them eagerly!
+                if (nse.attrs & ATTR_ACCESSOR) != 0 { continue }
                 let new_v = match vm.heap.get_own_prop_entry(exp_oid, k) {
                     .None => Val.undefined()
                     .Some(ee) => {
@@ -12951,11 +13082,9 @@ priv fn vm_dispatch_esm_module_hook(
                         }
                     }
                 }
-                if vm.heap.get_own_prop_entry(ns_oid, k) is .Some(nse) && (nse.attrs & ATTR_ACCESSOR) == 0 {
-                    let ns_slot = nse.slot.to_u64()
-                    if ns_slot < vm.heap.objects[ns_oid.to_u64()].slots.len() {
-                        vm.heap.objects[ns_oid.to_u64()].slots[ns_slot] = new_v
-                    }
+                let ns_slot = nse.slot.to_u64()
+                if ns_slot < vm.heap.objects[ns_oid.to_u64()].slots.len() {
+                    vm.heap.objects[ns_oid.to_u64()].slots[ns_slot] = new_v
                 }
             }
         }
@@ -13079,7 +13208,7 @@ pub fn Vm.call_val_jit(mut vm: Vm, callee: Val, this_val: Val, args: [Val]) -> V
         if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].kind == .Function {
             let cid = vm.heap.objects[oidx].extra_id.to_u64()
             let fidx = vm.heap.closures[cid].func_idx
-            if !vm.class_ctors.contains(fidx) && !vm.funcs[fidx.to_u64()].is_generator {
+            if !(fidx.to_u64() < vm.ctor_flags.len() && (vm.ctor_flags[fidx.to_u64()] & 1) != 0) && !vm.funcs[fidx.to_u64()].is_generator {
                 if vm_try_jit_call_slice(mut vm, fidx, oid, args) is .Some(jres) {
                     return jres
                 }
@@ -13099,7 +13228,7 @@ priv fn vm_call_val_inner(mut vm: Vm, callee: Val, this_val: Val, args: [Val]) -
         .Function => {
             let cid = vm.heap.objects[oidx].extra_id.to_u64()
             let fidx = vm.heap.closures[cid].func_idx
-            if vm.class_ctors.len() > 0 && vm.class_ctors.contains(fidx) {
+            if fidx.to_u64() < vm.ctor_flags.len() && (vm.ctor_flags[fidx.to_u64()] & 1) != 0 {
                 fail vm.throw_error(vm.heap.type_error_proto, "TypeError", "Class constructor cannot be invoked without 'new'")
             }
             let fu = fidx.to_u64()
@@ -13128,16 +13257,19 @@ priv fn vm_call_val_inner(mut vm: Vm, callee: Val, this_val: Val, args: [Val]) -
                 let regs_restore = vm.regs.len()
                 let argc = args.len()
                 let arg_vals_start = regs_restore
+                vm.regs.reserve(argc + reg_count)
                 for i in 0..argc {
                     vm.regs.push(args[i])
                 }
                 let base_reg = vm.regs.len()
-                for i in 0..reg_count {
-                    if i < param_count && i < argc {
-                        vm.regs.push(args[i])
-                    } else {
-                        vm.regs.push(Val.undefined())
-                    }
+                let copy_n = if argc < param_count { argc } else { param_count }
+                if copy_n > reg_count { copy_n = reg_count }
+                for i in 0..copy_n {
+                    vm.regs.push(args[i])
+                }
+                let undef = Val.undefined()
+                for _ in copy_n..reg_count {
+                    vm.regs.push(undef)
                 }
                 vm.frames.push(CallFrame {
                     func_idx: fidx
@@ -14884,8 +15016,14 @@ priv fn vm_new_class(mut vm: Vm, super_val: Val, ctor_func_idx: u32, has_super: 
     let cid = vm.heap.objects[cls_obj.to_u64()].extra_id.to_u64()
     vm.heap.closures[cid].home_obj = cls_proto
     let _ = vm.class_ctors.insert(ctor_func_idx)
+    let cfu = ctor_func_idx.to_u64()
+    while vm.ctor_flags.len() <= cfu {
+        vm.ctor_flags.push(0)
+    }
+    vm.ctor_flags[cfu] = vm.ctor_flags[cfu] | 1
     if has_super {
         let _ = vm.derived_ctors.insert(ctor_func_idx)
+        vm.ctor_flags[cfu] = vm.ctor_flags[cfu] | 2
     }
     Val.object(cls_obj)
 }
@@ -16398,7 +16536,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
             // Implicit return undefined at end of function bytecode.
             let frame = vm.frames[cur_fidx]
             let super_called = if cur_fidx < vm.frame_super_called.len() { vm.frame_super_called[cur_fidx] } else { true }
-            if frame.is_ctor && vm.derived_ctors.contains(frame.func_idx) && !super_called {
+            if frame.is_ctor && frame.func_idx.to_u64() < vm.ctor_flags.len() && (vm.ctor_flags[frame.func_idx.to_u64()] & 2) != 0 && !super_called {
                 let err = vm.throw_error(vm.heap.ref_error_proto, "ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
                 if !vm_unwind_exception(mut vm, err.value, entry_frame_depth) { fail err }
                 continue
@@ -17482,7 +17620,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 if vm.heap.objects[oidx].kind == .Function {
                     let cid = vm.heap.objects[oidx].extra_id.to_u64()
                     let target_fidx = vm.heap.closures[cid].func_idx
-                    if vm.class_ctors.len() > 0 && vm.class_ctors.contains(target_fidx) {
+                    if target_fidx.to_u64() < vm.ctor_flags.len() && (vm.ctor_flags[target_fidx.to_u64()] & 1) != 0 {
                         let e = vm.throw_error(vm.heap.type_error_proto, "TypeError", "Class constructor cannot be invoked without 'new'")
                         if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
                         continue
@@ -17616,7 +17754,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                 if !vm.funcs[lfu].is_generator
                                     && !vm.funcs[lfu].is_async
                                     && vm.funcs[lfu].param_count <= 4
-                                    && !(vm.class_ctors.len() > 0 && vm.class_ctors.contains(lfidx))
+                                    && !(lfidx.to_u64() < vm.ctor_flags.len() && (vm.ctor_flags[lfidx.to_u64()] & 1) != 0)
                                 {
                                     vm.regs[base + dst.to_u64()] = Val.bool(true)
                                     let push_res = try vm_push_js_frame_from_regs_ext(
@@ -17671,7 +17809,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                 let cid = vm.heap.objects[target_oidx].extra_id.to_u64()
                                 let target_fidx = vm.heap.closures[cid].func_idx
                                 if !vm.funcs[target_fidx.to_u64()].is_generator
-                                    && !(vm.class_ctors.len() > 0 && vm.class_ctors.contains(target_fidx))
+                                    && !(target_fidx.to_u64() < vm.ctor_flags.len() && (vm.ctor_flags[target_fidx.to_u64()] & 1) != 0)
                                 {
                                     let call_this = if argc > 0 { vm.regs[arg_base] } else { Val.undefined() }
                                     let call_arg_base = if argc > 0 { arg_base + 1 } else { arg_base }
@@ -17702,7 +17840,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 if ckind == .Function {
                     let cid = vm.heap.objects[oidx].extra_id.to_u64()
                     let target_fidx = vm.heap.closures[cid].func_idx
-                    if vm.class_ctors.len() > 0 && vm.class_ctors.contains(target_fidx) {
+                    if target_fidx.to_u64() < vm.ctor_flags.len() && (vm.ctor_flags[target_fidx.to_u64()] & 1) != 0 {
                         let e = vm.throw_error(vm.heap.type_error_proto, "TypeError", "Class constructor cannot be invoked without 'new'")
                         if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
                         continue
@@ -17750,7 +17888,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
             OP_RETURN => {
             let ret_val = vm.regs[base + ins.a().to_u64()]
             let frame = vm.frames[cur_fidx]
-            if frame.is_ctor && vm.derived_ctors.len() > 0 && vm.derived_ctors.contains(frame.func_idx) {
+            if frame.is_ctor && frame.func_idx.to_u64() < vm.ctor_flags.len() && (vm.ctor_flags[frame.func_idx.to_u64()] & 2) != 0 {
                 let super_called = if cur_fidx < vm.frame_super_called.len() { vm.frame_super_called[cur_fidx] } else { true }
                 if !ret_val.is_object() && !ret_val.is_undefined() {
                     let err = vm.throw_error(vm.heap.type_error_proto, "TypeError", "Derived constructors may only return object or undefined")
@@ -17799,7 +17937,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
             }
             OP_RETURN_UNDEF => {
             let frame = vm.frames[cur_fidx]
-            if frame.is_ctor && vm.derived_ctors.len() > 0 && vm.derived_ctors.contains(frame.func_idx) {
+            if frame.is_ctor && frame.func_idx.to_u64() < vm.ctor_flags.len() && (vm.ctor_flags[frame.func_idx.to_u64()] & 2) != 0 {
                 let super_called = if cur_fidx < vm.frame_super_called.len() { vm.frame_super_called[cur_fidx] } else { true }
                 if !super_called {
                     let err = vm.throw_error(vm.heap.ref_error_proto, "ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
@@ -18746,7 +18884,10 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             vm.regs[base + ins.a().to_u64()] = Val.string(k)
                             vm.regs[base + ins.b().to_u64()] = Val.bool(false)
                         } else {
+                            vm.for_in_keys[lid].clear()
+                            vm.free_for_in_keys.push(list_id)
                             vm.iter_states[iter_id] = .Done
+                            vm.free_for_in_iters.push(iter_id.to_u32())
                             vm.regs[base + ins.a().to_u64()] = Val.undefined()
                             vm.regs[base + ins.b().to_u64()] = Val.bool(true)
                         }
