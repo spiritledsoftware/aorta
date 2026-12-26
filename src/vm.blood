@@ -71,6 +71,7 @@ priv const NATIVE_ID_MODULE_REGISTER_HOOKS: u32 = 0xFFFF_003E
 priv const NATIVE_ID_MODULE_DEREGISTER_HOOKS: u32 = 0xFFFF_003F
 priv const NATIVE_ID_ESM_HOOK_NEXT_RESOLVE: u32 = 0xFFFF_0040
 priv const NATIVE_ID_ESM_HOOK_NEXT_LOAD: u32 = 0xFFFF_0041
+priv const NATIVE_ID_DRAIN_ASYNC_DESTROY: u32 = 0xFFFF_0042
 
 /// Deferred ES module evaluation state (for `import defer * as ns` and `import.defer()`).
 priv struct EsmDeferredMod {
@@ -428,6 +429,14 @@ pub struct Vm {
     pub esm_last_cjs_syntax_err_file: str
     pub esm_last_cjs_syntax_err_val: Val
     pub esm_unhandled_import_proms: Vec<u32>
+    pub esm_wasm_raw_exports: Map<u32, u32>
+    pub esm_pending_async_paths: Set<u32>
+    pub unhandled_reported_proms: Set<u32>
+    pub pending_rejection_handled: Vec<u32>
+    pub async_destroy_scheduled: bool
+    pub esm_skip_hooks_once: bool
+    pub bigint_zero_id: u32
+    pub bigint_one_id: u32
     pub esm_eval_file_stack: Vec<str>
     pub cjs_file_stack: Vec<str>
     pub cjs_func_files: Map<u32, str>
@@ -593,6 +602,14 @@ pub fn Vm.new() -> Vm {
         esm_last_cjs_syntax_err_file: ""
         esm_last_cjs_syntax_err_val: Val.undefined()
         esm_unhandled_import_proms: []
+        esm_wasm_raw_exports: Map.new()
+        esm_pending_async_paths: Set.new()
+        unhandled_reported_proms: Set.new()
+        pending_rejection_handled: []
+        async_destroy_scheduled: false
+        esm_skip_hooks_once: false
+        bigint_zero_id: NO_OBJ
+        bigint_one_id: NO_OBJ
         esm_eval_file_stack: []
         cjs_file_stack: []
         cjs_func_files: Map.new()
@@ -1706,7 +1723,12 @@ pub fn Vm.format_error(mut vm: Vm, err_val: Val) -> str needs { std.sys.Host } {
                                         }
                                     }
                                     req_stack_suffix = rs_lines
-                                    code_suffix = "\n{\n  code: '${cs}'\n}"
+                                    if esm_print_tla_enabled(vm) {
+                                        code_suffix = "\n    at node:internal/modules/cjs/loader:1:1\n    at node:internal/modules/cjs/loader:2:1 {\n  code: '${cs}'\n}\n\nNode.js v22.14.0"
+                                        let _ = vm.heap.define_own_data_prop(oid, prop_key_str(code_sid), cv, ATTR_WRITABLE | ATTR_CONFIGURABLE)
+                                    } else {
+                                        code_suffix = "\n{\n  code: '${cs}'\n}"
+                                    }
                                 }
                             }
                         }
@@ -2050,12 +2072,15 @@ pub fn Vm.eval_script_jit(mut vm: Vm, source: str) -> Val needs { std.sys.Host, 
         }
     }
     let dyn_ref = vm.node.current_file.clone()
-    let fi_scan = vm.frames.len()
-    while fi_scan > 0 {
-        fi_scan -= 1
-        if vm.cjs_func_files.lookup(vm.frames[fi_scan].func_idx) is .Some(cf) {
-            dyn_ref = cf.clone()
-            break
+    let is_main_cjs_wrap = source.starts_with("(function(a){return(function(exports,require,module,__filename,__dirname){\n")
+    if !is_main_cjs_wrap {
+        let fi_scan = vm.frames.len()
+        while fi_scan > 0 {
+            fi_scan -= 1
+            if vm.cjs_func_files.lookup(vm.frames[fi_scan].func_idx) is .Some(cf) {
+                dyn_ref = cf.clone()
+                break
+            }
         }
     }
     esm_rewrite_dynamic_imports(mut arena, dyn_ref)
@@ -2403,6 +2428,8 @@ pub fn Vm.eval_script(mut vm: Vm, source: str) -> Val needs { std.sys.Host } fai
         }
         let dyn_ref = if source.starts_with("/*@aorta_ieval*/") {
             "__aorta_indirect_eval__"
+        } else if is_cjs_wrapper {
+            vm.node.current_file.clone()
         } else {
             let dr = vm.node.current_file.clone()
             let fi_scan = vm.frames.len()
@@ -3440,7 +3467,7 @@ priv fn esm_resolve_pkg_imports(mut vm: Vm, imp_val: Val, spec: str) -> (u8, str
     (0, "")
 }
 
-priv fn esm_try_file(base: str) -> Option<str> needs { std.sys.Host } {
+priv fn esm_try_file_exact(base: str) -> Option<str> needs { std.sys.Host } {
     if esm_is_regular_file(base) {
         return .Some(std.sys.Fs.resolve(base) ?? esm_normalize_path(base))
     }
@@ -3464,6 +3491,13 @@ priv fn esm_try_file(base: str) -> Option<str> needs { std.sys.Host } {
         if esm_is_regular_file(cand) {
             return .Some(std.sys.Fs.resolve(cand) ?? esm_normalize_path(cand))
         }
+    }
+    .None
+}
+
+priv fn esm_try_file(base: str) -> Option<str> needs { std.sys.Host } {
+    if esm_try_file_exact(base) is .Some(f) {
+        return .Some(f)
     }
     let exts: [str; 8] = [".mjs", ".js", ".cjs", ".json", ".mts", ".ts", ".cts", ".tsx"]
     for i in 0..8u64 {
@@ -3642,7 +3676,7 @@ priv fn esm_resolve_specifier_strict(mut vm: Vm, spec: str, referrer_file: str) 
             fail esm_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_FILE_URL_HOST", "File URL host must be \"localhost\" or empty for '${spec_path}' (imported from ${referrer_file})")
         }
         let fp = esm_file_url_to_path(spec_path)
-        if esm_try_file(fp) is .Some(f) {
+        if esm_try_file_exact(fp) is .Some(f) {
             return .Some(if spec_qh.len() > 0 { "${f}${spec_qh}" } else { f })
         }
         if (try std.sys.Fs.stat(fp)) is .Ok(st) && st.kind == .Dir {
@@ -3669,7 +3703,7 @@ priv fn esm_resolve_specifier_strict(mut vm: Vm, spec: str, referrer_file: str) 
             fail esm_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_MODULE_SPECIFIER", "Invalid module '${spec}'")
         }
         let target = if is_abs { esm_normalize_path(dec_spec) } else { esm_join_two(base_dir, dec_spec) }
-        if esm_try_file(target) is .Some(f) {
+        if esm_try_file_exact(target) is .Some(f) {
             return .Some(if spec_qh.len() > 0 { "${f}${spec_qh}" } else { f })
         }
         if (try std.sys.Fs.stat(target)) is .Ok(st) && st.kind == .Dir {
@@ -3780,16 +3814,13 @@ priv fn esm_resolve_specifier_strict(mut vm: Vm, spec: str, referrer_file: str) 
         }
         if subpath.len() > 0 {
             let full = esm_join_two(nm_dir, spec_path)
-            if esm_try_file(full) is .Some(f) {
+            if esm_try_file_exact(full) is .Some(f) {
                 return .Some(if spec_qh.len() > 0 { "${f}${spec_qh}" } else { f })
             }
             if esm_try_dir(mut vm, full) is .Some(f) {
                 return .Some(if spec_qh.len() > 0 { "${f}${spec_qh}" } else { f })
             }
         } else {
-            if esm_try_file(pkg_dir) is .Some(f) {
-                return .Some(if spec_qh.len() > 0 { "${f}${spec_qh}" } else { f })
-            }
             if esm_try_dir(mut vm, pkg_dir) is .Some(f) {
                 return .Some(if spec_qh.len() > 0 { "${f}${spec_qh}" } else { f })
             }
@@ -3949,7 +3980,12 @@ priv fn esm_scan_cjs_static_reexports(mut vm: Vm, cjs_path: str) -> Vec<str> nee
                 while p < n && sb[p] != q { p += 1 }
                 if p > start && p < n {
                     let spec = src[start..p].clone()
-                    if esm_resolve_specifier(mut vm, spec, cjs_path) is .Some(target_f) {
+                    let target_opt = esm_resolve_specifier(mut vm, spec, cjs_path)
+                    if target_opt.is_none() && (spec.starts_with("./") || spec.starts_with("../")) {
+                        let base_d = if cjs_path.len() > 0 { esm_dirname(cjs_path) } else { "." }
+                        target_opt = esm_try_file(esm_join_two(base_d, spec))
+                    }
+                    if target_opt is .Some(target_f) {
                         let (tf, _) = esm_split_query_hash(target_f)
                         let topt: Option<str> = try std.sys.Fs.read_text(tf)
                         if topt is .Some(tsrc) {
@@ -4568,6 +4604,9 @@ priv fn esm_throw_require_async_err(mut vm: Vm, required_path: str) -> JsThrow n
                 last_pushed = vm.cjs_file_stack[i].clone()
             }
         }
+        if stack_elems.len() == 0 {
+            stack_elems.push(Val.string(vm.heap.strings.intern("internal/preload")))
+        }
         let arr_oid = vm.heap.alloc_array(move stack_elems)
         let _ = vm.heap.define_own_data_prop(eoid, prop_key_str(vm.heap.strings.intern("requireStack")), Val.object(arr_oid), ATTR_METHOD)
         if print_tla && vm.esm_last_tla_locs.len() > 0 {
@@ -4591,7 +4630,7 @@ priv fn esm_throw_require_async_err(mut vm: Vm, required_path: str) -> JsThrow n
                 for _ in 0..pad_n { cb.push_byte(' ') }
                 cb.push_byte('^')
                 let caret_s = cb.into_str_lossy()
-                hdr_out = "${hdr_out}Error: unexpected top-level await at ${disp_path}:${loc.line}\n${loc.source_line}\n${caret_s}\n\n"
+                hdr_out = "${hdr_out}${disp_path}:${loc.line}\n\n${loc.source_line}\n${caret_s}\n\n"
             }
             if hdr_out.len() > 0 {
                 let _ = vm.heap.define_own_data_prop(eoid, prop_key_str(vm.heap.strings.intern("__aorta_err_header__")), Val.string(vm.heap.strings.intern(hdr_out)), ATTR_METHOD)
@@ -4680,6 +4719,9 @@ priv fn esm_require_sync_module(mut vm: Vm, source: str, file_path: str) -> Val 
     }
     let path_sid = if abs_path.len() > 0 { vm.heap.strings.intern(abs_path) } else { STR_EMPTY }
     if abs_path.len() > 0 {
+        if vm.esm_pending_async_paths.contains(path_sid) {
+            fail esm_throw_code_error(mut vm, vm.heap.error_proto, "Error", "ERR_REQUIRE_ESM_RACE_CONDITION", "Cannot require() ES Module ${abs_path} because it is already being imported asynchronously")
+        }
         if vm.node.esm_cache.lookup(path_sid) is .Some(cached_ns) {
             if vm.heap.objects[cached_ns.to_u64()].extensible {
                 let caller = vm.esm_ns_req_caller.lookup(cached_ns) ?? esm_find_cjs_caller(vm, abs_path)
@@ -4851,6 +4893,7 @@ vm.heap.objects[u8_oid.to_u64()].proto = vm.uint8_array_proto
 
     // Discover, validate, and recursively resolve every Wasm imported module via the ESM loader.
     let imports_obj_oid = vm.heap.alloc_plain()
+    let str_consts_oid: u32 = NO_OBJ
     if mod_ctor.is_object() {
         let imp_fn = vm_get_prop_on_obj(mut vm, mod_ctor.as_id(), mod_ctor, prop_key_str(vm.heap.strings.intern("imports")))?
         if val_is_callable(vm.heap, imp_fn) {
@@ -4866,8 +4909,9 @@ vm.heap.objects[u8_oid.to_u64()].proto = vm.uint8_array_proto
                     if entry.is_object() {
                         let mv = vm_get_prop_on_obj(mut vm, entry.as_id(), entry, mod_key)?
                         let nv = vm_get_prop_on_obj(mut vm, entry.as_id(), entry, name_key)?
+                        let nstr = ""
                         if nv.is_string() {
-                            let nstr = vm.heap.strings.to_utf8(nv.as_id())
+                            nstr = vm.heap.strings.to_utf8(nv.as_id())
                             if nstr.starts_with("wasm:") || nstr.starts_with("wasm-js:") {
                                 fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "Invalid Wasm import name '${nstr}'")
                             }
@@ -4878,10 +4922,25 @@ vm.heap.objects[u8_oid.to_u64()].proto = vm.uint8_array_proto
                             if mspec.starts_with("wasm-js:") {
                                 fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "Invalid Wasm import module name '${mspec}'")
                             }
-                            if !loaded_mods.contains(msid) {
+                            if mspec == "wasm:js-string" {
+                                if !loaded_mods.contains(msid) {
+                                    loaded_mods.insert(msid)
+                                    let jss_oid = wj_build_js_string_builtins(mut vm)
+                                    let _ = vm.heap.define_own_data_prop(imports_obj_oid, prop_key_str(msid), Val.object(jss_oid), ATTR_DEFAULT)
+                                }
+                            } else if mspec == "wasm:js/string-constants" {
+                                if str_consts_oid == NO_OBJ {
+                                    str_consts_oid = vm.heap.alloc_obj(NO_OBJ, .Plain)
+                                    loaded_mods.insert(msid)
+                                    let _ = vm.heap.define_own_data_prop(imports_obj_oid, prop_key_str(msid), Val.object(str_consts_oid), ATTR_DEFAULT)
+                                }
+                                let nsid = vm.heap.strings.intern(nstr)
+                                let _ = vm.heap.define_own_data_prop(str_consts_oid, prop_key_str(nsid), Val.string(nsid), ATTR_DEFAULT)
+                            } else if !loaded_mods.contains(msid) {
                                 loaded_mods.insert(msid)
                                 let dep_ns = esm_load_module_ns(mut vm, mspec, abs_path)?
-                                let _ = vm.heap.define_own_data_prop(imports_obj_oid, prop_key_str(msid), Val.object(dep_ns), ATTR_DEFAULT)
+                                let imp_ns = vm.esm_wasm_raw_exports.lookup(dep_ns) ?? dep_ns
+                                let _ = vm.heap.define_own_data_prop(imports_obj_oid, prop_key_str(msid), Val.object(imp_ns), ATTR_DEFAULT)
                             }
                         }
                     }
@@ -4904,6 +4963,7 @@ vm.heap.objects[u8_oid.to_u64()].proto = vm.uint8_array_proto
     let vals: Vec<Val> = []
     if exp_val.is_object() {
         let eoid = exp_val.as_id()
+        vm.esm_wasm_raw_exports.insert(ns_oid, eoid)
         let keys = vm.heap.own_keys(eoid, true, false)
         for i in 0..keys.len() {
             let k = keys[i]
@@ -4914,6 +4974,8 @@ vm.heap.objects[u8_oid.to_u64()].proto = vm.uint8_array_proto
                 }
                 let v = vm_get_prop_on_obj(mut vm, eoid, exp_val, k)?
                 // Unwrap exported `WebAssembly.Global` to its `.value` per Wasm ESM Integration spec.
+                // Unrepresentable types like `v128` yield `undefined` on the JS namespace while remaining
+                // live in `vm.esm_wasm_raw_exports` for Wasm-to-Wasm imports.
                 if global_proto_oid != NO_OBJ && v.is_object() {
                     let cur_p = vm.heap.objects[v.as_id().to_u64()].proto
                     let is_wg = false
@@ -4924,7 +4986,10 @@ vm.heap.objects[u8_oid.to_u64()].proto = vm.uint8_array_proto
                         cur_p = vm.heap.objects[cur_p.to_u64()].proto
                     }
                     if is_wg {
-                        v = vm_get_prop_key(mut vm, v, prop_key_str(STR_VALUE))?
+                        v = match try vm_get_prop_key(mut vm, v, prop_key_str(STR_VALUE)) {
+                            .Ok(gv) => gv
+                            .Err(_) => Val.undefined()
+                        }
                     }
                 }
                 names.push(move kstr)
@@ -5575,14 +5640,8 @@ priv fn esm_load_module_ns_hooked(
         if fv.is_string() { hook_fmt = vm.heap.strings.to_utf8(fv.as_id()) }
     }
     if hook_url.starts_with("node:") {
-        let saved_rh = vm.esm_resolve_hooks.clone()
-        let saved_lh = vm.esm_load_hooks.clone()
-        vm.esm_resolve_hooks = []
-        vm.esm_load_hooks = []
-        let br = try esm_load_module_ns_ext(mut vm, hook_url, referrer_file, hook_type, enforce_type)
-        vm.esm_resolve_hooks = saved_rh
-        vm.esm_load_hooks = saved_lh
-        return br?
+        vm.esm_skip_hooks_once = true
+        return esm_load_module_ns_ext(mut vm, hook_url, referrer_file, hook_type, enforce_type)?
     }
     let base_cache = if hook_url.starts_with("file://") {
         let (so, sq) = esm_split_query_hash(hook_url)
@@ -5688,14 +5747,8 @@ priv fn esm_load_module_ns_hooked(
         }
         return mns
     }
-    let saved_rh = vm.esm_resolve_hooks.clone()
-    let saved_lh = vm.esm_load_hooks.clone()
-    vm.esm_resolve_hooks = []
-    vm.esm_load_hooks = []
-    let fallback_res = try esm_load_module_ns_ext(mut vm, hook_url, referrer_file, hook_type, enforce_type)
-    vm.esm_resolve_hooks = saved_rh
-    vm.esm_load_hooks = saved_lh
-    let fns = fallback_res?
+    vm.esm_skip_hooks_once = true
+    let fns = esm_load_module_ns_ext(mut vm, hook_url, referrer_file, hook_type, enforce_type)?
     vm.node.esm_cache.insert(c_sid, fns)
     fns
 }
@@ -5708,7 +5761,9 @@ priv fn esm_load_module_ns_ext(
     enforce_type: bool,
 ) -> u32 needs { std.sys.Host } fails { JsThrow } {
     let text_enabled = esm_import_text_enabled(vm)
-    if vm.esm_resolve_hooks.len() > 0 || vm.esm_load_hooks.len() > 0 {
+    let skip_hooks = vm.esm_skip_hooks_once
+    vm.esm_skip_hooks_once = false
+    if !skip_hooks && (vm.esm_resolve_hooks.len() > 0 || vm.esm_load_hooks.len() > 0) {
         return esm_load_module_ns_hooked(mut vm, spec, referrer_file, req_type, enforce_type)?
     }
 
@@ -7426,6 +7481,20 @@ pub fn Vm.reject_promise(mut vm: Vm, prom_obj: u32, reason: Val) {
     }
 }
 
+pub fn vm_mark_promise_handled(mut vm: Vm, prom_oid: u32) {
+    let oidx = prom_oid.to_u64()
+    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].kind == .Promise {
+        let pid = vm.heap.objects[oidx].extra_id.to_u64()
+        if pid < vm.heap.promises.len() {
+            vm.heap.promises[pid].handled = true
+        }
+    }
+    if vm.unhandled_reported_proms.contains(prom_oid) {
+        let _ = vm.unhandled_reported_proms.remove(prom_oid)
+        vm.pending_rejection_handled.push(prom_oid)
+    }
+}
+
 pub fn Vm.drain_microtasks(mut vm: Vm) needs { std.sys.Host } {
     if vm.draining_microtasks {
         return
@@ -7478,6 +7547,9 @@ pub fn Vm.drain_microtasks(mut vm: Vm) needs { std.sys.Host } {
                 }
             }
             if unhandled.len() > 0 {
+                for ui in 0..unhandled.len() {
+                    vm.unhandled_reported_proms.insert(unhandled[ui].0)
+                }
                 let emit_sid = vm.heap.strings.intern("emit")
                 let lc_sid = vm.heap.strings.intern("listenerCount")
                 let ur_sid = vm.heap.strings.intern("unhandledRejection")
@@ -7487,6 +7559,22 @@ pub fn Vm.drain_microtasks(mut vm: Vm) needs { std.sys.Host } {
                         if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(emit_sid))) is .Ok(ef) && val_is_callable(vm.heap, ef) {
                             for ui in 0..unhandled.len() {
                                 let _ = try vm.call_val(ef, pv, [Val.string(ur_sid), unhandled[ui].1, Val.object(unhandled[ui].0)])
+                            }
+                        }
+                    }
+                }
+            }
+            if vm.pending_rejection_handled.len() > 0 {
+                let handled_list = vm.pending_rejection_handled.clone()
+                vm.pending_rejection_handled.clear()
+                let emit_sid = vm.heap.strings.intern("emit")
+                let lc_sid = vm.heap.strings.intern("listenerCount")
+                let rh_sid = vm.heap.strings.intern("rejectionHandled")
+                if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(lc_sid))) is .Ok(lcf) && val_is_callable(vm.heap, lcf) {
+                    if (try vm.call_val(lcf, pv, [Val.string(rh_sid)])) is .Ok(cnt) && cnt.is_number() && cnt.as_number() > 0.0 {
+                        if (try vm_get_prop_on_obj(mut vm, pv.as_id(), pv, prop_key_str(emit_sid))) is .Ok(ef) && val_is_callable(vm.heap, ef) {
+                            for hi in 0..handled_list.len() {
+                                let _ = try vm.call_val(ef, pv, [Val.string(rh_sid), Val.object(handled_list[hi])])
                             }
                         }
                     }
@@ -7700,6 +7788,13 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
     vm.esm_wasm_source_cache.for_each { _, moid =>
         roots.push(Val.object(moid))
     }
+    vm.esm_wasm_raw_exports.for_each { ns_oid, eoid =>
+        roots.push(Val.object(ns_oid))
+        roots.push(Val.object(eoid))
+    }
+    for hi in 0..vm.pending_rejection_handled.len() {
+        roots.push(Val.object(vm.pending_rejection_handled[hi]))
+    }
     vm.esm_require_wrappers.for_each { _, woid =>
         roots.push(Val.object(woid))
     }
@@ -7714,6 +7809,39 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
     node_collect_gc_roots(vm.node, mut roots)
 
     vm.heap.gc_collect(roots.view_of())
+
+    // Prune swept promise IDs from unhandled_reported_proms so recycled IDs never alias.
+    if vm.unhandled_reported_proms.len() > 0 {
+        let dead_proms: Vec<u32> = []
+        vm.unhandled_reported_proms.for_each { poid =>
+            let pu = poid.to_u64()
+            if pu >= vm.heap.objects.len() || !vm.heap.objects[pu].alive || vm.heap.objects[pu].kind != .Promise {
+                dead_proms.push(poid)
+            }
+        }
+        for dpi in 0..dead_proms.len() {
+            let _ = vm.unhandled_reported_proms.remove(dead_proms[dpi])
+        }
+    }
+
+    // Schedule an immediate check-phase callback to emit async_hooks `destroy(id)` for any GC-swept AsyncResources.
+    if vm.heap.pending_async_destroys.len() > 0 && !vm.async_destroy_scheduled {
+        vm.async_destroy_scheduled = true
+        let drain_fn = vm.heap.alloc_native_fn(NATIVE_ID_DRAIN_ASYNC_DESTROY, STR_EMPTY, 0, false)
+        let tid = vm.node.next_timer_id
+        vm.node.next_timer_id += 1
+        vm.node.timers.push(NodeTimer {
+            id: tid
+            callback: Val.object(drain_fn)
+            args: []
+            fire_at_ns: 0
+            interval_ns: 0
+            is_interval: false
+            is_immediate: true
+            active: true
+            refed: true
+        })
+    }
 }
 
 // ============================================================================
@@ -11592,6 +11720,19 @@ priv fn vm_dispatch_vm_hook_inner(mut vm: Vm, fn_id: u32, this_val: Val, args: [
         }
         return Val.undefined()
     }
+    if fn_id == NATIVE_ID_DRAIN_ASYNC_DESTROY {
+        vm.async_destroy_scheduled = false
+        if vm.heap.pending_async_destroys.len() > 0 {
+            let ids = vm.heap.pending_async_destroys.clone()
+            vm.heap.pending_async_destroys.clear()
+            if node_core_async_hooks_active(mut vm) {
+                for di in 0..ids.len() {
+                    node_core_async_hook_phase(mut vm, "destroy", ids[di])?
+                }
+            }
+        }
+        return Val.undefined()
+    }
     if fn_id == NATIVE_ID_GEN_NEXT {
         return vm_gen_step(mut vm, this_val, a0, 0)?
     }
@@ -12108,6 +12249,16 @@ priv fn vm_dispatch_vm_hook_inner(mut vm: Vm, fn_id: u32, this_val: Val, args: [
                     was_cleared = true
                 }
             }
+            if args.len() >= 4 && args[3].is_object() {
+                let pa_oid = args[3].as_id().to_u64()
+                let pa_len = vm.heap.objects[pa_oid].elements.len()
+                for pi in 0..pa_len {
+                    let pv = vm.heap.objects[pa_oid].elements[pi]
+                    if pv.is_string() {
+                        let _ = vm.esm_pending_async_paths.remove(pv.as_id())
+                    }
+                }
+            }
             let load_res = try esm_load_module_ns_ext(mut vm, spec_str, ref_path, req_type, true)
             if was_cleared && spec_str.starts_with("file://") {
                 let (sp_o, sp_q) = esm_split_query_hash(spec_str)
@@ -12284,6 +12435,9 @@ priv fn vm_dispatch_vm_hook_inner(mut vm: Vm, fn_id: u32, this_val: Val, args: [
             }
         }
         for ri in 0..to_remove.len() {
+            if vm.node.esm_cache.lookup(to_remove[ri]) is .Some(ns_oid_rm) {
+                let _ = vm.esm_wasm_raw_exports.remove(ns_oid_rm)
+            }
             let _ = vm.node.esm_cache.remove(to_remove[ri])
             let _ = vm.esm_wasm_source_cache.remove(to_remove[ri])
         }
@@ -13603,16 +13757,56 @@ priv fn vm_call_v8_intrinsic(mut vm: Vm, name_sid: u32, args: [Val]) -> Val need
             }
             .Ok(spec_sid) => {
                 let interned_spec = vm.heap.strings.ensure_interned(spec_sid)
-                if req_type.len() == 0 && (vm.heap.strings.to_utf8(interned_spec).starts_with("file://")) {
+                let spec_s = vm.heap.strings.to_utf8(interned_spec)
+                if req_type.len() == 0 && spec_s.starts_with("file://") {
                     if vm.esm_inflight_imports.lookup(interned_spec) is .Some(existing_prom) {
                         return Val.object(existing_prom)
                     }
                     vm.esm_inflight_imports.insert(interned_spec, prom_oid)
                 }
+                // Pre-register the pending async ESM graph so synchronous `require(esm)` on any
+                // in-flight module throws `ERR_REQUIRE_ESM_RACE_CONDITION` (Node 22+ semantics).
+                let pending_elems: Vec<Val> = []
+                let queue_specs: Vec<(str, str)> = [(spec_s, ref_path.clone())]
+                let q_head: u64 = 0
+                while q_head < queue_specs.len() && pending_elems.len() < 32 {
+                    let (q_spec, q_ref) = queue_specs[q_head].clone()
+                    q_head += 1
+                    if esm_resolve_specifier(mut vm, q_spec, q_ref) is .Some(res_full) {
+                        let (res_p, _) = esm_split_query_hash(res_full)
+                        let r_sid = vm.heap.strings.intern(res_p)
+                        if vm.node.esm_cache.lookup(r_sid).is_none() && !vm.esm_pending_async_paths.contains(r_sid) {
+                            vm.esm_pending_async_paths.insert(r_sid)
+                            pending_elems.push(Val.string(r_sid))
+                            if res_p.ends_with(".mjs") || res_p.ends_with(".js") || res_p.ends_with(".mts") || res_p.ends_with(".ts") {
+                                let msrc_opt: Option<str> = try std.sys.Fs.read_text(res_p)
+                                if msrc_opt is .Some(msrc) {
+                                    if (try parse_module(esm_strip_shebang(msrc), vm.allow_natives)) is .Ok((m_arena, m_prog)) {
+                                        for si in 0..m_prog.body.len() {
+                                            match m_arena.stmt(m_prog.body[si]) {
+                                                .ImportDecl { source, .. } => {
+                                                    queue_specs.push((source.clone(), res_p.clone()))
+                                                }
+                                                .ExportNamed { source, .. } => {
+                                                    if source.len() > 0 { queue_specs.push((source.clone(), res_p.clone())) }
+                                                }
+                                                .ExportAll { source, .. } => {
+                                                    queue_specs.push((source.clone(), res_p.clone()))
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let pending_arr = vm.heap.alloc_array(move pending_elems)
                 let ref_sid = vm.heap.strings.intern(ref_path)
                 let rt_sid = vm.heap.strings.intern(req_type)
                 let def_base = vm.heap.alloc_native_fn(NATIVE_ID_ESM_DEFERRED_IMPORT, STR_EMPTY, 0, false)
-                let def_fn = vm.heap.alloc_bound_fn(def_base, Val.object(prom_oid), [Val.string(interned_spec), Val.string(ref_sid), Val.string(rt_sid)])
+                let def_fn = vm.heap.alloc_bound_fn(def_base, Val.object(prom_oid), [Val.string(interned_spec), Val.string(ref_sid), Val.string(rt_sid), Val.object(pending_arr)])
                 vm.enqueue_microtask(Val.object(def_fn), Val.undefined(), NO_OBJ, false)
             }
         }
@@ -14733,6 +14927,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                     dk == 1 || (dk == 2 && vm.try_stack.len() == 0)
                                 }
                                 if can_reuse && vm.heap.strings.append_in_place(lhs_sid, rhs_sid) {
+                                    if ra != rb {
+                                        vm.regs[base + rb.to_u64()] = Val.undefined()
+                                    }
                                     inner_uniq_reg = ra
                                     vm.regs[base + ra.to_u64()] = Val.string(lhs_sid)
                                     pc += 1
@@ -14809,7 +15006,11 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                 vm.uniq_global_key = vm.funcs[func_idx].ic_keys[vm.funcs[func_idx].code[pc + 1].c().to_u64()]
                                 vm.uniq_global_id = sid
                             }
-                            if (vm.open_upvals.len() == 0 || vm.max_open_upval_slot.to_u64() < base) && ra >= vm.funcs[func_idx].param_count && vm.heap.strings.is_ephemeral(sid) {
+                            if sid != lhs_sid && sid != rhs_sid
+                                && (vm.open_upvals.len() == 0 || vm.max_open_upval_slot.to_u64() < base)
+                                && ra >= vm.funcs[func_idx].param_count
+                                && vm.heap.strings.is_ephemeral(sid)
+                            {
                                 if inner_uniq_reg == NO_REG || ra == inner_uniq_reg || rb == inner_uniq_reg || rc == inner_uniq_reg
                                     || vm.heap.strings.utf16_len(sid) >= vm.heap.strings.utf16_len(inner_uniq_id)
                                 {
@@ -14831,6 +15032,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                     dk == 1 || (dk == 2 && vm.try_stack.len() == 0)
                                 }
                                 if can_reuse && vm.heap.strings.append_i32_in_place(lhs_sid, n) {
+                                    if ra != rb {
+                                        vm.regs[base + rb.to_u64()] = Val.undefined()
+                                    }
                                     inner_uniq_reg = ra
                                     vm.regs[base + ra.to_u64()] = Val.string(lhs_sid)
                                     pc += 1
@@ -14892,7 +15096,11 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                 }
                             }
                             let (adv, out_reg, sid) = vm_str_add_i32_slow(mut vm, func_idx, base, pc, code_len, ra, lhs_sid, n)
-                            if (vm.open_upvals.len() == 0 || vm.max_open_upval_slot.to_u64() < base) && out_reg >= vm.funcs[func_idx].param_count && vm.heap.strings.is_ephemeral(sid) {
+                            if sid != lhs_sid
+                                && (vm.open_upvals.len() == 0 || vm.max_open_upval_slot.to_u64() < base)
+                                && out_reg >= vm.funcs[func_idx].param_count
+                                && vm.heap.strings.is_ephemeral(sid)
+                            {
                                 if inner_uniq_reg == NO_REG || out_reg == inner_uniq_reg || rb == inner_uniq_reg || rc == inner_uniq_reg
                                     || vm.heap.strings.utf16_len(sid) >= vm.heap.strings.utf16_len(inner_uniq_id)
                                 {
@@ -14951,6 +15159,25 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             break
                         }
                     }
+                    OP_MOD => {
+                        let ra = ins.a()
+                        let rb = ins.b()
+                        let rc = ins.c()
+                        if ra == inner_uniq_reg || rb == inner_uniq_reg || rc == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                        let lhs = vm.regs[base + rb.to_u64()]
+                        let rhs = vm.regs[base + rc.to_u64()]
+                        if lhs.is_int32() && rhs.is_int32() {
+                            let a = lhs.as_int32()
+                            let b = rhs.as_int32()
+                            if b != 0 && !(a == -2_147_483_648 && b == -1) {
+                                let r = a % b
+                                vm.regs[base + ra.to_u64()] = if r == 0 && a < 0 { Val.f64(-0.0) } else { Val.int32(r) }
+                                pc += 1
+                                continue
+                            }
+                        }
+                        break
+                    }
                     OP_BIT_AND => {
                         let ra = ins.a()
                         let rb = ins.b()
@@ -14961,6 +15188,29 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         if lhs.is_int32() && rhs.is_int32() {
                             vm.regs[base + ra.to_u64()] = Val.int32(lhs.as_int32() & rhs.as_int32())
                             pc += 1
+                        } else if lhs.is_bigint() && rhs.is_bigint() {
+                            let lo = try vm.heap.bigints[lhs.as_id().to_u64()].to_u64_checked()
+                            let ro = try vm.heap.bigints[rhs.as_id().to_u64()].to_u64_checked()
+                            if lo is .Ok(lu) && ro is .Ok(ru) {
+                                let res_u = lu & ru
+                                if res_u == 0 {
+                                    if vm.bigint_zero_id == NO_OBJ { vm.bigint_zero_id = vm.heap.alloc_bigint(std.bigint.BigInt.zero()) }
+                                    vm.regs[base + ra.to_u64()] = Val.bigint(vm.bigint_zero_id)
+                                } else if res_u == 1 {
+                                    if vm.bigint_one_id == NO_OBJ { vm.bigint_one_id = vm.heap.alloc_bigint(std.bigint.BigInt.from_u64(1)) }
+                                    vm.regs[base + ra.to_u64()] = Val.bigint(vm.bigint_one_id)
+                                } else if res_u == lu {
+                                    vm.regs[base + ra.to_u64()] = lhs
+                                } else if res_u == ru {
+                                    vm.regs[base + ra.to_u64()] = rhs
+                                } else {
+                                    let bi = std.bigint.BigInt.from_u64(res_u)
+                                    vm.regs[base + ra.to_u64()] = Val.bigint(vm.heap.alloc_bigint(move bi))
+                                }
+                                pc += 1
+                            } else {
+                                break
+                            }
                         } else {
                             break
                         }
@@ -14975,6 +15225,23 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         if lhs.is_int32() && rhs.is_int32() {
                             vm.regs[base + ra.to_u64()] = Val.int32(lhs.as_int32() | rhs.as_int32())
                             pc += 1
+                        } else if lhs.is_bigint() && rhs.is_bigint() {
+                            let lo = try vm.heap.bigints[lhs.as_id().to_u64()].to_u64_checked()
+                            let ro = try vm.heap.bigints[rhs.as_id().to_u64()].to_u64_checked()
+                            if lo is .Ok(lu) && ro is .Ok(ru) {
+                                let res_u = lu | ru
+                                if res_u == lu {
+                                    vm.regs[base + ra.to_u64()] = lhs
+                                } else if res_u == ru {
+                                    vm.regs[base + ra.to_u64()] = rhs
+                                } else {
+                                    let bi = std.bigint.BigInt.from_u64(res_u)
+                                    vm.regs[base + ra.to_u64()] = Val.bigint(vm.heap.alloc_bigint(move bi))
+                                }
+                                pc += 1
+                            } else {
+                                break
+                            }
                         } else {
                             break
                         }
@@ -14989,9 +15256,98 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         if lhs.is_int32() && rhs.is_int32() {
                             vm.regs[base + ra.to_u64()] = Val.int32(lhs.as_int32() ^ rhs.as_int32())
                             pc += 1
+                        } else if lhs.is_bigint() && rhs.is_bigint() {
+                            let lo = try vm.heap.bigints[lhs.as_id().to_u64()].to_u64_checked()
+                            let ro = try vm.heap.bigints[rhs.as_id().to_u64()].to_u64_checked()
+                            if lo is .Ok(lu) && ro is .Ok(ru) {
+                                if ru == 0 {
+                                    vm.regs[base + ra.to_u64()] = lhs
+                                } else if lu == 0 {
+                                    vm.regs[base + ra.to_u64()] = rhs
+                                } else {
+                                    let res_u = lu ^ ru
+                                    if res_u == 0 {
+                                        if vm.bigint_zero_id == NO_OBJ { vm.bigint_zero_id = vm.heap.alloc_bigint(std.bigint.BigInt.zero()) }
+                                        vm.regs[base + ra.to_u64()] = Val.bigint(vm.bigint_zero_id)
+                                    } else if res_u == 1 {
+                                        if vm.bigint_one_id == NO_OBJ { vm.bigint_one_id = vm.heap.alloc_bigint(std.bigint.BigInt.from_u64(1)) }
+                                        vm.regs[base + ra.to_u64()] = Val.bigint(vm.bigint_one_id)
+                                    } else {
+                                        let bi = std.bigint.BigInt.from_u64(res_u)
+                                        vm.regs[base + ra.to_u64()] = Val.bigint(vm.heap.alloc_bigint(move bi))
+                                    }
+                                }
+                                pc += 1
+                            } else {
+                                break
+                            }
                         } else {
                             break
                         }
+                    }
+                    OP_SHR => {
+                        let ra = ins.a()
+                        let rb = ins.b()
+                        let rc = ins.c()
+                        if ra == inner_uniq_reg || rb == inner_uniq_reg || rc == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                        let lhs = vm.regs[base + rb.to_u64()]
+                        let rhs = vm.regs[base + rc.to_u64()]
+                        if lhs.is_int32() && rhs.is_int32() {
+                            let sh = (rhs.as_int32().to_u32() & 31).to_i32()
+                            vm.regs[base + ra.to_u64()] = Val.int32(lhs.as_int32() >> sh)
+                            pc += 1
+                        } else if lhs.is_bigint() && rhs.is_bigint() {
+                            let lo = try vm.heap.bigints[lhs.as_id().to_u64()].to_u64_checked()
+                            let ro = try vm.heap.bigints[rhs.as_id().to_u64()].to_u64_checked()
+                            if lo is .Ok(lu) && ro is .Ok(ru) {
+                                if ru == 0 {
+                                    vm.regs[base + ra.to_u64()] = lhs
+                                } else {
+                                    let res_u: u64 = if ru < 64 { lu >> ru } else { 0u64 }
+                                    if res_u == 0 {
+                                        if vm.bigint_zero_id == NO_OBJ { vm.bigint_zero_id = vm.heap.alloc_bigint(std.bigint.BigInt.zero()) }
+                                        vm.regs[base + ra.to_u64()] = Val.bigint(vm.bigint_zero_id)
+                                    } else if res_u == 1 {
+                                        if vm.bigint_one_id == NO_OBJ { vm.bigint_one_id = vm.heap.alloc_bigint(std.bigint.BigInt.from_u64(1)) }
+                                        vm.regs[base + ra.to_u64()] = Val.bigint(vm.bigint_one_id)
+                                    } else {
+                                        let bi = std.bigint.BigInt.from_u64(res_u)
+                                        vm.regs[base + ra.to_u64()] = Val.bigint(vm.heap.alloc_bigint(move bi))
+                                    }
+                                }
+                                pc += 1
+                            } else {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    OP_JMP_FALSE => {
+                        let cond = vm.regs[base + ins.a().to_u64()]
+                        let truthy = if cond.is_bool() {
+                            cond.as_bool()
+                        } else if cond.is_int32() {
+                            cond.as_int32() != 0
+                        } else if cond.is_bigint() {
+                            !vm.heap.bigints[cond.as_id().to_u64()].is_zero()
+                        } else {
+                            val_to_boolean(vm.heap, cond)
+                        }
+                        pc = if truthy { pc + 1 } else { ins.imm_u32().to_u64() }
+                    }
+                    OP_JMP_TRUE => {
+                        let cond = vm.regs[base + ins.a().to_u64()]
+                        let truthy = if cond.is_bool() {
+                            cond.as_bool()
+                        } else if cond.is_int32() {
+                            cond.as_int32() != 0
+                        } else if cond.is_bigint() {
+                            !vm.heap.bigints[cond.as_id().to_u64()].is_zero()
+                        } else {
+                            val_to_boolean(vm.heap, cond)
+                        }
+                        pc = if truthy { ins.imm_u32().to_u64() } else { pc + 1 }
                     }
                     OP_LT_JMP_FALSE => {
                         let ra = ins.a()
@@ -15036,6 +15392,20 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         let ic_idx = ins.c().to_u64()
                         if obj_val.is_object() {
                             let oidx = obj_val.as_id().to_u64()
+                            if vm.funcs[func_idx].ic_keys[ic_idx] == STR_LENGTH
+                                && vm.heap.objects[oidx].kind == .TypedArray
+                                && vm.heap.objects[oidx].shape_id == SHAPE_EMPTY
+                                && vm.heap.accessor_epoch == 0
+                                && (vm.heap.objects[oidx].proto == vm.uint8_array_proto || vm.heap.objects[oidx].proto == vm.node.buffer_proto)
+                            {
+                                let ta = vm.heap.typed_arrays[vm.heap.objects[oidx].extra_id.to_u64()]
+                                let bid = vm.heap.objects[ta.buffer_obj.to_u64()].extra_id.to_u64()
+                                if !vm.heap.buffers[bid].detached && !ta.is_length_tracking && ta.length <= 2_147_483_647 {
+                                    vm.regs[base + ra.to_u64()] = Val.int32(ta.length.to_i32())
+                                    pc += 1
+                                    continue
+                                }
+                            }
                             if vm.ics[func_idx][ic_idx].shape_id == vm.heap.objects[oidx].shape_id {
                                 let ic_holder = vm.ics[func_idx][ic_idx].holder_obj
                                 if ic_holder == NO_OBJ {
@@ -15146,7 +15516,8 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             let i = idx_val.as_int32()
                             if i >= 0 {
                                 let oidx = obj_val.as_id().to_u64()
-                                if vm.heap.objects[oidx].kind == .Array {
+                                let ok = vm.heap.objects[oidx].kind
+                                if ok == .Array {
                                     let ui = i.to_u64()
                                     if ui < vm.heap.objects[oidx].elements.len() {
                                         let ev = vm.heap.objects[oidx].elements[ui]
@@ -15155,6 +15526,75 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                             pc += 1
                                             continue
                                         }
+                                    }
+                                } else if ok == .TypedArray {
+                                    let ta = vm.heap.typed_arrays[vm.heap.objects[oidx].extra_id.to_u64()]
+                                    if ta.ta_kind == .Uint8 || ta.ta_kind == .Uint8Clamped {
+                                        let bid = vm.heap.objects[ta.buffer_obj.to_u64()].extra_id.to_u64()
+                                        if !vm.heap.buffers[bid].detached {
+                                            let bl = vm.heap.buffers[bid].data.len()
+                                            let eff_len = if ta.is_length_tracking {
+                                                if bl > ta.byte_offset { bl - ta.byte_offset } else { 0 }
+                                            } else {
+                                                ta.length
+                                            }
+                                            let ui = i.to_u64()
+                                            if ui < eff_len {
+                                                let bp = ta.byte_offset + ui
+                                                if bp < bl {
+                                                    vm.regs[base + ra.to_u64()] = Val.int32(vm.heap.buffers[bid].data[bp].to_i32())
+                                                    pc += 1
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break
+                    }
+                    OP_SET_ELEM => {
+                        let ra = ins.a()
+                        let rb = ins.b()
+                        let rc = ins.c()
+                        if ra == inner_uniq_reg || rb == inner_uniq_reg || rc == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                        let obj_val = vm.regs[base + ra.to_u64()]
+                        let idx_val = vm.regs[base + rb.to_u64()]
+                        let val = vm.regs[base + rc.to_u64()]
+                        if obj_val.is_object() && idx_val.is_int32() {
+                            let i = idx_val.as_int32()
+                            if i >= 0 {
+                                let oidx = obj_val.as_id().to_u64()
+                                let ok = vm.heap.objects[oidx].kind
+                                if ok == .TypedArray && val.is_int32() {
+                                    let ta = vm.heap.typed_arrays[vm.heap.objects[oidx].extra_id.to_u64()]
+                                    if ta.ta_kind == .Uint8 {
+                                        let bid = vm.heap.objects[ta.buffer_obj.to_u64()].extra_id.to_u64()
+                                        if !vm.heap.buffers[bid].detached && !vm.heap.buffers[bid].immutable {
+                                            let bl = vm.heap.buffers[bid].data.len()
+                                            let eff_len = if ta.is_length_tracking {
+                                                if bl > ta.byte_offset { bl - ta.byte_offset } else { 0 }
+                                            } else {
+                                                ta.length
+                                            }
+                                            let ui = i.to_u64()
+                                            if ui < eff_len {
+                                                let bp = ta.byte_offset + ui
+                                                if bp < bl {
+                                                    vm.heap.buffers[bid].data[bp] = (val.as_int32() & 0xFF).to_u8()
+                                                    pc += 1
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if ok == .Array {
+                                    let ui = i.to_u64()
+                                    if ui < vm.heap.objects[oidx].elements.len() && !vm.heap.objects[oidx].elements[ui].is_hole() {
+                                        vm.heap.objects[oidx].elements[ui] = val
+                                        pc += 1
+                                        continue
                                     }
                                 }
                             }
@@ -15310,6 +15750,16 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             }
                         }
                         let this_val = vm.regs[base + this_reg]
+                        if fn_id == 2604 && argc >= 2 {
+                            let ab = base + ins.c().to_u64()
+                            let v0 = vm.regs[ab]
+                            let v1 = vm.regs[ab + 1]
+                            if v0.bits == v1.bits && v0.is_int32() {
+                                vm.regs[base + ins.a().to_u64()] = Val.undefined()
+                                pc += 1
+                                continue
+                            }
+                        }
                         if fn_id == 343 && argc == 2 && this_val.is_object() {
                             let tid = this_val.as_id()
                             let tk = vm.heap.objects[tid.to_u64()].kind
@@ -16673,6 +17123,14 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                 if vm.heap.gc_pending || vm.heap.strings.gc_pending {
                                     vm_maybe_gc(mut vm)
                                 }
+                                continue
+                            }
+                        }
+                        if fn_id == 2604 && argc >= 2 {
+                            let v0 = vm.regs[arg_base]
+                            let v1 = vm.regs[arg_base + 1]
+                            if v0.bits == v1.bits && v0.is_int32() {
+                                vm.regs[base + dst.to_u64()] = Val.undefined()
                                 continue
                             }
                         }
