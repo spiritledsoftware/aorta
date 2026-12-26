@@ -1,0 +1,943 @@
+namespace aorta
+
+// Pure-Blood Package Manager Security Engine:
+// - SRI (SHA-512, SHA-384, SHA-256, SHA-1) computation & constant-time verification
+// - Default-deny lifecycle script policy engine
+// - Supply-chain release-age gating (RFC 3339 / ISO-8601)
+// - Package name & symlink boundary guards
+// - Project integrity verifier (`aorta verify`)
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SriAlg {
+    Sha512,
+    Sha384,
+    Sha256,
+    Sha1,
+}
+
+pub struct SriDigest {
+    pub alg: SriAlg,
+    pub bytes: Vec<u8>,
+    pub raw: str,
+}
+
+pub struct ScriptPolicy {
+    pub ignore_all: bool,
+    pub allow_all: bool,
+    pub allowed_pkgs: Vec<str>,
+    pub denied_pkgs: Vec<str>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum VerifyStatus {
+    Ok,
+    Missing,
+    IntegrityMismatch,
+    SymlinkEscape,
+    UnexpectedFile,
+}
+
+pub struct VerifyItem {
+    pub pkg_key: str,
+    pub status: VerifyStatus,
+    pub detail: str,
+}
+
+pub struct VerifyReport {
+    pub checked_packages: u64,
+    pub checked_files: u64,
+    pub ok: bool,
+    pub items: Vec<VerifyItem>,
+}
+
+// --- Private helpers ---
+
+priv fn pm_sec_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn pm_sec_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let hi = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+priv fn pm_sec_trim(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0
+    while lo < n && pm_sec_is_ws(s.byte(lo)) {
+        lo += 1
+    }
+    let hi = n
+    while hi > lo && pm_sec_is_ws(s.byte(hi - 1)) {
+        hi -= 1
+    }
+    pm_sec_slice(s, lo, hi)
+}
+
+priv fn pm_sec_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pm_sec_alg_strength(a: SriAlg) -> u8 {
+    match a {
+        .Sha512 => 4u8,
+        .Sha384 => 3u8,
+        .Sha256 => 2u8,
+        .Sha1 => 1u8,
+    }
+}
+
+priv fn pm_sec_alg_len(a: SriAlg) -> u64 {
+    match a {
+        .Sha512 => 64u64,
+        .Sha384 => 48u64,
+        .Sha256 => 32u64,
+        .Sha1 => 20u64,
+    }
+}
+
+@overflow(wrap)
+priv fn pm_sec_ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+priv fn pm_sec_parse_single_sri(token: str) -> Result<SriDigest, PmError> {
+    let alg_opt: Option<SriAlg> = .None
+    let b64_start: u64 = 0
+    if pm_sec_starts_with(token, "sha512-") {
+        alg_opt = .Some(SriAlg.Sha512)
+        b64_start = 7u64
+    } else if pm_sec_starts_with(token, "sha384-") {
+        alg_opt = .Some(SriAlg.Sha384)
+        b64_start = 7u64
+    } else if pm_sec_starts_with(token, "sha256-") {
+        alg_opt = .Some(SriAlg.Sha256)
+        b64_start = 7u64
+    } else if pm_sec_starts_with(token, "sha1-") {
+        alg_opt = .Some(SriAlg.Sha1)
+        b64_start = 5u64
+    }
+    let .Some(alg) = alg_opt else {
+        return .Err(PmError.new(.Parse, "ERR_PM_SRI_PARSE", "unsupported SRI algorithm in '${token}'"))
+    }
+    let b64_str = pm_sec_slice(token, b64_start, token.len())
+    if b64_str.len() == 0 {
+        return .Err(PmError.new(.Parse, "ERR_PM_SRI_PARSE", "empty base64 digest in '${token}'"))
+    }
+    let dec_res: Result<Vec<u8>, str> = try {
+        let bs = std.enc.base64_decode_vec(std.bytes.of_str(b64_str).view_of(), std.enc.Base64.Standard)?
+        .Ok(bs)
+    } catch {
+        _ => .Err("invalid base64 in SRI '${token}'")
+    }
+    let bytes = match dec_res {
+        .Ok(bs) => bs,
+        .Err(msg) => return .Err(PmError.new(.Parse, "ERR_PM_SRI_PARSE", msg)),
+    }
+    let expected_len = pm_sec_alg_len(alg)
+    if bytes.len() != expected_len {
+        return .Err(PmError.new(
+            .Parse,
+            "ERR_PM_SRI_PARSE",
+            "SRI digest length mismatch: expected ${expected_len} bytes, got ${bytes.len()}",
+        ))
+    }
+    .Ok(SriDigest {
+        alg: alg,
+        bytes: bytes,
+        raw: token.clone(),
+    })
+}
+
+pub fn pm_sri_parse(sri: str) -> Result<SriDigest, PmError> {
+    let t = pm_sec_trim(sri)
+    if t.len() == 0 {
+        return .Err(PmError.new(.Parse, "ERR_PM_SRI_PARSE", "empty SRI string"))
+    }
+    // Support multi-hash SRI strings (space-separated), selecting strongest supported hash
+    let best: Option<SriDigest> = .None
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && pm_sec_is_ws(t.byte(i)) {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && !pm_sec_is_ws(t.byte(i)) {
+            i += 1
+        }
+        let tok = pm_sec_slice(t, start, i)
+        if pm_sec_parse_single_sri(tok) is .Ok(cand) {
+            match best {
+                .None => { best = .Some(cand) },
+                .Some(cur) => {
+                    if pm_sec_alg_strength(cand.alg) > pm_sec_alg_strength(cur.alg) {
+                        best = .Some(cand)
+                    }
+                },
+            }
+        }
+    }
+    match best {
+        .Some(d) => .Ok(d),
+        .None => pm_sec_parse_single_sri(t),
+    }
+}
+
+pub fn pm_sri_format_sha512(digest: [u8; 64]) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..64u64 {
+        b.push_byte(digest[i])
+    }
+    let b64 = std.enc.base64_str(b.view_of(), std.enc.Base64.Standard)
+    "sha512-${b64}"
+}
+
+pub fn pm_sri_verify_bytes(data: [u8], expected_sri: str) -> Result<(), PmError> {
+    let parsed = match pm_sri_parse(expected_sri) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    match parsed.alg {
+        .Sha512 => {
+            let actual = std.crypto.sha512(data)
+            let act_buf = std.bytes.Bytes.with_capacity(64u64)
+            for i in 0..64u64 { act_buf.push_byte(actual[i]) }
+            if !pm_sec_ct_eq(act_buf.view_of(), parsed.bytes.view_of()) {
+                let got = pm_sri_format_sha512(actual)
+                return .Err(PmError.new(
+                    .IntegrityMismatch,
+                    "ERR_PM_INTEGRITY",
+                    "SRI mismatch: expected '${parsed.raw}', got '${got}'",
+                ))
+            }
+            .Ok(())
+        },
+        .Sha384 => {
+            let actual = std.crypto.sha384(data)
+            let act_buf = std.bytes.Bytes.with_capacity(48u64)
+            for i in 0..48u64 { act_buf.push_byte(actual[i]) }
+            if !pm_sec_ct_eq(act_buf.view_of(), parsed.bytes.view_of()) {
+                let got_b64 = std.enc.base64_str(act_buf.view_of(), std.enc.Base64.Standard)
+                return .Err(PmError.new(
+                    .IntegrityMismatch,
+                    "ERR_PM_INTEGRITY",
+                    "SRI mismatch: expected '${parsed.raw}', got 'sha384-${got_b64}'",
+                ))
+            }
+            .Ok(())
+        },
+        .Sha256 => {
+            let actual = std.crypto.sha256(data)
+            let act_buf = std.bytes.Bytes.with_capacity(32u64)
+            for i in 0..32u64 { act_buf.push_byte(actual[i]) }
+            if !pm_sec_ct_eq(act_buf.view_of(), parsed.bytes.view_of()) {
+                let got_b64 = std.enc.base64_str(act_buf.view_of(), std.enc.Base64.Standard)
+                return .Err(PmError.new(
+                    .IntegrityMismatch,
+                    "ERR_PM_INTEGRITY",
+                    "SRI mismatch: expected '${parsed.raw}', got 'sha256-${got_b64}'",
+                ))
+            }
+            .Ok(())
+        },
+        .Sha1 => {
+            let actual = std.crypto.sha1(data)
+            let act_buf = std.bytes.Bytes.with_capacity(20u64)
+            for i in 0..20u64 { act_buf.push_byte(actual[i]) }
+            if !pm_sec_ct_eq(act_buf.view_of(), parsed.bytes.view_of()) {
+                let got_b64 = std.enc.base64_str(act_buf.view_of(), std.enc.Base64.Standard)
+                return .Err(PmError.new(
+                    .IntegrityMismatch,
+                    "ERR_PM_INTEGRITY",
+                    "SRI mismatch: expected '${parsed.raw}', got 'sha1-${got_b64}'",
+                ))
+            }
+            .Ok(())
+        },
+    }
+}
+
+pub fn pm_sri_verify_sha512_digest(actual: [u8; 64], expected_sri: str) -> Result<(), PmError> {
+    let parsed = match pm_sri_parse(expected_sri) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    if parsed.alg != SriAlg.Sha512 {
+        return .Err(PmError.new(
+            .IntegrityMismatch,
+            "ERR_PM_INTEGRITY",
+            "expected sha512 SRI digest, got '${parsed.raw}'",
+        ))
+    }
+    let act_buf = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..64u64 {
+        act_buf.push_byte(actual[i])
+    }
+    if !pm_sec_ct_eq(act_buf.view_of(), parsed.bytes.view_of()) {
+        let got = pm_sri_format_sha512(actual)
+        return .Err(PmError.new(
+            .IntegrityMismatch,
+            "ERR_PM_INTEGRITY",
+            "SRI sha512 mismatch: expected '${parsed.raw}', got '${got}'",
+        ))
+    }
+    .Ok(())
+}
+
+// --- Default-Deny Lifecycle Script Policy Engine ---
+
+priv fn pm_sec_push_unique(mut v: Vec<str>, s: str) {
+    if s.len() == 0 {
+        return
+    }
+    for i in 0..v.len() {
+        if v[i] == s {
+            return
+        }
+    }
+    v.push(s.clone())
+}
+
+priv fn pm_sec_glob_match(pat: str, text: str) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0
+    while ti < tn {
+        if pi < pn && (pat.byte(pi) == '?' || pat.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pat.byte(pi) == '*' {
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        } else if star_pi != std.u64.MAX {
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pn
+}
+
+priv fn pm_sec_matches_any(patterns: [str], pkg_name: str) -> bool {
+    for i in 0..patterns.len {
+        let p = patterns[i]
+        if p == pkg_name || pm_sec_glob_match(p, pkg_name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn pm_script_policy_build(cfg: PmConfig, root_manifest: Manifest) -> ScriptPolicy {
+    let allowed: Vec<str> = []
+    let denied: Vec<str> = []
+
+    for i in 0..cfg.workspace.only_built_deps.len() {
+        pm_sec_push_unique(mut allowed, cfg.workspace.only_built_deps[i].clone())
+    }
+    for i in 0..root_manifest.pnpm_only_built.len() {
+        pm_sec_push_unique(mut allowed, root_manifest.pnpm_only_built[i].clone())
+    }
+    for i in 0..root_manifest.trusted_deps.len() {
+        pm_sec_push_unique(mut allowed, root_manifest.trusted_deps[i].clone())
+    }
+    for i in 0..cfg.allow_build_pkgs.len() {
+        pm_sec_push_unique(mut allowed, cfg.allow_build_pkgs[i].clone())
+    }
+
+    for i in 0..cfg.workspace.ignored_built_deps.len() {
+        pm_sec_push_unique(mut denied, cfg.workspace.ignored_built_deps[i].clone())
+    }
+    for i in 0..root_manifest.pnpm_never_built.len() {
+        pm_sec_push_unique(mut denied, root_manifest.pnpm_never_built[i].clone())
+    }
+    for i in 0..cfg.deny_build_pkgs.len() {
+        pm_sec_push_unique(mut denied, cfg.deny_build_pkgs[i].clone())
+    }
+
+    ScriptPolicy {
+        ignore_all: cfg.ignore_scripts,
+        allow_all: cfg.allow_all_scripts,
+        allowed_pkgs: allowed,
+        denied_pkgs: denied,
+    }
+}
+
+pub fn pm_script_is_allowed(policy: ScriptPolicy, pkg_name: str) -> bool {
+    if policy.ignore_all {
+        return false
+    }
+    if pm_sec_matches_any(policy.denied_pkgs.view_of(), pkg_name) {
+        return false
+    }
+    if policy.allow_all {
+        return true
+    }
+    pm_sec_matches_any(policy.allowed_pkgs.view_of(), pkg_name)
+}
+
+// --- Supply-Chain Release-Age Gating ---
+
+pub fn pm_check_release_age(
+    pkg_name: str,
+    version: str,
+    published_iso: str,
+    now_unix_sec: i64,
+    min_age_sec: u64,
+    excludes: [str],
+) -> Result<(), PmError> {
+    if min_age_sec == 0u64 {
+        return .Ok(())
+    }
+    let full_spec = "${pkg_name}@${version}"
+    if pm_sec_matches_any(excludes, pkg_name) || pm_sec_matches_any(excludes, full_spec) {
+        return .Ok(())
+    }
+    let ts_str = pm_sec_trim(published_iso)
+    if ts_str.len() == 0 {
+        return .Err(PmError.new(
+            .ReleaseAgeBlocked,
+            "ERR_PM_RELEASE_AGE",
+            "package '${pkg_name}@${version}' has no publish timestamp while --min-release-age is active",
+        ))
+    }
+    let parse_res: Result<i64, str> = try {
+        let ts = std.time.parse_rfc3339(ts_str)?
+        .Ok(ts.ns / 1_000_000_000i64)
+    } catch {
+        _ => .Err("invalid RFC 3339 publish timestamp '${ts_str}' for '${pkg_name}@${version}'")
+    }
+    let pub_sec = match parse_res {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(PmError.new(.Parse, "ERR_PM_TIMESTAMP", msg)),
+    }
+    let age_sec = now_unix_sec - pub_sec
+    let req_sec = min_age_sec.to_i64()
+    if age_sec < req_sec {
+        let rem = req_sec - age_sec
+        return .Err(PmError.new(
+            .ReleaseAgeBlocked,
+            "ERR_PM_RELEASE_AGE",
+            "package '${pkg_name}@${version}' published at ${ts_str} is too new (${rem}s remaining before min-release-age ${min_age_sec}s)",
+        ))
+    }
+    .Ok(())
+}
+
+// --- Package Name & Symlink Boundary Guards ---
+
+priv fn pm_sec_valid_name_part(part: str) -> bool {
+    if part.len() == 0 {
+        return false
+    }
+    let c0 = part.byte(0)
+    if c0 == '.' || c0 == '_' || c0 == '-' {
+        return false
+    }
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if c <= 0x20u8 || c >= 0x7Fu8 {
+            return false
+        }
+        if c == '/' || c == '\\' || c == ':' || c == '?' || c == '#' || c == '%' || c == '*' || c == '\'' || c == '"' || c == '<' || c == '>' || c == '|' || c == '!' || c == '(' || c == ')' || c == '~' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pm_validate_package_name(name: str) -> Result<(), PmError> {
+    let n = name.len()
+    if n == 0 || n > 214u64 {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_PM_INVALID_PKG_NAME", "invalid package name '${name}'"))
+    }
+    if name == "." || name == ".." {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_PM_INVALID_PKG_NAME", "invalid package name '${name}'"))
+    }
+    if name.byte(0) == '@' {
+        let slash_pos: u64 = std.u64.MAX
+        for i in 1..n {
+            if name.byte(i) == '/' {
+                if slash_pos != std.u64.MAX {
+                    return .Err(PmError.new(.SecurityBlocked, "ERR_PM_INVALID_PKG_NAME", "multiple slashes in scoped package name '${name}'"))
+                }
+                slash_pos = i
+            }
+        }
+        if slash_pos == std.u64.MAX || slash_pos <= 1 || slash_pos + 1 >= n {
+            return .Err(PmError.new(.SecurityBlocked, "ERR_PM_INVALID_PKG_NAME", "malformed scoped package name '${name}'"))
+        }
+        let scope = pm_sec_slice(name, 1, slash_pos)
+        let pkg = pm_sec_slice(name, slash_pos + 1, n)
+        if !pm_sec_valid_name_part(scope) || !pm_sec_valid_name_part(pkg) {
+            return .Err(PmError.new(.SecurityBlocked, "ERR_PM_INVALID_PKG_NAME", "illegal characters in scoped package name '${name}'"))
+        }
+        return .Ok(())
+    }
+    if !pm_sec_valid_name_part(name) {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_PM_INVALID_PKG_NAME", "illegal characters in package name '${name}'"))
+    }
+    .Ok(())
+}
+
+priv fn pm_sec_normalize_abs(p: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let n = p.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && p.byte(i) == '/' {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && p.byte(i) != '/' {
+            i += 1
+        }
+        let seg = pm_sec_slice(p, start, i)
+        if seg == "." || seg.len() == 0 {
+            continue
+        }
+        if seg == ".." {
+            if segs.len() > 0 {
+                let _ = try segs.pop()
+            }
+        } else {
+            segs.push(seg)
+        }
+    }
+    segs
+}
+
+priv fn pm_sec_is_under_segs(root: [str], candidate: [str]) -> bool {
+    if candidate.len < root.len {
+        return false
+    }
+    for i in 0..root.len {
+        if candidate[i] != root[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pm_validate_symlink_within(root_dir: str, link_rel: str, target: str) -> Result<(), PmError> {
+    if target.len() == 0 {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_PM_SYMLINK_ESCAPE", "empty symlink target for '${link_rel}'"))
+    }
+    for i in 0..target.len() {
+        let c = target.byte(i)
+        if c == 0u8 || c == '\\' {
+            return .Err(PmError.new(.SecurityBlocked, "ERR_PM_SYMLINK_ESCAPE", "illegal byte in symlink target '${target}'"))
+        }
+    }
+    for i in 0..link_rel.len() {
+        let c = link_rel.byte(i)
+        if c == 0u8 || c == '\\' {
+            return .Err(PmError.new(.SecurityBlocked, "ERR_PM_SYMLINK_ESCAPE", "illegal byte in link path '${link_rel}'"))
+        }
+    }
+
+    let root_segs = pm_sec_normalize_abs(root_dir)
+    if target.byte(0) == '/' {
+        let target_segs = pm_sec_normalize_abs(target)
+        if !pm_sec_is_under_segs(root_segs.view_of(), target_segs.view_of()) {
+            return .Err(PmError.new(
+                .SecurityBlocked,
+                "ERR_PM_SYMLINK_ESCAPE",
+                "absolute symlink target '${target}' escapes root '${root_dir}'",
+            ))
+        }
+        return .Ok(())
+    }
+
+    // Build parent directory of link_rel relative to root_dir
+    let cur = root_segs.clone()
+    let link_segs = pm_sec_normalize_abs(link_rel)
+    if link_segs.len() > 1 {
+        for i in 0..(link_segs.len() - 1) {
+            cur.push(link_segs[i].clone())
+        }
+    }
+
+    // Walk relative target segments step-by-step and ensure we never climb above root_segs
+    let tn = target.len()
+    let ti: u64 = 0
+    while ti < tn {
+        while ti < tn && target.byte(ti) == '/' {
+            ti += 1
+        }
+        if ti >= tn { break }
+        let start = ti
+        while ti < tn && target.byte(ti) != '/' {
+            ti += 1
+        }
+        let seg = pm_sec_slice(target, start, ti)
+        if seg == "." || seg.len() == 0 {
+            continue
+        }
+        if seg == ".." {
+            if cur.len() <= root_segs.len() {
+                return .Err(PmError.new(
+                    .SecurityBlocked,
+                    "ERR_PM_SYMLINK_ESCAPE",
+                    "symlink '${link_rel}' -> '${target}' escapes root '${root_dir}'",
+                ))
+            }
+            let _ = try cur.pop()
+        } else {
+            cur.push(seg)
+        }
+    }
+
+    if !pm_sec_is_under_segs(root_segs.view_of(), cur.view_of()) {
+        return .Err(PmError.new(
+            .SecurityBlocked,
+            "ERR_PM_SYMLINK_ESCAPE",
+            "symlink '${link_rel}' -> '${target}' escapes root '${root_dir}'",
+        ))
+    }
+    .Ok(())
+}
+
+// --- File-Tree & Project Integrity Verification (`aorta verify`) ---
+
+priv fn pm_sec_bytes_to_hex(data: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len * 2)
+    for i in 0..data.len {
+        let b = data[i]
+        out.push_byte(hex.byte((b >> 4).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn pm_sec_sha512_hex(data: [u8]) -> str {
+    let d = std.crypto.sha512(data)
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..64u64 {
+        buf.push_byte(d[i])
+    }
+    pm_sec_bytes_to_hex(buf.view_of())
+}
+
+priv fn pm_sec_path_join(a: str, b: str) -> str {
+    if a.len() == 0 { return b.clone() }
+    if b.len() == 0 { return a.clone() }
+    if b.byte(0) == '/' { return b.clone() }
+    if a.byte(a.len() - 1) == '/' { "${a}${b}" } else { "${a}/${b}" }
+}
+
+priv fn pm_sec_symlink_within_any(roots: [str], link_abs: str, target: str) -> bool {
+    for i in 0..roots.len {
+        let r = roots[i]
+        if r.len() == 0 { continue }
+        let r_segs = pm_sec_normalize_abs(r)
+        if target.byte(0) == '/' {
+            let t_segs = pm_sec_normalize_abs(target)
+            if pm_sec_is_under_segs(r_segs.view_of(), t_segs.view_of()) {
+                return true
+            }
+        } else {
+            // Compute resolved target path from dirname(link_abs) + target
+            let link_segs = pm_sec_normalize_abs(link_abs)
+            if link_segs.len() > 0 {
+                let _ = try link_segs.pop()
+            }
+            let tn = target.len()
+            let ti: u64 = 0
+            while ti < tn {
+                while ti < tn && target.byte(ti) == '/' { ti += 1 }
+                if ti >= tn { break }
+                let s = ti
+                while ti < tn && target.byte(ti) != '/' { ti += 1 }
+                let seg = pm_sec_slice(target, s, ti)
+                if seg == "." || seg.len() == 0 { continue }
+                if seg == ".." {
+                    if link_segs.len() > 0 { let _ = try link_segs.pop() }
+                } else {
+                    link_segs.push(seg)
+                }
+            }
+            if pm_sec_is_under_segs(r_segs.view_of(), link_segs.view_of()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pm_sec_verify_pkg_dir_symlinks(
+    pkg_root: str,
+    cur_dir: str,
+    rel_prefix: str,
+    depth: u64,
+    mut checked_files: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    if depth > 24u64 {
+        return .None
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(cur_dir)
+    let .Some(entries) = entries_opt else {
+        return .None
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let child_abs = pm_sec_path_join(cur_dir, e.name)
+        let child_rel = if rel_prefix.len() == 0 { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        if e.kind == std.sys.FileKind.Symlink {
+            let link_target_opt: Option<str> = try std.sys.Fs.read_link(child_abs)
+            if link_target_opt is .Some(t) {
+                if pm_validate_symlink_within(pkg_root, child_rel, t) is .Err(err) {
+                    return .Some(err.message)
+                }
+            }
+            checked_files += 1u64
+        } else if e.kind == std.sys.FileKind.Dir {
+            if e.name == "node_modules" {
+                continue
+            }
+            if pm_sec_verify_pkg_dir_symlinks(pkg_root, child_abs, child_rel, depth + 1, mut checked_files) is .Some(err_msg) {
+                return .Some(err_msg)
+            }
+        } else if e.kind == std.sys.FileKind.File {
+            checked_files += 1u64
+        }
+    }
+    .None
+}
+
+// Verifies CAS .apkg text/kv index or blob integrity if present, plus node_modules links & boundaries.
+priv fn pm_sec_verify_cas_blobs(
+    store_dir: str,
+    integrity: str,
+    mut checked_files: u64,
+) -> Option<(VerifyStatus, str)> needs { std.sys.Fs } {
+    let parsed = match pm_sri_parse(integrity) {
+        .Ok(d) => d,
+        .Err(_) => return .Some((VerifyStatus.IntegrityMismatch, "invalid SRI '${integrity}'")),
+    }
+    let hex = pm_sec_bytes_to_hex(parsed.bytes.view_of())
+    if hex.len() < 4 {
+        return .None
+    }
+    let shard = pm_sec_slice(hex, 0, 2)
+    let idx_path = pm_sec_path_join(store_dir, "index/${shard}/${hex}.apkg")
+    if !(std.sys.Fs.exists(idx_path) ?? false) {
+        return .None
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(idx_path)
+    let .Some(raw) = raw_opt else {
+        return .Some((VerifyStatus.IntegrityMismatch, "cannot read CAS index '${idx_path}'"))
+    }
+    // Check file lines if JSON-encoded CasPackageIndex
+    let doc_opt: Option<std.json.Doc> = try std.json.Doc.parse(raw)
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        if root.get("files") is .Some(files_node) && files_node.is_array() {
+            let it = files_node.elems()
+            while it.next(files_node) is .Some(fn_node) {
+                if fn_node.get("sha512_hex") is .Some(hn) && hn.as_str() is .Some(expected_hex) {
+                    if expected_hex.len() >= 4 {
+                        let bshard = pm_sec_slice(expected_hex, 0, 2)
+                        let blob_path = pm_sec_path_join(store_dir, "files/${bshard}/${expected_hex}")
+                        let data_opt: Option<Vec<u8>> = try std.sys.Fs.read(blob_path)
+                        let .Some(data) = data_opt else {
+                            return .Some((VerifyStatus.Missing, "missing CAS blob '${blob_path}'"))
+                        }
+                        let actual_hex = pm_sec_sha512_hex(data.view_of())
+                        checked_files += 1u64
+                        if actual_hex != expected_hex {
+                            return .Some((VerifyStatus.IntegrityMismatch, "CAS blob tampered: '${blob_path}'"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn pm_verify_project(cfg: PmConfig, lock: Lockfile) -> Result<VerifyReport, PmError> needs { std.sys.Fs } {
+    let items: Vec<VerifyItem> = []
+    let checked_packages: u64 = 0
+    let checked_files: u64 = 0
+    let all_ok = true
+
+    let allowed_roots: Vec<str> = [
+        cfg.workspace_root.clone(),
+        cfg.gvs_dir.clone(),
+        cfg.store_dir.clone(),
+    ]
+
+    // 1. Verify importer direct node_modules entries & symlink boundaries
+    for i in 0..lock.importers.len() {
+        let imp = lock.importers[i]
+        let imp_dir = if imp.rel_dir == "." {
+            cfg.workspace_root.clone()
+        } else {
+            pm_sec_path_join(cfg.workspace_root, imp.rel_dir)
+        }
+        let nm_dir = pm_sec_path_join(imp_dir, "node_modules")
+        for j in 0..imp.deps.len() {
+            let dep = imp.deps[j]
+            let dep_key = "${imp.rel_dir}:${dep.name}@${dep.version}"
+            checked_packages += 1u64
+            let entry_path = pm_sec_path_join(nm_dir, dep.name)
+            let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(entry_path)
+            let .Some(st) = st_opt else {
+                all_ok = false
+                items.push(VerifyItem {
+                    pkg_key: dep_key,
+                    status: VerifyStatus.Missing,
+                    detail: "missing installed dependency '${entry_path}'",
+                })
+                continue
+            }
+            if st.kind == std.sys.FileKind.Symlink {
+                let target_opt: Option<str> = try std.sys.Fs.read_link(entry_path)
+                let .Some(target) = target_opt else {
+                    all_ok = false
+                    items.push(VerifyItem {
+                        pkg_key: dep_key,
+                        status: VerifyStatus.SymlinkEscape,
+                        detail: "unreadable symlink '${entry_path}'",
+                    })
+                    continue
+                }
+                if !pm_sec_symlink_within_any(allowed_roots.view_of(), entry_path, target) {
+                    all_ok = false
+                    items.push(VerifyItem {
+                        pkg_key: dep_key,
+                        status: VerifyStatus.SymlinkEscape,
+                        detail: "symlink '${entry_path}' -> '${target}' points outside workspace/store",
+                    })
+                    continue
+                }
+                let resolved_opt: Option<str> = try std.sys.Fs.resolve(entry_path)
+                let .Some(resolved) = resolved_opt else {
+                    all_ok = false
+                    items.push(VerifyItem {
+                        pkg_key: dep_key,
+                        status: VerifyStatus.Missing,
+                        detail: "dangling symlink '${entry_path}' -> '${target}'",
+                    })
+                    continue
+                }
+                if pm_sec_verify_pkg_dir_symlinks(resolved, resolved, "", 0u64, mut checked_files) is .Some(esc_msg) {
+                    all_ok = false
+                    items.push(VerifyItem {
+                        pkg_key: dep_key,
+                        status: VerifyStatus.SymlinkEscape,
+                        detail: esc_msg,
+                    })
+                    continue
+                }
+                items.push(VerifyItem {
+                    pkg_key: dep_key,
+                    status: VerifyStatus.Ok,
+                    detail: "ok",
+                })
+            } else if st.kind == std.sys.FileKind.Dir {
+                if pm_sec_verify_pkg_dir_symlinks(entry_path, entry_path, "", 0u64, mut checked_files) is .Some(esc_msg) {
+                    all_ok = false
+                    items.push(VerifyItem {
+                        pkg_key: dep_key,
+                        status: VerifyStatus.SymlinkEscape,
+                        detail: esc_msg,
+                    })
+                    continue
+                }
+                items.push(VerifyItem {
+                    pkg_key: dep_key,
+                    status: VerifyStatus.Ok,
+                    detail: "ok",
+                })
+            } else {
+                all_ok = false
+                items.push(VerifyItem {
+                    pkg_key: dep_key,
+                    status: VerifyStatus.UnexpectedFile,
+                    detail: "unexpected non-directory entry at '${entry_path}'",
+                })
+            }
+        }
+    }
+
+    // 2. Verify lockfile package SRI syntax and any CAS blobs on disk
+    for i in 0..lock.packages.len() {
+        let pkg = lock.packages[i]
+        checked_packages += 1u64
+        if pkg.integrity.len() == 0 {
+            items.push(VerifyItem {
+                pkg_key: pkg.key.clone(),
+                status: VerifyStatus.Ok,
+                detail: "no integrity field",
+            })
+            continue
+        }
+        if pm_sri_parse(pkg.integrity) is .Err(e) {
+            all_ok = false
+            items.push(VerifyItem {
+                pkg_key: pkg.key.clone(),
+                status: VerifyStatus.IntegrityMismatch,
+                detail: e.message,
+            })
+            continue
+        }
+        if pm_sec_verify_cas_blobs(cfg.store_dir, pkg.integrity, mut checked_files) is .Some((st, detail)) {
+            all_ok = false
+            items.push(VerifyItem {
+                pkg_key: pkg.key.clone(),
+                status: st,
+                detail: detail,
+            })
+        } else {
+            items.push(VerifyItem {
+                pkg_key: pkg.key.clone(),
+                status: VerifyStatus.Ok,
+                detail: "ok",
+            })
+        }
+    }
+
+    .Ok(VerifyReport {
+        checked_packages: checked_packages,
+        checked_files: checked_files,
+        ok: all_ok,
+        items: items,
+    })
+}
