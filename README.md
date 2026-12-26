@@ -59,14 +59,20 @@ See [Architecture](https://aorta.spiritledsoftware.com/docs/architecture/) for e
 
 ## Quick start
 
-Prebuilt binaries ship for Apple Silicon macOS (`arm64`) and Linux (`x86_64`, `arm64`).
+Prebuilt binaries ship for Apple Silicon macOS (`arm64`), Linux (`x86_64`, `arm64`), and Windows (`x86_64`).
 
 ### Install
 
-**curl (one-liner)**
+**curl (macOS / Linux)**
 
 ```sh
 curl -fsSL https://aorta.spiritledsoftware.com/install.sh | sh
+```
+
+**PowerShell (Windows)**
+
+```powershell
+irm https://aorta.spiritledsoftware.com/install.ps1 | iex
 ```
 
 **Homebrew**
