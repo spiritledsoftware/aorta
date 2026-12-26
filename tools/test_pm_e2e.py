@@ -1321,7 +1321,7 @@ def build_tests(offline_only: bool) -> list[tuple[str, str, Callable[[TestCtx], 
         ctx.aorta(["install"], proj, env)
         # Verify workspace:*, workspace:^, catalog:, catalog:utils, overrides
         ctx.assert_node_and_aorta_eval(
-            "const w = require('@mono/web'); console.log('MONO=' + w.total + ':' + w.overridden);",
+            "const w = require('./index.js'); console.log('MONO=' + w.total + ':' + w.overridden);",
             "MONO=50:1.0.0",
             proj / "packages" / "web",
             env,
@@ -1391,7 +1391,7 @@ def build_tests(offline_only: bool) -> list[tuple[str, str, Callable[[TestCtx], 
                 shutil.rmtree(nm)
         ctx.aorta(["install", "--frozen-lockfile"], mono_a, env_ma)
         ctx.assert_node_and_aorta_eval(
-            "console.log(require('@mono/web').total + ':' + require('@mono/web').overridden);",
+            "console.log(require('./index.js').total + ':' + require('./index.js').overridden);",
             "50:1.0.0",
             mono_a / "packages" / "web",
             env_ma,
@@ -1554,8 +1554,8 @@ def build_tests(offline_only: bool) -> list[tuple[str, str, Callable[[TestCtx], 
             )
             sem = proj / "node_modules" / ".bin" / "semver"
             assert sem.exists(), "missing .bin/semver"
-            sres = ctx.run_cmd([str(sem), "--version"], proj, env, check=True)
-            assert sres.stdout.strip(), ".bin/semver returned empty"
+            sres = ctx.run_cmd([str(sem), "-r", "^7.0.0", "7.8.6"], proj, env, check=True)
+            assert "7.8.6" in sres.stdout, f".bin/semver unexpected output: {sres.stdout!r}"
 
         def t_live_npm_pnpm_roundtrip(ctx: TestCtx) -> None:
             if not ctx.pnpm_bin:
