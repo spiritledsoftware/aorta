@@ -1489,3 +1489,476 @@ test "vm: Wave 19A EFBIG message casing and uncatchable process-timeout unwind" 
         assert vm2.node.timeout_stack.contains("at spin ([eval]:")
     }
 }
+
+test "vm: Wave 20A pending_unhandled_promises, Vm.maybe_gc, side-table recycling & fast JSON scratch" {
+    provide { std.sys.Host } {
+        let vm = Vm.new()
+        let src = "
+            // 1. Fast JSON.stringify scratch path (flat + nested primitive array + prototype toJSON invalidation)
+            const j1 = JSON.stringify({ ok: true, path: '/api', seq: 1, items: [1, 2, 3, 4, 5] });
+            const j2 = JSON.stringify({ ok: false, path: '/v2', seq: 2, items: ['a', true, null, 2.5] });
+            const ok1 = j1 === '{\"ok\":true,\"path\":\"/api\",\"seq\":1,\"items\":[1,2,3,4,5]}'
+                && j2 === '{\"ok\":false,\"path\":\"/v2\",\"seq\":2,\"items\":[\"a\",true,null,2.5]}';
+
+            // 2. Closure upvalues, accessors, and for..in keys recycle cleanly under GC
+            function makeChurn() {
+                for (let i = 0; i < 64; i++) {
+                    let x = i;
+                    const fn = () => x + 1;
+                    const o = {};
+                    Object.defineProperty(o, 'v', { get() { return fn(); }, enumerable: true, configurable: true });
+                    for (const k in o) {
+                        if (k === 'v') { const _ = o[k]; }
+                    }
+                }
+            }
+            makeChurn();
+
+            // 3. Unhandled promise rejection & rejectionHandled tracking
+            const events = [];
+            process.on('unhandledRejection', (reason, p) => {
+                events.push('ur:' + reason);
+                p.catch(() => {});
+            });
+            process.on('rejectionHandled', () => {
+                events.push('rh');
+            });
+            Promise.reject('boom');
+            [ok1, events.length === 0].join(',');
+        "
+        let r = try vm.eval_script(src)
+        match r {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "true,true"
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Wave 20A VM error: ${vm.format_error(e.value)}")
+                assert false
+            }
+        }
+        vm.drain_microtasks()
+        vm.drain_microtasks()
+        let r2 = try vm.eval_script("events.join(',')")
+        match r2 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "ur:boom,rh"
+            .Err(_) => assert false
+        }
+        assert vm.pending_unhandled_promises.len() == 0
+        assert vm.pending_rejection_handled.len() == 0
+
+        // 4. Vm.maybe_gc() triggers GC at top-level safe point when gc_pending is set
+        let _ = vm.heap.alloc_native_fn(0, STR_EMPTY, 0, false)
+        vm.heap.gc_pending = true
+        vm.maybe_gc()
+        assert !vm.heap.gc_pending
+        assert vm.heap.free_upvalues.len() > 0
+        assert vm.heap.free_accessors.len() > 0
+        assert vm.heap.free_native_fns.len() > 0
+
+        // 5. Prototype toJSON mutation invalidates JSON.stringify fast scratch cache cleanly
+        let r3 = try vm.eval_script("
+            const before = JSON.stringify({ a: 1 });
+            Object.prototype.toJSON = function() { return 99; };
+            const during = JSON.stringify({ a: 1 });
+            delete Object.prototype.toJSON;
+            const after = JSON.stringify({ a: 1 });
+            [before, during, after].join('|');
+        ")
+        match r3 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "{\"a\":1}|99|{\"a\":1}"
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "vm: Wave 21B Global IC, Deep Proto-Chain IC, Missing/Transition IC, Fast Upvals, OP_STR_CONCAT & Lazy toString" {
+    provide { std.sys.Host } {
+        let vm = Vm.new()
+        let src = "
+            // 1. Global lexical (const & let) + global object IC + eval invalidation + TDZ + const assign
+            const C_VAL = 10;
+            let m_val = 0;
+            for (let i = 0; i < 50; i++) {
+                m_val = (m_val + C_VAL + Math.abs(-1)) | 0;
+            }
+            const ok_glob = m_val === 550;
+            let const_threw = false;
+            try { C_VAL = 99; } catch (e) { const_threw = e instanceof TypeError; }
+            eval('m_val = 777; let eval_only = 42;');
+            let eval_leaked = false;
+            try { void eval_only; eval_leaked = true; } catch (e) { eval_leaked = false; }
+            const ok_eval = m_val === 777 && !eval_leaked;
+
+            // 2. Deep prototype chain IC (depth 5) + mutation invalidation + missing prop IC
+            const p5 = { deep() { return 5; }, tag: 'p5' };
+            const p4 = Object.create(p5);
+            const p3 = Object.create(p4);
+            const p2 = Object.create(p3);
+            const p1 = Object.create(p2);
+            function readDeep(o) { return o.deep() + ':' + o.tag + ':' + (o.missing === undefined); }
+            let r_deep = '';
+            for (let i = 0; i < 10; i++) {
+                const inst = Object.create(p1);
+                r_deep = readDeep(inst);
+            }
+            p3.tag = 'p3_override';
+            const r_deep_mut = readDeep(Object.create(p1));
+            p2.missing = 123;
+            const r_deep_miss_mut = readDeep(Object.create(p1));
+
+            // 3. Adding-property shape transition IC + prototype setter invalidation
+            const baseP = {};
+            function initObj(o, a, b) { o.a = a; o.b = b; return o.a + o.b; }
+            let sum_tr = 0;
+            for (let i = 0; i < 10; i++) {
+                sum_tr += initObj(Object.create(baseP), i, 1);
+            }
+            let setter_called = 0;
+            Object.defineProperty(baseP, 'b', { set(v) { setter_called += v; }, configurable: true });
+            initObj(Object.create(baseP), 3, 7);
+
+            // 4. Fused OP_STR_CONCAT (3-part, 5-part, template, side-effect order)
+            let s_acc = '';
+            for (let i = 0; i < 5; i++) {
+                s_acc = 'file_' + (i & 63) + '.tar.gz|' + i + '#end';
+            }
+            let seq = 0;
+            const s_inc = 'req:' + seq++ + '!';
+            const n_val = 42;
+            const s_tmpl = `v=$${n_val}/$${seq}`;
+
+            // 5. Linear open upvalues + nested closures
+            function makeClosures(x) {
+                let a = x;
+                let b = x + 1;
+                const inc = () => { a += 1; b += 2; return a + b; };
+                const read = () => a * 10 + b;
+                return [inc, read];
+            }
+            let uv_sum = 0;
+            for (let i = 0; i < 20; i++) {
+                const [inc, read] = makeClosures(i);
+                uv_sum += inc() + read();
+            }
+
+            // 6. Lazy Function.prototype.toString materialization
+            function sampleToStr(x) { return x + 1; }
+            const fn_str = sampleToStr.toString();
+            const ok_tostr = fn_str.includes('function sampleToStr') && fn_str.includes('return x + 1');
+
+            [ok_glob, const_threw, ok_eval, r_deep, r_deep_mut, r_deep_miss_mut, sum_tr, setter_called, s_acc, s_inc, s_tmpl, uv_sum, ok_tostr].join('||');
+        "
+        let r = try vm.eval_script(src)
+        match r {
+            .Ok(v) => {
+                let out = vmt_val_str(mut vm, v)
+                assert out == "true||true||true||5:p5:true||5:p3_override:true||5:p3_override:false||55||7||file_4.tar.gz|4#end||req:0!||v=42/1||2810||true"
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Wave 21B VM error: ${vm.format_error(e.value)}")
+                assert false
+            }
+        }
+    }
+}
+
+test "Wave 22B: NativeOsrLoop (path, URL, Buffer, structuredClone), dict-epoch IC, apply/toLowerCase/forEach" {
+    provide { std.sys.Host } {
+        let vm = Vm.new()
+        let src1 = "const path = require('node:path'); let p_sum = 0; for (let i = 0; i < 100; i++) { const p = path.join('/usr/local', 'share/../bin', 'sub', 'file_' + (i & 63) + '.tar.gz'); p_sum = (p_sum + p.length + path.basename(p).length + path.extname(p).length) | 0; } p_sum;"
+        let r1 = try vm.eval_script(src1)
+        let n1 = vm.native_osr_loops.len()
+        let src2 = "let u_sum = 0; for (let i = 0; i < 100; i++) { const u = new URL('https://user:pass@api.example.com:8443/v1/items/' + (i & 255) + '?a=1&b=hello%20world&c=' + i + '#sec'); u_sum = (u_sum + u.hostname.length + u.pathname.length + u.searchParams.get('b').length) | 0; } u_sum;"
+        let r2 = try vm.eval_script(src2)
+        let n2 = vm.native_osr_loops.len()
+        let src3 = "let b_sum = 0; const chunk = Buffer.from('The quick brown fox jumps over the lazy dog 0123456789! '); for (let i = 0; i < 100; i++) { const b = Buffer.concat([chunk, chunk, chunk, chunk]); const b64 = b.toString('base64'); const dec = Buffer.from(b64, 'base64'); const hex = dec.toString('hex'); b_sum = (b_sum + dec.indexOf('lazy') + hex.length) | 0; } b_sum;"
+        let r3 = try vm.eval_script(src3)
+        let n3 = vm.native_osr_loops.len()
+        let src4 = "const sample = { id: 42, name: 'aorta', tags: ['js', 'ts', 'wasm', 'node'], meta: { nested: true, counts: [1,2,3,4], map: new Map([['a',1]]) }, buf: new Uint8Array(64) }; let s_sum = 0; for (let i = 0; i < 100; i++) { const c = structuredClone(sample); s_sum += c.tags.length + c.buf.length; } s_sum;"
+        let r4 = try vm.eval_script(src4)
+        let n4 = vm.native_osr_loops.len()
+        let r5 = try vm.eval_script("
+            function add3(a, b, c) { return this.base + a + b + c; }
+            const app_r = add3.apply({ base: 10 }, [1, 2, 3]);
+            const low1 = 'content-type'.toLowerCase();
+            const low2 = 'Content-Type'.toLowerCase();
+            let fe_sum = 0;
+            [10, 20, 30, 40].forEach(function(v, idx) { fe_sum += v + idx; });
+            // Dict-epoch IC invalidation check on globalThis & prototype
+            globalThis.__w22_g = 11;
+            function readG() { return __w22_g; }
+            let g1 = readG() + readG();
+            delete globalThis.__w22_g;
+            globalThis.__w22_g = 22;
+            let g2 = readG();
+            delete globalThis.__w22_g;
+            [app_r, low1, low2, fe_sum, g1, g2].join('|');
+        ")
+        match (r1, r2, r3, r4, r5) {
+            (.Ok(v1), .Ok(v2), .Ok(v3), .Ok(v4), .Ok(v5)) => {
+                let o1 = vmt_val_str(mut vm, v1)
+                let o2 = vmt_val_str(mut vm, v2)
+                let o3 = vmt_val_str(mut vm, v3)
+                let o4 = vmt_val_str(mut vm, v4)
+                let o5 = vmt_val_str(mut vm, v5)
+                assert "${o1}|${o2}|${o3}|${o4}|${o5}" == "4960|3790|48300|6800|16|content-type|content-type|106|22|22"
+            }
+            _ => {
+                assert false
+            }
+        }
+        assert n1 == 1 && n2 == 2 && n3 == 3 && n4 == 4
+    }
+}
+
+test "Cycle 1 Track A: IC okind guards, getter IC GC/ABA, OSR soundness, concat order, forEach/apply, JSON hole, vm.Script" {
+    provide { std.sys.Host } {
+        let vm = Vm.new()
+        vm.expose_gc()
+
+        // 1. Proxy / Function / BoxedStr against primed IC_KIND_PROTO_MISSING & IC_KIND_SET_TRANSITION
+        let r1 = try vm.eval_script("
+            function readMissing(o) { return o.missingProp; }
+            function readName(o) { return o.name; }
+            function setProp(o, v) { o.freshProp = v; }
+            const n1 = Object.create(null);
+            const n2 = Object.create(null);
+            // Prime IC_KIND_PROTO_MISSING & IC_KIND_SET_TRANSITION on null-proto plain objects
+            readMissing(n1); readMissing(n2);
+            readName(n1); readName(n2);
+            setProp(Object.create(null), 1); setProp(Object.create(null), 2);
+            let trapSetVal = 0;
+            const px = new Proxy({}, {
+                get(t, k) { return k === 'missingProp' ? 42 : 99; },
+                set(t, k, v) { trapSetVal = v; return true; }
+            });
+            function myNamedFn() {}
+            const bs = new String('hi');
+            const pGet = readMissing(px);
+            const fnName = readName(myNamedFn);
+            setProp(px, 77);
+            setProp(myNamedFn, 88);
+            setProp(bs, 99);
+            [pGet, fnName, trapSetVal, myNamedFn.freshProp, bs.freshProp].join('|');
+        ")
+        match r1 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "42|myNamedFn|77|88|99"
+            .Err(_) => assert false
+        }
+
+        // 2. Getter IC after GC + recycled proto ObjId with a different getter
+        let r2 = try vm.eval_script("
+            function getX(o) { return o.x; }
+            let out = [];
+            {
+                let p1 = {};
+                Object.defineProperty(p1, 'x', { get() { return 111; }, configurable: true });
+                let o1 = Object.create(p1);
+                out.push(getX(o1));
+                out.push(getX(o1));
+                Object.defineProperty(p1, 'x', { get() { return 112; }, configurable: true });
+                out.push(getX(o1));
+            }
+            gc();
+            let junk = [];
+            for (let i = 0; i < 64; i++) {
+                let p = {};
+                const val = 200 + i;
+                Object.defineProperty(p, 'x', { get() { return val; }, configurable: true });
+                junk.push(Object.create(p));
+            }
+            out.push(getX(junk[0]));
+            out.push(getX(junk[63]));
+            out.join('|');
+        ")
+        match r2 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "111|111|112|200|263"
+            .Err(_) => assert false
+        }
+
+        // 3. NativeOsrLoop: OP_TO_NUMBER valueOf, ADD_LEN live len reg, re-entrant getter in structuredClone
+        let r3 = try vm.eval_script("
+            const path = require('node:path');
+            // 3a. ADD_LEN where `n = s.length` is read twice AND live after loop
+            let a = 0, b = 0, lastN = 0;
+            for (let i = 0; i < 60; i++) {
+                const s = path.join('/a', 'b', 'f' + (i & 7));
+                const n = s.length;
+                a = (a + n) | 0;
+                b = (b + n) | 0;
+                lastN = n;
+            }
+            // 3b. OP_TO_NUMBER on object with valueOf() inside compiled NativeOsrLoop
+            function osrToNum(x) {
+                let s = 0;
+                for (let i = 0; i < 40; i++) {
+                    const p = path.join('/x', 'y_' + (i & 3));
+                    s = (s + (+x) + p.length) | 0;
+                }
+                return s;
+            }
+            const voWarm = osrToNum(2);
+            let voCalls = 0;
+            const voObj = { valueOf() { voCalls++; return 5; } };
+            const voSum = osrToNum(voObj);
+            // 3c. Re-entrant getter inside structuredClone mutating promoted global let
+            let scSum = 0;
+            let scSrc = {};
+            Object.defineProperty(scSrc, 'val', {
+                enumerable: true,
+                get() {
+                    scSum += 10;
+                    return 1;
+                }
+            });
+            for (let i = 0; i < 40; i++) {
+                const cl = structuredClone(scSrc);
+                scSum += cl.val;
+            }
+            [a === b, a, lastN, voWarm, voCalls, voSum, scSum].join('|');
+        ")
+        match r3 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "true|420|7|320|40|440|440"
+            .Err(_) => assert false
+        }
+
+        // 4. OP_STR_CONCAT side-effect order with bitwise op after object toString()
+        let r4 = try vm.eval_script("
+            const log = [];
+            const objA = { toString() { log.push('a'); return 'A'; } };
+            const objB = { valueOf() { log.push('b'); return 3; } };
+            const s = objA + ':' + (objB & 7);
+            let errTag = '';
+            const sym = Symbol('s');
+            const thrower = { toString() { throw new Error('first'); } };
+            try {
+                const _x = thrower + ':' + (sym & 7);
+            } catch (e) {
+                errTag = e.message;
+            }
+            [s, log.join(','), errTag].join('|');
+        ")
+        match r4 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "A:3|a,b|first"
+            .Err(_) => assert false
+        }
+
+        // 5. Array.prototype.forEach mutating Array.prototype[1] inside callback
+        let r5 = try vm.eval_script("
+            const seen = [];
+            const arr = [10, , 30];
+            try {
+                arr.forEach(function(v, idx) {
+                    seen.push(idx + ':' + v);
+                    if (idx === 0) Array.prototype[1] = 20;
+                });
+            } finally {
+                delete Array.prototype[1];
+            }
+            seen.join(',');
+        ")
+        match r5 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "0:10,1:20,2:30"
+            .Err(_) => assert false
+        }
+
+        // 6. Function.prototype.apply with mutated arguments.length
+        let r6 = try vm.eval_script("
+            function collect() { return Array.prototype.slice.call(arguments).join(','); }
+            function shorten(a, b, c) {
+                arguments.length = 1;
+                return collect.apply(null, arguments);
+            }
+            function lengthen(a) {
+                arguments[1] = 99;
+                arguments.length = 2;
+                return collect.apply(null, arguments);
+            }
+            shorten(1, 2, 3) + '|' + lengthen(7);
+        ")
+        match r6 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "1|7,99"
+            .Err(_) => assert false
+        }
+
+        // 7. JSON.stringify sparse array hole with Array.prototype[0] = 42 after flat cache warm
+        let r7 = try vm.eval_script("
+            const warm = JSON.stringify({ a: [1, 2] });
+            let sparseJson = '';
+            try {
+                Array.prototype[0] = 42;
+                sparseJson = JSON.stringify({ a: [, 1] });
+            } finally {
+                delete Array.prototype[0];
+            }
+            warm + '|' + sparseJson;
+        ")
+        match r7 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "{\"a\":[1,2]}|{\"a\":[42,1]}"
+            .Err(_) => assert false
+        }
+
+        // 8. vm.Script with synthetic filename preserves Function.prototype.toString()
+        let r8 = try vm.eval_script("
+            const vmMod = require('node:vm');
+            const scr = new vmMod.Script(
+                'function helloSynthetic() { return 123; } helloSynthetic.toString();',
+                { filename: '/nonexistent/synthetic_script_98765.js' }
+            );
+            scr.runInThisContext();
+        ")
+        match r8 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "function helloSynthetic() { return 123; }"
+            .Err(_) => assert false
+        }
+
+        // 9. NativeOsrLoop block-scoped `const` (OP_LOAD_HOLE) must not clobber initialized constant
+        let r9 = try vm.eval_script("
+            const path = require('node:path');
+            let sum = 0;
+            for (let i = 0; i < 300; i++) {
+                const k = 7;
+                const p = path.join('/a', 'b');
+                sum += k + p.length;
+            }
+            sum;
+        ")
+        match r9 {
+            .Ok(v) => assert v.as_int32() == 3300
+            .Err(_) => assert false
+        }
+
+        // 10. Array.length must not hit proto IC primed by plain object with { length: 999 } prototype
+        let r10 = try vm.eval_script("
+            function getLen(o) { return o.length; }
+            const p = { length: 999 };
+            const plain = Object.create(p);
+            let a = 0;
+            for (let i = 0; i < 10; i++) a = getLen(plain);
+            const arr = [1, 2, 3];
+            Object.setPrototypeOf(arr, p);
+            a + '|' + getLen(arr);
+        ")
+        match r10 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "999|3"
+            .Err(_) => assert false
+        }
+
+        // 11. TypedArray.prototype / Uint8Array.prototype data-property length override & reparenting
+        let r11 = try vm.eval_script("
+            const u = new Uint8Array(4);
+            let before = 0;
+            for (let i = 0; i < 20; i++) before = u.length;
+            Object.defineProperty(Uint8Array.prototype, 'length', { value: 999, configurable: true, writable: true });
+            const afterDef = u.length;
+            delete Uint8Array.prototype.length;
+            const origProto = Object.getPrototypeOf(Uint8Array.prototype);
+            Object.setPrototypeOf(Uint8Array.prototype, Object.prototype);
+            const afterReparent = u.length;
+            Object.setPrototypeOf(Uint8Array.prototype, origProto);
+            before + '|' + afterDef + '|' + String(afterReparent);
+        ")
+        match r11 {
+            .Ok(v) => assert vmt_val_str(mut vm, v) == "4|999|undefined"
+            .Err(_) => assert false
+        }
+    }
+}

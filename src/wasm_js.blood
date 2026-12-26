@@ -535,7 +535,11 @@ priv fn wj_table_max(h: Heap, t_mid: u64) -> Option<u32> {
 priv fn wj_extract_wasm_fn(h: Heap, v: Val) -> Option<(u32, u32)> {
     if !v.is_object() { return .None }
     let oidx = v.as_id().to_u64()
-    if h.objects[oidx].kind != .BoundFn { return .None }
+    let kind = h.objects[oidx].kind
+    if kind == .Function {
+        return h.wasm_fn_meta.lookup(v.as_id())
+    }
+    if kind != .BoundFn { return .None }
     let bid = h.objects[oidx].extra_id.to_u64()
     let tgt = h.bound_fns[bid].target
     if h.objects[tgt.to_u64()].kind != .NativeFn { return .None }
@@ -658,6 +662,7 @@ priv fn wj_load_live_inst(
     }
     let imported_func_count = host_funcs.len().to_u32()
 
+    let def_cnt = mod.funcs.len()
     let inst = aorta.wasm.WasmInstance {
         module: mod,
         memories,
@@ -665,6 +670,9 @@ priv fn wj_load_live_inst(
         tables,
         host_funcs,
         imported_func_count,
+        jit_pool: .None,
+        jit_fns: Vec.filled<Option<aorta.wasm.WasmJitFn>>(def_cnt, .None),
+        jit_tried: Vec.filled<bool>(def_cnt, false),
     }
     (inst, orig_lens)
 }
@@ -896,6 +904,916 @@ priv fn wj_run_wasm_func(
 }
 
 // ============================================================================
+// Wasm -> Aorta Register Bytecode Lowerer (Zero-Overhead ARM64 JIT Fast Path!)
+// ============================================================================
+//
+// Lowers pure `i32` WebAssembly functions directly into an Aorta `BytecodeFunc`
+// backed by a real JS `.Function` closure (`is_ctor: false`, `is_arrow: true`).
+// On call #1 from JS, `vm_run_frames_jit` compiles it to native ARM64 machine
+// code via `aorta.jit.jit_compile_func` (`Int32Pure` with wrapping `| 0` fusion
+// and compare+branch fusion), eliminating `BoundFn` / `dispatch_native` / `Vec`
+// allocation / re-parsing overhead completely while preserving 100% bit-exact
+// Wasm 32-bit wrapping & JS `ToInt32` coercion semantics on fallback!
+
+@derive(Copy, Eq)
+priv enum WjLowVal {
+    Reg(u16)
+    Local(u16)
+    Const(i32)
+}
+
+@derive(Copy, Eq)
+priv struct WjLowCtrl {
+    kind: u8        // 0 = Func, 1 = Block, 2 = Loop, 3 = If
+    base_h: u32
+    result_arity: u32
+    start_pc: u32
+    else_jmp_pc: i32
+    if_false_pc: i32
+    has_else: bool
+    is_unreachable: bool
+    parent_unreachable: bool
+    then_unreachable: bool
+    had_branch: bool
+}
+
+@derive(Copy, Eq)
+priv struct WjLowPatch {
+    ins_pc: u32
+    ctrl_idx: u32
+    op: u8
+    reg_a: u16
+}
+
+priv fn wj_low_load(
+    mut bc: Vec<Instr>,
+    v: WjLowVal,
+    scratch: u16,
+) -> u16 {
+    match v {
+        WjLowVal.Reg(r) => r
+        WjLowVal.Local(l) => l
+        WjLowVal.Const(c) => {
+            bc.push(Instr.abx(OP_LOAD_INT, scratch, c))
+            scratch
+        }
+    }
+}
+
+priv fn wj_low_store_reg(mut bc: Vec<Instr>, v: WjLowVal, dst: u16) {
+    match v {
+        WjLowVal.Reg(r) => {
+            if r != dst { bc.push(Instr.abc(OP_MOV, dst, r, 0)) }
+        }
+        WjLowVal.Local(l) => {
+            if l != dst { bc.push(Instr.abc(OP_MOV, dst, l, 0)) }
+        }
+        WjLowVal.Const(c) => {
+            bc.push(Instr.abx(OP_LOAD_INT, dst, c))
+        }
+    }
+}
+
+priv fn wj_low_flush_local(
+    mut bc: Vec<Instr>,
+    mut st: Vec<WjLowVal>,
+    stack_base: u16,
+    li: u16,
+    limit: u64,
+) {
+    let lim = if limit < st.len() { limit } else { st.len() }
+    for i in 0..lim {
+        if st[i] == WjLowVal.Local(li) {
+            let sr = stack_base + i.to_u16()
+            bc.push(Instr.abc(OP_MOV, sr, li, 0))
+            st[i] = WjLowVal.Reg(sr)
+        }
+    }
+}
+
+priv fn wj_low_flush_all(
+    mut bc: Vec<Instr>,
+    mut st: Vec<WjLowVal>,
+    stack_base: u16,
+    limit: u64,
+) {
+    let lim = if limit < st.len() { limit } else { st.len() }
+    for i in 0..lim {
+        let sr = stack_base + i.to_u16()
+        if st[i] != WjLowVal.Reg(sr) {
+            wj_low_store_reg(mut bc, st[i], sr)
+            st[i] = WjLowVal.Reg(sr)
+        }
+    }
+}
+
+/// Lowers an eligible pure `i32` Wasm function into an Aorta `BytecodeFunc` (plus `has_self_call`).
+/// Returns `.None` if the function uses any opcode/type outside the exact-i32 subset.
+@overflow(wrap)
+priv fn wj_lower_wasm_i32_to_bytecode(
+    mod: aorta.wasm.WasmModule,
+    imported_func_count: u32,
+    func_idx: u32,
+    name_sid: u32,
+) -> Option<(BytecodeFunc, bool)> {
+    if func_idx < imported_func_count {
+        return .None
+    }
+    let bidx = (func_idx - imported_func_count).to_u64()
+    if bidx >= mod.funcs.len() || bidx >= mod.code.len() {
+        return .None
+    }
+    let tidx = mod.funcs[bidx].to_u64()
+    if tidx >= mod.types.len() {
+        return .None
+    }
+    let ft = mod.types[tidx]
+    let body = mod.code[bidx]
+
+    if ft.params.len() > 6 || ft.results.len() > 1 {
+        return .None
+    }
+    for i in 0..ft.params.len() {
+        if ft.params[i] != aorta.wasm.ValType.I32 { return .None }
+    }
+    if ft.results.len() == 1 && ft.results[0] != aorta.wasm.ValType.I32 {
+        return .None
+    }
+    for i in 0..body.locals.len() {
+        if body.locals[i] != aorta.wasm.ValType.I32 { return .None }
+    }
+    let total_locals = ft.params.len() + body.locals.len()
+    if total_locals > 24 || body.code.len() == 0 || body.code.len() > 256 {
+        return .None
+    }
+
+    // Quick pre-scan: check opcode eligibility & whether unsigned cmp / self-call are used
+    let uses_unsigned_cmp: bool = false
+    let has_self_call: bool = false
+    for i in 0..body.code.len() {
+        match body.code[i] {
+            aorta.wasm.Instr.Nop
+            | aorta.wasm.Instr.Else { .. }
+            | aorta.wasm.Instr.End
+            | aorta.wasm.Instr.Br(_)
+            | aorta.wasm.Instr.BrIf(_)
+            | aorta.wasm.Instr.Return
+            | aorta.wasm.Instr.Drop
+            | aorta.wasm.Instr.Select
+            | aorta.wasm.Instr.LocalGet(_)
+            | aorta.wasm.Instr.LocalSet(_)
+            | aorta.wasm.Instr.LocalTee(_)
+            | aorta.wasm.Instr.I32Const(_)
+            | aorta.wasm.Instr.I32Eqz
+            | aorta.wasm.Instr.I32Eq | aorta.wasm.Instr.I32Ne
+            | aorta.wasm.Instr.I32LtS | aorta.wasm.Instr.I32GtS
+            | aorta.wasm.Instr.I32LeS | aorta.wasm.Instr.I32GeS
+            | aorta.wasm.Instr.I32Add | aorta.wasm.Instr.I32Sub
+            | aorta.wasm.Instr.I32And | aorta.wasm.Instr.I32Or | aorta.wasm.Instr.I32Xor
+            | aorta.wasm.Instr.I32Shl | aorta.wasm.Instr.I32ShrS | aorta.wasm.Instr.I32ShrU => {}
+            aorta.wasm.Instr.I32LtU | aorta.wasm.Instr.I32GtU
+            | aorta.wasm.Instr.I32LeU | aorta.wasm.Instr.I32GeU => {
+                uses_unsigned_cmp = true
+            }
+            aorta.wasm.Instr.Block { param_arity, result_arity, .. }
+            | aorta.wasm.Instr.Loop { param_arity, result_arity, .. }
+            | aorta.wasm.Instr.If { param_arity, result_arity, .. } => {
+                if param_arity != 0 || result_arity > 1 { return .None }
+            }
+            aorta.wasm.Instr.Call(target_fidx) => {
+                if target_fidx != func_idx { return .None }
+                has_self_call = true
+            }
+            _ => { return .None }
+        }
+    }
+
+    // Register map (all < 64 so `jit_arm64` exact liveness & Peephole 3 fire!)
+    let next_r: u16 = total_locals.to_u16()
+    let r_zero: u16 = next_r; next_r += 1
+    let r_sign: u16 = next_r
+    if uses_unsigned_cmp { next_r += 1 }
+    let r_self: u16 = next_r
+    if has_self_call { next_r += 1 }
+    let r_tmp0: u16 = next_r; next_r += 1
+    let r_tmp1: u16 = next_r; next_r += 1
+    let stack_base: u16 = next_r
+    let max_stack_allowed: u32 = if stack_base < 60 { (60 - stack_base).to_u32() } else { 0 }
+    if max_stack_allowed < 6 {
+        return .None
+    }
+
+    let bc: Vec<Instr> = Vec.with_capacity(body.code.len() * 2 + 16)
+
+    // Prologue: coerce params via `| 0` (`ToInt32`), zero-init declared locals, init constants
+    for p in 0..ft.params.len() {
+        let pr = p.to_u16()
+        bc.push(Instr.abx(OP_LOAD_INT, r_zero, 0))
+        bc.push(Instr.abc(OP_BIT_OR, pr, pr, r_zero))
+    }
+    for l in ft.params.len()..total_locals {
+        bc.push(Instr.abx(OP_LOAD_INT, l.to_u16(), 0))
+    }
+    if uses_unsigned_cmp {
+        bc.push(Instr.abx(OP_LOAD_INT, r_sign, 0x8000_0000u32.to_i32()))
+    }
+    if has_self_call {
+        bc.push(Instr.abc(OP_GET_UPVAL, r_self, 0, 0))
+    }
+
+    let st: Vec<WjLowVal> = Vec.with_capacity(16)
+    let max_depth: u32 = 0
+    let ctrl: Vec<WjLowCtrl> = [
+        WjLowCtrl {
+            kind: 0,
+            base_h: 0,
+            result_arity: ft.results.len().to_u32(),
+            start_pc: 0,
+            else_jmp_pc: -1,
+            if_false_pc: -1,
+            has_else: false,
+            is_unreachable: false,
+            parent_unreachable: false,
+            then_unreachable: false,
+            had_branch: false,
+        }
+    ]
+    let patches: Vec<WjLowPatch> = []
+    let ret_patches: Vec<u32> = []
+    let has_ret_result = ft.results.len() == 1
+
+    let pc: u64 = 0
+    let code = body.code
+    while pc < code.len() {
+        if ctrl.len() == 0 { return .None }
+        let ins = code[pc]
+        let top_ci = ctrl.len() - 1
+
+        if ctrl[top_ci].is_unreachable {
+            match ins {
+                aorta.wasm.Instr.Block { result_arity, .. } => {
+                    ctrl.push(WjLowCtrl {
+                        kind: 1, base_h: st.len().to_u32(), result_arity,
+                        start_pc: bc.len().to_u32(), else_jmp_pc: -1, if_false_pc: -1,
+                        has_else: false, is_unreachable: true, parent_unreachable: true,
+                        then_unreachable: false, had_branch: false,
+                    })
+                }
+                aorta.wasm.Instr.Loop { result_arity, .. } => {
+                    ctrl.push(WjLowCtrl {
+                        kind: 2, base_h: st.len().to_u32(), result_arity,
+                        start_pc: bc.len().to_u32(), else_jmp_pc: -1, if_false_pc: -1,
+                        has_else: false, is_unreachable: true, parent_unreachable: true,
+                        then_unreachable: false, had_branch: false,
+                    })
+                }
+                aorta.wasm.Instr.If { result_arity, else_pc, .. } => {
+                    ctrl.push(WjLowCtrl {
+                        kind: 3, base_h: st.len().to_u32(), result_arity,
+                        start_pc: bc.len().to_u32(), else_jmp_pc: -1, if_false_pc: -1,
+                        has_else: else_pc != 0, is_unreachable: true, parent_unreachable: true,
+                        then_unreachable: false, had_branch: false,
+                    })
+                }
+                aorta.wasm.Instr.Else { .. } => {
+                    ctrl[top_ci].then_unreachable = true
+                    if !ctrl[top_ci].parent_unreachable {
+                        if ctrl[top_ci].if_false_pc >= 0 {
+                            let fp = ctrl[top_ci].if_false_pc.to_u64()
+                            let orig = bc[fp]
+                            bc[fp] = Instr.abx(orig.op(), orig.a(), bc.len().to_i32())
+                        }
+                        ctrl[top_ci].is_unreachable = false
+                        while st.len().to_u32() > ctrl[top_ci].base_h { let _ = try st.pop() }
+                    }
+                }
+                aorta.wasm.Instr.End => {
+                    let popped = ctrl[top_ci]
+                    let ci_id = top_ci.to_u32()
+                    let _ = try ctrl.pop()
+                    while st.len().to_u32() > popped.base_h { let _ = try st.pop() }
+                    let end_target = bc.len().to_i32()
+                    if popped.kind == 0 {
+                        pc += 1
+                        continue
+                    }
+                    if !popped.parent_unreachable {
+                        if popped.kind == 3 && !popped.has_else && popped.if_false_pc >= 0 {
+                            let fp = popped.if_false_pc.to_u64()
+                            let orig = bc[fp]
+                            bc[fp] = Instr.abx(orig.op(), orig.a(), end_target)
+                        }
+                        if popped.else_jmp_pc >= 0 {
+                            bc[popped.else_jmp_pc.to_u64()] = Instr.abx(OP_JMP, 0, end_target)
+                        }
+                        for pi in 0..patches.len() {
+                            if patches[pi].ctrl_idx == ci_id {
+                                let p = patches[pi]
+                                bc[p.ins_pc.to_u64()] = Instr.abx(p.op, p.reg_a, end_target)
+                                patches[pi].ctrl_idx = 0xFFFF_FFFFu32
+                            }
+                        }
+                    }
+                    let reachable_after = if popped.parent_unreachable {
+                        false
+                    } else if popped.kind == 3 && !popped.has_else {
+                        true
+                    } else if popped.kind == 3 {
+                        !popped.then_unreachable || popped.had_branch
+                    } else if popped.kind == 1 {
+                        popped.had_branch
+                    } else {
+                        false
+                    }
+                    if reachable_after {
+                        if popped.result_arity == 1 {
+                            st.push(WjLowVal.Reg(stack_base + popped.base_h.to_u16()))
+                            if st.len().to_u32() > max_depth { max_depth = st.len().to_u32() }
+                        }
+                        ctrl[ctrl.len() - 1].is_unreachable = false
+                    } else {
+                        ctrl[ctrl.len() - 1].is_unreachable = true
+                    }
+                }
+                _ => {}
+            }
+            pc += 1
+            continue
+        }
+
+        match ins {
+            aorta.wasm.Instr.Nop => {}
+            aorta.wasm.Instr.Block { result_arity, .. } => {
+                wj_low_flush_all(mut bc, mut st, stack_base, st.len())
+                ctrl.push(WjLowCtrl {
+                    kind: 1, base_h: st.len().to_u32(), result_arity,
+                    start_pc: bc.len().to_u32(), else_jmp_pc: -1, if_false_pc: -1,
+                    has_else: false, is_unreachable: false, parent_unreachable: false,
+                    then_unreachable: false, had_branch: false,
+                })
+            }
+            aorta.wasm.Instr.Loop { result_arity, .. } => {
+                wj_low_flush_all(mut bc, mut st, stack_base, st.len())
+                ctrl.push(WjLowCtrl {
+                    kind: 2, base_h: st.len().to_u32(), result_arity,
+                    start_pc: bc.len().to_u32(), else_jmp_pc: -1, if_false_pc: -1,
+                    has_else: false, is_unreachable: false, parent_unreachable: false,
+                    then_unreachable: false, had_branch: false,
+                })
+            }
+            aorta.wasm.Instr.If { result_arity, else_pc, .. } => {
+                if st.len() == 0 { return .None }
+                let cond_v = st[st.len() - 1]; let _ = try st.pop()
+                wj_low_flush_all(mut bc, mut st, stack_base, st.len())
+                let cr = wj_low_load(mut bc, cond_v, r_tmp0)
+                let fp = bc.len().to_i32()
+                bc.push(Instr.abx(OP_JMP_FALSE, cr, 0))
+                ctrl.push(WjLowCtrl {
+                    kind: 3, base_h: st.len().to_u32(), result_arity,
+                    start_pc: bc.len().to_u32(), else_jmp_pc: -1, if_false_pc: fp,
+                    has_else: else_pc != 0, is_unreachable: false, parent_unreachable: false,
+                    then_unreachable: false, had_branch: false,
+                })
+            }
+            aorta.wasm.Instr.Else { .. } => {
+                if ctrl[top_ci].kind != 3 { return .None }
+                if ctrl[top_ci].result_arity == 1 {
+                    if st.len() == 0 { return .None }
+                    let val = st[st.len() - 1]; let _ = try st.pop()
+                    wj_low_store_reg(mut bc, val, stack_base + ctrl[top_ci].base_h.to_u16())
+                }
+                let ej = bc.len().to_i32()
+                bc.push(Instr.abx(OP_JMP, 0, 0))
+                ctrl[top_ci].else_jmp_pc = ej
+                if ctrl[top_ci].if_false_pc >= 0 {
+                    let fp = ctrl[top_ci].if_false_pc.to_u64()
+                    let orig = bc[fp]
+                    bc[fp] = Instr.abx(orig.op(), orig.a(), bc.len().to_i32())
+                }
+                while st.len().to_u32() > ctrl[top_ci].base_h { let _ = try st.pop() }
+            }
+            aorta.wasm.Instr.End => {
+                let popped = ctrl[top_ci]
+                let ci_id = top_ci.to_u32()
+                let _ = try ctrl.pop()
+                if popped.kind == 0 {
+                    if popped.result_arity == 1 {
+                        if st.len() == 0 { return .None }
+                        let val = st[st.len() - 1]; let _ = try st.pop()
+                        let rr = wj_low_load(mut bc, val, r_tmp0)
+                        bc.push(Instr.abc(OP_RETURN, rr, 0, 0))
+                    } else {
+                        bc.push(Instr.abc(OP_RETURN_UNDEF, 0, 0, 0))
+                    }
+                    pc += 1
+                    continue
+                }
+                if popped.result_arity == 1 {
+                    if st.len() == 0 { return .None }
+                    let val = st[st.len() - 1]; let _ = try st.pop()
+                    wj_low_store_reg(mut bc, val, stack_base + popped.base_h.to_u16())
+                }
+                let end_target = bc.len().to_i32()
+                if popped.kind == 3 && !popped.has_else && popped.if_false_pc >= 0 {
+                    let fp = popped.if_false_pc.to_u64()
+                    let orig = bc[fp]
+                    bc[fp] = Instr.abx(orig.op(), orig.a(), end_target)
+                }
+                if popped.else_jmp_pc >= 0 {
+                    bc[popped.else_jmp_pc.to_u64()] = Instr.abx(OP_JMP, 0, end_target)
+                }
+                for pi in 0..patches.len() {
+                    if patches[pi].ctrl_idx == ci_id {
+                        let p = patches[pi]
+                        bc[p.ins_pc.to_u64()] = Instr.abx(p.op, p.reg_a, end_target)
+                        patches[pi].ctrl_idx = 0xFFFF_FFFFu32
+                    }
+                }
+                while st.len().to_u32() > popped.base_h { let _ = try st.pop() }
+                if popped.result_arity == 1 {
+                    st.push(WjLowVal.Reg(stack_base + popped.base_h.to_u16()))
+                    if st.len().to_u32() > max_depth { max_depth = st.len().to_u32() }
+                }
+            }
+            aorta.wasm.Instr.Br(depth) => {
+                if depth.to_u64() >= ctrl.len() { return .None }
+                let tidx = ctrl.len() - 1 - depth.to_u64()
+                let tgt = ctrl[tidx]
+                if tgt.kind == 2 {
+                    bc.push(Instr.abx(OP_JMP, 0, tgt.start_pc.to_i32()))
+                } else if tgt.kind == 0 {
+                    if has_ret_result {
+                        if st.len() == 0 { return .None }
+                        let val = st[st.len() - 1]
+                        let rr = wj_low_load(mut bc, val, r_tmp0)
+                        bc.push(Instr.abc(OP_RETURN, rr, 0, 0))
+                    } else {
+                        bc.push(Instr.abc(OP_RETURN_UNDEF, 0, 0, 0))
+                    }
+                } else {
+                    ctrl[tidx].had_branch = true
+                    if tgt.result_arity == 1 {
+                        if st.len() == 0 { return .None }
+                        let val = st[st.len() - 1]
+                        wj_low_store_reg(mut bc, val, stack_base + tgt.base_h.to_u16())
+                    }
+                    let jpc = bc.len().to_u32()
+                    bc.push(Instr.abx(OP_JMP, 0, 0))
+                    patches.push(WjLowPatch { ins_pc: jpc, ctrl_idx: tidx.to_u32(), op: OP_JMP, reg_a: 0 })
+                }
+                ctrl[top_ci].is_unreachable = true
+            }
+            aorta.wasm.Instr.BrIf(depth) => {
+                if st.len() == 0 || depth.to_u64() >= ctrl.len() { return .None }
+                let cond_v = st[st.len() - 1]; let _ = try st.pop()
+                let tidx = ctrl.len() - 1 - depth.to_u64()
+                let tgt = ctrl[tidx]
+                let cr = wj_low_load(mut bc, cond_v, r_tmp0)
+                if tgt.kind == 2 {
+                    bc.push(Instr.abx(OP_JMP_TRUE, cr, tgt.start_pc.to_i32()))
+                } else if tgt.kind == 0 {
+                    let skip_pc = bc.len()
+                    bc.push(Instr.abx(OP_JMP_FALSE, cr, 0))
+                    if has_ret_result {
+                        if st.len() == 0 { return .None }
+                        let val = st[st.len() - 1]
+                        let rr = wj_low_load(mut bc, val, r_tmp0)
+                        bc.push(Instr.abc(OP_RETURN, rr, 0, 0))
+                    } else {
+                        bc.push(Instr.abc(OP_RETURN_UNDEF, 0, 0, 0))
+                    }
+                    bc[skip_pc] = Instr.abx(OP_JMP_FALSE, cr, bc.len().to_i32())
+                } else if tgt.result_arity == 0 {
+                    ctrl[tidx].had_branch = true
+                    let jpc = bc.len().to_u32()
+                    bc.push(Instr.abx(OP_JMP_TRUE, cr, 0))
+                    patches.push(WjLowPatch { ins_pc: jpc, ctrl_idx: tidx.to_u32(), op: OP_JMP_TRUE, reg_a: cr })
+                } else {
+                    ctrl[tidx].had_branch = true
+                    let skip_pc = bc.len()
+                    bc.push(Instr.abx(OP_JMP_FALSE, cr, 0))
+                    if st.len() == 0 { return .None }
+                    let val = st[st.len() - 1]
+                    wj_low_store_reg(mut bc, val, stack_base + tgt.base_h.to_u16())
+                    let jpc = bc.len().to_u32()
+                    bc.push(Instr.abx(OP_JMP, 0, 0))
+                    patches.push(WjLowPatch { ins_pc: jpc, ctrl_idx: tidx.to_u32(), op: OP_JMP, reg_a: 0 })
+                    bc[skip_pc] = Instr.abx(OP_JMP_FALSE, cr, bc.len().to_i32())
+                }
+            }
+            aorta.wasm.Instr.Return => {
+                if has_ret_result {
+                    if st.len() == 0 { return .None }
+                    let val = st[st.len() - 1]; let _ = try st.pop()
+                    let rr = wj_low_load(mut bc, val, r_tmp0)
+                    bc.push(Instr.abc(OP_RETURN, rr, 0, 0))
+                } else {
+                    bc.push(Instr.abc(OP_RETURN_UNDEF, 0, 0, 0))
+                }
+                ctrl[top_ci].is_unreachable = true
+            }
+            aorta.wasm.Instr.Call(_) => {
+                let pcnt = ft.params.len()
+                if st.len() < pcnt { return .None }
+                let arg_vals: [WjLowVal; 6] = [WjLowVal.Const(0); 6]
+                let k = pcnt
+                while k > 0 {
+                    k -= 1
+                    arg_vals[k] = st[st.len() - 1]
+                    let _ = try st.pop()
+                }
+                let live_below = st.len()
+                let arg_base = stack_base + live_below.to_u16()
+                if live_below.to_u32() + pcnt.to_u32() + 1 > max_stack_allowed { return .None }
+                for i in 0..pcnt {
+                    wj_low_store_reg(mut bc, arg_vals[i], arg_base + i.to_u16())
+                }
+                let dst = arg_base
+                bc.push(Instr.abcf(OP_CALL, dst, r_self, arg_base, pcnt.to_u8()))
+                let need_d = live_below.to_u32() + (if pcnt > 0 { pcnt.to_u32() } else { 1 })
+                if need_d > max_depth { max_depth = need_d }
+                if has_ret_result {
+                    st.push(WjLowVal.Reg(dst))
+                }
+            }
+            aorta.wasm.Instr.Drop => {
+                if st.len() == 0 { return .None }
+                let _ = try st.pop()
+            }
+            aorta.wasm.Instr.Select => {
+                if st.len() < 3 { return .None }
+                let cv = st[st.len() - 1]; let _ = try st.pop()
+                let v2 = st[st.len() - 1]; let _ = try st.pop()
+                let v1 = st[st.len() - 1]; let _ = try st.pop()
+                let dst = stack_base + st.len().to_u16()
+                let cr = wj_low_load(mut bc, cv, r_tmp0)
+                let jf_pc = bc.len()
+                bc.push(Instr.abx(OP_JMP_FALSE, cr, 0))
+                wj_low_store_reg(mut bc, v1, dst)
+                let jd_pc = bc.len()
+                bc.push(Instr.abx(OP_JMP, 0, 0))
+                bc[jf_pc] = Instr.abx(OP_JMP_FALSE, cr, bc.len().to_i32())
+                wj_low_store_reg(mut bc, v2, dst)
+                bc[jd_pc] = Instr.abx(OP_JMP, 0, bc.len().to_i32())
+                st.push(WjLowVal.Reg(dst))
+                if st.len().to_u32() > max_depth { max_depth = st.len().to_u32() }
+            }
+            aorta.wasm.Instr.LocalGet(li) => {
+                st.push(WjLowVal.Local(li.to_u16()))
+                if st.len().to_u32() > max_depth { max_depth = st.len().to_u32() }
+            }
+            aorta.wasm.Instr.LocalSet(li) => {
+                if st.len() == 0 { return .None }
+                let val = st[st.len() - 1]; let _ = try st.pop()
+                let lr = li.to_u16()
+                wj_low_flush_local(mut bc, mut st, stack_base, lr, st.len())
+                wj_low_store_reg(mut bc, val, lr)
+            }
+            aorta.wasm.Instr.LocalTee(li) => {
+                if st.len() == 0 { return .None }
+                let val = st[st.len() - 1]
+                let lr = li.to_u16()
+                wj_low_flush_local(mut bc, mut st, stack_base, lr, st.len() - 1)
+                wj_low_store_reg(mut bc, val, lr)
+                st[st.len() - 1] = WjLowVal.Local(lr)
+            }
+            aorta.wasm.Instr.I32Const(v) => {
+                st.push(WjLowVal.Const(v))
+                if st.len().to_u32() > max_depth { max_depth = st.len().to_u32() }
+            }
+
+            // Wrapping i32.add / i32.sub (emitted as `ADD/SUB; LOAD_INT 0; BIT_OR` so `jit_arm64`
+            // `match_wrapping_or_zero` fuses into a SINGLE unguarded wrapping `add w`/`sub w`!)
+            aorta.wasm.Instr.I32Add | aorta.wasm.Instr.I32Sub => {
+                if st.len() < 2 { return .None }
+                let vb = st[st.len() - 1]; let _ = try st.pop()
+                let va = st[st.len() - 1]; let _ = try st.pop()
+                let is_sub = ins == aorta.wasm.Instr.I32Sub
+
+                // Check for immediate LocalSet / LocalTee fusion!
+                let dst_local: Option<(u16, bool)> = .None
+                if pc + 1 < code.len() {
+                    match code[pc + 1] {
+                        aorta.wasm.Instr.LocalSet(li) => {
+                            let lr = li.to_u16()
+                            wj_low_flush_local(mut bc, mut st, stack_base, lr, st.len())
+                            dst_local = .Some((lr, false))
+                        }
+                        aorta.wasm.Instr.LocalTee(li) => {
+                            let lr = li.to_u16()
+                            wj_low_flush_local(mut bc, mut st, stack_base, lr, st.len())
+                            dst_local = .Some((lr, true))
+                        }
+                        _ => {}
+                    }
+                }
+                let dst = match dst_local {
+                    .Some((lr, _)) => lr
+                    .None => stack_base + st.len().to_u16()
+                }
+                if vb is WjLowVal.Const(cv) {
+                    if cv >= -32768 && cv <= 32767 {
+                        let ra = wj_low_load(mut bc, va, r_tmp0)
+                        let op_imm = if is_sub { OP_SUB_INT_IMM } else { OP_ADD_INT_IMM }
+                        bc.push(Instr.abc(op_imm, r_tmp0, ra, cv.to_i16().to_u16()))
+                    } else {
+                        let ra = wj_low_load(mut bc, va, r_tmp0)
+                        let rb = wj_low_load(mut bc, vb, r_tmp1)
+                        bc.push(Instr.abc(if is_sub { OP_SUB } else { OP_ADD }, r_tmp0, ra, rb))
+                    }
+                } else {
+                    let ra = wj_low_load(mut bc, va, r_tmp0)
+                    let rb = wj_low_load(mut bc, vb, r_tmp1)
+                    bc.push(Instr.abc(if is_sub { OP_SUB } else { OP_ADD }, r_tmp0, ra, rb))
+                }
+                bc.push(Instr.abx(OP_LOAD_INT, r_zero, 0))
+                bc.push(Instr.abc(OP_BIT_OR, dst, r_tmp0, r_zero))
+
+                match dst_local {
+                    .Some((lr, is_tee)) => {
+                        pc += 1
+                        if is_tee {
+                            st.push(WjLowVal.Local(lr))
+                            if st.len().to_u32() > max_depth { max_depth = st.len().to_u32() }
+                        }
+                    }
+                    .None => {
+                        st.push(WjLowVal.Reg(dst))
+                        if st.len().to_u32() > max_depth { max_depth = st.len().to_u32() }
+                    }
+                }
+            }
+
+            // Bitwise & shifts
+            aorta.wasm.Instr.I32And | aorta.wasm.Instr.I32Or | aorta.wasm.Instr.I32Xor
+            | aorta.wasm.Instr.I32Shl | aorta.wasm.Instr.I32ShrS | aorta.wasm.Instr.I32ShrU => {
+                if st.len() < 2 { return .None }
+                let vb = st[st.len() - 1]; let _ = try st.pop()
+                let va = st[st.len() - 1]; let _ = try st.pop()
+                let dst = stack_base + st.len().to_u16()
+                let ra = wj_low_load(mut bc, va, r_tmp0)
+                let rb = wj_low_load(mut bc, vb, r_tmp1)
+                match ins {
+                    aorta.wasm.Instr.I32And => bc.push(Instr.abc(OP_BIT_AND, dst, ra, rb))
+                    aorta.wasm.Instr.I32Or => bc.push(Instr.abc(OP_BIT_OR, dst, ra, rb))
+                    aorta.wasm.Instr.I32Xor => bc.push(Instr.abc(OP_BIT_XOR, dst, ra, rb))
+                    aorta.wasm.Instr.I32Shl => bc.push(Instr.abc(OP_SHL, dst, ra, rb))
+                    aorta.wasm.Instr.I32ShrS => bc.push(Instr.abc(OP_SHR, dst, ra, rb))
+                    _ => {
+                        bc.push(Instr.abc(OP_USHR, r_tmp0, ra, rb))
+                        bc.push(Instr.abx(OP_LOAD_INT, r_zero, 0))
+                        bc.push(Instr.abc(OP_BIT_OR, dst, r_tmp0, r_zero))
+                    }
+                }
+                st.push(WjLowVal.Reg(dst))
+                if st.len().to_u32() > max_depth { max_depth = st.len().to_u32() }
+            }
+
+            // Comparisons (with Peephole 3 cmp+branch fusion for BrIf / If!)
+            aorta.wasm.Instr.I32Eqz
+            | aorta.wasm.Instr.I32Eq | aorta.wasm.Instr.I32Ne
+            | aorta.wasm.Instr.I32LtS | aorta.wasm.Instr.I32LtU
+            | aorta.wasm.Instr.I32GtS | aorta.wasm.Instr.I32GtU
+            | aorta.wasm.Instr.I32LeS | aorta.wasm.Instr.I32LeU
+            | aorta.wasm.Instr.I32GeS | aorta.wasm.Instr.I32GeU => {
+                // Check if immediately followed by `If` so we flush before the compare
+                let next_is_if = pc + 1 < code.len() && (code[pc + 1] is aorta.wasm.Instr.If { .. })
+                let cmp_reg: u16 = r_tmp0
+                if ins == aorta.wasm.Instr.I32Eqz {
+                    if st.len() == 0 { return .None }
+                    let va = st[st.len() - 1]; let _ = try st.pop()
+                    if next_is_if { wj_low_flush_all(mut bc, mut st, stack_base, st.len()) }
+                    let ra = wj_low_load(mut bc, va, r_tmp0)
+                    bc.push(Instr.abx(OP_LOAD_INT, r_zero, 0))
+                    bc.push(Instr.abc(OP_STRICT_EQ, cmp_reg, ra, r_zero))
+                } else {
+                    if st.len() < 2 { return .None }
+                    let vb = st[st.len() - 1]; let _ = try st.pop()
+                    let va = st[st.len() - 1]; let _ = try st.pop()
+                    if next_is_if { wj_low_flush_all(mut bc, mut st, stack_base, st.len()) }
+                    let ra = wj_low_load(mut bc, va, r_tmp0)
+                    let rb = wj_low_load(mut bc, vb, r_tmp1)
+                    let is_unsigned = ins == aorta.wasm.Instr.I32LtU
+                        || ins == aorta.wasm.Instr.I32GtU
+                        || ins == aorta.wasm.Instr.I32LeU
+                        || ins == aorta.wasm.Instr.I32GeU
+                    let lhs_r = ra
+                    let rhs_r = rb
+                    if is_unsigned {
+                        bc.push(Instr.abc(OP_BIT_XOR, r_tmp0, ra, r_sign))
+                        bc.push(Instr.abc(OP_BIT_XOR, r_tmp1, rb, r_sign))
+                        lhs_r = r_tmp0
+                        rhs_r = r_tmp1
+                    }
+                    let cmp_op: u8 = match ins {
+                        aorta.wasm.Instr.I32Eq => OP_STRICT_EQ
+                        aorta.wasm.Instr.I32Ne => OP_STRICT_NE
+                        aorta.wasm.Instr.I32LtS | aorta.wasm.Instr.I32LtU => OP_LT
+                        aorta.wasm.Instr.I32GtS | aorta.wasm.Instr.I32GtU => OP_GT
+                        aorta.wasm.Instr.I32LeS | aorta.wasm.Instr.I32LeU => OP_LE
+                        _ => OP_GE
+                    }
+                    bc.push(Instr.abc(cmp_op, cmp_reg, lhs_r, rhs_r))
+                }
+
+                // Try fusing with immediately following `BrIf` (loop or void block) or `If`
+                let consumed_next: bool = false
+                if pc + 1 < code.len() {
+                    match code[pc + 1] {
+                        aorta.wasm.Instr.BrIf(depth) => {
+                            if depth.to_u64() < ctrl.len() {
+                                let tidx = ctrl.len() - 1 - depth.to_u64()
+                                let tgt = ctrl[tidx]
+                                if tgt.kind == 2 {
+                                    bc.push(Instr.abx(OP_JMP_TRUE, cmp_reg, tgt.start_pc.to_i32()))
+                                    consumed_next = true
+                                } else if tgt.kind != 0 && tgt.result_arity == 0 {
+                                    ctrl[tidx].had_branch = true
+                                    let jpc = bc.len().to_u32()
+                                    bc.push(Instr.abx(OP_JMP_TRUE, cmp_reg, 0))
+                                    patches.push(WjLowPatch { ins_pc: jpc, ctrl_idx: tidx.to_u32(), op: OP_JMP_TRUE, reg_a: cmp_reg })
+                                    consumed_next = true
+                                }
+                            }
+                        }
+                        aorta.wasm.Instr.If { result_arity, else_pc, .. } => {
+                            let fp = bc.len().to_i32()
+                            bc.push(Instr.abx(OP_JMP_FALSE, cmp_reg, 0))
+                            ctrl.push(WjLowCtrl {
+                                kind: 3, base_h: st.len().to_u32(), result_arity,
+                                start_pc: bc.len().to_u32(), else_jmp_pc: -1, if_false_pc: fp,
+                                has_else: else_pc != 0, is_unreachable: false, parent_unreachable: false,
+                                then_unreachable: false, had_branch: false,
+                            })
+                            consumed_next = true
+                        }
+                        _ => {}
+                    }
+                }
+                if consumed_next {
+                    pc += 1
+                } else {
+                    // Convert RS_BOOL -> RS_NUM (0 or 1) so `Int32Pure` never sees RS_BOOL in ALU ops
+                    let dst = stack_base + st.len().to_u16()
+                    let jf = bc.len()
+                    bc.push(Instr.abx(OP_JMP_FALSE, cmp_reg, 0))
+                    bc.push(Instr.abx(OP_LOAD_INT, dst, 1))
+                    let jd = bc.len()
+                    bc.push(Instr.abx(OP_JMP, 0, 0))
+                    bc[jf] = Instr.abx(OP_JMP_FALSE, cmp_reg, bc.len().to_i32())
+                    bc.push(Instr.abx(OP_LOAD_INT, dst, 0))
+                    bc[jd] = Instr.abx(OP_JMP, 0, bc.len().to_i32())
+                    st.push(WjLowVal.Reg(dst))
+                    if st.len().to_u32() > max_depth { max_depth = st.len().to_u32() }
+                }
+            }
+
+            _ => { return .None }
+        }
+
+        if max_depth > max_stack_allowed {
+            return .None
+        }
+        pc += 1
+    }
+
+    let _ = ret_patches
+    if ctrl.len() != 0 || bc.len() == 0 || bc.len() > 500 {
+        return .None
+    }
+    let reg_count = stack_base + max_depth.to_u16() + 1
+    if reg_count > 64 {
+        return .None
+    }
+
+    let upval_descs: Vec<UpvalDesc> = if has_self_call {
+        [UpvalDesc { is_local: false, index: 0 }]
+    } else {
+        []
+    }
+
+    let bf = BytecodeFunc {
+        name: name_sid,
+        source_text: "function () { [native code] }",
+        param_count: ft.params.len().to_u16(),
+        reg_count,
+        is_strict: true,
+        is_arrow: true,
+        is_async: false,
+        is_generator: false,
+        code: move bc,
+        consts: [],
+        ic_keys: [],
+        upval_descs: move upval_descs,
+        handlers: [],
+        call_count: 0,
+        backedge_count: 0,
+        jit_entry: 0,
+        jit_failed: false,
+    }
+    .Some((move bf, has_self_call))
+}
+
+priv fn wj_make_lowered_exported_fn(
+    mut vm: Vm,
+    inst_obj: u32,
+    func_idx: u32,
+    arity: u16,
+    name_sid: u32,
+    move bf: BytecodeFunc,
+    has_self_call: bool,
+) -> u32 {
+    let bf_idx = vm.funcs.len().to_u32()
+    vm.funcs.push(move bf)
+    vm.ics.push([])
+    vm.jit_fns.push(.None)
+    vm.jit_fn_tried.push(false)
+    vm.func_debugs.push(FuncDebug {
+        script_id: 0xFFFF_FFFF
+        enclosing_offset: 0
+        inferred_name: ""
+        pc_off_start: 0
+        pc_off_len: 0
+    })
+
+    let fn_obj = vm.heap.alloc_closure(bf_idx, [], NO_OBJ, false, name_sid, arity)
+    if has_self_call {
+        let uid = vm.heap.upvalues.len().to_u32()
+        vm.heap.upvalues.push(.Closed { val: Val.object(fn_obj) })
+        let cid = vm.heap.objects[fn_obj.to_u64()].extra_id.to_u64()
+        vm.heap.closures[cid].upvalues.push(uid)
+    }
+    // Store `(inst_obj, func_idx)` in internal GC-traced `wasm_fn_meta` table (never JS-visible `elements`).
+    vm.heap.wasm_fn_meta.insert(fn_obj, (inst_obj, func_idx))
+    let _ = vm.heap.define_own_data_prop(fn_obj, prop_key_str(STR_LENGTH), Val.int32(arity.to_i32()), ATTR_CONFIGURABLE)
+    let _ = vm.heap.define_own_data_prop(fn_obj, prop_key_str(STR_NAME), Val.string(name_sid), ATTR_CONFIGURABLE)
+    fn_obj
+}
+
+/// Zero-allocation fast path for leaf pure-`i32` Wasm exports (works identically in both
+/// synchronous JS and async/top-level-`await` microtask continuations!).
+@overflow(wrap)
+priv fn wj_try_fast_export_call(
+    mut vm: Vm,
+    inst_obj: u32,
+    func_idx: u32,
+    all_args: [Val],
+) -> Option<Val> needs { std.sys.Host } fails { JsThrow } {
+    let .Some(imid) = wj_get_tagged_mid(vm.heap, Val.object(inst_obj), WJ_TAG_INSTANCE) else {
+        return .None
+    }
+    if vm.heap.maps[imid].entries.len() <= 7 {
+        return .None
+    }
+    let fast_arr_v = vm.heap.maps[imid].entries[7].value
+    if !fast_arr_v.is_object() {
+        return .None
+    }
+    let fast_arr_oid = fast_arr_v.as_id().to_u64()
+    let fidx_u = func_idx.to_u64()
+    if fidx_u >= vm.heap.objects[fast_arr_oid].elements.len() {
+        return .None
+    }
+    let ab_val = vm.heap.objects[fast_arr_oid].elements[fidx_u]
+    if !ab_val.is_object() {
+        return .None
+    }
+    let bid = vm.heap.objects[ab_val.as_id().to_u64()].extra_id.to_u64()
+    if bid >= vm.heap.buffers.len() || vm.heap.buffers[bid].data.len() < 12 {
+        return .None
+    }
+    let pcnt = vm.heap.buffers[bid].data[0].to_u64()
+    let has_ret = vm.heap.buffers[bid].data[2] != 0
+
+    let raw_args: [i32; 8] = [0i32; 8]
+    for i in 0..pcnt {
+        let av = if i + 1 < all_args.len() { all_args[i + 1] } else { Val.undefined() }
+        if av.is_int32() {
+            raw_args[i] = av.as_int32()
+        } else if av.is_undefined() {
+            raw_args[i] = 0i32
+        } else if av.is_number() {
+            raw_args[i] = js_to_int32(av.as_number())
+        } else {
+            let n = vm_to_number(mut vm, av)?
+            raw_args[i] = js_to_int32(n)
+        }
+    }
+
+    if aorta.wasm.wasm_fast_exec_i32(vm.heap.buffers[bid].data.view_of(), raw_args) is .Some(res) {
+        return .Some(if has_ret { Val.int32(res) } else { Val.undefined() })
+    }
+
+    // Trap occurred in fast path: re-run via full interpreter with already-converted primitive args
+    // so the exact `WebAssembly.RuntimeError` is thrown without re-evaluating JS `valueOf`.
+    let conv: Vec<Val> = Vec.with_capacity(pcnt)
+    for i in 0..pcnt {
+        conv.push(Val.int32(raw_args[i]))
+    }
+    .Some(wj_run_wasm_func(mut vm, inst_obj, func_idx, conv.view_of())?)
+}
+
+// ============================================================================
 // Core Module Compilation & Instance Construction
 // ============================================================================
 
@@ -908,8 +1826,26 @@ priv fn wj_compile_module_from_val(mut vm: Vm, buf_val: Val) -> Val fails { JsTh
     }
 }
 
+priv fn wj_compile_module_and_parsed(mut vm: Vm, buf_val: Val) -> (Val, aorta.wasm.WasmModule) fails { JsThrow } {
+    let bytes = wj_extract_buffer_source(mut vm, buf_val)?
+    let comp = try aorta.wasm.wasm_compile(bytes.view_of())
+    match comp {
+        .Ok(parsed) => (Val.object(wj_alloc_module_obj(mut vm, move bytes)), parsed)
+        .Err(werr) => fail wj_throw_wasm_err(mut vm, werr.kind, werr.message)
+    }
+}
+
 priv fn wj_instantiate_module(mut vm: Vm, mod_val: Val, import_obj: Val) -> Val needs { std.sys.Host } fails { JsThrow } {
     let mod = wj_compile_from_module_obj(mut vm, mod_val)?
+    wj_instantiate_module_parsed(mut vm, mod_val, mod, import_obj)?
+}
+
+priv fn wj_instantiate_module_parsed(
+    mut vm: Vm,
+    mod_val: Val,
+    mod: aorta.wasm.WasmModule,
+    import_obj: Val,
+) -> Val needs { std.sys.Host } fails { JsThrow } {
 
     if !import_obj.is_undefined() && !import_obj.is_object() {
         fail vm.throw_error(vm.heap.type_error_proto, "TypeError", "importObject must be an object")
@@ -1082,16 +2018,42 @@ priv fn wj_instantiate_module(mut vm: Vm, mod_val: Val, import_obj: Val) -> Val 
     vm.heap.maps[imid].entries.push(MapEntry { key: Val.int32(4), value: Val.object(tbls_arr), deleted: false })
     vm.heap.maps[imid].entries.push(MapEntry { key: Val.int32(5), value: Val.object(host_fns_arr), deleted: false })
 
-    // Build canonical JS wrapper function for every function index (imported + defined)
+    // Build canonical JS wrapper function for every function index (imported + defined).
+    // Build canonical JS wrapper function for every function index (imported + defined).
+    // Leaf pure-i32 defined functions get pre-compiled into compact unboxed `WasmFastCode`
+    // buffers (zero-allocation native-speed execution in BOTH sync and async/top-level-await!),
+    // while self-recursive pure-i32 functions (like `fib`) are lowered to `BytecodeFunc` closures
+    // so `vm_run_frames_jit` compiles them directly via ARM64 JIT!
     let total_funcs: u32 = inst.imported_func_count + inst.module.funcs.len().to_u32()
     let export_fns: Vec<Val> = Vec.with_capacity(total_funcs.to_u64())
+    let fast_codes: Vec<Val> = Vec.filled<Val>(total_funcs.to_u64(), Val.undefined())
+    let any_fast: bool = false
     for fidx in 0..total_funcs {
         let ft = wj_func_type_for_idx(inst.module, fidx)
-        let fn_obj = wj_make_exported_fn(mut vm, inst_obj, fidx, ft.params.len().to_u16())
-        export_fns.push(Val.object(fn_obj))
+        let arity = ft.params.len().to_u16()
+        let name_sid = vm.heap.strings.intern("${fidx}")
+        if aorta.wasm.wasm_fast_compile_i32(inst.module, inst.imported_func_count, fidx) is .Some(fbytes) {
+            let ab = vm.heap.alloc_buffer_from_bytes(move fbytes)
+            fast_codes[fidx.to_u64()] = Val.object(ab)
+            any_fast = true
+            let fn_obj = wj_make_exported_fn(mut vm, inst_obj, fidx, arity)
+            export_fns.push(Val.object(fn_obj))
+        } else if vm.jit_enabled
+            && wj_lower_wasm_i32_to_bytecode(inst.module, inst.imported_func_count, fidx, name_sid) is .Some((bf, has_self))
+        {
+            let fn_obj = wj_make_lowered_exported_fn(mut vm, inst_obj, fidx, arity, name_sid, move bf, has_self)
+            export_fns.push(Val.object(fn_obj))
+        } else {
+            let fn_obj = wj_make_exported_fn(mut vm, inst_obj, fidx, arity)
+            export_fns.push(Val.object(fn_obj))
+        }
     }
     let export_fns_arr = vm.heap.alloc_array(move export_fns)
     vm.heap.maps[imid].entries.push(MapEntry { key: Val.int32(6), value: Val.object(export_fns_arr), deleted: false })
+    if any_fast {
+        let fast_codes_arr = vm.heap.alloc_array(move fast_codes)
+        vm.heap.maps[imid].entries.push(MapEntry { key: Val.int32(7), value: Val.object(fast_codes_arr), deleted: false })
+    }
 
     // 7. Populate JS table entries from active element segments
     for t_i in 0..inst.tables.len() {
@@ -1298,8 +2260,8 @@ pub fn wj_dispatch_wasm(
                 }
             } else {
                 let r = try {
-                    let mv = wj_compile_module_from_val(mut vm, first)?
-                    let iv = wj_instantiate_module(mut vm, mv, imp_obj)?
+                    let (mv, parsed_mod) = wj_compile_module_and_parsed(mut vm, first)?
+                    let iv = wj_instantiate_module_parsed(mut vm, mv, parsed_mod, imp_obj)?
                     let out = vm.heap.alloc_plain()
                     let _ = vm.heap.define_own_data_prop(out, prop_key_str(vm.heap.strings.intern("module")), mv, ATTR_DEFAULT)
                     let _ = vm.heap.define_own_data_prop(out, prop_key_str(vm.heap.strings.intern("instance")), iv, ATTR_DEFAULT)
@@ -1347,8 +2309,8 @@ pub fn wj_dispatch_wasm(
         BI_WASM_STREAM_STEP2_INST => {
             let imp_obj = wj_arg(args, 0)
             let buf = wj_arg(args, 1)
-            let mv = wj_compile_module_from_val(mut vm, buf)?
-            let iv = wj_instantiate_module(mut vm, mv, imp_obj)?
+            let (mv, parsed_mod) = wj_compile_module_and_parsed(mut vm, buf)?
+            let iv = wj_instantiate_module_parsed(mut vm, mv, parsed_mod, imp_obj)?
             let out = vm.heap.alloc_plain()
             let _ = vm.heap.define_own_data_prop(out, prop_key_str(vm.heap.strings.intern("module")), mv, ATTR_DEFAULT)
             let _ = vm.heap.define_own_data_prop(out, prop_key_str(vm.heap.strings.intern("instance")), iv, ATTR_DEFAULT)
@@ -1433,6 +2395,9 @@ pub fn wj_dispatch_wasm(
             }
             let inst_obj = this_val.as_id()
             let func_idx = args[0].as_int32().to_u32()
+            if wj_try_fast_export_call(mut vm, inst_obj, func_idx, args)? is .Some(fast_val) {
+                return fast_val
+            }
             let call_args: Vec<Val> = Vec.with_capacity(args.len() - 1)
             for i in 1..args.len() {
                 call_args.push(args[i])
