@@ -93,7 +93,7 @@ npx @spiritledsoftware/aorta -e "console.log('hello from aorta')"
 
 ```sh
 aorta --version
-aorta -e "console.log((21 as number) * 2)"
+aorta -e "console.log('hello from aorta')"
 aorta app.ts
 ```
 
