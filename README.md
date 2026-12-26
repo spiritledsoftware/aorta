@@ -59,39 +59,54 @@ See [Architecture](https://aorta.spiritledsoftware.com/docs/architecture/) for e
 
 ## Quick start
 
-### Prerequisites
+Prebuilt binaries ship for Apple Silicon macOS (`arm64`) and Linux (`x86_64`, `arm64`).
 
-- [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.23) `v0.0.23`
-- `clang` and `lld` (for linking and compiling the JIT memory trampoline)
-- macOS (Apple Silicon `arm64`) or Linux (`x86_64`)
+### Install
 
-### Build and run
+**curl (one-liner)**
+
+```sh
+curl -fsSL https://aorta.spiritledsoftware.com/install.sh | sh
+```
+
+**Homebrew**
+
+```sh
+brew install spiritledsoftware/tap/aorta
+```
+
+**npm / npx**
+
+```sh
+npm install -g @spiritledsoftware/aorta
+# or run directly
+npx @spiritledsoftware/aorta -e "console.log('hello from aorta')"
+```
+
+### Run it
+
+```sh
+aorta --version
+aorta -e "console.log((21 as number) * 2)"
+aorta app.ts
+```
+
+See [CLI Reference](https://aorta.spiritledsoftware.com/docs/cli-reference/) for supported flags.
+
+### Build from source
+
+Requires [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.23) `v0.0.23`, `clang`, and `lld` on Apple Silicon macOS (`arm64`) or Linux (`x86_64`, `arm64`).
 
 ```sh
 git clone https://github.com/spiritledsoftware/aorta.git
 cd aorta
-
-# Build the optimized native binary
 BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta
-
-# Run inline JavaScript
-./target/aorta -e 'console.log("hello from aorta", 6 * 7)'
-
-# Run the 8-part TypeScript, Wasm, Worker, HTTP, WebSocket, and live TLS 1.3 smoke suite
 ./target/aorta tools/prod_smoke.ts
-```
-
-### Tests and benchmarks
-
-```sh
-# Run all 272 pure-Blood unit tests
 blood test
-
-# Run the 36-benchmark suite against Bun and Node.js
 python3 tools/bench_release.py --runs 5
 ```
 
-See [Getting Started](https://aorta.spiritledsoftware.com/docs/getting-started/) for full build notes and [CLI Reference](https://aorta.spiritledsoftware.com/docs/cli-reference/) for supported flags.
+See [Getting Started](https://aorta.spiritledsoftware.com/docs/getting-started/) for full contributor setup, build flags, and benchmark notes.
 
 ## Project
 
