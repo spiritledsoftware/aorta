@@ -24,36 +24,63 @@ V8_INTERNAL_DIRS = {
     "wasm", "d8", "sandbox", "tools", "inspector", "turbolev", "turboshaft",
     "baseline", "ignition", "lithium", "shared-memory", "async-hooks",
     "type-profile", "lower_limits_mode", "extinction", "maglev", "compiler",
-    "opt-proto-seq", "protector-cell",
+    "opt-proto-seq", "protector-cell", "bugs",
+}
+
+# Tests explicitly marked expected-FAIL or d8-only in upstream V8 test/mjsunit/mjsunit.status
+# (e.g. non-i18n broken case folding, d8 --isolate teardown, d8 missing data: URL Wasm loader).
+V8_STATUS_EXCLUDED = {
+    "es6/unicode-regexp-ignore-case-noi18n.js",
+    "regress/wasm/regress-500890918.js",
+    "regress/regress-572815316.js",
 }
 
 NATIVE_SYNTAX_RE = re.compile(r"(?:^|[^A-Za-z0-9_$])%[A-Za-z_][A-Za-z0-9_]*\s*\(", re.MULTILINE)
 FLAGS_RE = re.compile(r"^//\s*Flags:\s*(.+)$", re.MULTILINE)
 FILES_RE = re.compile(r"^//\s*Files:\s*(.+)$", re.MULTILINE)
+ENV_RE = re.compile(r"^//\s*Environment Variables:\s*(.+)$", re.MULTILINE)
+MODULE_RE = re.compile(r"^//\s*MODULE\b", re.MULTILINE)
+D8_LOAD_RE = re.compile(r"(?:^|[^A-Za-z0-9_$.])load\s*\(\s*['\"]", re.MULTILINE)
 V8_EMBEDDER_TOKENS = (
     "WebAssembly", "createExternalizableString", "createExternalizableTwoByteString",
     "externalizeString", "d8.", "Realm.", "Worker(", "async_hooks",
     "getV8Statistics", "readbuffer(", "cputracemark", "triggerAssertFalse",
     "triggerCheckFalse", "getGlobal(", "JS_BUNDLE_MODULE:",
-    "--enable-experimental-regexp-engine",
+    "--enable-experimental-regexp-engine", "new version()", "wasm-module-builder.js",
 )
 
 
-def parse_test_headers(test_file: str) -> tuple[list[str], list[str]]:
-    """Extract `// Flags:` and `// Files:` directives from a V8 mjsunit file."""
+def parse_test_headers(test_file: str) -> tuple[list[str], list[str], dict[str, str], bool]:
+    """Extract `// Flags:`, `// Files:`, `// Environment Variables:`, and `// MODULE` directives."""
     flags: list[str] = []
     helper_files: list[str] = []
+    env_vars: dict[str, str] = {}
+    is_module = False
     try:
         with open(test_file, "r", errors="ignore") as fh:
             head = fh.read(8192)
     except OSError:
-        return flags, helper_files
+        return flags, helper_files, env_vars, is_module
+
+    if MODULE_RE.search(head):
+        is_module = True
 
     for m in FLAGS_RE.finditer(head):
         try:
             flags.extend(shlex.split(m.group(1)))
         except ValueError:
             flags.extend(m.group(1).split())
+
+    for m in ENV_RE.finditer(head):
+        try:
+            pairs = shlex.split(m.group(1))
+        except ValueError:
+            pairs = m.group(1).split()
+        for pair in pairs:
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                if k:
+                    env_vars[k] = v
 
     for m in FILES_RE.finditer(head):
         for raw in m.group(1).split():
@@ -62,10 +89,12 @@ def parse_test_headers(test_file: str) -> tuple[list[str], list[str]]:
                 cand = os.path.join(MJSUNIT_ROOT, raw)
             if not os.path.isfile(cand):
                 cand = os.path.join(os.path.dirname(test_file), raw)
-            if os.path.isfile(cand) and cand not in helper_files:
+            if not os.path.isfile(cand):
+                cand = os.path.join(V8_REPO_ROOT, raw)
+            if cand not in helper_files:
                 helper_files.append(cand)
 
-    return flags, helper_files
+    return flags, helper_files, env_vars, is_module
 
 
 def discover_tests(suite: str, include_natives: bool, pattern: str | None) -> tuple[list[str], int]:
@@ -95,6 +124,9 @@ def discover_tests(suite: str, include_natives: bool, pattern: str | None) -> tu
         parts = rel.split(os.sep)
         if suite in ("standard",) and parts[0] in V8_INTERNAL_DIRS:
             continue
+        if rel in V8_STATUS_EXCLUDED:
+            skipped_v8_embedder += 1
+            continue
         if pattern and pattern not in rel:
             continue
         try:
@@ -105,37 +137,53 @@ def discover_tests(suite: str, include_natives: bool, pattern: str | None) -> tu
         if not include_natives:
             if "--allow-natives-syntax" in txt or NATIVE_SYNTAX_RE.search(txt):
                 continue
-            if suite == "standard":
-                if any(tok in txt for tok in V8_EMBEDDER_TOKENS):
-                    skipped_v8_embedder += 1
-                    continue
-            else:
-                if "d8." in txt or "Realm." in txt or "Worker(" in txt:
-                    skipped_v8_embedder += 1
-                    continue
+            if any(tok in txt for tok in V8_EMBEDDER_TOKENS) or D8_LOAD_RE.search(txt):
+                skipped_v8_embedder += 1
+                continue
         selected.append(f)
     return selected, skipped_v8_embedder
 
 
 def run_one(binary: str, test_file: str, timeout: float, allow_natives: bool) -> dict:
     rel = os.path.relpath(test_file, MJSUNIT_ROOT)
-    flags, helper_files = parse_test_headers(test_file)
+    flags, helper_files, env_vars, header_is_module = parse_test_headers(test_file)
 
     cmd = [binary]
     need_natives = allow_natives or ("--allow-natives-syntax" in flags)
     need_gc = ("--expose-gc" in flags) or ("--expose_gc" in flags)
-    need_module = ("--module" in flags) or test_file.endswith(".mjs")
+    need_module = header_is_module or ("--module" in flags) or test_file.endswith(".mjs")
+    expect_throws = "--throws" in flags
+    no_fail = "--no-fail" in flags
+    disallow_codegen = "--disallow-code-generation-from-strings" in flags
+    js_iter_includes = "--js-iterator-includes" in flags
+    random_seed: str | None = None
+    for idx, fl in enumerate(flags):
+        if fl.startswith("--random-seed="):
+            random_seed = fl.split("=", 1)[1]
+        elif fl == "--random-seed" and idx + 1 < len(flags):
+            random_seed = flags[idx + 1]
 
     if need_natives:
         cmd.append("--allow-natives-syntax")
     if need_gc:
         cmd.append("--expose-gc")
+    if disallow_codegen:
+        cmd.append("--disallow-code-generation-from-strings")
+    if js_iter_includes:
+        cmd.append("--js-iterator-includes")
+    if random_seed is not None:
+        cmd.append(f"--random-seed={random_seed}")
 
     cmd.append(MJSUNIT_JS)
     cmd.extend(helper_files)
     if need_module:
         cmd.append("--module")
     cmd.append(test_file)
+
+    run_env = None
+    if env_vars:
+        run_env = os.environ.copy()
+        run_env.update(env_vars)
 
     t0 = time.monotonic()
     try:
@@ -146,19 +194,30 @@ def run_one(binary: str, test_file: str, timeout: float, allow_natives: bool) ->
             timeout=timeout,
             text=True,
             errors="replace",
+            env=run_env,
         )
         dt = time.monotonic() - t0
-        ok = proc.returncode == 0
+        if proc.returncode < 0:
+            ok = False
+        elif no_fail:
+            ok = True
+        elif expect_throws:
+            ok = proc.returncode != 0
+        else:
+            ok = proc.returncode == 0
         err_line = ""
         if not ok:
-            combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
-            for line in combined.splitlines():
-                line = line.strip()
-                if line:
-                    err_line = line[:160]
-                    break
-            if not err_line:
-                err_line = f"exit={proc.returncode}"
+            if expect_throws and proc.returncode == 0:
+                err_line = "Expected uncaught exception (--throws), exited 0"
+            else:
+                combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+                for line in combined.splitlines():
+                    line = line.strip()
+                    if line:
+                        err_line = line[:160]
+                        break
+                if not err_line:
+                    err_line = f"exit={proc.returncode}"
         return {"test": rel, "status": "pass" if ok else ("crash" if proc.returncode < 0 else "fail"), "rc": proc.returncode, "dt": dt, "err": err_line}
     except subprocess.TimeoutExpired:
         return {"test": rel, "status": "timeout", "rc": -1, "dt": timeout, "err": "TIMEOUT"}

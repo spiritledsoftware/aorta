@@ -8,6 +8,7 @@ priv const DEFAULT_ELEM_GC_THRESHOLD: u64 = 65536
 priv const DEFAULT_AB_GC_THRESHOLD: u64 = 262144
 pub const HEAP_TAG_WEAKREF: i32 = -1001
 pub const HEAP_TAG_FINALIZATION_REG: i32 = -1002
+pub const NO_PROP_KEY: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 /// Compact arena-indexed heap, runtime object model, and mark-sweep GC for Aorta.
 pub struct Heap {
@@ -62,6 +63,11 @@ pub struct Heap {
     pub recycled_elems: Vec<Val>
     pub proto_has_indexed_prop: bool
     pub accessor_epoch: u32
+    priv gc_sym_marks: Vec<bool>
+    pub sparse_ab_lens: Map<u32, (u64, u32)>
+    pub sparse_ab_bytes: Map<u64, u8>
+    pub sparse_ab_next_gen: u32
+    pub err_stack_states: Map<u32, u32>
 
     // Cached intrinsic prototype & global object IDs.
     pub object_proto: u32
@@ -172,6 +178,11 @@ pub fn Heap.new() -> Heap {
         recycled_elems: []
         proto_has_indexed_prop: false
         accessor_epoch: 0
+        gc_sym_marks: []
+        sparse_ab_lens: Map.new()
+        sparse_ab_bytes: Map.new()
+        sparse_ab_next_gen: 1
+        err_stack_states: Map.new()
         object_proto: NO_OBJ
         function_proto: NO_OBJ
         array_proto: NO_OBJ
@@ -568,9 +579,78 @@ pub fn Heap.alloc_buffer_from_bytes(mut h: Heap, move data: Vec<u8>) -> u32 {
 }
 
 /// Allocates a zero-initialized `ArrayBuffer` of `byte_len` bytes.
+/// Uses lazy sparse backing for very large buffers (`> 64 MiB`, up to `4 GiB`) so huge TypedArrays
+/// do not exhaust host RAM when mostly untouched.
 pub fn Heap.alloc_buffer(mut h: Heap, byte_len: u64) -> u32 {
+    if byte_len > 67_108_864 {
+        let oid = h.alloc_buffer_from_bytes([])
+        let bid = h.objects[oid.to_u64()].extra_id
+        let gen = h.sparse_ab_next_gen
+        h.sparse_ab_next_gen += 1
+        h.sparse_ab_lens.insert(bid, (byte_len, gen))
+        h.buffers[bid.to_u64()].max_byte_length = byte_len
+        return oid
+    }
     let data: Vec<u8> = Vec.filled<u8>(byte_len, 0)
     h.alloc_buffer_from_bytes(move data)
+}
+
+/// Returns the logical byte length of buffer `bid` (accounting for sparse lazy buffers).
+pub fn Heap.ab_byte_len(h: Heap, bid: u32) -> u64 {
+    let bidx = bid.to_u64()
+    if bidx >= h.buffers.len() || h.buffers[bidx].detached {
+        return 0
+    }
+    if h.buffers[bidx].data.len() == 0 {
+        if h.sparse_ab_lens.lookup(bid) is .Some((slen, _)) {
+            return slen
+        }
+    }
+    h.buffers[bidx].data.len()
+}
+
+/// Reads byte `off` from buffer `bid` (0 for unwritten offsets in sparse buffers).
+pub fn Heap.ab_read_byte(h: Heap, bid: u32, off: u64) -> u8 {
+    let bidx = bid.to_u64()
+    if bidx >= h.buffers.len() || h.buffers[bidx].detached {
+        return 0
+    }
+    let dlen = h.buffers[bidx].data.len()
+    if dlen > 0 {
+        return if off < dlen { h.buffers[bidx].data[off] } else { 0 }
+    }
+    if h.sparse_ab_lens.lookup(bid) is .Some((slen, gen)) {
+        if off < slen {
+            let skey = (gen.to_u64() << 32) | (off & 0xFFFF_FFFF)
+            return h.sparse_ab_bytes.lookup(skey) ?? 0
+        }
+    }
+    0
+}
+
+/// Writes byte `val` at `off` in buffer `bid` (supporting sparse buffers).
+pub fn Heap.ab_write_byte(mut h: Heap, bid: u32, off: u64, val: u8) {
+    let bidx = bid.to_u64()
+    if bidx >= h.buffers.len() || h.buffers[bidx].detached {
+        return
+    }
+    let dlen = h.buffers[bidx].data.len()
+    if dlen > 0 {
+        if off < dlen {
+            h.buffers[bidx].data[off] = val
+        }
+        return
+    }
+    if h.sparse_ab_lens.lookup(bid) is .Some((slen, gen)) {
+        if off < slen {
+            let skey = (gen.to_u64() << 32) | (off & 0xFFFF_FFFF)
+            if val == 0 {
+                let _ = h.sparse_ab_bytes.remove(skey)
+            } else {
+                h.sparse_ab_bytes.insert(skey, val)
+            }
+        }
+    }
 }
 
 /// Allocates a `TypedArray` view over `buffer_obj`, recycling freed typed-array slots first
@@ -876,8 +956,10 @@ pub fn Heap.get_prop_ic(h: Heap, obj_id: u32, key: u64, mut ic: InlineCache) -> 
             }
             let sidx: u64 = entry.slot.to_u64()
             if sidx < h.objects[oidx].slots.len() {
-                ic.shape_id = shape_id
-                ic.slot = entry.slot
+                if shape_id == SHAPE_EMPTY || h.shapes.shapes[shape_id.to_u64()].parent != NO_SHAPE {
+                    ic.shape_id = shape_id
+                    ic.slot = entry.slot
+                }
                 return .Some(h.objects[oidx].slots[sidx])
             }
             return .Some(Val.undefined())
@@ -896,6 +978,56 @@ pub fn Heap.get_prop_ic(h: Heap, obj_id: u32, key: u64, mut ic: InlineCache) -> 
 /// Sets a plain data property on `obj_id`, handling writable slot updates, prototype
 /// writability/accessor checks, extensibility checks, and shape transitions.
 /// Returns `false` if blocked by a non-writable property, an accessor, or non-extensibility.
+priv fn heap_ensure_dict_shape(mut h: Heap, obj_id: u32) -> u32 {
+    let oidx: u64 = obj_id.to_u64()
+    let cur_sh: u32 = h.objects[oidx].shape_id
+    if cur_sh != SHAPE_EMPTY && h.shapes.shapes[cur_sh.to_u64()].parent == NO_SHAPE {
+        return cur_sh
+    }
+    let old_len: u64 = h.shapes.shapes[cur_sh.to_u64()].entries.len()
+    let new_entries: Vec<PropEntry> = Vec.with_capacity<PropEntry>(old_len + 16)
+    let idx_map: Map<u64, u32> = Map.new()
+    let live_count: u32 = 0
+    for i in 0..old_len {
+        let e: PropEntry = h.shapes.shapes[cur_sh.to_u64()].entries[i]
+        if e.key != NO_PROP_KEY {
+            let new_idx: u32 = new_entries.len().to_u32()
+            new_entries.push(e)
+            idx_map.insert(e.key, new_idx)
+            live_count += 1
+        }
+    }
+    let new_id: u32 = h.shapes.shapes.len().to_u32()
+    h.shapes.shapes.push(Shape {
+        id: new_id
+        parent: NO_SHAPE
+        prop_count: live_count
+        entries: move new_entries
+        index_map: move idx_map
+    })
+    h.objects[oidx].shape_id = new_id
+    new_id
+}
+
+priv fn heap_dict_add(mut h: Heap, obj_id: u32, key: u64, val: Val, attrs: u8) {
+    let oidx: u64 = obj_id.to_u64()
+    let sh_id: u32 = heap_ensure_dict_shape(mut h, obj_id)
+    let sh_idx: u64 = sh_id.to_u64()
+    let slot_u32: u32 = h.objects[oidx].slots.len().to_u32()
+    let elen: u64 = h.shapes.shapes[sh_idx].entries.len()
+    if elen > 0 {
+        let last_slot = h.shapes.shapes[sh_idx].entries[elen - 1].slot + 1
+        if last_slot > slot_u32 {
+            slot_u32 = last_slot
+        }
+    }
+    let entry_idx: u32 = elen.to_u32()
+    h.shapes.shapes[sh_idx].entries.push(PropEntry { key, slot: slot_u32, attrs })
+    h.shapes.shapes[sh_idx].index_map.insert(key, entry_idx)
+    h.shapes.shapes[sh_idx].prop_count += 1
+    set_obj_slot(mut h, obj_id, slot_u32, val)
+}
+
 pub fn Heap.set_prop_data(mut h: Heap, obj_id: u32, key: u64, val: Val, attrs: u8) -> bool {
     let oidx: u64 = obj_id.to_u64()
     if oidx >= h.objects.len() {
@@ -934,9 +1066,14 @@ pub fn Heap.set_prop_data(mut h: Heap, obj_id: u32, key: u64, val: Val, attrs: u
     }
 
     let data_attrs: u8 = attrs & (0xFF ^ ATTR_ACCESSOR)
-    let (new_shape, slot) = h.shapes.transition_add(old_shape, key, data_attrs)
-    h.objects[oidx].shape_id = new_shape
-    set_obj_slot(mut h, obj_id, slot, val)
+    let is_dict: bool = old_shape != SHAPE_EMPTY && h.shapes.shapes[old_shape.to_u64()].parent == NO_SHAPE
+    if is_dict || h.shapes.shapes[old_shape.to_u64()].entries.len() >= 64 {
+        heap_dict_add(mut h, obj_id, key, val, data_attrs)
+    } else {
+        let (new_shape, slot) = h.shapes.transition_add(old_shape, key, data_attrs)
+        h.objects[oidx].shape_id = new_shape
+        set_obj_slot(mut h, obj_id, slot, val)
+    }
     if (obj_id == h.array_proto || obj_id == h.object_proto) && !prop_key_is_sym(key) {
         if h.strings.parse_array_index(prop_key_id(key)) is .Some(_) {
             h.proto_has_indexed_prop = true
@@ -962,11 +1099,13 @@ pub fn Heap.set_prop_ic(mut h: Heap, obj_id: u32, key: u64, val: Val, mut ic: In
         return false
     }
     let new_shape: u32 = h.objects[oidx].shape_id
-    if h.shapes.find(new_shape, key) is .Some(entry) {
-        if (entry.attrs & ATTR_ACCESSOR) == 0 && (entry.attrs & ATTR_WRITABLE) != 0 {
-            if entry.slot.to_u64() < h.objects[oidx].slots.len() {
-                ic.shape_id = new_shape
-                ic.slot = entry.slot
+    if new_shape == SHAPE_EMPTY || h.shapes.shapes[new_shape.to_u64()].parent != NO_SHAPE {
+        if h.shapes.find(new_shape, key) is .Some(entry) {
+            if (entry.attrs & ATTR_ACCESSOR) == 0 && (entry.attrs & ATTR_WRITABLE) != 0 {
+                if entry.slot.to_u64() < h.objects[oidx].slots.len() {
+                    ic.shape_id = new_shape
+                    ic.slot = entry.slot
+                }
             }
         }
     }
@@ -1004,8 +1143,16 @@ pub fn Heap.define_own_data_prop(mut h: Heap, obj_id: u32, key: u64, val: Val, a
             }
         }
         if existing.attrs != data_attrs {
-            let new_shape: u32 = h.shapes.transition_attrs(old_shape, key, data_attrs)
-            h.objects[oidx].shape_id = new_shape
+            let is_dict_e: bool = old_shape != SHAPE_EMPTY && h.shapes.shapes[old_shape.to_u64()].parent == NO_SHAPE
+            if is_dict_e {
+                let dsh_idx = old_shape.to_u64()
+                if h.shapes.shapes[dsh_idx].index_map.lookup(key) is .Some(eidx) {
+                    h.shapes.shapes[dsh_idx].entries[eidx.to_u64()].attrs = data_attrs
+                }
+            } else {
+                let new_shape: u32 = h.shapes.transition_attrs(old_shape, key, data_attrs)
+                h.objects[oidx].shape_id = new_shape
+            }
         }
         set_obj_slot(mut h, obj_id, existing.slot, val)
         return true
@@ -1014,9 +1161,14 @@ pub fn Heap.define_own_data_prop(mut h: Heap, obj_id: u32, key: u64, val: Val, a
     if !h.objects[oidx].extensible {
         return false
     }
-    let (new_shape, slot) = h.shapes.transition_add(old_shape, key, data_attrs)
-    h.objects[oidx].shape_id = new_shape
-    set_obj_slot(mut h, obj_id, slot, val)
+    let is_dict: bool = old_shape != SHAPE_EMPTY && h.shapes.shapes[old_shape.to_u64()].parent == NO_SHAPE
+    if is_dict || h.shapes.shapes[old_shape.to_u64()].entries.len() >= 64 {
+        heap_dict_add(mut h, obj_id, key, val, data_attrs)
+    } else {
+        let (new_shape, slot) = h.shapes.transition_add(old_shape, key, data_attrs)
+        h.objects[oidx].shape_id = new_shape
+        set_obj_slot(mut h, obj_id, slot, val)
+    }
     if (obj_id == h.array_proto || obj_id == h.object_proto) && !prop_key_is_sym(key) {
         if h.strings.parse_array_index(prop_key_id(key)) is .Some(_) {
             h.proto_has_indexed_prop = true
@@ -1085,8 +1237,16 @@ pub fn Heap.define_own_accessor(
             new_id
         }
         if existing.attrs != acc_attrs {
-            let new_shape: u32 = h.shapes.transition_attrs(old_shape, key, acc_attrs)
-            h.objects[oidx].shape_id = new_shape
+            let is_dict_e: bool = old_shape != SHAPE_EMPTY && h.shapes.shapes[old_shape.to_u64()].parent == NO_SHAPE
+            if is_dict_e {
+                let dsh_idx = old_shape.to_u64()
+                if h.shapes.shapes[dsh_idx].index_map.lookup(key) is .Some(eidx) {
+                    h.shapes.shapes[dsh_idx].entries[eidx.to_u64()].attrs = acc_attrs
+                }
+            } else {
+                let new_shape: u32 = h.shapes.transition_attrs(old_shape, key, acc_attrs)
+                h.objects[oidx].shape_id = new_shape
+            }
         }
         set_obj_slot(mut h, obj_id, existing.slot, Val.int32(acc_id.to_i32()))
         return true
@@ -1097,9 +1257,14 @@ pub fn Heap.define_own_accessor(
     }
     let acc_id: u32 = h.accessors.len().to_u32()
     h.accessors.push(AccessorPair { getter, setter })
-    let (new_shape, slot) = h.shapes.transition_add(old_shape, key, acc_attrs)
-    h.objects[oidx].shape_id = new_shape
-    set_obj_slot(mut h, obj_id, slot, Val.int32(acc_id.to_i32()))
+    let is_dict: bool = old_shape != SHAPE_EMPTY && h.shapes.shapes[old_shape.to_u64()].parent == NO_SHAPE
+    if is_dict || h.shapes.shapes[old_shape.to_u64()].entries.len() >= 64 {
+        heap_dict_add(mut h, obj_id, key, Val.int32(acc_id.to_i32()), acc_attrs)
+    } else {
+        let (new_shape, slot) = h.shapes.transition_add(old_shape, key, acc_attrs)
+        h.objects[oidx].shape_id = new_shape
+        set_obj_slot(mut h, obj_id, slot, Val.int32(acc_id.to_i32()))
+    }
     if (obj_id == h.array_proto || obj_id == h.object_proto) && !prop_key_is_sym(key) {
         if h.strings.parse_array_index(prop_key_id(key)) is .Some(_) {
             h.proto_has_indexed_prop = true
@@ -1122,12 +1287,31 @@ pub fn Heap.delete_own_prop(mut h: Heap, obj_id: u32, key: u64) -> bool {
             if (entry.attrs & ATTR_CONFIGURABLE) == 0 {
                 return false
             }
-            let (new_shape, removed_slot) = h.shapes.transition_delete(old_shape, ckey)
-            h.objects[oidx].shape_id = new_shape
-            if removed_slot is .Some(sl) {
-                let sidx: u64 = sl.to_u64()
-                if sidx < h.objects[oidx].slots.len() {
-                    h.objects[oidx].slots[sidx] = Val.undefined()
+            let is_dict: bool = old_shape != SHAPE_EMPTY && h.shapes.shapes[old_shape.to_u64()].parent == NO_SHAPE
+            if is_dict || h.shapes.shapes[old_shape.to_u64()].entries.len() >= 32 {
+                let dsh = heap_ensure_dict_shape(mut h, obj_id)
+                let dsh_idx = dsh.to_u64()
+                if h.shapes.shapes[dsh_idx].index_map.lookup(ckey) is .Some(eidx) {
+                    let eu = eidx.to_u64()
+                    let rslot = h.shapes.shapes[dsh_idx].entries[eu].slot.to_u64()
+                    h.shapes.shapes[dsh_idx].entries[eu].key = NO_PROP_KEY
+                    h.shapes.shapes[dsh_idx].entries[eu].attrs = 0
+                    let _ = h.shapes.shapes[dsh_idx].index_map.remove(ckey)
+                    if h.shapes.shapes[dsh_idx].prop_count > 0 {
+                        h.shapes.shapes[dsh_idx].prop_count -= 1
+                    }
+                    if rslot < h.objects[oidx].slots.len() {
+                        h.objects[oidx].slots[rslot] = Val.undefined()
+                    }
+                }
+            } else {
+                let (new_shape, removed_slot) = h.shapes.transition_delete(old_shape, ckey)
+                h.objects[oidx].shape_id = new_shape
+                if removed_slot is .Some(sl) {
+                    let sidx: u64 = sl.to_u64()
+                    if sidx < h.objects[oidx].slots.len() {
+                        h.objects[oidx].slots[sidx] = Val.undefined()
+                    }
                 }
             }
             if h.objects[oidx].elements.len() > 0 && !prop_key_is_sym(ckey) {
@@ -1213,6 +1397,7 @@ pub fn Heap.has_shape_indexed_prop(h: Heap, obj_id: u32) -> bool {
     let entries = h.shapes.shapes[sid].entries.view_of()
     for i in 0..entries.len() {
         let k = entries[i].key
+        if k == NO_PROP_KEY { continue }
         if !prop_key_is_sym(k) {
             if h.strings.parse_array_index(prop_key_id(k)) is .Some(_) {
                 return true
@@ -1261,6 +1446,9 @@ pub fn Heap.own_keys(
     let entry_count: u64 = h.shapes.shapes[shape_id.to_u64()].entries.len()
     for i in 0..entry_count {
         let e: PropEntry = h.shapes.shapes[shape_id.to_u64()].entries[i]
+        if e.key == NO_PROP_KEY {
+            continue
+        }
         if e.key == prop_key_str(STR_LENGTH) {
             has_shape_length = true
         }
@@ -1468,6 +1656,7 @@ pub fn Heap.array_set_length(mut h: Heap, obj_id: u32, new_len: u32) {
         let ec: u64 = h.shapes.shapes[shape_id.to_u64()].entries.len()
         for i in 0..ec {
             let e: PropEntry = h.shapes.shapes[shape_id.to_u64()].entries[i]
+            if e.key == NO_PROP_KEY { continue }
             if !prop_key_is_sym(e.key) {
                 if h.strings.parse_array_index(prop_key_id(e.key)) is .Some(arr_idx) {
                     if arr_idx >= new_len {
@@ -1534,10 +1723,30 @@ priv fn val_svz_hash(h: Heap, v: Val) -> u64 {
 /// Inserts or updates `(key, value)` in a `JsMap` using O(1) SameValueZero key lookup.
 pub fn Heap.map_set(mut h: Heap, map_obj: u32, key: Val, value: Val) {
     let mid: u64 = h.objects[map_obj.to_u64()].extra_id.to_u64()
+    if key.is_object() {
+        let kh: u64 = key.bits
+        let old_head: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
+        let cur: u32 = old_head
+        while cur != NO_OBJ {
+            let cidx: u64 = cur.to_u64()
+            if !h.maps[mid].entries[cidx].deleted && h.maps[mid].entries[cidx].key.bits == kh {
+                h.maps[mid].entries[cidx].value = value
+                return
+            }
+            cur = h.maps[mid].next[cidx]
+        }
+        let new_idx: u32 = h.maps[mid].entries.len().to_u32()
+        h.maps[mid].entries.push(MapEntry { key, value, deleted: false })
+        h.maps[mid].next.push(old_head)
+        h.maps[mid].index.insert(kh, new_idx)
+        h.maps[mid].size += 1
+        return
+    }
     // Canonicalize -0.0 to +0.0 per ECMA-262 Map.prototype.set.
     let norm_key: Val = if key.is_f64() && key.as_f64() == 0.0 { Val.int32(0) } else { key }
     let kh: u64 = val_svz_hash(h, norm_key)
-    let cur: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
+    let old_head: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
+    let cur: u32 = old_head
     while cur != NO_OBJ {
         let cidx: u64 = cur.to_u64()
         if !h.maps[mid].entries[cidx].deleted && val_same_value_zero(h, h.maps[mid].entries[cidx].key, norm_key) {
@@ -1547,7 +1756,6 @@ pub fn Heap.map_set(mut h: Heap, map_obj: u32, key: Val, value: Val) {
         cur = h.maps[mid].next[cidx]
     }
     let new_idx: u32 = h.maps[mid].entries.len().to_u32()
-    let old_head: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
     h.maps[mid].entries.push(MapEntry { key: norm_key, value, deleted: false })
     h.maps[mid].next.push(old_head)
     h.maps[mid].index.insert(kh, new_idx)
@@ -1557,6 +1765,18 @@ pub fn Heap.map_set(mut h: Heap, map_obj: u32, key: Val, value: Val) {
 /// Looks up `key` in a `JsMap` using O(1) SameValueZero equality.
 pub fn Heap.map_get(h: Heap, map_obj: u32, key: Val) -> Option<Val> {
     let mid: u64 = h.objects[map_obj.to_u64()].extra_id.to_u64()
+    if key.is_object() {
+        let kh: u64 = key.bits
+        let cur: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
+        while cur != NO_OBJ {
+            let cidx: u64 = cur.to_u64()
+            if !h.maps[mid].entries[cidx].deleted && h.maps[mid].entries[cidx].key.bits == kh {
+                return .Some(h.maps[mid].entries[cidx].value)
+            }
+            cur = h.maps[mid].next[cidx]
+        }
+        return .None
+    }
     let kh: u64 = val_svz_hash(h, key)
     let cur: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
     while cur != NO_OBJ {
@@ -1939,6 +2159,11 @@ priv fn gc_mark_val(mut h: Heap, mut worklist: Vec<u32>, mut str_marks: Vec<bool
         gc_mark_obj(mut h, mut worklist, v.as_id())
     } else if v.is_string() {
         gc_mark_str(mut str_marks, v.as_id())
+    } else if v.is_symbol() {
+        let syu: u64 = v.as_id().to_u64()
+        if syu < h.gc_sym_marks.len() {
+            h.gc_sym_marks[syu] = true
+        }
     }
 }
 
@@ -1953,6 +2178,19 @@ pub fn Heap.gc_collect(mut h: Heap, roots: [Val]) {
         Vec.filled<bool>(h.strings.items.len(), false)
     } else {
         []
+    }
+    h.gc_sym_marks = Vec.filled<bool>(h.symbols.len(), false)
+    let wk_limit: u64 = if h.symbols.len() < 13 { h.symbols.len() } else { 13 }
+    for si in 0..wk_limit {
+        h.gc_sym_marks[si] = true
+    }
+    let reg_syms: Vec<u32> = []
+    h.global_sym_reg.for_each { _, sym_id => reg_syms.push(sym_id) }
+    for si in 0..reg_syms.len() {
+        let su: u64 = reg_syms[si].to_u64()
+        if su < h.gc_sym_marks.len() {
+            h.gc_sym_marks[su] = true
+        }
     }
 
     // 1. Mark all intrinsic prototypes and global object.
@@ -2021,6 +2259,11 @@ pub fn Heap.gc_collect(mut h: Heap, roots: [Val]) {
         let ec: u64 = h.shapes.shapes[shape_id.to_u64()].entries.len()
         for i in 0..ec {
             let entry: PropEntry = h.shapes.shapes[shape_id.to_u64()].entries[i]
+            if entry.key == NO_PROP_KEY { continue }
+            if prop_key_is_sym(entry.key) {
+                let syu: u64 = prop_key_id(entry.key).to_u64()
+                if syu < h.gc_sym_marks.len() { h.gc_sym_marks[syu] = true }
+            }
             if (entry.attrs & ATTR_ACCESSOR) != 0 {
                 let sidx: u64 = entry.slot.to_u64()
                 if sidx < slen {
@@ -2040,6 +2283,11 @@ pub fn Heap.gc_collect(mut h: Heap, roots: [Val]) {
         for i in 0..elen {
             let ev: Val = h.objects[oidx].elements[i]
             gc_mark_val(mut h, mut worklist, mut str_marks, ev)
+        }
+        if h.err_stack_states.len() > 0 {
+            if h.err_stack_states.lookup(oid) is .Some(st_oid) {
+                gc_mark_obj(mut h, mut worklist, st_oid)
+            }
         }
 
         // Mark specialized side-table references.
@@ -2242,6 +2490,11 @@ pub fn Heap.gc_collect(mut h: Heap, roots: [Val]) {
                 if tid < h.objects.len() && h.objects[tid].alive && !h.objects[tid].marked {
                     h.maps[mid].entries[0].value = Val.undefined()
                 }
+            } else if tgt.is_symbol() {
+                let syu = tgt.as_id().to_u64()
+                if syu < h.gc_sym_marks.len() && !h.gc_sym_marks[syu] {
+                    h.maps[mid].entries[0].value = Val.undefined()
+                }
             }
         }
     }
@@ -2270,6 +2523,9 @@ pub fn Heap.gc_collect(mut h: Heap, roots: [Val]) {
                         let dead = if tgt.is_object() {
                             let tid = tgt.as_id().to_u64()
                             tid < h.objects.len() && h.objects[tid].alive && !h.objects[tid].marked
+                        } else if tgt.is_symbol() {
+                            let syu = tgt.as_id().to_u64()
+                            syu < h.gc_sym_marks.len() && !h.gc_sym_marks[syu]
                         } else {
                             false
                         }
@@ -2319,6 +2575,9 @@ pub fn Heap.gc_collect(mut h: Heap, roots: [Val]) {
                     }
                 }
             } else {
+                if h.err_stack_states.len() > 0 {
+                    let _ = h.err_stack_states.remove(i.to_u32())
+                }
                 let dead_kind: ObjKind = h.objects[i].kind
                 let dead_extra: u32 = h.objects[i].extra_id
                 if dead_extra != NO_OBJ {
@@ -2380,6 +2639,7 @@ pub fn Heap.gc_collect(mut h: Heap, roots: [Val]) {
                                 if ex < h.ab_tracked_len.len() {
                                     h.ab_tracked_len[ex] = 0
                                 }
+                                let _ = h.sparse_ab_lens.remove(dead_extra)
                                 h.free_buffers.push(dead_extra)
                             }
                         }
