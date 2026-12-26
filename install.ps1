@@ -138,10 +138,13 @@ try {
         Unblock-File -LiteralPath $destination -ErrorAction SilentlyContinue
     }
 
-    $installed = (& $destination --version | Select-Object -First 1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "aorta installer: $destination failed to run"
+    $global:LASTEXITCODE = 0
+    $versionLines = @(& $destination --version)
+    $exitCode = if (Test-Path variable:global:LASTEXITCODE) { $global:LASTEXITCODE } else { 0 }
+    if ($exitCode -ne 0) {
+        throw "aorta installer: $destination failed to run (exit code $exitCode)"
     }
+    $installed = if ($versionLines.Count -gt 0) { "$($versionLines[0])".Trim() } else { "aorta" }
     Write-Output "aorta install: installed $installed to $destination"
 
     $pathEntries = ($env:PATH -split ';') | ForEach-Object { $_.Trim().TrimEnd('\') }
