@@ -859,6 +859,7 @@ fn br_decode_iac(iac_sym: u64) -> (u64, u64, bool) {
 }
 
 // Returns Ok((decompressed_bytes, consumed_input_bytes))
+@overflow(wrap)
 pub fn nnc_brotli_decompress_full(data: [u8], dict: [u8], max_out: u64, partial_ok: bool) -> Result<(Vec<u8>, u64), (str, str, i32)> {
     if data.len() == 0 {
         if partial_ok { return .Ok(([], 0)) }
@@ -3525,6 +3526,7 @@ pub fn nnc_build_zlib_module(mut vm: Vm) -> Val needs { std.sys.Host } {
         }
         return origEmit.apply(this, arguments);
       };
+      Object.defineProperty(orig.prototype, '_nncDefZlibEmit', { value: orig.prototype.emit, writable: false, enumerable: false, configurable: false });
       const origResume = orig.prototype.resume;
       orig.prototype.resume = function() {
         this._nncResumed = true;
@@ -5532,6 +5534,164 @@ fn nnc_zlib_emit_err_once(mut vm: Vm, this_val: Val, err_val: Val) needs { std.s
     nnc_schedule_next_tick(mut vm, Val.object(thunk), [this_val, err_val])
 }
 
+/// Walks prototype chain from `oid` for `key_sid` (no getters) and returns `true` iff it resolves
+/// to a native function with `fn_id == expected_fn_id`.
+priv fn nnc_zlib_resolve_native_fn(vm: Vm, oid: u32, key_sid: u32, expected_fn_id: u32) -> bool {
+    let pk = prop_key_str(key_sid)
+    let cur = oid
+    let depth: u32 = 0
+    while cur != NO_OBJ && depth < 16 {
+        let idx = cur.to_u64()
+        if idx >= vm.heap.objects.len() { return false }
+        if vm.heap.get_own_prop_entry(cur, pk) is .Some(ent) {
+            if (ent.attrs & ATTR_ACCESSOR) != 0 { return false }
+            let fv = vm.heap.objects[idx].slots[ent.slot.to_u64()]
+            if !fv.is_object() { return false }
+            let fidx = fv.as_id().to_u64()
+            if fidx >= vm.heap.objects.len() || vm.heap.objects[fidx].kind != .NativeFn { return false }
+            let nid = vm.heap.objects[fidx].extra_id.to_u64()
+            return nid < vm.heap.native_fns.len() && vm.heap.native_fns[nid].fn_id == expected_fn_id
+        }
+        cur = vm.heap.objects[idx].proto
+        depth += 1
+    }
+    false
+}
+
+/// Returns `true` iff `oid` has no readable encoding, unmodified `emit` (allowing its default
+/// zlib prototype wrapper over unmodified native `EventEmitter.prototype.emit`), and `captureRejections` is falsy.
+priv fn nnc_zlib_emit_is_unmodified(mut vm: Vm, oid: u32) -> bool {
+    nnc_http_ensure_cache(mut vm)
+    if nnc_get_hidden(mut vm, oid, "__nnc_r_enc").is_string() { return false }
+    let allowed_oid: u32 = NO_OBJ
+    let p_oid = vm.heap.objects[oid.to_u64()].proto
+    if p_oid != NO_OBJ {
+        let def_v = nnc_get_hidden(mut vm, p_oid, "_nncDefZlibEmit")
+        if def_v.is_object() { allowed_oid = def_v.as_id() }
+    }
+    nnc_is_unmodified_ee_emit(vm, oid, allowed_oid)
+}
+
+/// Returns `.Some(dest_val)` iff flowing stream `oid` has unmodified `emit` and its sole `'data'`
+/// listener is the pipe `onData` wrapper for `__nnc_pipe_dest` (no other listeners, no getters).
+priv fn nnc_zlib_sole_pipe_dest(mut vm: Vm, oid: u32) -> Option<Val> {
+    if nnc_get_hidden_i32(mut vm, oid, "__nnc_r_flowing", 0) == 0 { return .None }
+    if !nnc_zlib_emit_is_unmodified(mut vm, oid) { return .None }
+    let pd = nnc_get_hidden(mut vm, oid, "__nnc_pipe_dest")
+    let pfn = nnc_get_hidden(mut vm, oid, "__nnc_pipe_on_data")
+    if !pd.is_object() || !pfn.is_object() { return .None }
+    let .Some(ev_e) = vm.heap.get_own_prop_entry(oid, prop_key_str(vm.node.http_cache.k_events)) else { return .None }
+    if (ev_e.attrs & ATTR_ACCESSOR) != 0 { return .None }
+    let ev_obj = vm.heap.objects[oid.to_u64()].slots[ev_e.slot.to_u64()]
+    if !ev_obj.is_object() { return .None }
+    let ev_oid = ev_obj.as_id()
+    let .Some(dl_e) = vm.heap.get_own_prop_entry(ev_oid, prop_key_str(vm.node.http_cache.k_data)) else { return .None }
+    if (dl_e.attrs & ATTR_ACCESSOR) != 0 { return .None }
+    let dl = vm.heap.objects[ev_oid.to_u64()].slots[dl_e.slot.to_u64()]
+    let only_p = dl.bits == pfn.bits
+        || (dl.is_object()
+            && vm.heap.objects[dl.as_id().to_u64()].kind == .Array
+            && vm.heap.objects[dl.as_id().to_u64()].elements.len() == 1
+            && vm.heap.objects[dl.as_id().to_u64()].elements[0].bits == pfn.bits)
+    if only_p { .Some(pd) } else { .None }
+}
+
+/// Attempts to feed decompressed bytes directly into a sole unmodified native SHA-256 Hash pipe sink
+/// without allocating or mutating any JS `Buffer`. Returns `true` if consumed directly.
+priv fn nnc_zlib_try_sole_hash_sink(mut vm: Vm, gunzip_oid: u32, out_bytes: [u8]) -> bool {
+    let .Some(pd) = nnc_zlib_sole_pipe_dest(mut vm, gunzip_oid) else { return false }
+    let pd_id = pd.as_id()
+    if nnc_get_hidden_i32(mut vm, pd_id, "__nnc_destroyed_flag", 0) != 0
+        || nnc_get_hidden_i32(mut vm, pd_id, "__nnc_w_ended", 0) != 0
+        || nnc_get_hidden_i32(mut vm, pd_id, "__nnc_corked", 0) != 0
+    {
+        return false
+    }
+    if !nnc_zlib_resolve_native_fn(vm, pd_id, vm.node.http_cache.k_write, NNC_CRYPTO_HASH_WRITE) {
+        return false
+    }
+    let packed = vm.heap.objects[pd_id.to_u64()].extra_id
+    let bslot = packed & NNC_HASH_DONE_SLOT
+    if packed == NO_OBJ || bslot == NNC_HASH_DONE_SLOT || (packed >> 24).to_i32() != NNC_ALG_SHA256 {
+        return false
+    }
+    if bslot.to_u64() >= vm.node.node_sha256_states.len() { return false }
+    vm.node.node_sha256_states[bslot.to_u64()].update(out_bytes)
+    true
+}
+
+/// Emits decompressed Gunzip output either directly into a sole unmodified native SHA-256 sink
+/// (zero JS Buffer allocation) or via `nnc_readable_push_impl` (leaving emitted Buffers intact).
+priv fn nnc_zlib_gunzip_emit_decompressed(
+    mut vm: Vm,
+    gunzip_val: Val,
+    gunzip_oid: u32,
+    in_len: u64,
+    move out_fast: Vec<u8>,
+) needs { std.sys.Host } fails { JsThrow } {
+    let prev_bw = nnc_get_hidden_i32(mut vm, gunzip_oid, "__nnc_zlib_bw", 0)
+    nnc_set_hidden_i32(mut vm, gunzip_oid, "__nnc_zlib_bw", prev_bw + in_len.to_i32())
+    let was_flushed = nnc_get_hidden_i32(mut vm, gunzip_oid, "__nnc_zlib_flushed_any", 0) != 0
+    nnc_set_hidden_i32(mut vm, gunzip_oid, "__nnc_zlib_flushed_any", 1)
+    let total_o = out_fast.len()
+    if !was_flushed && total_o > 65536 {
+        let op_off: u64 = 0
+        while op_off < total_o {
+            let end_o = if op_off + 16384 < total_o { op_off + 16384 } else { total_o }
+            let part = nnc_alloc_buffer(mut vm, out_fast.view_of()[op_off..end_o])
+            let _ = nnc_readable_push_impl(mut vm, gunzip_val, Val.object(part))?
+            op_off = end_o
+        }
+    } else if total_o > 0 {
+        if !nnc_zlib_try_sole_hash_sink(mut vm, gunzip_oid, out_fast.view_of()) {
+            let out_oid = nnc_alloc_buffer_move(mut vm, move out_fast)
+            let _ = nnc_readable_push_impl(mut vm, gunzip_val, Val.object(out_oid))?
+        }
+    }
+}
+
+/// Attempts to pass Gzip-compressed bytes directly into a sole unmodified native Gunzip pipe destination
+/// without allocating any intermediate JS `Buffer`. Returns `true` if consumed directly.
+priv fn nnc_zlib_try_sole_gunzip_direct(mut vm: Vm, gzip_oid: u32, compressed: [u8]) -> bool needs { std.sys.Host } fails { JsThrow } {
+    let clen = compressed.len()
+    if clen < 18 || compressed[0] != 0x1Fu8 || compressed[1] != 0x8Bu8 { return false }
+    let .Some(pd_g) = nnc_zlib_sole_pipe_dest(mut vm, gzip_oid) else { return false }
+    let pd_oid = pd_g.as_id()
+    if nnc_get_hidden_i32(mut vm, pd_oid, "__nnc_zlib_op", 0).to_u32() != NNC_ZLIB_GUNZIP_SYNC { return false }
+    if nnc_get_hidden_i32(mut vm, pd_oid, "__nnc_zlib_closed", 0) != 0
+        || nnc_get_hidden_i32(mut vm, pd_oid, "__nnc_destroyed_flag", 0) != 0
+        || nnc_get_hidden_i32(mut vm, pd_oid, "__nnc_w_ended", 0) != 0
+        || nnc_get_hidden_i32(mut vm, pd_oid, "__nnc_corked", 0) != 0
+        || nnc_get_hidden_i32(mut vm, pd_oid, "__nnc_zlib_ended_early", 0) != 0
+    {
+        return false
+    }
+    let pd_bidx = nnc_get_hidden_i32(mut vm, pd_oid, "__nnc_zlib_blob", -1)
+    if pd_bidx < 0 || pd_bidx.to_u64() >= vm.node.node_blobs.len() || vm.node.node_blobs[pd_bidx.to_u64()].len() != 0 {
+        return false
+    }
+    let pd_opts = nnc_get_hidden(mut vm, pd_oid, "__nnc_zlib_opts")
+    if !pd_opts.is_undefined() && !pd_opts.is_null() { return false }
+    if !nnc_zlib_resolve_native_fn(vm, pd_oid, vm.node.http_cache.k_write, NNC_WRITABLE_WRITE) { return false }
+    let tf_sid = vm.heap.strings.intern("_transform")
+    if !nnc_zlib_resolve_native_fn(vm, pd_oid, tf_sid, NNC_ZLIB_STREAM_TRANSFORM) { return false }
+    let isize_hint = compressed[clen - 4].to_u64()
+        | (compressed[clen - 3].to_u64() << 8)
+        | (compressed[clen - 2].to_u64() << 16)
+        | (compressed[clen - 1].to_u64() << 24)
+    let cap: u64 = if isize_hint > 0 && isize_hint <= std.compress.gzip.DEFAULT_MAX_OUT && isize_hint <= 16_777_216u64 {
+        isize_hint + 1024
+    } else {
+        clen * 4 + 1024
+    }
+    let out_fast = Vec.with_capacity_u8(cap)
+    if (try std.compress.gzip.decompress_into(compressed, std.compress.gzip.DEFAULT_MAX_OUT, mut out_fast)) is .Ok(_) {
+        nnc_zlib_gunzip_emit_decompressed(mut vm, pd_g, pd_oid, clen, move out_fast)?
+        return true
+    }
+    false
+}
+
 pub fn nnc_zlib_dispatch(
     mut vm: Vm,
     fn_id: u32,
@@ -5639,24 +5799,11 @@ pub fn nnc_zlib_dispatch(
                     let prev_bw = nnc_get_hidden_i32(mut vm, oid, "__nnc_zlib_bw", 0)
                     nnc_set_hidden_i32(mut vm, oid, "__nnc_zlib_bw", prev_bw + clen.to_i32())
                     nnc_set_hidden_i32(mut vm, oid, "__nnc_zlib_flushed_any", 1)
-                    // Check if Gzip is piped solely to a Gunzip stream so we can release the transient compressed buffer immediately after Gunzip consumes it
-                    let sole_gunzip = false
-                    let pd_g = nnc_get_hidden(mut vm, oid, "__nnc_pipe_dest")
-                    let pfn_g = nnc_get_hidden(mut vm, oid, "__nnc_pipe_on_data")
-                    if pd_g.is_object() && pfn_g.is_object() && nnc_get_hidden_i32(mut vm, pd_g.as_id(), "__nnc_zlib_op", 0).to_u32() == NNC_ZLIB_GUNZIP_SYNC {
-                        let ev_obj = nnc_get_prop(mut vm, this_val, "_events")?
-                        if ev_obj.is_object() {
-                            let dl = nnc_get_prop(mut vm, ev_obj, "data")?
-                            let only_p = dl.bits == pfn_g.bits || (dl.is_object() && vm.heap.objects[dl.as_id().to_u64()].kind == .Array && vm.heap.objects[dl.as_id().to_u64()].elements.len() == 1 && vm.heap.objects[dl.as_id().to_u64()].elements[0].bits == pfn_g.bits)
-                            if only_p { sole_gunzip = true }
-                        }
-                    }
-                    let out_oid = nnc_alloc_buffer_move(mut vm, move out)
-                    let _ = nnc_readable_push_impl(mut vm, this_val, Val.object(out_oid))?
-                    if sole_gunzip {
-                        if nnc_try_view_bytes(vm, Val.object(out_oid)) is .Some((raw_bid, _, _)) {
-                            vm.heap.buffers[raw_bid].data = []
-                        }
+                    // Pass raw bytes directly into a sole unmodified native Gunzip pipe destination
+                    // (zero intermediate JS Buffer allocation, zero live Buffer backing mutation!).
+                    if !nnc_zlib_try_sole_gunzip_direct(mut vm, oid, out.view_of())? {
+                        let out_oid = nnc_alloc_buffer_move(mut vm, move out)
+                        let _ = nnc_readable_push_impl(mut vm, this_val, Val.object(out_oid))?
                     }
                     let cb = node_arg(args, 2)
                     if val_is_callable(vm.heap, cb) { let _ = vm.call_val(cb, Val.undefined(), [])? }
@@ -5675,51 +5822,7 @@ pub fn nnc_zlib_dispatch(
                     }
                     let out_fast = Vec.with_capacity_u8(cap)
                     if (try std.compress.gzip.decompress_into(vm.heap.buffers[bid].data.view_of()[s..e], std.compress.gzip.DEFAULT_MAX_OUT, mut out_fast)) is .Ok(_) {
-                        let prev_bw = nnc_get_hidden_i32(mut vm, oid, "__nnc_zlib_bw", 0)
-                        nnc_set_hidden_i32(mut vm, oid, "__nnc_zlib_bw", prev_bw + clen.to_i32())
-                        let was_flushed = nnc_get_hidden_i32(mut vm, oid, "__nnc_zlib_flushed_any", 0) != 0
-                        nnc_set_hidden_i32(mut vm, oid, "__nnc_zlib_flushed_any", 1)
-                        let total_o = out_fast.len()
-                        if !was_flushed && total_o > 65536 {
-                            let op_off: u64 = 0
-                            while op_off < total_o {
-                                let end_o = if op_off + 16384 < total_o { op_off + 16384 } else { total_o }
-                                let part = nnc_alloc_buffer(mut vm, out_fast.view_of()[op_off..end_o])
-                                let _ = nnc_readable_push_impl(mut vm, this_val, Val.object(part))?
-                                op_off = end_o
-                            }
-                        } else if total_o > 0 {
-                            // Check if Gunzip is piped solely to a native crypto Hash (which consumes bytes immediately and never retains the Buffer!)
-                            let sole_hash_sink = false
-                            let pd = nnc_get_hidden(mut vm, oid, "__nnc_pipe_dest")
-                            let pfn = nnc_get_hidden(mut vm, oid, "__nnc_pipe_on_data")
-                            if pd.is_object() && pfn.is_object() && nnc_get_hidden_i32(mut vm, oid, "__nnc_r_flowing", 0) != 0 {
-                                let ev_obj = nnc_get_prop(mut vm, this_val, "_events")?
-                                if ev_obj.is_object() {
-                                    let dl = nnc_get_prop(mut vm, ev_obj, "data")?
-                                    let only_p = dl.bits == pfn.bits || (dl.is_object() && vm.heap.objects[dl.as_id().to_u64()].kind == .Array && vm.heap.objects[dl.as_id().to_u64()].elements.len() == 1 && vm.heap.objects[dl.as_id().to_u64()].elements[0].bits == pfn.bits)
-                                    if only_p {
-                                        let wf = nnc_get_prop(mut vm, pd, "write")?
-                                        if wf.is_object() {
-                                            let woid = wf.as_id().to_u64()
-                                            if woid < vm.heap.objects.len() && vm.heap.objects[woid].kind == .NativeFn {
-                                                let wnid = vm.heap.objects[woid].extra_id.to_u64()
-                                                if wnid < vm.heap.native_fns.len() && vm.heap.native_fns[wnid].fn_id == NNC_CRYPTO_HASH_WRITE {
-                                                    sole_hash_sink = true
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            let out_oid = nnc_alloc_buffer_move(mut vm, move out_fast)
-                            let _ = nnc_readable_push_impl(mut vm, this_val, Val.object(out_oid))?
-                            if sole_hash_sink {
-                                if nnc_try_view_bytes(vm, Val.object(out_oid)) is .Some((raw_bid, _, _)) {
-                                    vm.heap.buffers[raw_bid].data = []
-                                }
-                            }
-                        }
+                        nnc_zlib_gunzip_emit_decompressed(mut vm, this_val, oid, clen, move out_fast)?
                         let cb = node_arg(args, 2)
                         if val_is_callable(vm.heap, cb) { let _ = vm.call_val(cb, Val.undefined(), [])? }
                         return Val.undefined()
