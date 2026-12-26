@@ -1,0 +1,4477 @@
+namespace aorta
+
+// Pure-Blood Drop-In `pnpm` CLI, Workspace DAG Runner & Pre-VM Dispatch Hook (Module 10)
+// - Zero VM/Heap/JIT initialization on PM code paths (`pm_try_dispatch` runs before `Vm.new()`)
+// - `argv[0]` dispatch: `pnpm`/`aube`, `pnpx`/`aubx` -> `dlx`, `aubr` -> `run`, `aorta` hybrid mode
+// - Sub-4ms no-op install via `pm_state_is_fresh`, sub-10ms warm install via `.ablock` + GVS `index.bin`
+// - Fast `run <script>` via single-read `package.json` scan + `std.sys.run_raw_inherit`
+// - Full monorepo `-r`/`--recursive`, `-F`/`--filter`, topological DAG runner (`--parallel`, `--workspace-concurrency`, `--stream`)
+// - Full command parity: install/ci/add/remove/update/run/exec/dlx/list/why/outdated/prune/store/config/cache/init/pack/verify
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PmInvokeMode {
+    Aorta,
+    Pnpm,
+    Pnpx,
+    Aubr,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PmCommand {
+    Install,
+    Ci,
+    Add,
+    Remove,
+    Update,
+    Run,
+    Exec,
+    Dlx,
+    List,
+    Why,
+    Outdated,
+    Prune,
+    StorePath,
+    StorePrune,
+    StoreStatus,
+    ConfigGet,
+    ConfigSet,
+    ConfigList,
+    ConfigDelete,
+    Init,
+    Pack,
+    Verify,
+    CacheDir,
+    CacheLs,
+    CacheClean,
+    Help,
+    Version,
+}
+
+pub struct FilterSelector {
+    pub raw: str,
+    pub negated: bool,
+    pub include_deps: bool,
+    pub include_dependents: bool,
+    pub exclude_self: bool,
+    pub is_path: bool,
+    pub pattern: str,
+}
+
+pub struct PmCliInvocation {
+    pub mode: PmInvokeMode,
+    pub command: PmCommand,
+    pub positionals: Vec<str>,
+    pub passthrough_args: Vec<str>,
+    pub dir_override: Option<str>,
+    pub recursive: bool,
+    pub workspace_root_flag: bool,
+    pub ignore_workspace_root_check: bool,
+    pub filters: Vec<FilterSelector>,
+    pub prod_only: bool,
+    pub dev_only: bool,
+    pub no_optional: bool,
+    pub save_dev: bool,
+    pub save_optional: bool,
+    pub save_peer: bool,
+    pub save_exact: bool,
+    pub frozen_lockfile: Option<bool>,
+    pub prefer_frozen_lockfile: Option<bool>,
+    pub lockfile_only: bool,
+    pub offline: bool,
+    pub prefer_offline: bool,
+    pub force: bool,
+    pub silent: bool,
+    pub json_output: bool,
+    pub if_present: bool,
+    pub no_sync: bool,
+    pub parallel: bool,
+    pub no_sort: bool,
+    pub stream: bool,
+    pub workspace_concurrency: Option<u64>,
+    pub reporter: Option<str>,
+    pub depth: Option<u64>,
+    pub update_latest: bool,
+    pub node_linker: Option<NodeLinker>,
+    pub import_method: Option<ImportMethod>,
+    pub shamefully_hoist: Option<bool>,
+    pub min_release_age_sec: Option<u64>,
+    pub allow_scripts: bool,
+    pub ignore_scripts: Option<bool>,
+    pub allow_build_pkgs: Vec<str>,
+    pub deny_build_pkgs: Vec<str>,
+    pub registry_override: Option<str>,
+    pub store_dir_override: Option<str>,
+    pub cache_dir_override: Option<str>,
+    pub dlx_packages: Vec<str>,
+    pub init_yes: bool,
+    pub pack_dest: Option<str>,
+    pub config_overrides: Vec<(str, str)>,
+    pub config_location: str,
+    pub lockfile_format: Option<LockfileFormat>,
+}
+
+priv const PM_CLI_VERSION: str = "0.1.0"
+priv const PM_CLI_DLX_SEED: u64 = 0xA0B7_D140_55AA_3311u64
+priv const PM_CLI_DLX_TTL_NS: i64 = 86_400_000_000_000i64
+
+// ============================================================================
+// 1. Private String, Path, Glob, JSON & Stdio Helpers (`pm_cli_*`)
+// ============================================================================
+
+priv fn pm_cli_out(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) ?? ()
+}
+
+priv fn pm_cli_println(s: str) needs { std.sys.Stdio } {
+    pm_cli_out("${s}\n")
+}
+
+priv fn pm_cli_eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn pm_cli_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let hi = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+priv fn pm_cli_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn pm_cli_trim(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0
+    while lo < n && pm_cli_is_ws(s.byte(lo)) {
+        lo += 1
+    }
+    let hi = n
+    while hi > lo && pm_cli_is_ws(s.byte(hi - 1)) {
+        hi -= 1
+    }
+    pm_cli_slice(s, lo, hi)
+}
+
+priv fn pm_cli_to_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn pm_cli_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pm_cli_ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pm_cli_find_byte(s: str, ch: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pm_cli_rfind_byte(s: str, ch: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == ch {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pm_cli_contains_path_sep(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '/' || c == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pm_cli_has_runtime_ext(s: str) -> bool {
+    let lo = pm_cli_to_lower(s)
+    pm_cli_ends_with(lo, ".js")
+        || pm_cli_ends_with(lo, ".mjs")
+        || pm_cli_ends_with(lo, ".cjs")
+        || pm_cli_ends_with(lo, ".ts")
+        || pm_cli_ends_with(lo, ".mts")
+        || pm_cli_ends_with(lo, ".cts")
+        || pm_cli_ends_with(lo, ".wasm")
+}
+
+priv fn pm_cli_basename(path: str) -> str {
+    let end = path.len()
+    while end > 1 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    let start: u64 = 0
+    let i = end
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == '/' || c == '\\' {
+            start = i + 1
+            break
+        }
+    }
+    pm_cli_slice(path, start, end)
+}
+
+priv fn pm_cli_path_join(a: str, b: str) -> str {
+    if a.len() == 0 {
+        return b.clone()
+    }
+    if b.len() == 0 {
+        return a.clone()
+    }
+    if b.byte(0) == '/' {
+        return b.clone()
+    }
+    if a.byte(a.len() - 1) == '/' {
+        return "${a}${b}"
+    }
+    "${a}/${b}"
+}
+
+priv fn pm_cli_path_parent(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return .None
+    }
+    if end == 1 && path.byte(0) == '/' {
+        return .None
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 {
+                return .Some("/")
+            }
+            return .Some(pm_cli_slice(path, 0, i))
+        }
+    }
+    .None
+}
+
+priv fn pm_cli_parse_u64(s: str) -> Option<u64> {
+    let t = pm_cli_trim(s)
+    if t.len() == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn pm_cli_parse_bool(s: str) -> Option<bool> {
+    let lo = pm_cli_to_lower(pm_cli_trim(s))
+    if lo == "true" || lo == "1" || lo == "yes" {
+        return .Some(true)
+    }
+    if lo == "false" || lo == "0" || lo == "no" {
+        return .Some(false)
+    }
+    .None
+}
+
+pub fn pm_parse_duration_sec(raw: str) -> Option<u64> {
+    let t = pm_cli_to_lower(pm_cli_trim(raw))
+    if t.len() == 0 {
+        return .None
+    }
+    let last = t.byte(t.len() - 1)
+    if last >= '0' && last <= '9' {
+        return pm_cli_parse_u64(t)
+    }
+    let num_part = pm_cli_slice(t, 0, t.len() - 1)
+    let .Some(n) = pm_cli_parse_u64(num_part) else {
+        return .None
+    }
+    if last == 's' {
+        .Some(n)
+    } else if last == 'm' {
+        .Some(n * 60u64)
+    } else if last == 'h' {
+        .Some(n * 3600u64)
+    } else if last == 'd' {
+        .Some(n * 86400u64)
+    } else if last == 'w' {
+        .Some(n * 604800u64)
+    } else {
+        .None
+    }
+}
+
+priv fn pm_cli_parse_linker(s: str) -> Option<NodeLinker> {
+    let lo = pm_cli_to_lower(pm_cli_trim(s))
+    if lo == "gvs" || lo == "global" {
+        .Some(NodeLinker.Gvs)
+    } else if lo == "isolated" || lo == "local" {
+        .Some(NodeLinker.Isolated)
+    } else if lo == "hoisted" {
+        .Some(NodeLinker.Hoisted)
+    } else {
+        .None
+    }
+}
+
+priv fn pm_cli_parse_import_method(s: str) -> Option<ImportMethod> {
+    let lo = pm_cli_to_lower(pm_cli_trim(s))
+    if lo == "auto" {
+        .Some(ImportMethod.Auto)
+    } else if lo == "clone" || lo == "clone-or-copy" {
+        .Some(ImportMethod.Clone)
+    } else if lo == "hardlink" {
+        .Some(ImportMethod.Hardlink)
+    } else if lo == "copy" {
+        .Some(ImportMethod.Copy)
+    } else {
+        .None
+    }
+}
+
+priv fn pm_cli_parse_lockfile_format(s: str) -> Option<LockfileFormat> {
+    let lo = pm_cli_to_lower(pm_cli_trim(s))
+    if lo == "pnpm" || lo == "pnpm-v9" || lo == "pnpm-lock.yaml" {
+        .Some(LockfileFormat.PnpmV9)
+    } else if lo == "aube" || lo == "aube-lock.yaml" {
+        .Some(LockfileFormat.AubeV9)
+    } else if lo == "npm" || lo == "package-lock.json" {
+        .Some(LockfileFormat.NpmV3)
+    } else if lo == "bun" || lo == "bun.lock" {
+        .Some(LockfileFormat.BunV2)
+    } else if lo == "aorta" || lo == "aorta.lock" || lo == "bin" {
+        .Some(LockfileFormat.AortaBin)
+    } else {
+        .None
+    }
+}
+
+priv fn pm_cli_cmp_str(a: str, b: str) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 }
+    else if a.len() > b.len() { 1i32 }
+    else { 0i32 }
+}
+
+priv fn pm_cli_vec_contains_str(v: [str], s: str) -> bool {
+    for i in 0..v.len {
+        if v[i] == s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pm_cli_vec_push_unique_str(mut v: Vec<str>, s: str) {
+    if !pm_cli_vec_contains_str(v.view_of(), s) {
+        v.push(s.clone())
+    }
+}
+
+priv fn pm_cli_vec_contains_u64(v: [u64], x: u64) -> bool {
+    for i in 0..v.len {
+        if v[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pm_cli_glob_match(pat: str, text: str) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0
+    while ti < tn {
+        if pi < pn && (pat.byte(pi) == '?' || pat.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pat.byte(pi) == '*' {
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        } else if star_pi != std.u64.MAX {
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pn
+}
+
+@overflow(wrap)
+priv fn pm_cli_u64_to_hex16(v: u64) -> str {
+    let hex_chars = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _ in 0..16u64 {
+        let nib = (v >> shift) & 0xFu64
+        b.push_byte(hex_chars.byte(nib))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn pm_cli_shell_quote(arg: str) -> str {
+    if arg.len() == 0 {
+        return "''"
+    }
+    let safe = true
+    for i in 0..arg.len() {
+        let c = arg.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '@' || c == '=' || c == '+' || c == ','
+        if !ok {
+            safe = false
+            break
+        }
+    }
+    if safe {
+        return arg.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(arg.len() + 8)
+    b.push_byte('\'')
+    for i in 0..arg.len() {
+        let c = arg.byte(i)
+        if c == '\'' {
+            b.push_str("'\\''")
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('\'')
+    b.into_str_lossy()
+}
+
+priv fn pm_cli_split_flag_eq(arg: str) -> (str, Option<str>) {
+    if pm_cli_find_byte(arg, '=', 0) is .Some(eq) {
+        (pm_cli_slice(arg, 0, eq), .Some(pm_cli_slice(arg, eq + 1, arg.len())))
+    } else {
+        (arg.clone(), .None)
+    }
+}
+
+// ============================================================================
+// 2. `argv[0]` Detection & Subcommand Dispatch Precedence
+// ============================================================================
+
+pub fn pm_detect_invoke_mode(argv0: str) -> PmInvokeMode {
+    let base = pm_cli_to_lower(pm_cli_basename(argv0))
+    let clean = if pm_cli_ends_with(base, ".exe") {
+        pm_cli_slice(base, 0, base.len() - 4)
+    } else {
+        base
+    }
+    if clean == "pnpm" || clean == "aube" {
+        return PmInvokeMode.Pnpm
+    }
+    if clean == "pnpx" || clean == "aubx" {
+        return PmInvokeMode.Pnpx
+    }
+    if clean == "aubr" {
+        return PmInvokeMode.Aubr
+    }
+    PmInvokeMode.Aorta
+}
+
+priv fn pm_cli_is_builtin_cmd(tok: str, allow_pnpm_short: bool) -> bool {
+    if tok == "install" || tok == "i"
+        || tok == "ci" || tok == "clean-install"
+        || tok == "add"
+        || tok == "remove" || tok == "rm" || tok == "uninstall" || tok == "un" || tok == "uni"
+        || tok == "update" || tok == "up"
+        || tok == "run" || tok == "run-script"
+        || tok == "exec"
+        || tok == "dlx" || tok == "x"
+        || tok == "list" || tok == "ls"
+        || tok == "why"
+        || tok == "outdated"
+        || tok == "prune"
+        || tok == "store"
+        || tok == "config"
+        || tok == "init"
+        || tok == "pack"
+        || tok == "verify"
+        || tok == "test" || tok == "start" || tok == "stop" || tok == "restart"
+    {
+        return true
+    }
+    if allow_pnpm_short {
+        if tok == "a" || tok == "t" || tok == "cache" || tok == "help" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pm_cli_is_prefix_flag_no_val(tok: str) -> bool {
+    tok == "-r" || tok == "--recursive"
+        || tok == "-w" || tok == "--workspace-root"
+        || tok == "-s" || tok == "--silent"
+        || tok == "-q" || tok == "--quiet"
+        || tok == "--parallel" || tok == "--stream"
+        || tok == "--frozen-lockfile" || tok == "--no-frozen-lockfile"
+        || tok == "--prefer-frozen-lockfile" || tok == "--lockfile-only"
+        || tok == "--offline" || tok == "--prefer-offline"
+        || tok == "--shamefully-hoist" || tok == "--force" || tok == "-f"
+        || tok == "--ignore-scripts" || tok == "--allow-scripts"
+        || tok == "--no-optional" || tok == "--no-sync" || tok == "--if-present"
+        || pm_cli_starts_with(tok, "--filter=")
+        || pm_cli_starts_with(tok, "--filter-prod=")
+        || pm_cli_starts_with(tok, "--dir=")
+        || pm_cli_starts_with(tok, "--node-linker=")
+        || pm_cli_starts_with(tok, "--store-dir=")
+        || pm_cli_starts_with(tok, "--cache-dir=")
+        || pm_cli_starts_with(tok, "--registry=")
+        || pm_cli_starts_with(tok, "--min-release-age=")
+        || pm_cli_starts_with(tok, "--minimum-release-age=")
+        || pm_cli_starts_with(tok, "--allow-build=")
+        || pm_cli_starts_with(tok, "--deny-build=")
+        || pm_cli_starts_with(tok, "--reporter=")
+        || pm_cli_starts_with(tok, "--config.")
+}
+
+priv fn pm_cli_is_prefix_flag_with_val(tok: str) -> bool {
+    tok == "-F" || tok == "--filter" || tok == "--filter-prod"
+        || tok == "-C" || tok == "--dir"
+        || tok == "--node-linker" || tok == "--store-dir" || tok == "--cache-dir"
+        || tok == "--registry" || tok == "--min-release-age" || tok == "--minimum-release-age"
+        || tok == "--workspace-concurrency" || tok == "--reporter"
+}
+
+// Decides whether an `aorta <args...>` invocation belongs to PM mode or JS/TS runtime.
+// Returns `.None` immediately (zero filesystem calls!) for JS flags like `-e`, `-p`, `--version`, files, etc.
+pub fn pm_cli_should_dispatch_aorta(args: [str], cwd: str) -> Option<(PmInvokeMode, Vec<str>)> needs { std.sys.Fs } {
+    if args.len == 0 {
+        return .None
+    }
+    let first = args[0]
+
+    // 1. Explicit `aorta pm ...` always enters full PM mode
+    if first == "pm" {
+        let rest: Vec<str> = []
+        for i in 1..args.len {
+            rest.push(args[i].clone())
+        }
+        return .Some((PmInvokeMode.Pnpm, rest))
+    }
+
+    // 2. Leading flag: only dispatch if prefix PM/workspace flags lead directly to a built-in PM command
+    if first.len() > 0 && first.byte(0) == '-' {
+        let idx: u64 = 0
+        while idx < args.len {
+            let tok = args[idx]
+            if tok == "--" {
+                return .None
+            }
+            if pm_cli_is_prefix_flag_with_val(tok) {
+                idx += 2
+                continue
+            }
+            if pm_cli_is_prefix_flag_no_val(tok) {
+                idx += 1
+                continue
+            }
+            if tok.len() > 0 && tok.byte(0) == '-' {
+                return .None
+            }
+            // First non-flag token must be a built-in PM command (and not a file path / JS ext)
+            if !pm_cli_contains_path_sep(tok) && !pm_cli_has_runtime_ext(tok) && pm_cli_is_builtin_cmd(tok, false) {
+                let forwarded: Vec<str> = []
+                for k in 0..args.len {
+                    forwarded.push(args[k].clone())
+                }
+                return .Some((PmInvokeMode.Aorta, forwarded))
+            }
+            return .None
+        }
+        return .None
+    }
+
+    // 3. File-safety guard: path separators or JS/TS/WASM extensions ALWAYS belong to JS runtime
+    if pm_cli_contains_path_sep(first) || pm_cli_has_runtime_ext(first) {
+        return .None
+    }
+
+    // 4. Built-in PM subcommands
+    if pm_cli_is_builtin_cmd(first, false) {
+        let forwarded: Vec<str> = []
+        for k in 0..args.len {
+            forwarded.push(args[k].clone())
+        }
+        return .Some((PmInvokeMode.Aorta, forwarded))
+    }
+
+    // 5. Script shorthand: ONLY if `first` is NOT an existing file on disk AND exists in `./package.json#scripts`
+    let probe_path = if cwd == "." { first.clone() } else { pm_cli_path_join(cwd, first) }
+    if (std.sys.Fs.exists(probe_path) ?? false) {
+        return .None
+    }
+    let pkg_json = if cwd == "." { "package.json" } else { pm_cli_path_join(cwd, "package.json") }
+    if !(std.sys.Fs.exists(pkg_json) ?? false) {
+        return .None
+    }
+    if pm_manifest_read_script_fast(cwd, first) is .Ok(.Some(_)) {
+        let forwarded: Vec<str> = ["run"]
+        for k in 0..args.len {
+            forwarded.push(args[k].clone())
+        }
+        return .Some((PmInvokeMode.Aorta, forwarded))
+    }
+
+    .None
+}
+
+// ============================================================================
+// 3. Argument & Flag Parser (`pm_parse_args`)
+// ============================================================================
+
+priv fn pm_cli_default_invocation(mode: PmInvokeMode) -> PmCliInvocation {
+    PmCliInvocation {
+        mode: mode,
+        command: PmCommand.Help,
+        positionals: [],
+        passthrough_args: [],
+        dir_override: .None,
+        recursive: false,
+        workspace_root_flag: false,
+        ignore_workspace_root_check: false,
+        filters: [],
+        prod_only: false,
+        dev_only: false,
+        no_optional: false,
+        save_dev: false,
+        save_optional: false,
+        save_peer: false,
+        save_exact: false,
+        frozen_lockfile: .None,
+        prefer_frozen_lockfile: .None,
+        lockfile_only: false,
+        offline: false,
+        prefer_offline: false,
+        force: false,
+        silent: false,
+        json_output: false,
+        if_present: false,
+        no_sync: false,
+        parallel: false,
+        no_sort: false,
+        stream: false,
+        workspace_concurrency: .None,
+        reporter: .None,
+        depth: .None,
+        update_latest: false,
+        node_linker: .None,
+        import_method: .None,
+        shamefully_hoist: .None,
+        min_release_age_sec: .None,
+        allow_scripts: false,
+        ignore_scripts: .None,
+        allow_build_pkgs: [],
+        deny_build_pkgs: [],
+        registry_override: .None,
+        store_dir_override: .None,
+        cache_dir_override: .None,
+        dlx_packages: [],
+        init_yes: false,
+        pack_dest: .None,
+        config_overrides: [],
+        config_location: "user",
+        lockfile_format: .None,
+    }
+}
+
+priv fn pm_cli_apply_common_flag(
+    mut inv: PmCliInvocation,
+    args: [str],
+    idx: u64,
+    cmd_known: bool,
+) -> Result<Option<u64>, PmError> {
+    let raw = args[idx]
+    let (flag, eq_val) = pm_cli_split_flag_eq(raw)
+
+    // `--config.<key>=<value>`
+    if pm_cli_starts_with(raw, "--config.") {
+        let rest = pm_cli_slice(raw, 9, raw.len())
+        let (ck, cv_opt) = pm_cli_split_flag_eq(rest)
+        match cv_opt {
+            .Some(cv) => {
+                inv.config_overrides.push((ck, cv))
+                return .Ok(.Some(1u64))
+            },
+            .None => {
+                if idx + 1 < args.len {
+                    inv.config_overrides.push((ck, args[idx + 1].clone()))
+                    return .Ok(.Some(2u64))
+                }
+                inv.config_overrides.push((ck, "true"))
+                return .Ok(.Some(1u64))
+            },
+        }
+    }
+
+    if flag == "-C" || flag == "--dir" {
+        match eq_val {
+            .Some(v) => { inv.dir_override = .Some(v); return .Ok(.Some(1u64)) },
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "${flag} requires a directory path"))
+                }
+                inv.dir_override = .Some(args[idx + 1].clone())
+                return .Ok(.Some(2u64))
+            },
+        }
+    }
+    if flag == "-r" || flag == "--recursive" {
+        inv.recursive = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "-w" || flag == "--workspace-root" {
+        inv.workspace_root_flag = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--ignore-workspace-root-check" || flag == "-W" {
+        inv.ignore_workspace_root_check = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "-F" || flag == "--filter" || flag == "--filter-prod" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "${flag} requires a selector"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        inv.filters.push(pm_parse_filter(v))
+        if flag == "--filter-prod" {
+            inv.prod_only = true
+        }
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "-P" || flag == "--prod" || flag == "--production" || flag == "--save-prod" {
+        inv.prod_only = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "-D" || flag == "--dev" || flag == "--save-dev" {
+        if cmd_known && inv.command == PmCommand.Add {
+            inv.save_dev = true
+        } else if flag == "--save-dev" {
+            inv.save_dev = true
+        } else {
+            inv.dev_only = true
+            inv.save_dev = true
+        }
+        return .Ok(.Some(1u64))
+    }
+    if flag == "-O" || flag == "--save-optional" {
+        inv.save_optional = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--save-peer" {
+        inv.save_peer = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "-E" || flag == "--save-exact" {
+        inv.save_exact = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--no-optional" {
+        inv.no_optional = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--frozen-lockfile" {
+        let v = match eq_val {
+            .Some(s) => pm_cli_parse_bool(s) ?? true,
+            .None => true,
+        }
+        inv.frozen_lockfile = .Some(v)
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--no-frozen-lockfile" {
+        inv.frozen_lockfile = .Some(false)
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--prefer-frozen-lockfile" {
+        let v = match eq_val {
+            .Some(s) => pm_cli_parse_bool(s) ?? true,
+            .None => true,
+        }
+        inv.prefer_frozen_lockfile = .Some(v)
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--no-prefer-frozen-lockfile" {
+        inv.prefer_frozen_lockfile = .Some(false)
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--lockfile-only" {
+        inv.lockfile_only = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--offline" {
+        inv.offline = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--prefer-offline" {
+        inv.prefer_offline = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--force" || flag == "-f" {
+        inv.force = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "-s" || flag == "--silent" || flag == "-q" || flag == "--quiet" {
+        inv.silent = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--json" {
+        inv.json_output = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--if-present" {
+        inv.if_present = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--no-sync" {
+        inv.no_sync = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--parallel" {
+        inv.parallel = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--no-sort" {
+        inv.no_sort = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--stream" {
+        inv.stream = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--workspace-concurrency" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--workspace-concurrency requires a number"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        let .Some(n) = pm_cli_parse_u64(v) else {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "invalid --workspace-concurrency value '${v}'"))
+        }
+        inv.workspace_concurrency = .Some(n)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "--reporter" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--reporter requires a value"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        inv.reporter = .Some(v.clone())
+        if v == "silent" {
+            inv.silent = true
+        }
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "--depth" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--depth requires a number"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        let .Some(n) = pm_cli_parse_u64(v) else {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "invalid --depth value '${v}'"))
+        }
+        inv.depth = .Some(n)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "-L" || flag == "--latest" {
+        inv.update_latest = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--node-linker" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--node-linker requires gvs|isolated|hoisted"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        let .Some(nl) = pm_cli_parse_linker(v) else {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "invalid --node-linker '${v}' (expected gvs|isolated|hoisted)"))
+        }
+        inv.node_linker = .Some(nl)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "--package-import-method" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--package-import-method requires auto|clone|hardlink|copy"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        let .Some(im) = pm_cli_parse_import_method(v) else {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "invalid --package-import-method '${v}'"))
+        }
+        inv.import_method = .Some(im)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "--shamefully-hoist" {
+        let v = match eq_val {
+            .Some(s) => pm_cli_parse_bool(s) ?? true,
+            .None => true,
+        }
+        inv.shamefully_hoist = .Some(v)
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--no-shamefully-hoist" {
+        inv.shamefully_hoist = .Some(false)
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--min-release-age" || flag == "--minimum-release-age" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "${flag} requires a duration (e.g. 7d, 24h, 3600)"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        let .Some(sec) = pm_parse_duration_sec(v) else {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "invalid ${flag} duration '${v}'"))
+        }
+        inv.min_release_age_sec = .Some(sec)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "--allow-scripts" {
+        inv.allow_scripts = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--ignore-scripts" {
+        let v = match eq_val {
+            .Some(s) => pm_cli_parse_bool(s) ?? true,
+            .None => true,
+        }
+        inv.ignore_scripts = .Some(v)
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--no-ignore-scripts" {
+        inv.ignore_scripts = .Some(false)
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--allow-build" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--allow-build requires a package name"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        pm_cli_vec_push_unique_str(mut inv.allow_build_pkgs, v)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "--deny-build" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--deny-build requires a package name"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        pm_cli_vec_push_unique_str(mut inv.deny_build_pkgs, v)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "--registry" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--registry requires a URL"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        inv.registry_override = .Some(v)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "--store-dir" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--store-dir requires a path"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        inv.store_dir_override = .Some(v)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "--cache-dir" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--cache-dir requires a path"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        inv.cache_dir_override = .Some(v)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "-p" || flag == "--package" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "${flag} requires a package spec"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        inv.dlx_packages.push(v)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "-y" || flag == "--yes" {
+        inv.init_yes = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--pack-destination" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--pack-destination requires a directory"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        inv.pack_dest = .Some(v)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "--location" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--location requires project|user"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        inv.config_location = v
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+    if flag == "-g" || flag == "--global" {
+        inv.config_location = "user"
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--lockfile-format" {
+        let v = match eq_val {
+            .Some(x) => x.clone(),
+            .None => {
+                if idx + 1 >= args.len {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "--lockfile-format requires pnpm|aube|npm|bun|aorta"))
+                }
+                args[idx + 1].clone()
+            },
+        }
+        let .Some(lf) = pm_cli_parse_lockfile_format(v) else {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "invalid --lockfile-format '${v}'"))
+        }
+        inv.lockfile_format = .Some(lf)
+        return .Ok(.Some(if eq_val is .Some(_) { 1u64 } else { 2u64 }))
+    }
+
+    .Ok(.None)
+}
+
+pub fn pm_parse_args(mode: PmInvokeMode, args: [str]) -> Result<PmCliInvocation, PmError> {
+    let inv = pm_cli_default_invocation(mode)
+
+    // Prepend implicit command for `pnpx`/`aubx` and `aubr`
+    let eff: Vec<str> = []
+    match mode {
+        .Pnpx => {
+            if args.len == 0 {
+                inv.command = PmCommand.Help
+                return .Ok(inv)
+            }
+            if args.len == 1 && (args[0] == "-h" || args[0] == "--help") {
+                inv.command = PmCommand.Help
+                return .Ok(inv)
+            }
+            if args.len == 1 && (args[0] == "-v" || args[0] == "--version") {
+                inv.command = PmCommand.Version
+                return .Ok(inv)
+            }
+            eff.push("dlx")
+            for i in 0..args.len {
+                eff.push(args[i].clone())
+            }
+        },
+        .Aubr => {
+            if args.len == 0 {
+                inv.command = PmCommand.Run
+                return .Ok(inv)
+            }
+            if args.len == 1 && (args[0] == "-h" || args[0] == "--help") {
+                inv.command = PmCommand.Help
+                return .Ok(inv)
+            }
+            if args.len == 1 && (args[0] == "-v" || args[0] == "--version") {
+                inv.command = PmCommand.Version
+                return .Ok(inv)
+            }
+            eff.push("run")
+            for i in 0..args.len {
+                eff.push(args[i].clone())
+            }
+        },
+        _ => {
+            for i in 0..args.len {
+                eff.push(args[i].clone())
+            }
+        },
+    }
+
+    let eff_view = eff.view_of()
+    if eff_view.len == 0 {
+        inv.command = PmCommand.Help
+        return .Ok(inv)
+    }
+
+    // Parse leading global flags until the command token
+    let idx: u64 = 0
+    while idx < eff_view.len {
+        let tok = eff_view[idx]
+        if tok == "-h" || tok == "--help" {
+            inv.command = PmCommand.Help
+            return .Ok(inv)
+        }
+        if tok == "-v" || tok == "--version" {
+            inv.command = PmCommand.Version
+            return .Ok(inv)
+        }
+        if tok.len() > 0 && tok.byte(0) == '-' {
+            match pm_cli_apply_common_flag(mut inv, eff_view, idx, false) {
+                .Ok(.Some(step)) => {
+                    idx += step
+                    continue
+                },
+                .Ok(.None) => {
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_UNKNOWN_FLAG", "unknown option '${tok}'"))
+                },
+                .Err(e) => return .Err(e.clone()),
+            }
+        }
+        break
+    }
+
+    if idx >= eff_view.len {
+        inv.command = PmCommand.Help
+        return .Ok(inv)
+    }
+
+    let cmd_tok = eff_view[idx]
+    idx += 1
+
+    let is_passthrough_after_first_pos = false
+
+    if cmd_tok == "install" || cmd_tok == "i" {
+        inv.command = PmCommand.Install
+    } else if cmd_tok == "ci" || cmd_tok == "clean-install" {
+        inv.command = PmCommand.Ci
+    } else if cmd_tok == "add" || cmd_tok == "a" {
+        inv.command = PmCommand.Add
+    } else if cmd_tok == "remove" || cmd_tok == "rm" || cmd_tok == "uninstall" || cmd_tok == "un" || cmd_tok == "uni" {
+        inv.command = PmCommand.Remove
+    } else if cmd_tok == "update" || cmd_tok == "up" {
+        inv.command = PmCommand.Update
+    } else if cmd_tok == "run" || cmd_tok == "run-script" {
+        inv.command = PmCommand.Run
+        is_passthrough_after_first_pos = true
+    } else if cmd_tok == "test" || cmd_tok == "t" {
+        inv.command = PmCommand.Run
+        inv.positionals.push("test")
+        is_passthrough_after_first_pos = true
+    } else if cmd_tok == "start" || cmd_tok == "stop" || cmd_tok == "restart" {
+        inv.command = PmCommand.Run
+        inv.positionals.push(cmd_tok.clone())
+        is_passthrough_after_first_pos = true
+    } else if cmd_tok == "exec" {
+        inv.command = PmCommand.Exec
+        is_passthrough_after_first_pos = true
+    } else if cmd_tok == "dlx" || cmd_tok == "x" {
+        inv.command = PmCommand.Dlx
+        is_passthrough_after_first_pos = true
+    } else if cmd_tok == "list" || cmd_tok == "ls" {
+        inv.command = PmCommand.List
+    } else if cmd_tok == "why" {
+        inv.command = PmCommand.Why
+    } else if cmd_tok == "outdated" {
+        inv.command = PmCommand.Outdated
+    } else if cmd_tok == "prune" {
+        inv.command = PmCommand.Prune
+    } else if cmd_tok == "init" {
+        inv.command = PmCommand.Init
+    } else if cmd_tok == "pack" {
+        inv.command = PmCommand.Pack
+    } else if cmd_tok == "verify" {
+        inv.command = PmCommand.Verify
+    } else if cmd_tok == "help" {
+        inv.command = PmCommand.Help
+        return .Ok(inv)
+    } else if cmd_tok == "store" {
+        if idx >= eff_view.len {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "store requires a subcommand: path | status | prune"))
+        }
+        let sub = eff_view[idx]
+        idx += 1
+        if sub == "path" {
+            inv.command = PmCommand.StorePath
+        } else if sub == "prune" {
+            inv.command = PmCommand.StorePrune
+        } else if sub == "status" {
+            inv.command = PmCommand.StoreStatus
+        } else {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "unknown store subcommand '${sub}' (expected path|status|prune)"))
+        }
+    } else if cmd_tok == "config" {
+        if idx >= eff_view.len {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "config requires a subcommand: get | set | list | delete"))
+        }
+        let sub = eff_view[idx]
+        idx += 1
+        if sub == "get" {
+            inv.command = PmCommand.ConfigGet
+        } else if sub == "set" {
+            inv.command = PmCommand.ConfigSet
+        } else if sub == "list" || sub == "ls" {
+            inv.command = PmCommand.ConfigList
+        } else if sub == "delete" || sub == "rm" || sub == "del" {
+            inv.command = PmCommand.ConfigDelete
+        } else {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "unknown config subcommand '${sub}' (expected get|set|list|delete)"))
+        }
+    } else if cmd_tok == "cache" {
+        if idx >= eff_view.len {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "cache requires a subcommand: dir | ls | clean"))
+        }
+        let sub = eff_view[idx]
+        idx += 1
+        if sub == "dir" || sub == "path" {
+            inv.command = PmCommand.CacheDir
+        } else if sub == "ls" || sub == "list" {
+            inv.command = PmCommand.CacheLs
+        } else if sub == "clean" || sub == "clear" || sub == "delete" {
+            inv.command = PmCommand.CacheClean
+        } else {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "unknown cache subcommand '${sub}' (expected dir|ls|clean)"))
+        }
+    } else {
+        // In pnpm mode, any unknown command token is treated as a script shorthand (`pnpm build`)
+        inv.command = PmCommand.Run
+        inv.positionals.push(cmd_tok.clone())
+        is_passthrough_after_first_pos = true
+    }
+
+    // Parse remaining arguments for the resolved command
+    let after_dd = false
+    while idx < eff_view.len {
+        let tok = eff_view[idx]
+        if after_dd {
+            inv.passthrough_args.push(tok.clone())
+            idx += 1
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            idx += 1
+            continue
+        }
+        // For run/exec/dlx: once the script/bin/package name is captured, all subsequent tokens are passed through
+        // (except `-s`/`--silent`, `--if-present`, `--no-sync` before the script name, or `--` handled above)
+        if is_passthrough_after_first_pos && inv.positionals.len() > 0 {
+            // Allow trailing `--if-present` / `--no-sync` / `-s` for `test`/`start` only before any passthrough arg?
+            // Standard pnpm passes unknown flags after script name to the script, while honoring `--if-present`/`--no-sync` if on `run`
+            if inv.command == PmCommand.Run && inv.passthrough_args.len() == 0 {
+                if tok == "--if-present" {
+                    inv.if_present = true
+                    idx += 1
+                    continue
+                }
+                if tok == "--no-sync" {
+                    inv.no_sync = true
+                    idx += 1
+                    continue
+                }
+                if tok == "-s" || tok == "--silent" {
+                    inv.silent = true
+                    idx += 1
+                    continue
+                }
+            }
+            inv.passthrough_args.push(tok.clone())
+            idx += 1
+            continue
+        }
+        if tok == "-h" || tok == "--help" {
+            inv.command = PmCommand.Help
+            return .Ok(inv)
+        }
+        if tok.len() > 0 && tok.byte(0) == '-' {
+            match pm_cli_apply_common_flag(mut inv, eff_view, idx, true) {
+                .Ok(.Some(step)) => {
+                    idx += step
+                    continue
+                },
+                .Ok(.None) => {
+                    if inv.command == PmCommand.Run || inv.command == PmCommand.Exec || inv.command == PmCommand.Dlx {
+                        inv.passthrough_args.push(tok.clone())
+                        idx += 1
+                        continue
+                    }
+                    return .Err(PmError.new(.InvalidArg, "ERR_PM_UNKNOWN_FLAG", "unknown option '${tok}'"))
+                },
+                .Err(e) => return .Err(e.clone()),
+            }
+        }
+        inv.positionals.push(tok.clone())
+        idx += 1
+    }
+
+    .Ok(inv)
+}
+
+// ============================================================================
+// 4. Workspace Filter Selector Engine (`pm_parse_filter`, `pm_filter_workspace`)
+// ============================================================================
+
+priv fn pm_cli_norm_rel_dir(p: str) -> str {
+    let s = pm_cli_trim(p)
+    while pm_cli_starts_with(s, "./") {
+        s = pm_cli_slice(s, 2, s.len())
+    }
+    while s.len() > 1 && s.byte(s.len() - 1) == '/' {
+        s = pm_cli_slice(s, 0, s.len() - 1)
+    }
+    if s.len() == 0 {
+        return "."
+    }
+    s
+}
+
+pub fn pm_parse_filter(raw: str) -> FilterSelector {
+    let s = pm_cli_trim(raw)
+    let negated = false
+    let include_deps = false
+    let include_dependents = false
+    let exclude_self = false
+    let is_path = false
+
+    if s.len() > 0 && s.byte(0) == '!' {
+        negated = true
+        s = pm_cli_slice(s, 1, s.len())
+    }
+
+    // Leading `...^` or `...` (dependents)
+    if pm_cli_starts_with(s, "...^") {
+        include_dependents = true
+        exclude_self = true
+        s = pm_cli_slice(s, 4, s.len())
+    } else if pm_cli_starts_with(s, "...") {
+        include_dependents = true
+        s = pm_cli_slice(s, 3, s.len())
+    }
+
+    // Trailing `^...` or `...` (dependencies)
+    if pm_cli_ends_with(s, "^...") {
+        include_deps = true
+        exclude_self = true
+        s = pm_cli_slice(s, 0, s.len() - 4)
+    } else if pm_cli_ends_with(s, "...") {
+        include_deps = true
+        s = pm_cli_slice(s, 0, s.len() - 3)
+    }
+
+    // `{./dir}` brace path syntax
+    if s.len() >= 2 && s.byte(0) == '{' && s.byte(s.len() - 1) == '}' {
+        is_path = true
+        s = pm_cli_norm_rel_dir(pm_cli_slice(s, 1, s.len() - 1))
+    } else if pm_cli_starts_with(s, "./") || pm_cli_starts_with(s, "../") || s == "." {
+        is_path = true
+        s = pm_cli_norm_rel_dir(s)
+    }
+
+    FilterSelector {
+        raw: raw.clone(),
+        negated: negated,
+        include_deps: include_deps,
+        include_dependents: include_dependents,
+        exclude_self: exclude_self,
+        is_path: is_path,
+        pattern: s,
+    }
+}
+
+priv fn pm_cli_manifest_matches_selector_seed(m: Manifest, sel: FilterSelector) -> bool {
+    if sel.is_path {
+        let rel = pm_cli_norm_rel_dir(m.rel_dir)
+        let pat = pm_cli_norm_rel_dir(sel.pattern)
+        if rel == pat {
+            return true
+        }
+        if pm_cli_glob_match(pat, rel) {
+            return true
+        }
+        // Prefix directory match (`./packages` matches `packages/app`)
+        if pat == "." {
+            return true
+        }
+        if pm_cli_starts_with(rel, "${pat}/") {
+            return true
+        }
+        return false
+    }
+    pm_cli_glob_match(sel.pattern, m.name)
+}
+
+pub fn pm_filter_workspace(manifests: [Manifest], selectors: [FilterSelector]) -> Vec<u64> {
+    let n = manifests.len
+    if n == 0 {
+        return []
+    }
+    if selectors.len == 0 {
+        let all: Vec<u64> = []
+        for i in 0..n {
+            all.push(i)
+        }
+        return all
+    }
+
+    // Build workspace dependency graph: deps_of[i] = indices j that manifest i depends on
+    let deps_of: Vec<Vec<u64>> = []
+    let rdeps_of: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        deps_of.push([])
+        rdeps_of.push([])
+    }
+    for i in 0..n {
+        let m = manifests[i]
+        for di in 0..m.deps.len() {
+            let dep_name = m.deps[di].name
+            for j in 0..n {
+                if i != j && manifests[j].name.len() > 0 && manifests[j].name == dep_name {
+                    if !pm_cli_vec_contains_u64(deps_of[i].view_of(), j) {
+                        deps_of[i].push(j)
+                    }
+                    if !pm_cli_vec_contains_u64(rdeps_of[j].view_of(), i) {
+                        rdeps_of[j].push(i)
+                    }
+                }
+            }
+        }
+    }
+
+    let has_positive = false
+    for si in 0..selectors.len {
+        if !selectors[si].negated {
+            has_positive = true
+            break
+        }
+    }
+
+    let selected: Vec<bool> = []
+    for _ in 0..n {
+        selected.push(!has_positive)
+    }
+
+    for si in 0..selectors.len {
+        let sel = selectors[si]
+        let seeds: Vec<u64> = []
+        for i in 0..n {
+            if pm_cli_manifest_matches_selector_seed(manifests[i], sel) {
+                seeds.push(i)
+            }
+        }
+
+        let matched: Vec<bool> = []
+        for _ in 0..n {
+            matched.push(false)
+        }
+
+        if !sel.exclude_self {
+            for k in 0..seeds.len() {
+                matched[seeds[k]] = true
+            }
+        }
+
+        // Expand dependencies (`pkg...` or `pkg^...`)
+        if sel.include_deps {
+            let visited: Vec<bool> = []
+            let queue: Vec<u64> = []
+            for _ in 0..n { visited.push(false) }
+            for k in 0..seeds.len() {
+                visited[seeds[k]] = true
+                queue.push(seeds[k])
+            }
+            let qh: u64 = 0
+            while qh < queue.len() {
+                let u = queue[qh]
+                qh += 1
+                let adj = deps_of[u]
+                for ai in 0..adj.len() {
+                    let v = adj[ai]
+                    if !visited[v] {
+                        visited[v] = true
+                        queue.push(v)
+                    }
+                    // Mark dependency even if another seed was reached via a transitive edge
+                    if !(sel.exclude_self && pm_cli_vec_contains_u64(seeds.view_of(), v)) {
+                        matched[v] = true
+                    }
+                }
+            }
+        }
+
+        // Expand dependents (`...pkg` or `...^pkg`)
+        if sel.include_dependents {
+            let visited: Vec<bool> = []
+            let queue: Vec<u64> = []
+            for _ in 0..n { visited.push(false) }
+            for k in 0..seeds.len() {
+                visited[seeds[k]] = true
+                queue.push(seeds[k])
+            }
+            let qh: u64 = 0
+            while qh < queue.len() {
+                let u = queue[qh]
+                qh += 1
+                let adj = rdeps_of[u]
+                for ai in 0..adj.len() {
+                    let v = adj[ai]
+                    if !visited[v] {
+                        visited[v] = true
+                        queue.push(v)
+                    }
+                    if !(sel.exclude_self && pm_cli_vec_contains_u64(seeds.view_of(), v)) {
+                        matched[v] = true
+                    }
+                }
+            }
+        }
+
+        if sel.negated {
+            for i in 0..n {
+                if matched[i] {
+                    selected[i] = false
+                }
+            }
+        } else {
+            for i in 0..n {
+                if matched[i] {
+                    selected[i] = true
+                }
+            }
+        }
+    }
+
+    let out: Vec<u64> = []
+    for i in 0..n {
+        if selected[i] {
+            out.push(i)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 5. Fast Script & Binary Execution (`pm_exec_script`, `pm_exec_bin`)
+// ============================================================================
+
+priv fn pm_cli_build_path_env(pkg_dir: str, workspace_root: str, old_path: str) -> str needs { std.sys.Fs } {
+    let prefixes: Vec<str> = []
+    let cur = pkg_dir.clone()
+    let depth: u64 = 0
+    while depth < 32u64 {
+        let bin_dir = pm_cli_path_join(pm_cli_path_join(cur, "node_modules"), ".bin")
+        if (std.sys.Fs.exists(bin_dir) ?? false) {
+            pm_cli_vec_push_unique_str(mut prefixes, bin_dir)
+        }
+        if workspace_root.len() > 0 && cur == workspace_root {
+            break
+        }
+        let .Some(parent) = pm_cli_path_parent(cur) else {
+            break
+        }
+        if parent == cur {
+            break
+        }
+        cur = parent
+        depth += 1
+    }
+    if workspace_root.len() > 0 {
+        let ws_bin = pm_cli_path_join(pm_cli_path_join(workspace_root, "node_modules"), ".bin")
+        if (std.sys.Fs.exists(ws_bin) ?? false) {
+            pm_cli_vec_push_unique_str(mut prefixes, ws_bin)
+        }
+    }
+    if prefixes.len() == 0 {
+        return old_path.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(old_path.len() + prefixes.len() * 64u64)
+    for i in 0..prefixes.len() {
+        out.push_str(prefixes[i])
+        out.push_byte(':')
+    }
+    out.push_str(old_path)
+    out.into_str_lossy()
+}
+
+priv fn pm_cli_exit_to_u8(ex: std.sys.Exit) -> u8 {
+    match ex {
+        .Code { code } => code,
+        .Signal { number } => {
+            let n = 128u16 + number.to_u16()
+            if n > 255u16 { 1u8 } else { n.to_u8() }
+        },
+        .Unknown => 1u8,
+    }
+}
+
+priv fn pm_cli_append_extra_args(cmd: str, extra_args: [str]) -> str {
+    if extra_args.len == 0 {
+        return cmd.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(cmd.len() + extra_args.len * 16u64)
+    b.push_str(cmd)
+    for i in 0..extra_args.len {
+        b.push_byte(' ')
+        b.push_str(pm_cli_shell_quote(extra_args[i]))
+    }
+    b.into_str_lossy()
+}
+
+pub fn pm_exec_script(
+    pkg_dir: str,
+    workspace_root: str,
+    script_name: str,
+    script_cmd: str,
+    extra_args: [str],
+    pkg_name: str,
+    pkg_version: str,
+) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let full_cmd = pm_cli_append_extra_args(script_cmd, extra_args)
+    let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let new_path = pm_cli_build_path_env(pkg_dir, workspace_root, old_path)
+    let init_cwd = std.sys.Env.var("INIT_CWD") ?? pkg_dir.clone()
+
+    let argv: Vec<std.bytes.Bytes> = [
+        std.bytes.Bytes.from_vec(std.bytes.of_str("/bin/sh")),
+        std.bytes.Bytes.from_vec(std.bytes.of_str("-c")),
+        std.bytes.Bytes.from_vec(std.bytes.of_str(full_cmd)),
+    ]
+    let cmd = std.sys.RawCommand.new(move argv)
+    std.sys.RawCommand.in_dir(mut cmd, pkg_dir)
+
+    let env_snap = std.sys.Env.snapshot()
+    let env_opt: Option<std.sys.EnvMap> = try {
+        let e1 = env_snap.set("PATH", new_path)?
+        let e2 = e1.set("npm_lifecycle_event", script_name)?
+        let e3 = e2.set("npm_package_name", pkg_name)?
+        let e4 = e3.set("npm_package_version", pkg_version)?
+        let e5 = e4.set("INIT_CWD", init_cwd)?
+        .Some(move e5)
+    } catch {
+        _ => .None
+    }
+    if env_opt is .Some(env_map) {
+        cmd.env = .Some(move env_map)
+    }
+
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let res: Result<std.sys.Exit, str> = try {
+        let ex = std.sys.run_raw_inherit(cmd, sopts)?
+        .Ok(ex)
+    } catch {
+        _ => .Err("failed to execute script '${script_name}'")
+    }
+    match res {
+        .Ok(ex) => .Ok(pm_cli_exit_to_u8(ex)),
+        .Err(msg) => .Err(PmError.new(.ScriptFailed, "ERR_PM_SCRIPT_EXEC", msg)),
+    }
+}
+
+priv fn pm_cli_resolve_local_bin(cwd: str, workspace_root: str, bin_name: str) -> Option<str> needs { std.sys.Fs } {
+    if pm_cli_contains_path_sep(bin_name) {
+        return .None
+    }
+    let cur = cwd.clone()
+    let depth: u64 = 0
+    while depth < 32u64 {
+        let cand = pm_cli_path_join(pm_cli_path_join(pm_cli_path_join(cur, "node_modules"), ".bin"), bin_name)
+        if (std.sys.Fs.exists(cand) ?? false) {
+            return .Some(cand)
+        }
+        if workspace_root.len() > 0 && cur == workspace_root {
+            break
+        }
+        let .Some(parent) = pm_cli_path_parent(cur) else {
+            break
+        }
+        if parent == cur {
+            break
+        }
+        cur = parent
+        depth += 1
+    }
+    if workspace_root.len() > 0 {
+        let ws_cand = pm_cli_path_join(pm_cli_path_join(pm_cli_path_join(workspace_root, "node_modules"), ".bin"), bin_name)
+        if (std.sys.Fs.exists(ws_cand) ?? false) {
+            return .Some(ws_cand)
+        }
+    }
+    .None
+}
+
+pub fn pm_exec_bin(
+    cwd: str,
+    workspace_root: str,
+    bin_name: str,
+    args: [str],
+) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let new_path = pm_cli_build_path_env(cwd, workspace_root, old_path)
+    let resolved_prog = pm_cli_resolve_local_bin(cwd, workspace_root, bin_name) ?? bin_name.clone()
+
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(resolved_prog))]
+    for i in 0..args.len {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(args[i])))
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    std.sys.RawCommand.in_dir(mut cmd, cwd)
+
+    let env_snap = std.sys.Env.snapshot()
+    let env_opt: Option<std.sys.EnvMap> = try {
+        let e1 = env_snap.set("PATH", new_path)?
+        .Some(move e1)
+    } catch {
+        _ => .None
+    }
+    if env_opt is .Some(env_map) {
+        cmd.env = .Some(move env_map)
+    }
+
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let res: Result<std.sys.Exit, str> = try {
+        let ex = std.sys.run_raw_inherit(cmd, sopts)?
+        .Ok(ex)
+    } catch {
+        _ => .Err("command not found: '${bin_name}'")
+    }
+    match res {
+        .Ok(ex) => .Ok(pm_cli_exit_to_u8(ex)),
+        .Err(msg) => .Err(PmError.with_exit(.NotFound, "ERR_PM_EXEC_NOT_FOUND", msg, 127u8)),
+    }
+}
+
+// Parallel thread worker for `--parallel` / `--workspace-concurrency` workspace execution (shareable needs ONLY)
+priv struct PmCliParallelScriptJob {
+    pub pkg_dir: str,
+    pub workspace_root: str,
+    pub pkg_name: str,
+    pub pkg_version: str,
+    pub script_name: str,
+    pub pre_cmd: Option<str>,
+    pub main_cmd: str,
+    pub post_cmd: Option<str>,
+    pub extra_args: Vec<str>,
+    pub base_env: Vec<(str, str)>,
+    pub stream_prefix: bool,
+}
+
+priv struct PmCliParallelScriptResult {
+    pub pkg_name: str,
+    pub exit_code: u8,
+    pub error: Option<PmError>,
+}
+
+priv fn pm_cli_run_shell_with_env_pairs(
+    pkg_dir: str,
+    workspace_root: str,
+    script_name: str,
+    script_cmd: str,
+    extra_args: [str],
+    pkg_name: str,
+    pkg_version: str,
+    base_env: [(str, str)],
+) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Process } {
+    let full_cmd = pm_cli_append_extra_args(script_cmd, extra_args)
+    let old_path = "/usr/bin:/bin"
+    let init_cwd = pkg_dir.clone()
+    for i in 0..base_env.len {
+        let (k, v) = base_env[i]
+        if k == "PATH" {
+            old_path = v.clone()
+        } else if k == "INIT_CWD" {
+            init_cwd = v.clone()
+        }
+    }
+    let new_path = pm_cli_build_path_env(pkg_dir, workspace_root, old_path)
+
+    let env_pairs: Vec<(str, str)> = []
+    for i in 0..base_env.len {
+        let (k, v) = base_env[i]
+        if k != "PATH" && k != "npm_lifecycle_event" && k != "npm_package_name" && k != "npm_package_version" && k != "INIT_CWD" {
+            env_pairs.push((k.clone(), v.clone()))
+        }
+    }
+    env_pairs.push(("PATH", new_path))
+    env_pairs.push(("npm_lifecycle_event", script_name.clone()))
+    env_pairs.push(("npm_package_name", pkg_name.clone()))
+    env_pairs.push(("npm_package_version", pkg_version.clone()))
+    env_pairs.push(("INIT_CWD", init_cwd))
+
+    let argv: Vec<std.bytes.Bytes> = [
+        std.bytes.Bytes.from_vec(std.bytes.of_str("/bin/sh")),
+        std.bytes.Bytes.from_vec(std.bytes.of_str("-c")),
+        std.bytes.Bytes.from_vec(std.bytes.of_str(full_cmd)),
+    ]
+    let cmd = std.sys.RawCommand.new(move argv)
+    std.sys.RawCommand.in_dir(mut cmd, pkg_dir)
+    let env_map_opt: Option<std.sys.EnvMap> = try std.sys.EnvMap.from(env_pairs.view_of())
+    if env_map_opt is .Some(em) {
+        cmd.env = .Some(move em)
+    }
+
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let res: Result<std.sys.Exit, str> = try {
+        let ex = std.sys.run_raw_inherit(cmd, sopts)?
+        .Ok(ex)
+    } catch {
+        _ => .Err("failed to run script '${script_name}' in '${pkg_name}'")
+    }
+    match res {
+        .Ok(ex) => .Ok(pm_cli_exit_to_u8(ex)),
+        .Err(msg) => .Err(PmError.new(.ScriptFailed, "ERR_PM_SCRIPT_EXEC", msg)),
+    }
+}
+
+priv fn pm_cli_parallel_script_worker(move job: PmCliParallelScriptJob) -> PmCliParallelScriptResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    if job.stream_prefix {
+        pm_cli_println("${job.pkg_name} ${job.script_name}: ${job.main_cmd}")
+    }
+    let empty_args: Vec<str> = []
+    if job.pre_cmd is .Some(pre) {
+        match pm_cli_run_shell_with_env_pairs(
+            job.pkg_dir,
+            job.workspace_root,
+            "pre${job.script_name}",
+            pre,
+            empty_args.view_of(),
+            job.pkg_name,
+            job.pkg_version,
+            job.base_env.view_of(),
+        ) {
+            .Ok(rc) => {
+                if rc != 0u8 {
+                    return PmCliParallelScriptResult { pkg_name: job.pkg_name, exit_code: rc, error: .None }
+                }
+            },
+            .Err(e) => {
+                return PmCliParallelScriptResult { pkg_name: job.pkg_name, exit_code: e.exit_code, error: .Some(e) }
+            },
+        }
+    }
+    let main_rc = match pm_cli_run_shell_with_env_pairs(
+        job.pkg_dir,
+        job.workspace_root,
+        job.script_name,
+        job.main_cmd,
+        job.extra_args.view_of(),
+        job.pkg_name,
+        job.pkg_version,
+        job.base_env.view_of(),
+    ) {
+        .Ok(rc) => rc,
+        .Err(e) => {
+            return PmCliParallelScriptResult { pkg_name: job.pkg_name, exit_code: e.exit_code, error: .Some(e) }
+        },
+    }
+    if main_rc != 0u8 {
+        return PmCliParallelScriptResult { pkg_name: job.pkg_name, exit_code: main_rc, error: .None }
+    }
+    if job.post_cmd is .Some(post) {
+        match pm_cli_run_shell_with_env_pairs(
+            job.pkg_dir,
+            job.workspace_root,
+            "post${job.script_name}",
+            post,
+            empty_args.view_of(),
+            job.pkg_name,
+            job.pkg_version,
+            job.base_env.view_of(),
+        ) {
+            .Ok(rc) => {
+                return PmCliParallelScriptResult { pkg_name: job.pkg_name, exit_code: rc, error: .None }
+            },
+            .Err(e) => {
+                return PmCliParallelScriptResult { pkg_name: job.pkg_name, exit_code: e.exit_code, error: .Some(e) }
+            },
+        }
+    }
+    PmCliParallelScriptResult { pkg_name: job.pkg_name, exit_code: 0u8, error: .None }
+}
+
+// ============================================================================
+// 6. Config Override Application & Core Install Engine
+// ============================================================================
+
+priv fn pm_cli_apply_config_overrides(mut cfg: PmConfig, inv: PmCliInvocation) {
+    // Apply `--config.<k>=<v>` first, then explicit CLI flags on top
+    for i in 0..inv.config_overrides.len() {
+        let (k_raw, v) = inv.config_overrides[i]
+        let k = pm_cli_to_lower(k_raw)
+        if k == "registry" && v.len() > 0 {
+            cfg.registry = v.clone()
+        } else if k == "store-dir" && v.len() > 0 {
+            cfg.store_dir = v.clone()
+        } else if k == "gvs-dir" && v.len() > 0 {
+            cfg.gvs_dir = v.clone()
+        } else if k == "cache-dir" && v.len() > 0 {
+            cfg.cache_dir = v.clone()
+        } else if k == "node-linker" {
+            if pm_cli_parse_linker(v) is .Some(nl) { cfg.node_linker = nl }
+        } else if k == "package-import-method" {
+            if pm_cli_parse_import_method(v) is .Some(im) { cfg.import_method = im }
+        } else if k == "shamefully-hoist" {
+            if pm_cli_parse_bool(v) is .Some(b) { cfg.shamefully_hoist = b }
+        } else if k == "auto-install-peers" {
+            if pm_cli_parse_bool(v) is .Some(b) { cfg.auto_install_peers = b }
+        } else if k == "frozen-lockfile" {
+            if pm_cli_parse_bool(v) is .Some(b) {
+                cfg.frozen_lockfile = b
+                cfg.frozen_lockfile_explicit = true
+            }
+        } else if k == "prefer-frozen-lockfile" {
+            if pm_cli_parse_bool(v) is .Some(b) { cfg.prefer_frozen_lockfile = b }
+        } else if k == "lockfile-only" {
+            if pm_cli_parse_bool(v) is .Some(b) { cfg.lockfile_only = b }
+        } else if k == "offline" {
+            if pm_cli_parse_bool(v) is .Some(b) { cfg.offline = b }
+        } else if k == "prefer-offline" {
+            if pm_cli_parse_bool(v) is .Some(b) { cfg.prefer_offline = b }
+        } else if k == "ignore-scripts" {
+            if pm_cli_parse_bool(v) is .Some(b) { cfg.ignore_scripts = b }
+        } else if k == "minimum-release-age" || k == "min-release-age" {
+            if pm_parse_duration_sec(v) is .Some(sec) { cfg.min_release_age_sec = sec }
+        } else if k == "silent" {
+            if pm_cli_parse_bool(v) is .Some(b) { cfg.silent = b }
+        } else if k == "network-concurrency" || k == "concurrency" {
+            if pm_cli_parse_u64(v) is .Some(n) && n > 0 { cfg.concurrency = n }
+        }
+    }
+
+    if inv.registry_override is .Some(r) {
+        cfg.registry = r.clone()
+    }
+    if inv.store_dir_override is .Some(s) {
+        cfg.store_dir = s.clone()
+    }
+    if inv.cache_dir_override is .Some(c) {
+        cfg.cache_dir = c.clone()
+    }
+    if inv.node_linker is .Some(nl) {
+        cfg.node_linker = nl
+    }
+    if inv.import_method is .Some(im) {
+        cfg.import_method = im
+    }
+    if inv.shamefully_hoist is .Some(sh) {
+        cfg.shamefully_hoist = sh
+    }
+    if inv.frozen_lockfile is .Some(fl) {
+        cfg.frozen_lockfile = fl
+        cfg.frozen_lockfile_explicit = true
+    }
+    if inv.prefer_frozen_lockfile is .Some(pfl) {
+        cfg.prefer_frozen_lockfile = pfl
+    }
+    if inv.lockfile_only {
+        cfg.lockfile_only = true
+    }
+    if inv.offline {
+        cfg.offline = true
+    }
+    if inv.prefer_offline {
+        cfg.prefer_offline = true
+    }
+    if inv.min_release_age_sec is .Some(sec) {
+        cfg.min_release_age_sec = sec
+    }
+    if inv.allow_scripts {
+        cfg.allow_all_scripts = true
+    }
+    if inv.ignore_scripts is .Some(ig) {
+        cfg.ignore_scripts = ig
+    }
+    for i in 0..inv.allow_build_pkgs.len() {
+        pm_cli_vec_push_unique_str(mut cfg.allow_build_pkgs, inv.allow_build_pkgs[i].clone())
+    }
+    for i in 0..inv.deny_build_pkgs.len() {
+        pm_cli_vec_push_unique_str(mut cfg.deny_build_pkgs, inv.deny_build_pkgs[i].clone())
+    }
+    if inv.silent {
+        cfg.silent = true
+    }
+    if inv.lockfile_format is .Some(lf) {
+        cfg.lockfile_format = .Some(lf)
+    }
+}
+
+priv fn pm_cli_target_dir(inv: PmCliInvocation) -> str needs { std.sys.Fs } {
+    match inv.dir_override {
+        .Some(d) => std.sys.Fs.resolve(d) ?? d.clone(),
+        .None => std.sys.Fs.resolve(".") ?? ".",
+    }
+}
+
+priv fn pm_cli_default_lockfile_path(cfg: PmConfig, fmt: LockfileFormat) -> str {
+    let fname = match fmt {
+        .PnpmV9 => "pnpm-lock.yaml",
+        .AubeV9 => "aube-lock.yaml",
+        .PnpmV6 => "pnpm-lock.yaml",
+        .NpmV3 => "package-lock.json",
+        .BunV2 => "bun.lock",
+        .AortaBin => "aorta.lock",
+    }
+    pm_cli_path_join(cfg.workspace_root, fname)
+}
+
+priv fn pm_cli_collect_input_paths(
+    cfg: PmConfig,
+    lock_path_opt: Option<str>,
+    manifests: [Manifest],
+) -> Vec<str> {
+    let paths: Vec<str> = []
+    pm_cli_vec_push_unique_str(mut paths, pm_cli_path_join(cfg.workspace_root, "package.json"))
+    if lock_path_opt is .Some(lp) {
+        pm_cli_vec_push_unique_str(mut paths, lp.clone())
+    }
+    if cfg.workspace.config_path is .Some(wp) {
+        pm_cli_vec_push_unique_str(mut paths, wp.clone())
+    }
+    for i in 0..manifests.len {
+        let mp = pm_cli_path_join(manifests[i].dir, "package.json")
+        pm_cli_vec_push_unique_str(mut paths, mp)
+    }
+    paths
+}
+
+priv fn pm_cli_existing_paths_only(paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for i in 0..paths.len {
+        if (std.sys.Fs.exists(paths[i]) ?? false) {
+            out.push(paths[i].clone())
+        }
+    }
+    out
+}
+
+priv fn pm_cli_save_ablock(cfg: PmConfig, input_paths: [str], lock: Lockfile) needs { std.sys.Fs } {
+    let existing = pm_cli_existing_paths_only(input_paths)
+    let fps: Vec<AblockFingerprint> = []
+    for i in 0..existing.len() {
+        if pm_fingerprint_file(existing[i], false) is .Ok(fp) {
+            fps.push(fp)
+        }
+    }
+    if fps.len() == existing.len() && fps.len() > 0 {
+        let ab_path = pm_ablock_path(cfg.cache_dir, cfg.workspace_root)
+        let _ = pm_ablock_save(ab_path, fps.view_of(), lock)
+    }
+}
+
+// Fast lockfile load: tries `.ablock` binary sidecar first (<0.3ms), falls back to YAML/JSON parse.
+pub fn pm_lockfile_load_fast(
+    cfg: PmConfig,
+    lock_path: str,
+    lock_fmt: LockfileFormat,
+    input_paths: [str],
+) -> Result<(Lockfile, bool), PmError> needs { std.sys.Fs } {
+    let existing = pm_cli_existing_paths_only(input_paths)
+    let ab_path = pm_ablock_path(cfg.cache_dir, cfg.workspace_root)
+    if existing.len() > 0 {
+        if pm_ablock_try_load(ab_path, existing.view_of()) is .Some(lock) {
+            return .Ok((lock, true))
+        }
+    }
+    let lock = match pm_lockfile_read(lock_path, lock_fmt) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    .Ok((lock, false))
+}
+
+priv fn pm_cli_graph_has_missing_gvs_hashes(graph: ResolvedGraph) -> bool {
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].gvs_hash64 == 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pm_cli_collect_missing_tarballs(
+    cfg: PmConfig,
+    graph: ResolvedGraph,
+    gvs_index: GvsIndex,
+) -> Vec<TarballDownloadSpec> needs { std.sys.Fs } {
+    let specs: Vec<TarballDownloadSpec> = []
+    let seen_integrity: Vec<str> = []
+    let seen_pkg_key: Vec<str> = []
+
+    for i in 0..graph.nodes.len() {
+        let node = graph.nodes[i]
+        // On GVS warm hit, skip CAS stat completely (zero per-package stat syscalls!)
+        if cfg.node_linker == NodeLinker.Gvs && node.gvs_hash64 != 0u64 {
+            if pm_gvs_index_lookup(gvs_index, node.gvs_hash64) is .Some(_) {
+                continue
+            }
+        }
+        if node.integrity.len() > 0 && pm_cas_has_package(cfg.store_dir, node.integrity) {
+            continue
+        }
+        // Deduplicate by integrity or pkg_key
+        if node.integrity.len() > 0 {
+            if pm_cli_vec_contains_str(seen_integrity.view_of(), node.integrity) {
+                continue
+            }
+            seen_integrity.push(node.integrity.clone())
+        } else {
+            if pm_cli_vec_contains_str(seen_pkg_key.view_of(), node.pkg_key) {
+                continue
+            }
+            seen_pkg_key.push(node.pkg_key.clone())
+        }
+
+        let url = if node.tarball_url.len() > 0 {
+            node.tarball_url.clone()
+        } else {
+            let reg = pm_config_registry_for_pkg(cfg, node.name)
+            pm_registry_default_tarball_url(reg, node.name, node.version)
+        }
+        let auth = pm_config_auth_for_url(cfg, url)
+        specs.push(TarballDownloadSpec {
+            pkg_key: node.pkg_key.clone(),
+            name: node.name.clone(),
+            version: node.version.clone(),
+            url: url,
+            integrity: node.integrity.clone(),
+            auth_header: auth,
+        })
+    }
+    specs
+}
+
+priv fn pm_cli_install_core(
+    cfg: PmConfig,
+    inv: PmCliInvocation,
+    clean_node_modules: bool,
+    force_resolve: bool,
+    update_targets: [str],
+    update_latest: bool,
+) -> Result<u8, PmError> needs { std.sys.Host, std.sys.Threads } {
+    let include_prod = !inv.dev_only
+    let include_dev = !inv.prod_only
+    let include_optional = !inv.no_optional
+
+    // Detect lockfile early (just Fs.exists checks)
+    let detected = pm_lockfile_detect(cfg.workspace_root)
+    let lock_path_opt: Option<str> = match detected {
+        .Some((lp, _)) => .Some(lp.clone()),
+        .None => .None,
+    }
+
+    // Fast path for single-package no-op install: avoid full workspace discovery if not a workspace!
+    let manifests: Vec<Manifest> = []
+    let manifests_loaded = false
+    if !inv.force && !clean_node_modules && !force_resolve && !cfg.lockfile_only && !cfg.is_workspace {
+        let fast_inputs: Vec<str> = [pm_cli_path_join(cfg.workspace_root, "package.json")]
+        if lock_path_opt is .Some(lp) {
+            fast_inputs.push(lp.clone())
+        }
+        if pm_state_is_fresh(cfg, fast_inputs.view_of(), include_prod, include_dev, include_optional) {
+            return .Ok(0u8)
+        }
+    }
+
+    manifests = match pm_workspace_discover_manifests(cfg) {
+        .Ok(ms) => ms,
+        .Err(e) => return .Err(e),
+    }
+    manifests_loaded = true
+    let _ = manifests_loaded
+
+    let input_paths = pm_cli_collect_input_paths(cfg, lock_path_opt, manifests.view_of())
+
+    // Workspace no-op fast path (<4ms)
+    if !inv.force && !clean_node_modules && !force_resolve && !cfg.lockfile_only {
+        if pm_state_is_fresh(cfg, input_paths.view_of(), include_prod, include_dev, include_optional) {
+            return .Ok(0u8)
+        }
+    }
+
+    // Load existing lockfile (via .ablock sidecar <0.3ms when fresh!)
+    let existing_lock: Option<Lockfile> = .None
+    let loaded_from_ablock = false
+    let target_lock_fmt = match cfg.lockfile_format {
+        .Some(f) => f,
+        .None => match detected {
+            .Some((_, f)) => f,
+            .None => LockfileFormat.PnpmV9,
+        },
+    }
+    let target_lock_path = match detected {
+        .Some((lp, _)) => lp.clone(),
+        .None => pm_cli_default_lockfile_path(cfg, target_lock_fmt),
+    }
+
+    if detected is .Some((lp, lfmt)) {
+        match pm_lockfile_load_fast(cfg, lp, lfmt, input_paths.view_of()) {
+            .Ok((lk, from_ab)) => {
+                existing_lock = .Some(lk)
+                loaded_from_ablock = from_ab
+            },
+            .Err(e) => {
+                if cfg.frozen_lockfile {
+                    return .Err(e)
+                }
+            },
+        }
+    }
+
+    let resolve_opts = ResolveOptions {
+        include_prod: include_prod,
+        include_dev: include_dev,
+        include_optional: include_optional,
+        update_targets: [],
+        update_latest: update_latest,
+    }
+    for i in 0..update_targets.len {
+        resolve_opts.update_targets.push(update_targets[i].clone())
+    }
+
+    let roots_cache: Option<TlsRootCache> = .None
+    let graph_opt: Option<ResolvedGraph> = .None
+    let final_lock_opt: Option<Lockfile> = .None
+    let lock_changed = false
+
+    // Fast warm path: lockfile matches manifests & no forced re-resolution -> ZERO TLS/network!
+    if !force_resolve
+        && update_targets.len == 0
+        && !update_latest
+        && cfg.min_release_age_sec == 0u64
+        && (cfg.prefer_frozen_lockfile || cfg.frozen_lockfile)
+    {
+        if existing_lock is .Some(lk) {
+            if pm_lockfile_matches_manifests(lk, manifests.view_of(), cfg.workspace) {
+                if pm_resolve_from_lockfile(cfg, manifests.view_of(), lk, resolve_opts) is .Ok(g) {
+                    if pm_cli_graph_has_missing_gvs_hashes(g) {
+                        pm_compute_gvs_keys(mut g)
+                    }
+                    graph_opt = .Some(g)
+                    final_lock_opt = .Some(lk.clone())
+                    if !loaded_from_ablock {
+                        pm_cli_save_ablock(cfg, input_paths.view_of(), lk)
+                    }
+                }
+            }
+        }
+    }
+
+    if graph_opt is .None {
+        if cfg.frozen_lockfile {
+            let reason = if existing_lock is .None {
+                "cannot install with --frozen-lockfile because no lockfile was found"
+            } else {
+                "lockfile is out of date with package.json or workspace configuration (--frozen-lockfile)"
+            }
+            return .Err(PmError.new(.FrozenLockfile, "ERR_PM_FROZEN_LOCKFILE", reason))
+        }
+        let roots = match pm_tls_roots_load() {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        roots_cache = .Some(roots.clone())
+        let lock_for_solver: Option<Lockfile> = if force_resolve && update_targets.len == 0 {
+            .None
+        } else {
+            existing_lock
+        }
+        let (g, new_lock) = match pm_resolve_graph(cfg, roots, manifests.view_of(), lock_for_solver, resolve_opts) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e),
+        }
+        new_lock.format = target_lock_fmt
+        if pm_lockfile_write(target_lock_path, new_lock) is .Err(e) {
+            return .Err(e)
+        }
+        lock_changed = true
+        graph_opt = .Some(g)
+        final_lock_opt = .Some(new_lock)
+    }
+
+    let .Some(graph) = graph_opt else {
+        return .Err(PmError.new(.Resolution, "ERR_PM_RESOLVE", "resolution produced no graph"))
+    }
+    let .Some(final_lock) = final_lock_opt else {
+        return .Err(PmError.new(.Resolution, "ERR_PM_RESOLVE", "resolution produced no lockfile"))
+    }
+
+    // Recompute input_paths if lockfile was newly created or updated so `.aorta-state` & `.ablock` capture its new mtime
+    let updated_inputs = if lock_changed || lock_path_opt is .None {
+        pm_cli_collect_input_paths(cfg, .Some(target_lock_path.clone()), manifests.view_of())
+    } else {
+        input_paths
+    }
+    if lock_changed {
+        pm_cli_save_ablock(cfg, updated_inputs.view_of(), final_lock)
+    }
+
+    if cfg.lockfile_only {
+        return .Ok(0u8)
+    }
+
+    // Clean node_modules if requested (e.g., `ci`, `prune`, `remove`)
+    if clean_node_modules {
+        for i in 0..manifests.len() {
+            let nm = pm_cli_path_join(manifests[i].dir, "node_modules")
+            let _ = try std.sys.Fs.remove_tree(nm)
+        }
+    }
+
+    // Load GVS index in 1 syscall
+    let gvs_index = pm_gvs_index_load(cfg.gvs_dir)
+
+    // Download & ingest any missing tarballs into CAS in parallel (zero temp .tgz files!)
+    let missing = pm_cli_collect_missing_tarballs(cfg, graph, gvs_index)
+    if missing.len() > 0 {
+        if cfg.offline {
+            return .Err(PmError.new(
+                .Network,
+                "ERR_PM_OFFLINE_MISSING",
+                "package '${missing[0].pkg_key}' is not in the local store and --offline is set",
+            ))
+        }
+        if pm_store_ensure_dirs(cfg) is .Err(e) {
+            return .Err(e)
+        }
+        let roots = match roots_cache {
+            .Some(r) => r,
+            .None => match pm_tls_roots_load() {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            },
+        }
+        let outcomes = match pm_store_fetch_and_ingest_parallel(cfg, roots, missing.view_of()) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        for oi in 0..outcomes.len() {
+            if outcomes[oi].error is .Some(err) {
+                return .Err(err.clone())
+            }
+        }
+    }
+
+    // Materialize project (GVS O(direct_deps) default, isolated, or hoisted)
+    let mat_stats = match pm_materialize_project(cfg, graph, mut gvs_index, final_lock) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+
+    // Lifecycle scripts (default-deny via pm_security)
+    if mat_stats.packages_with_scripts.len() > 0 {
+        let root_m = manifests[0]
+        for i in 0..manifests.len() {
+            if manifests[i].rel_dir == "." {
+                root_m = manifests[i]
+                break
+            }
+        }
+        let root_bin = pm_cli_path_join(pm_cli_path_join(cfg.workspace_root, "node_modules"), ".bin")
+        let (_, blocked) = match pm_run_lifecycle_scripts(
+            cfg,
+            root_m,
+            mat_stats.packages_with_scripts.view_of(),
+            root_bin,
+        ) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e),
+        }
+        if blocked.len() > 0 && !cfg.silent {
+            let names = std.bytes.Bytes.new()
+            for bi in 0..blocked.len() {
+                if bi > 0 { names.push_str(", ") }
+                names.push_str(blocked[bi])
+            }
+            pm_cli_eprintln("Ignored build scripts: ${names.into_str_lossy()}. Run with --allow-build=<pkg> or --allow-scripts to enable.")
+        }
+    }
+
+    // Write binary `node_modules/.aorta-state` for <4ms no-op installs
+    if pm_state_write(cfg, graph, updated_inputs.view_of(), include_prod, include_dev, include_optional) is .Err(e) {
+        return .Err(e)
+    }
+
+    .Ok(0u8)
+}
+
+// ============================================================================
+// 7. Fast `run <script>` & Workspace DAG Execution
+// ============================================================================
+
+priv struct PmCliRunScriptsInfo {
+    pub pre_cmd: Option<str>,
+    pub main_cmd: Option<str>,
+    pub post_cmd: Option<str>,
+    pub pkg_name: str,
+    pub pkg_version: str,
+    pub has_deps: bool,
+    pub all_scripts: Vec<(str, str)>,
+}
+
+// Single-read package.json scanner for ultra-fast `aorta run <script>` (<10ms wall, <=4 MiB RSS).
+priv fn pm_cli_read_run_scripts(dir: str, script_name: str) -> Result<PmCliRunScriptsInfo, PmError> needs { std.sys.Fs } {
+    let pkg_path = pm_cli_path_join(dir, "package.json")
+    let raw_opt: Option<Vec<u8>> = try std.sys.Fs.read(pkg_path)
+    let raw_bytes = match raw_opt {
+        .Some(b) => b,
+        .None => return .Err(PmError.new(.Io, "ERR_PM_NO_PKGJSON", "cannot read '${pkg_path}'")),
+    }
+    let doc_opt: Option<std.json.Doc> = try std.json.Doc.parse_bytes(raw_bytes.view_of())
+    let .Some(doc) = doc_opt else {
+        return .Err(PmError.new(.Parse, "ERR_PM_MANIFEST_PARSE", "invalid JSON in '${pkg_path}'"))
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err(PmError.new(.Parse, "ERR_PM_MANIFEST_PARSE", "package.json root must be an object"))
+    }
+    let pkg_name = match root.get("name") {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+    let pkg_ver = match root.get("version") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let has_deps = false
+    if root.get("dependencies") is .Some(dn) && dn.is_object() {
+        let it = dn.fields()
+        if it.next(dn) is .Some(_) { has_deps = true }
+    }
+    if !has_deps {
+        if root.get("devDependencies") is .Some(dn) && dn.is_object() {
+            let it = dn.fields()
+            if it.next(dn) is .Some(_) { has_deps = true }
+        }
+    }
+    if !has_deps {
+        if root.get("optionalDependencies") is .Some(dn) && dn.is_object() {
+            let it = dn.fields()
+            if it.next(dn) is .Some(_) { has_deps = true }
+        }
+    }
+
+    let pre_cmd: Option<str> = .None
+    let main_cmd: Option<str> = .None
+    let post_cmd: Option<str> = .None
+    let all_scripts: Vec<(str, str)> = []
+
+    if root.get("scripts") is .Some(sc) && sc.is_object() {
+        if script_name.len() == 0 {
+            let it = sc.fields()
+            while it.next(sc) is .Some(f) {
+                if f.value.as_str() is .Some(sv) {
+                    all_scripts.push((f.key_str(), sv))
+                }
+            }
+        } else {
+            if sc.get(script_name) is .Some(mn) {
+                main_cmd = mn.as_str()
+            }
+            if sc.get("pre${script_name}") is .Some(pn) {
+                pre_cmd = pn.as_str()
+            }
+            if sc.get("post${script_name}") is .Some(qn) {
+                post_cmd = qn.as_str()
+            }
+        }
+    }
+
+    .Ok(PmCliRunScriptsInfo {
+        pre_cmd: pre_cmd,
+        main_cmd: main_cmd,
+        post_cmd: post_cmd,
+        pkg_name: pkg_name,
+        pkg_version: pkg_ver,
+        has_deps: has_deps,
+        all_scripts: all_scripts,
+    })
+}
+
+// Fast auto-sync check for `aorta run`: zero allocations/config loads when `node_modules/.aorta-state` is fresh!
+priv fn pm_cli_run_auto_sync_if_needed(dir: str, inv: PmCliInvocation, has_deps: bool) -> Result<(), PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    if inv.no_sync || !has_deps {
+        return .Ok(())
+    }
+    let nm_dir = pm_cli_path_join(dir, "node_modules")
+    let state_path = pm_cli_path_join(nm_dir, ".aorta-state")
+    let pkg_path = pm_cli_path_join(dir, "package.json")
+
+    // Fast path: if `.aorta-state` exists and is at least as new as `package.json` & lockfile -> zero config/lockfile work!
+    let st_state_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(state_path)
+    if st_state_opt is .Some(st_state) {
+        let mod_yaml = pm_cli_path_join(nm_dir, ".modules.yaml")
+        if (std.sys.Fs.exists(mod_yaml) ?? false) {
+            let st_pkg_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(pkg_path)
+            let pkg_fresh = match st_pkg_opt {
+                .Some(st_pkg) => st_state.modified.ns >= st_pkg.modified.ns,
+                .None => true,
+            }
+            let lock_fresh = match pm_lockfile_detect(dir) {
+                .Some((lp, _)) => {
+                    let st_lk_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(lp)
+                    match st_lk_opt {
+                        .Some(st_lk) => st_state.modified.ns >= st_lk.modified.ns,
+                        .None => true,
+                    }
+                },
+                .None => true,
+            }
+            if pkg_fresh && lock_fresh {
+                return .Ok(())
+            }
+        }
+        // `.aorta-state` exists but may be stale -> verify with full `pm_state_is_fresh` and sync if stale
+        let cfg = match pm_config_load(dir) {
+            .Ok(c) => c,
+            .Err(_) => return .Ok(()),
+        }
+        pm_cli_apply_config_overrides(mut cfg, inv)
+        let empty_u: Vec<str> = []
+        let _ = pm_cli_install_core(cfg, inv, false, false, empty_u.view_of(), false)
+        return .Ok(())
+    }
+
+    // If `node_modules` already exists (e.g. installed by another PM), leave it untouched
+    if (std.sys.Fs.exists(nm_dir) ?? false) {
+        return .Ok(())
+    }
+
+    // Missing `node_modules`: only auto-sync if a lockfile exists so offline/uninitialized dirs aren't broken
+    if pm_lockfile_detect(dir) is .Some(_) {
+        let cfg = match pm_config_load(dir) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+        pm_cli_apply_config_overrides(mut cfg, inv)
+        let empty_u: Vec<str> = []
+        let _ = match pm_cli_install_core(cfg, inv, false, false, empty_u.view_of(), false) {
+            .Ok(rc) => rc,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}
+
+priv fn pm_cli_cmd_run_single(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    let script_name = if inv.positionals.len() > 0 { inv.positionals[0].clone() } else { "" }
+    let info = match pm_cli_read_run_scripts(dir, script_name) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+
+    if script_name.len() == 0 {
+        if inv.json_output {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            for i in 0..info.all_scripts.len() {
+                let (k, v) = info.all_scripts[i]
+                w.field_str(k, v)
+            }
+            w.end_object()
+            pm_cli_println(w.finish())
+        } else {
+            pm_cli_println("Lifecycle scripts / commands available in ${info.pkg_name}:")
+            for i in 0..info.all_scripts.len() {
+                let (k, v) = info.all_scripts[i]
+                pm_cli_println("  ${k}\n    ${v}")
+            }
+        }
+        return .Ok(0u8)
+    }
+
+    let .Some(main_cmd) = info.main_cmd else {
+        if inv.if_present {
+            return .Ok(0u8)
+        }
+        return .Err(PmError.new(.NotFound, "ERR_PNPM_NO_SCRIPT", "Missing script: ${script_name}"))
+    }
+
+    // Auto-sync only if missing or stale (zero overhead when fresh!)
+    if pm_cli_run_auto_sync_if_needed(dir, inv, info.has_deps) is .Err(e) {
+        return .Err(e)
+    }
+
+    // Walk up only for workspace root bin lookup (no heavy config parsing!)
+    let ws_root = dir.clone()
+    let probe = dir.clone()
+    let depth: u64 = 0
+    while depth < 16u64 {
+        if (std.sys.Fs.exists(pm_cli_path_join(probe, "pnpm-workspace.yaml")) ?? false)
+            || (std.sys.Fs.exists(pm_cli_path_join(probe, "aube-workspace.yaml")) ?? false)
+        {
+            ws_root = probe.clone()
+            break
+        }
+        let .Some(parent) = pm_cli_path_parent(probe) else { break }
+        if parent == probe { break }
+        probe = parent
+        depth += 1
+    }
+
+    let empty_args: Vec<str> = []
+    if info.pre_cmd is .Some(pre) {
+        let rc = match pm_exec_script(dir, ws_root, "pre${script_name}", pre, empty_args.view_of(), info.pkg_name, info.pkg_version) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+        if rc != 0u8 {
+            return .Ok(rc)
+        }
+    }
+
+    let main_rc = match pm_exec_script(
+        dir,
+        ws_root,
+        script_name,
+        main_cmd,
+        inv.passthrough_args.view_of(),
+        info.pkg_name,
+        info.pkg_version,
+    ) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    if main_rc != 0u8 {
+        return .Ok(main_rc)
+    }
+
+    if info.post_cmd is .Some(post) {
+        return pm_exec_script(dir, ws_root, "post${script_name}", post, empty_args.view_of(), info.pkg_name, info.pkg_version)
+    }
+    .Ok(0u8)
+}
+
+priv fn pm_cli_select_workspace_order(
+    manifests: [Manifest],
+    inv: PmCliInvocation,
+) -> Vec<u64> {
+    let filtered = pm_filter_workspace(manifests, inv.filters.view_of())
+    if inv.no_sort || inv.parallel {
+        return filtered
+    }
+    let topo = pm_topo_sort_workspace(manifests)
+    let ordered: Vec<u64> = []
+    for i in 0..topo.len() {
+        let idx = topo[i]
+        if pm_cli_vec_contains_u64(filtered.view_of(), idx) {
+            ordered.push(idx)
+        }
+    }
+    ordered
+}
+
+priv fn pm_cli_cmd_run_workspace(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+    let manifests = match pm_workspace_discover_manifests(cfg) {
+        .Ok(ms) => ms,
+        .Err(e) => return .Err(e),
+    }
+    let order = pm_cli_select_workspace_order(manifests.view_of(), inv)
+    let script_name = if inv.positionals.len() > 0 { inv.positionals[0].clone() } else { "" }
+    if script_name.len() == 0 {
+        for oi in 0..order.len() {
+            let m = manifests[order[oi]]
+            pm_cli_println("${m.name} (${m.rel_dir}):")
+            for si in 0..m.scripts.len() {
+                let (k, v) = m.scripts[si]
+                pm_cli_println("  ${k}: ${v}")
+            }
+        }
+        return .Ok(0u8)
+    }
+
+    // Collect executable jobs for matched workspace packages
+    let base_env = std.sys.Env.vars()
+    let jobs: Vec<PmCliParallelScriptJob> = []
+    for oi in 0..order.len() {
+        let m = manifests[order[oi]]
+        let pre_cmd: Option<str> = .None
+        let main_cmd: Option<str> = .None
+        let post_cmd: Option<str> = .None
+        for si in 0..m.scripts.len() {
+            let (sk, sv) = m.scripts[si]
+            if sk == script_name { main_cmd = .Some(sv.clone()) }
+            else if sk == "pre${script_name}" { pre_cmd = .Some(sv.clone()) }
+            else if sk == "post${script_name}" { post_cmd = .Some(sv.clone()) }
+        }
+        match main_cmd {
+            .None => {
+                if !inv.if_present && !inv.recursive {
+                    return .Err(PmError.new(.NotFound, "ERR_PNPM_NO_SCRIPT", "Missing script '${script_name}' in ${m.name}"))
+                }
+            },
+            .Some(mc) => {
+                jobs.push(PmCliParallelScriptJob {
+                    pkg_dir: m.dir.clone(),
+                    workspace_root: cfg.workspace_root.clone(),
+                    pkg_name: if m.name.len() > 0 { m.name.clone() } else { m.rel_dir.clone() },
+                    pkg_version: m.version.clone(),
+                    script_name: script_name.clone(),
+                    pre_cmd: pre_cmd,
+                    main_cmd: mc,
+                    post_cmd: post_cmd,
+                    extra_args: inv.passthrough_args.clone(),
+                    base_env: base_env.clone(),
+                    stream_prefix: inv.stream,
+                })
+            },
+        }
+    }
+
+    if jobs.len() == 0 {
+        return .Ok(0u8)
+    }
+
+    let conc: u64 = match inv.workspace_concurrency {
+        .Some(c) => if c == 0u64 { 1u64 } else { c },
+        .None => if inv.parallel { 4u64 } else { 1u64 },
+    }
+
+    // Parallel wave execution when `--parallel` or `--workspace-concurrency > 1`
+    if (inv.parallel || conc > 1u64) && jobs.len() > 1u64 {
+        let batch_size = if conc > 8u64 { 8u64 } else { conc }
+        let start: u64 = 0
+        while start < jobs.len() {
+            let end = start + batch_size
+            if end > jobs.len() { end = jobs.len() }
+            let failed_rc: u8 = 0u8
+            let failed_err: Option<PmError> = .None
+            let threads: Vec<std.sys.Thread<PmCliParallelScriptResult>> = []
+            for j in start..end {
+                let job = jobs[j].clone()
+                match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, pm_cli_parallel_script_worker) {
+                    .Ok(t) => threads.push(move t),
+                    .Err(sp_err) => {
+                        let r = pm_cli_parallel_script_worker(move sp_err.arg)
+                        if failed_err is .None && r.error is .Some(e) {
+                            failed_err = .Some(e)
+                        }
+                        if failed_rc == 0u8 && r.exit_code != 0u8 {
+                            failed_rc = r.exit_code
+                        }
+                    },
+                }
+            }
+            for t in move threads {
+                let res = std.sys.Thread.join(move t)
+                if failed_err is .None && res.error is .Some(e) {
+                    failed_err = .Some(e)
+                }
+                if failed_rc == 0u8 && res.exit_code != 0u8 {
+                    failed_rc = res.exit_code
+                }
+            }
+            if failed_err is .Some(e) {
+                return .Err(e)
+            }
+            if failed_rc != 0u8 {
+                return .Ok(failed_rc)
+            }
+            start = end
+        }
+        return .Ok(0u8)
+    }
+
+    // Topological sequential execution (dependencies before dependents)
+    let empty_args: Vec<str> = []
+    for ji in 0..jobs.len() {
+        let job = jobs[ji]
+        if job.stream_prefix && !inv.silent {
+            pm_cli_println("${job.pkg_name} ${job.script_name}: ${job.main_cmd}")
+        }
+        if job.pre_cmd is .Some(pre) {
+            let rc = match pm_exec_script(job.pkg_dir, job.workspace_root, "pre${job.script_name}", pre, empty_args.view_of(), job.pkg_name, job.pkg_version) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            if rc != 0u8 { return .Ok(rc) }
+        }
+        let rc = match pm_exec_script(
+            job.pkg_dir,
+            job.workspace_root,
+            job.script_name,
+            job.main_cmd,
+            job.extra_args.view_of(),
+            job.pkg_name,
+            job.pkg_version,
+        ) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+        if rc != 0u8 { return .Ok(rc) }
+        if job.post_cmd is .Some(post) {
+            let prc = match pm_exec_script(job.pkg_dir, job.workspace_root, "post${job.script_name}", post, empty_args.view_of(), job.pkg_name, job.pkg_version) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            if prc != 0u8 { return .Ok(prc) }
+        }
+    }
+    .Ok(0u8)
+}
+
+// ============================================================================
+// 8. Remaining Subcommand Handlers (`add`, `remove`, `update`, `exec`, `dlx`,
+//    `list`, `why`, `outdated`, `prune`, `store`, `config`, `cache`, `init`,
+//    `pack`, `verify`, `help`, `version`)
+// ============================================================================
+
+priv fn pm_cli_parse_pkg_spec(raw: str) -> (str, Option<str>) {
+    let s = pm_cli_trim(raw)
+    if s.len() == 0 {
+        return ("", .None)
+    }
+    let search_from: u64 = if s.byte(0) == '@' { 1u64 } else { 0u64 }
+    if pm_cli_find_byte(s, '@', search_from) is .Some(at) {
+        let name = pm_cli_slice(s, 0, at)
+        let ver = pm_cli_slice(s, at + 1, s.len())
+        if ver.len() == 0 {
+            return (name, .None)
+        }
+        return (name, .Some(ver))
+    }
+    (s, .None)
+}
+
+priv fn pm_cli_unscoped_name(pkg_name: str) -> str {
+    if pkg_name.len() > 1 && pkg_name.byte(0) == '@' {
+        if pm_cli_find_byte(pkg_name, '/', 1) is .Some(sl) {
+            return pm_cli_slice(pkg_name, sl + 1, pkg_name.len())
+        }
+    }
+    pkg_name.clone()
+}
+
+priv fn pm_cli_cmd_add(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    if inv.positionals.len() == 0 {
+        return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "add requires at least one package specifier"))
+    }
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+
+    let manifests = match pm_workspace_discover_manifests(cfg) {
+        .Ok(ms) => ms,
+        .Err(e) => return .Err(e),
+    }
+
+    // Determine target manifests
+    let target_dirs: Vec<str> = []
+    if inv.recursive || inv.filters.len() > 0 {
+        let idxs = pm_filter_workspace(manifests.view_of(), inv.filters.view_of())
+        for i in 0..idxs.len() {
+            target_dirs.push(manifests[idxs[i]].dir.clone())
+        }
+    } else {
+        if cfg.is_workspace && dir == cfg.workspace_root && !inv.workspace_root_flag && !inv.ignore_workspace_root_check {
+            return .Err(PmError.new(
+                .InvalidArg,
+                "ERR_PNPM_ADDING_TO_ROOT",
+                "Running this command will add the dependency to the workspace root. Pass -w/--workspace-root or -F/--filter <pkg>.",
+            ))
+        }
+        target_dirs.push(dir.clone())
+    }
+
+    let dep_kind = if inv.save_dev {
+        DepKind.Dev
+    } else if inv.save_optional {
+        DepKind.Optional
+    } else if inv.save_peer {
+        DepKind.Peer
+    } else {
+        DepKind.Prod
+    }
+
+    // Resolve bare package names (without explicit version) to latest version range
+    let resolved_specs: Vec<(str, str)> = []
+    let bare_names: Vec<str> = []
+    for i in 0..inv.positionals.len() {
+        let (name, ver_opt) = pm_cli_parse_pkg_spec(inv.positionals[i])
+        if pm_validate_package_name(name) is .Err(e) {
+            return .Err(e)
+        }
+        if ver_opt is .None {
+            pm_cli_vec_push_unique_str(mut bare_names, name)
+        }
+    }
+
+    let fetched_latest: Vec<(str, str)> = []
+    if bare_names.len() > 0 {
+        let roots = match pm_tls_roots_load() {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        let need_time = cfg.min_release_age_sec > 0u64
+        let packs = match pm_registry_fetch_packuments_parallel(cfg, roots, bare_names.view_of(), need_time) {
+            .Ok(ps) => ps,
+            .Err(e) => return .Err(e),
+        }
+        let now_unix_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+        for pi in 0..packs.len() {
+            let p = packs[pi]
+            let chosen = ""
+            for ti in 0..p.dist_tags.len() {
+                let (tk, tv) = p.dist_tags[ti]
+                if tk == "latest" {
+                    chosen = tv.clone()
+                    break
+                }
+            }
+            if cfg.min_release_age_sec > 0u64 {
+                // Verify chosen latest passes release age; otherwise pick newest eligible version
+                let best_v: Option<SemverVersion> = .None
+                let best_str = ""
+                for vi in 0..p.versions.len() {
+                    let vm = p.versions[vi]
+                    if pm_check_release_age(
+                        p.name,
+                        vm.version,
+                        vm.published_iso,
+                        now_unix_sec,
+                        cfg.min_release_age_sec,
+                        cfg.min_release_age_excludes.view_of(),
+                    ) is .Ok(_) {
+                        if pm_semver_parse(vm.version) is .Ok(sv) && sv.prerelease.len() == 0 {
+                            match best_v {
+                                .None => { best_v = .Some(sv); best_str = vm.version.clone() },
+                                .Some(cur) => {
+                                    if pm_semver_cmp(sv, cur) > 0i32 {
+                                        best_v = .Some(sv)
+                                        best_str = vm.version.clone()
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+                if best_str.len() == 0 {
+                    return .Err(PmError.new(
+                        .ReleaseAgeBlocked,
+                        "ERR_PM_RELEASE_AGE",
+                        "no version of '${p.name}' satisfies --min-release-age",
+                    ))
+                }
+                chosen = best_str
+            }
+            if chosen.len() == 0 && p.versions.len() > 0 {
+                chosen = p.versions[p.versions.len() - 1].version.clone()
+            }
+            fetched_latest.push((p.name.clone(), chosen))
+        }
+    }
+
+    for i in 0..inv.positionals.len() {
+        let (name, ver_opt) = pm_cli_parse_pkg_spec(inv.positionals[i])
+        let spec_str = match ver_opt {
+            .Some(v) => v,
+            .None => {
+                let lv = ""
+                for fi in 0..fetched_latest.len() {
+                    let (fnm, fv) = fetched_latest[fi]
+                    if fnm == name {
+                        lv = fv.clone()
+                        break
+                    }
+                }
+                if lv.len() == 0 {
+                    "*"
+                } else if inv.save_exact {
+                    lv
+                } else {
+                    "^${lv}"
+                }
+            },
+        }
+        resolved_specs.push((name, spec_str))
+    }
+
+    for ti in 0..target_dirs.len() {
+        for si in 0..resolved_specs.len() {
+            let (name, spec_str) = resolved_specs[si]
+            if pm_manifest_add_dep(target_dirs[ti], name, spec_str, dep_kind) is .Err(e) {
+                return .Err(e)
+            }
+        }
+    }
+
+    // Re-resolve & materialize
+    cfg.frozen_lockfile = false
+    let empty_u: Vec<str> = []
+    pm_cli_install_core(cfg, inv, false, false, empty_u.view_of(), false)
+}
+
+priv fn pm_cli_cmd_remove(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    if inv.positionals.len() == 0 {
+        return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "remove requires at least one package name"))
+    }
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+
+    let manifests = match pm_workspace_discover_manifests(cfg) {
+        .Ok(ms) => ms,
+        .Err(e) => return .Err(e),
+    }
+    let target_dirs: Vec<str> = []
+    if inv.recursive || inv.filters.len() > 0 {
+        let idxs = pm_filter_workspace(manifests.view_of(), inv.filters.view_of())
+        for i in 0..idxs.len() {
+            target_dirs.push(manifests[idxs[i]].dir.clone())
+        }
+    } else {
+        target_dirs.push(dir.clone())
+    }
+
+    let removed_any = false
+    for ti in 0..target_dirs.len() {
+        for pi in 0..inv.positionals.len() {
+            match pm_manifest_remove_dep(target_dirs[ti], inv.positionals[pi]) {
+                .Ok(r) => {
+                    if r { removed_any = true }
+                },
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    if !removed_any && !inv.silent {
+        pm_cli_eprintln("None of the specified packages were found in package.json")
+    }
+
+    cfg.frozen_lockfile = false
+    let empty_u: Vec<str> = []
+    pm_cli_install_core(cfg, inv, true, true, empty_u.view_of(), false)
+}
+
+priv fn pm_cli_cmd_update(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+    cfg.frozen_lockfile = false
+    cfg.prefer_frozen_lockfile = false
+    pm_cli_install_core(cfg, inv, false, true, inv.positionals.view_of(), inv.update_latest)
+}
+
+priv fn pm_cli_cmd_exec(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    if inv.positionals.len() == 0 {
+        return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "exec requires a command to run"))
+    }
+    let bin_name = inv.positionals[0]
+
+    if inv.recursive || inv.filters.len() > 0 {
+        let cfg = match pm_config_load(dir) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+        pm_cli_apply_config_overrides(mut cfg, inv)
+        let manifests = match pm_workspace_discover_manifests(cfg) {
+            .Ok(ms) => ms,
+            .Err(e) => return .Err(e),
+        }
+        let order = pm_cli_select_workspace_order(manifests.view_of(), inv)
+        for oi in 0..order.len() {
+            let m = manifests[order[oi]]
+            let rc = match pm_exec_bin(m.dir, cfg.workspace_root, bin_name, inv.passthrough_args.view_of()) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            if rc != 0u8 {
+                return .Ok(rc)
+            }
+        }
+        return .Ok(0u8)
+    }
+
+    let ws_root = dir.clone()
+    let probe = dir.clone()
+    let depth: u64 = 0
+    while depth < 16u64 {
+        if (std.sys.Fs.exists(pm_cli_path_join(probe, "pnpm-workspace.yaml")) ?? false)
+            || (std.sys.Fs.exists(pm_cli_path_join(probe, "aube-workspace.yaml")) ?? false)
+        {
+            ws_root = probe.clone()
+            break
+        }
+        let .Some(parent) = pm_cli_path_parent(probe) else { break }
+        if parent == probe { break }
+        probe = parent
+        depth += 1
+    }
+    pm_exec_bin(dir, ws_root, bin_name, inv.passthrough_args.view_of())
+}
+
+@overflow(wrap)
+priv fn pm_cli_cmd_dlx(inv: PmCliInvocation, orig_cwd: str) -> Result<u8, PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    if inv.positionals.len() == 0 && inv.dlx_packages.len() == 0 {
+        return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "dlx requires a package name or command"))
+    }
+    let cfg = match pm_config_load(orig_cwd) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+
+    let specs: Vec<str> = []
+    let bin_name = ""
+    if inv.dlx_packages.len() > 0 {
+        for i in 0..inv.dlx_packages.len() {
+            specs.push(inv.dlx_packages[i].clone())
+        }
+        if inv.positionals.len() > 0 {
+            bin_name = inv.positionals[0].clone()
+        } else {
+            let (nm, _) = pm_cli_parse_pkg_spec(specs[0])
+            bin_name = pm_cli_unscoped_name(nm)
+        }
+    } else {
+        let first_spec = inv.positionals[0]
+        specs.push(first_spec.clone())
+        let (nm, _) = pm_cli_parse_pkg_spec(first_spec)
+        bin_name = pm_cli_unscoped_name(nm)
+    }
+
+    // Compute deterministic cache key under `<cfg.dlx_dir>/<hex16>`
+    let key_buf = std.bytes.Bytes.new()
+    for i in 0..specs.len() {
+        key_buf.push_str(specs[i])
+        key_buf.push_byte(0u8)
+    }
+    key_buf.push_str(cfg.registry)
+    let key_hex = pm_cli_u64_to_hex16(std.hash.wyhash(key_buf.view_of(), PM_CLI_DLX_SEED))
+    let dlx_pkg_dir = pm_cli_path_join(cfg.dlx_dir, key_hex)
+    let dlx_state = pm_cli_path_join(pm_cli_path_join(dlx_pkg_dir, "node_modules"), ".aorta-state")
+
+    // Reuse cached dlx install if within 24h TTL and not forced
+    let need_install = true
+    if !inv.force {
+        let dlx_st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(dlx_state)
+        if dlx_st_opt is .Some(st) {
+            let now_ns = std.sys.Clock.wall().ns
+            if now_ns >= st.modified.ns && (now_ns - st.modified.ns) < PM_CLI_DLX_TTL_NS {
+                need_install = false
+            }
+        }
+    }
+
+    if need_install {
+        let _ = try std.sys.Fs.make_dir_all(dlx_pkg_dir)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("name", "aorta-dlx-${key_hex}")
+        w.field_str("version", "0.0.0")
+        w.field_bool("private", true)
+        w.key("dependencies")
+        w.begin_object()
+        for i in 0..specs.len() {
+            let (nm, ver_opt) = pm_cli_parse_pkg_spec(specs[i])
+            let ver = ver_opt ?? "latest"
+            w.field_str(nm, ver)
+        }
+        w.end_object()
+        w.end_object()
+        let pkg_json_path = pm_cli_path_join(dlx_pkg_dir, "package.json")
+        let wr: Result<(), str> = try {
+            std.sys.Fs.write_atomic(pkg_json_path, std.bytes.of_str(w.finish()).view_of())?
+            .Ok(())
+        } catch {
+            _ => .Err("failed to write dlx package.json")
+        }
+        if wr is .Err(msg) {
+            return .Err(PmError.new(.Io, "ERR_PM_DLX_IO", msg))
+        }
+
+        let dlx_cfg = cfg.clone()
+        dlx_cfg.project_dir = dlx_pkg_dir.clone()
+        dlx_cfg.workspace_root = dlx_pkg_dir.clone()
+        dlx_cfg.is_workspace = false
+        dlx_cfg.frozen_lockfile = false
+        dlx_cfg.workspace = WorkspaceConfig {
+            root_dir: dlx_pkg_dir.clone(),
+            config_path: .None,
+            package_globs: [],
+            catalog: [],
+            catalogs: [],
+            overrides: [],
+            only_built_deps: [],
+            ignored_built_deps: [],
+            enable_gvs: .None,
+            node_linker: .None,
+            shamefully_hoist: .None,
+            auto_install_peers: .None,
+            min_release_age_sec: .None,
+            min_release_age_excludes: [],
+        }
+        let dlx_inv = pm_cli_default_invocation(inv.mode)
+        dlx_inv.silent = true
+        let empty_u: Vec<str> = []
+        if pm_cli_install_core(dlx_cfg, dlx_inv, false, false, empty_u.view_of(), false) is .Err(e) {
+            return .Err(e)
+        }
+    }
+
+    // If requested bin isn't present in `<dlx_pkg_dir>/node_modules/.bin`, pick the sole bin if exactly one exists
+    let dlx_bin_dir = pm_cli_path_join(pm_cli_path_join(dlx_pkg_dir, "node_modules"), ".bin")
+    let target_bin = pm_cli_path_join(dlx_bin_dir, bin_name)
+    let resolved_bin = bin_name.clone()
+    if !(std.sys.Fs.exists(target_bin) ?? false) {
+        let dlx_list_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dlx_bin_dir)
+        if dlx_list_opt is .Some(entries) && entries.len() == 1 {
+            resolved_bin = entries[0].name.clone()
+        }
+    }
+
+    let dlx_prog = pm_cli_path_join(dlx_bin_dir, resolved_bin)
+    let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let new_path = "${dlx_bin_dir}:${old_path}"
+    let prog = if (std.sys.Fs.exists(dlx_prog) ?? false) { dlx_prog } else { resolved_bin }
+
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(prog))]
+    for i in 0..inv.passthrough_args.len() {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(inv.passthrough_args[i])))
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    std.sys.RawCommand.in_dir(mut cmd, orig_cwd)
+    let env_snap = std.sys.Env.snapshot()
+    let env_opt: Option<std.sys.EnvMap> = try {
+        let e1 = env_snap.set("PATH", new_path)?
+        .Some(move e1)
+    } catch {
+        _ => .None
+    }
+    if env_opt is .Some(em) {
+        cmd.env = .Some(move em)
+    }
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let res: Result<std.sys.Exit, str> = try {
+        let ex = std.sys.run_raw_inherit(cmd, sopts)?
+        .Ok(ex)
+    } catch {
+        _ => .Err("dlx failed to execute '${resolved_bin}'")
+    }
+    match res {
+        .Ok(ex) => .Ok(pm_cli_exit_to_u8(ex)),
+        .Err(msg) => .Err(PmError.with_exit(.NotFound, "ERR_PM_DLX_EXEC", msg, 127u8)),
+    }
+}
+
+priv fn pm_cli_load_graph_from_lock(
+    cfg: PmConfig,
+    inv: PmCliInvocation,
+) -> Result<(Vec<Manifest>, Lockfile, ResolvedGraph), PmError> needs { std.sys.Fs } {
+    let manifests = match pm_workspace_discover_manifests(cfg) {
+        .Ok(ms) => ms,
+        .Err(e) => return .Err(e),
+    }
+    let .Some((lp, lfmt)) = pm_lockfile_detect(cfg.workspace_root) else {
+        return .Err(PmError.new(.NotFound, "ERR_PM_NO_LOCKFILE", "no lockfile found in '${cfg.workspace_root}'"))
+    }
+    let inputs = pm_cli_collect_input_paths(cfg, .Some(lp.clone()), manifests.view_of())
+    let (lock, _) = match pm_lockfile_load_fast(cfg, lp, lfmt, inputs.view_of()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let opts = ResolveOptions {
+        include_prod: !inv.dev_only,
+        include_dev: !inv.prod_only,
+        include_optional: !inv.no_optional,
+        update_targets: [],
+        update_latest: false,
+    }
+    let graph = match pm_resolve_from_lockfile(cfg, manifests.view_of(), lock, opts) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e),
+    }
+    .Ok((manifests, lock, graph))
+}
+
+priv fn pm_cli_print_dep_tree_node(
+    graph: ResolvedGraph,
+    node_idx: u64,
+    depth: u64,
+    max_depth: u64,
+    indent: str,
+    mut visited: Vec<u64>,
+) needs { std.sys.Stdio } {
+    if depth >= max_depth || node_idx >= graph.nodes.len() {
+        return
+    }
+    if pm_cli_vec_contains_u64(visited.view_of(), node_idx) {
+        return
+    }
+    visited.push(node_idx)
+    let node = graph.nodes[node_idx]
+    for ei in 0..node.edges.len() {
+        let e = node.edges[ei]
+        if e.target_node_idx < graph.nodes.len() {
+            let dep = graph.nodes[e.target_node_idx]
+            pm_cli_println("${indent}${e.alias_name} ${dep.version}")
+            pm_cli_print_dep_tree_node(graph, e.target_node_idx, depth + 1, max_depth, "${indent}  ", mut visited)
+        }
+    }
+}
+
+priv fn pm_cli_cmd_list(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host }
+{
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+
+    let max_depth = inv.depth ?? 0u64
+    let manifests = match pm_workspace_discover_manifests(cfg) {
+        .Ok(ms) => ms,
+        .Err(e) => return .Err(e),
+    }
+
+    // Try lockfile first; if no lockfile exists, list direct manifest dependencies cleanly
+    let graph_opt: Option<ResolvedGraph> = match pm_cli_load_graph_from_lock(cfg, inv) {
+        .Ok((_, _, g)) => .Some(g),
+        .Err(_) => .None,
+    }
+
+    let sel_idxs = if inv.recursive || inv.filters.len() > 0 {
+        pm_filter_workspace(manifests.view_of(), inv.filters.view_of())
+    } else {
+        let local: Vec<u64> = []
+        for i in 0..manifests.len() {
+            if manifests[i].dir == dir || manifests[i].rel_dir == "." {
+                local.push(i)
+                break
+            }
+        }
+        if local.len() == 0 && manifests.len() > 0 { local.push(0u64) }
+        local
+    }
+
+    if inv.json_output {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for si in 0..sel_idxs.len() {
+            let m = manifests[sel_idxs[si]]
+            w.begin_object()
+            w.field_str("name", m.name)
+            w.field_str("version", m.version)
+            w.field_str("path", m.dir)
+            w.key("dependencies")
+            w.begin_object()
+            match graph_opt {
+                .Some(g) => {
+                    for ii in 0..g.importers.len() {
+                        if g.importers[ii].rel_dir == m.rel_dir {
+                            let imp = g.importers[ii]
+                            for ei in 0..imp.edges.len() {
+                                let e = imp.edges[ei]
+                                if inv.positionals.len() > 0 && !pm_cli_vec_contains_str(inv.positionals.view_of(), e.alias_name) {
+                                    continue
+                                }
+                                let ver = match e.workspace_rel {
+                                    .Some(rel) => "link:${rel}",
+                                    .None => if e.target_node_idx < g.nodes.len() { g.nodes[e.target_node_idx].version.clone() } else { "" },
+                                }
+                                w.key(e.alias_name)
+                                w.begin_object()
+                                w.field_str("version", ver)
+                                w.end_object()
+                            }
+                            break
+                        }
+                    }
+                },
+                .None => {
+                    for di in 0..m.deps.len() {
+                        let d = m.deps[di]
+                        if inv.positionals.len() > 0 && !pm_cli_vec_contains_str(inv.positionals.view_of(), d.name) {
+                            continue
+                        }
+                        w.key(d.name)
+                        w.begin_object()
+                        w.field_str("version", d.specifier)
+                        w.end_object()
+                    }
+                },
+            }
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+        pm_cli_println(w.finish())
+        return .Ok(0u8)
+    }
+
+    for si in 0..sel_idxs.len() {
+        let m = manifests[sel_idxs[si]]
+        let hdr = if m.version.len() > 0 { "${m.name}@${m.version} ${m.dir}" } else { "${m.name} ${m.dir}" }
+        pm_cli_println(hdr)
+        match graph_opt {
+            .Some(g) => {
+                for ii in 0..g.importers.len() {
+                    if g.importers[ii].rel_dir == m.rel_dir {
+                        let imp = g.importers[ii]
+                        for ei in 0..imp.edges.len() {
+                            let e = imp.edges[ei]
+                            if inv.positionals.len() > 0 && !pm_cli_vec_contains_str(inv.positionals.view_of(), e.alias_name) {
+                                continue
+                            }
+                            match e.workspace_rel {
+                                .Some(rel) => pm_cli_println("  ${e.alias_name} link:${rel}"),
+                                .None => {
+                                    if e.target_node_idx < g.nodes.len() {
+                                        let dep = g.nodes[e.target_node_idx]
+                                        pm_cli_println("  ${e.alias_name} ${dep.version}")
+                                        if max_depth > 0 {
+                                            let vis: Vec<u64> = []
+                                            pm_cli_print_dep_tree_node(g, e.target_node_idx, 0u64, max_depth, "    ", mut vis)
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                        break
+                    }
+                }
+            },
+            .None => {
+                for di in 0..m.deps.len() {
+                    let d = m.deps[di]
+                    if inv.positionals.len() > 0 && !pm_cli_vec_contains_str(inv.positionals.view_of(), d.name) {
+                        continue
+                    }
+                    pm_cli_println("  ${d.name} ${d.specifier}")
+                }
+            },
+        }
+    }
+    .Ok(0u8)
+}
+
+priv fn pm_cli_cmd_why(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host }
+{
+    if inv.positionals.len() == 0 {
+        return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "why requires a package name"))
+    }
+    let target_pkg = inv.positionals[0]
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+
+    let (_, _, graph) = match pm_cli_load_graph_from_lock(cfg, inv) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let chains = pm_resolve_why(graph, target_pkg)
+
+    if inv.json_output {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for i in 0..chains.len() {
+            let c = chains[i]
+            w.begin_object()
+            w.field_str("importer", c.importer_rel)
+            w.key("path")
+            w.begin_array()
+            for j in 0..c.steps.len() {
+                w.str(c.steps[j])
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        pm_cli_println(w.finish())
+        return .Ok(0u8)
+    }
+
+    if chains.len() == 0 {
+        pm_cli_println("No dependency paths found for '${target_pkg}'")
+        return .Ok(0u8)
+    }
+    for i in 0..chains.len() {
+        let c = chains[i]
+        let line = std.bytes.Bytes.new()
+        line.push_str("[${c.importer_rel}] ")
+        for j in 0..c.steps.len() {
+            if j > 0 { line.push_str(" -> ") }
+            line.push_str(c.steps[j])
+        }
+        pm_cli_println(line.into_str_lossy())
+    }
+    .Ok(0u8)
+}
+
+priv fn pm_cli_cmd_outdated(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+    let manifests = match pm_workspace_discover_manifests(cfg) {
+        .Ok(ms) => ms,
+        .Err(e) => return .Err(e),
+    }
+    let lock_opt: Option<Lockfile> = match pm_lockfile_detect(cfg.workspace_root) {
+        .Some((lp, lfmt)) => match pm_lockfile_read(lp, lfmt) {
+            .Ok(l) => .Some(l),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+    let roots = match pm_tls_roots_load() {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let entries = match pm_resolve_outdated(cfg, roots, manifests.view_of(), lock_opt, inv.positionals.view_of()) {
+        .Ok(es) => es,
+        .Err(e) => return .Err(e),
+    }
+
+    if inv.json_output {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        for i in 0..entries.len() {
+            let e = entries[i]
+            w.key(e.pkg_name)
+            w.begin_object()
+            w.field_str("current", e.current)
+            w.field_str("wanted", e.wanted)
+            w.field_str("latest", e.latest)
+            w.field_str("importer", e.importer_rel)
+            w.end_object()
+        }
+        w.end_object()
+        pm_cli_println(w.finish())
+    } else if entries.len() > 0 {
+        pm_cli_println("Package\tCurrent\tWanted\tLatest")
+        for i in 0..entries.len() {
+            let e = entries[i]
+            pm_cli_println("${e.pkg_name}\t${e.current}\t${e.wanted}\t${e.latest}")
+        }
+    }
+    .Ok(if entries.len() > 0 { 1u8 } else { 0u8 })
+}
+
+priv fn pm_cli_cmd_prune(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+    let empty_u: Vec<str> = []
+    pm_cli_install_core(cfg, inv, true, false, empty_u.view_of(), false)
+}
+
+priv fn pm_cli_cmd_store(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host }
+{
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+
+    match inv.command {
+        .StorePath => {
+            pm_cli_println(cfg.store_dir)
+            .Ok(0u8)
+        },
+        .StoreStatus => {
+            let st = match pm_store_status(cfg) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            if inv.json_output {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("storeDir", st.store_dir)
+                w.field_str("gvsDir", st.gvs_dir)
+                w.field_u64("casPackages", st.cas_packages)
+                w.field_u64("casBlobs", st.cas_blobs)
+                w.field_u64("gvsEntries", st.gvs_entries)
+                w.field_u64("totalBytes", st.total_bytes)
+                w.field_u64("corruptEntries", st.corrupt_entries)
+                w.end_object()
+                pm_cli_println(w.finish())
+            } else {
+                pm_cli_println("Store dir:     ${st.store_dir}")
+                pm_cli_println("GVS dir:       ${st.gvs_dir}")
+                pm_cli_println("CAS packages:  ${st.cas_packages}")
+                pm_cli_println("CAS blobs:     ${st.cas_blobs}")
+                pm_cli_println("GVS entries:   ${st.gvs_entries}")
+                pm_cli_println("Total bytes:   ${st.total_bytes}")
+                pm_cli_println("Corrupt:       ${st.corrupt_entries}")
+            }
+            .Ok(if st.corrupt_entries > 0 { 1u8 } else { 0u8 })
+        },
+        .StorePrune => {
+            let pr = match pm_store_prune(cfg) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            if inv.json_output {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_u64("removedGvs", pr.removed_gvs)
+                w.field_u64("removedCasIndexes", pr.removed_cas_indexes)
+                w.field_u64("removedBlobs", pr.removed_blobs)
+                w.field_u64("freedBytes", pr.freed_bytes)
+                w.end_object()
+                pm_cli_println(w.finish())
+            } else if !inv.silent {
+                pm_cli_println("Removed ${pr.removed_gvs} GVS entries, ${pr.removed_cas_indexes} package indexes, ${pr.removed_blobs} blobs (${pr.freed_bytes} bytes freed)")
+            }
+            .Ok(0u8)
+        },
+        _ => .Ok(0u8),
+    }
+}
+
+priv fn pm_cli_config_delete_key(path: str, key: str) -> Result<(), PmError> needs { std.sys.Fs } {
+    let existing_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let existing = existing_opt ?? ""
+    if existing.len() == 0 {
+        return .Ok(())
+    }
+    let out = std.bytes.Bytes.with_capacity(existing.len())
+    let n = existing.len()
+    let line_start: u64 = 0
+    while line_start < n {
+        let line_end = line_start
+        while line_end < n && existing.byte(line_end) != '\n' {
+            line_end += 1
+        }
+        let raw_line = pm_cli_slice(existing, line_start, line_end)
+        let trimmed = pm_cli_trim(raw_line)
+        let is_match = false
+        if trimmed.len() > 0 && trimmed.byte(0) != '#' && trimmed.byte(0) != ';' {
+            if pm_cli_find_byte(trimmed, '=', 0) is .Some(eq) {
+                let k = pm_cli_trim(pm_cli_slice(trimmed, 0, eq))
+                if k == key {
+                    is_match = true
+                }
+            }
+        }
+        if !is_match {
+            out.push_str(raw_line)
+            out.push_byte('\n')
+        }
+        if line_end >= n { break }
+        line_start = line_end + 1
+    }
+    let wr: Result<(), str> = try {
+        std.sys.Fs.write_atomic(path, out.view_of())?
+        .Ok(())
+    } catch {
+        _ => .Err("failed to write '${path}'")
+    }
+    match wr {
+        .Ok(_) => .Ok(()),
+        .Err(msg) => .Err(PmError.new(.Io, "ERR_PM_CONFIG_WRITE", msg)),
+    }
+}
+
+priv fn pm_cli_cmd_config(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host }
+{
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+
+    let target_rc = if inv.config_location == "project" {
+        pm_cli_path_join(cfg.project_dir, ".npmrc")
+    } else {
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        pm_cli_path_join(home, ".npmrc")
+    }
+
+    match inv.command {
+        .ConfigGet => {
+            if inv.positionals.len() == 0 {
+                return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "config get requires a key"))
+            }
+            let key = inv.positionals[0]
+            match pm_config_get(cfg, key) {
+                .Some(v) => pm_cli_println(v),
+                .None => pm_cli_println("undefined"),
+            }
+            .Ok(0u8)
+        },
+        .ConfigSet => {
+            if inv.positionals.len() < 2 {
+                return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "config set requires <key> <value>"))
+            }
+            if pm_config_set(target_rc, inv.positionals[0], inv.positionals[1]) is .Err(e) {
+                return .Err(e)
+            }
+            .Ok(0u8)
+        },
+        .ConfigDelete => {
+            if inv.positionals.len() == 0 {
+                return .Err(PmError.new(.InvalidArg, "ERR_PM_ARG", "config delete requires a key"))
+            }
+            if pm_cli_config_delete_key(target_rc, inv.positionals[0]) is .Err(e) {
+                return .Err(e)
+            }
+            .Ok(0u8)
+        },
+        .ConfigList => {
+            let pairs = pm_config_list(cfg)
+            if inv.json_output {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                for i in 0..pairs.len() {
+                    let (k, v) = pairs[i]
+                    w.field_str(k, v)
+                }
+                w.end_object()
+                pm_cli_println(w.finish())
+            } else {
+                for i in 0..pairs.len() {
+                    let (k, v) = pairs[i]
+                    pm_cli_println("${k}=${v}")
+                }
+            }
+            .Ok(0u8)
+        },
+        _ => .Ok(0u8),
+    }
+}
+
+priv fn pm_cli_cmd_cache(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host }
+{
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+
+    match inv.command {
+        .CacheDir => {
+            pm_cli_println(cfg.cache_dir)
+            .Ok(0u8)
+        },
+        .CacheLs => {
+            let entries = match pm_cache_list(cfg.cache_dir) {
+                .Ok(es) => es,
+                .Err(e) => return .Err(e),
+            }
+            if inv.json_output {
+                let w = std.json.Writer.new()
+                w.begin_array()
+                for i in 0..entries.len() {
+                    let (p, sz) = entries[i]
+                    w.begin_object()
+                    w.field_str("path", p)
+                    w.field_u64("bytes", sz)
+                    w.end_object()
+                }
+                w.end_array()
+                pm_cli_println(w.finish())
+            } else {
+                for i in 0..entries.len() {
+                    let (p, sz) = entries[i]
+                    pm_cli_println("${sz}\t${p}")
+                }
+            }
+            .Ok(0u8)
+        },
+        .CacheClean => {
+            let freed = match pm_cache_clean(cfg.cache_dir) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(e),
+            }
+            if inv.json_output {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_u64("freedBytes", freed)
+                w.end_object()
+                pm_cli_println(w.finish())
+            } else if !inv.silent {
+                pm_cli_println("Cache cleaned (${freed} bytes freed)")
+            }
+            .Ok(0u8)
+        },
+        _ => .Ok(0u8),
+    }
+}
+
+priv fn pm_cli_sanitize_pkg_name(raw: str) -> str {
+    let lo = pm_cli_to_lower(pm_cli_trim(raw))
+    let b = std.bytes.Bytes.with_capacity(lo.len())
+    for i in 0..lo.len() {
+        let c = lo.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+            b.push_byte(c)
+        } else if c == ' ' {
+            b.push_byte('-')
+        }
+    }
+    let out = b.into_str_lossy()
+    if out.len() == 0 { "package" } else { out }
+}
+
+pub fn pm_cli_init_project(dir: str, force: bool) -> Result<str, PmError> needs { std.sys.Fs } {
+    let pkg_path = pm_cli_path_join(dir, "package.json")
+    if !force && (std.sys.Fs.exists(pkg_path) ?? false) {
+        return .Err(PmError.new(.InvalidArg, "ERR_PM_INIT_EXISTS", "package.json already exists in '${dir}'"))
+    }
+    let pkg_name = pm_cli_sanitize_pkg_name(pm_cli_basename(dir))
+    let body = "{\n  \"name\": \"${pkg_name}\",\n  \"version\": \"1.0.0\",\n  \"description\": \"\",\n  \"main\": \"index.js\",\n  \"scripts\": {\n    \"test\": \"echo \\\"Error: no test specified\\\" && exit 1\"\n  },\n  \"keywords\": [],\n  \"author\": \"\",\n  \"license\": \"ISC\"\n}\n"
+    let wr: Result<(), str> = try {
+        std.sys.Fs.write_atomic(pkg_path, std.bytes.of_str(body).view_of())?
+        .Ok(())
+    } catch {
+        _ => .Err("failed to write '${pkg_path}'")
+    }
+    match wr {
+        .Ok(_) => .Ok(pkg_path),
+        .Err(msg) => .Err(PmError.new(.Io, "ERR_PM_INIT_WRITE", msg)),
+    }
+}
+
+priv fn pm_cli_is_always_packed(rel_name: str) -> bool {
+    let lo = pm_cli_to_lower(rel_name)
+    lo == "package.json"
+        || pm_cli_starts_with(lo, "readme")
+        || pm_cli_starts_with(lo, "license")
+        || pm_cli_starts_with(lo, "licence")
+        || pm_cli_starts_with(lo, "changelog")
+}
+
+priv fn pm_cli_is_default_pack_ignored(name: str) -> bool {
+    name == "node_modules"
+        || name == ".git"
+        || name == ".DS_Store"
+        || name == ".npmrc"
+        || name == "pnpm-lock.yaml"
+        || name == "aube-lock.yaml"
+        || name == "package-lock.json"
+        || name == "bun.lock"
+        || name == "aorta.lock"
+        || pm_cli_ends_with(name, ".tgz")
+}
+
+priv fn pm_cli_read_ignore_patterns(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let pats: Vec<str> = []
+    let npmignore = pm_cli_path_join(dir, ".npmignore")
+    let gitignore = pm_cli_path_join(dir, ".gitignore")
+    let src = if (std.sys.Fs.exists(npmignore) ?? false) {
+        let t_opt: Option<str> = try std.sys.Fs.read_text(npmignore)
+        t_opt ?? ""
+    } else if (std.sys.Fs.exists(gitignore) ?? false) {
+        let t_opt: Option<str> = try std.sys.Fs.read_text(gitignore)
+        t_opt ?? ""
+    } else {
+        ""
+    }
+    let n = src.len()
+    let ls: u64 = 0
+    while ls < n {
+        let le = ls
+        while le < n && src.byte(le) != '\n' { le += 1 }
+        let line = pm_cli_trim(pm_cli_slice(src, ls, le))
+        if line.len() > 0 && line.byte(0) != '#' && line.byte(0) != '!' {
+            let clean = pm_cli_norm_rel_dir(line)
+            if clean != "." {
+                pats.push(clean)
+            }
+        }
+        if le >= n { break }
+        ls = le + 1
+    }
+    pats
+}
+
+priv fn pm_cli_matches_ignore(rel: str, name: str, pats: [str]) -> bool {
+    for i in 0..pats.len {
+        let p = pats[i]
+        if rel == p || name == p || pm_cli_glob_match(p, rel) || pm_cli_glob_match(p, name) || pm_cli_starts_with(rel, "${p}/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pm_cli_walk_pack_dir(
+    root: str,
+    rel_prefix: str,
+    ignore_pats: [str],
+    allow_list: [str],
+    mut out_files: Vec<TarPackFile>,
+) -> Result<(), PmError> needs { std.sys.Fs } {
+    let cur_dir = if rel_prefix.len() == 0 { root.clone() } else { pm_cli_path_join(root, rel_prefix) }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(cur_dir)
+    let entries = match entries_opt {
+        .Some(es) => es,
+        .None => return .Ok(()),
+    }
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if pm_cli_is_default_pack_ignored(ent.name) {
+            continue
+        }
+        let rel = if rel_prefix.len() == 0 { ent.name.clone() } else { "${rel_prefix}/${ent.name}" }
+        let always = rel_prefix.len() == 0 && pm_cli_is_always_packed(ent.name)
+
+        if !always && pm_cli_matches_ignore(rel, ent.name, ignore_pats) {
+            continue
+        }
+
+        if ent.kind == std.sys.FileKind.Dir {
+            if pm_cli_walk_pack_dir(root, rel, ignore_pats, allow_list, mut out_files) is .Err(e) {
+                return .Err(e)
+            }
+        } else if ent.kind == std.sys.FileKind.File {
+            if allow_list.len > 0 && !always {
+                let allowed = false
+                for ai in 0..allow_list.len {
+                    let ap = pm_cli_norm_rel_dir(allow_list[ai])
+                    if rel == ap || pm_cli_starts_with(rel, "${ap}/") || pm_cli_glob_match(ap, rel) {
+                        allowed = true
+                        break
+                    }
+                }
+                if !allowed {
+                    continue
+                }
+            }
+            let full = pm_cli_path_join(root, rel)
+            let data_opt: Option<Vec<u8>> = try std.sys.Fs.read(full)
+            let data = match data_opt {
+                .Some(d) => d,
+                .None => continue,
+            }
+            let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(full)
+            let mode: u32 = match st_opt {
+                .Some(st) => (st.mode.to_u32()) & 0o777u32,
+                .None => 0o644u32,
+            }
+            let eff_mode = if mode == 0u32 { 0o644u32 } else { mode }
+            out_files.push(TarPackFile {
+                rel_path: "package/${rel}",
+                mode: eff_mode,
+                data: data,
+            })
+        }
+    }
+    .Ok(())
+}
+
+pub fn pm_cli_pack_project(dir: str, dest_dir_opt: Option<str>) -> Result<(str, u64, u64), PmError> needs { std.sys.Fs } {
+    let m = match pm_manifest_read(dir, dir) {
+        .Ok(mm) => mm,
+        .Err(e) => return .Err(e),
+    }
+    let pkg_name = if m.name.len() > 0 { m.name.clone() } else { "package" }
+    let pkg_ver = if m.version.len() > 0 { m.version.clone() } else { "0.0.0" }
+
+    // Parse optional `files` array from package.json
+    let allow_list: Vec<str> = []
+    let doc_opt: Option<std.json.Doc> = try std.json.Doc.parse(m.raw_json)
+    if doc_opt is .Some(doc) {
+        let root = doc.root()
+        if root.get("files") is .Some(fn_node) && fn_node.is_array() {
+            let it = fn_node.elems()
+            while it.next(fn_node) is .Some(el) {
+                if el.as_str() is .Some(s) && s.len() > 0 {
+                    allow_list.push(s)
+                }
+            }
+        }
+        if allow_list.len() > 0 {
+            if root.get("main") is .Some(mn) {
+                if mn.as_str() is .Some(ms) && ms.len() > 0 {
+                    pm_cli_vec_push_unique_str(mut allow_list, ms)
+                }
+            }
+            for bi in 0..m.bins.len() {
+                pm_cli_vec_push_unique_str(mut allow_list, m.bins[bi].rel_path.clone())
+            }
+        }
+    }
+
+    let ignore_pats = pm_cli_read_ignore_patterns(dir)
+    let pack_files: Vec<TarPackFile> = []
+    if pm_cli_walk_pack_dir(dir, "", ignore_pats.view_of(), allow_list.view_of(), mut pack_files) is .Err(e) {
+        return .Err(e)
+    }
+
+    let tgz = match pm_tar_create_gzip(pack_files.view_of()) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+
+    // Format npm/pnpm tarball filename: `@scope/pkg` -> `scope-pkg-1.0.0.tgz`
+    let clean_name = if pkg_name.len() > 1 && pkg_name.byte(0) == '@' {
+        let b = std.bytes.Bytes.with_capacity(pkg_name.len())
+        for i in 1..pkg_name.len() {
+            let c = pkg_name.byte(i)
+            b.push_byte(if c == '/' { '-' } else { c })
+        }
+        b.into_str_lossy()
+    } else {
+        pkg_name.clone()
+    }
+    let filename = "${clean_name}-${pkg_ver}.tgz"
+    let dest_dir = dest_dir_opt ?? dir.clone()
+    let _ = try std.sys.Fs.make_dir_all(dest_dir)
+    let out_path = pm_cli_path_join(dest_dir, filename)
+
+    let wr: Result<(), str> = try {
+        std.sys.Fs.write_atomic(out_path, tgz.view_of())?
+        .Ok(())
+    } catch {
+        _ => .Err("failed to write tarball '${out_path}'")
+    }
+    match wr {
+        .Ok(_) => .Ok((out_path, pack_files.len(), tgz.len())),
+        .Err(msg) => .Err(PmError.new(.Io, "ERR_PM_PACK_WRITE", msg)),
+    }
+}
+
+priv fn pm_cli_cmd_verify(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
+    needs { std.sys.Host }
+{
+    let cfg = match pm_config_load(dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    pm_cli_apply_config_overrides(mut cfg, inv)
+
+    let .Some((lp, lfmt)) = pm_lockfile_detect(cfg.workspace_root) else {
+        return .Err(PmError.new(.NotFound, "ERR_PM_NO_LOCKFILE", "no lockfile found in '${cfg.workspace_root}'"))
+    }
+    let lock = match pm_lockfile_read(lp, lfmt) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    let report = match pm_verify_installed(cfg, lock) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+
+    if inv.json_output {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", report.ok)
+        w.field_u64("checkedPackages", report.checked_packages)
+        w.field_u64("checkedFiles", report.checked_files)
+        w.key("issues")
+        w.begin_array()
+        for i in 0..report.items.len() {
+            let it = report.items[i]
+            w.begin_object()
+            w.field_str("package", it.pkg_key)
+            w.field_str("detail", it.detail)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        pm_cli_println(w.finish())
+    } else {
+        if report.ok {
+            if !inv.silent {
+                pm_cli_println("Verified ${report.checked_packages} packages (${report.checked_files} files): OK")
+            }
+        } else {
+            pm_cli_eprintln("Verification FAILED (${report.items.len()} issue(s)):")
+            for i in 0..report.items.len() {
+                let it = report.items[i]
+                pm_cli_eprintln("  [${it.pkg_key}] ${it.detail}")
+            }
+        }
+    }
+    .Ok(if report.ok { 0u8 } else { 1u8 })
+}
+
+priv fn pm_cli_print_help(mode: PmInvokeMode) needs { std.sys.Stdio } {
+    let prog = match mode {
+        .Pnpm => "pnpm",
+        .Pnpx => "pnpx",
+        .Aubr => "aubr",
+        .Aorta => "aorta",
+    }
+    pm_cli_println("${prog} (Aorta Pure-Blood Package Manager v${PM_CLI_VERSION})")
+    pm_cli_println("")
+    pm_cli_println("Usage: ${prog} [options] <command> [args...]")
+    pm_cli_println("")
+    pm_cli_println("Commands:")
+    pm_cli_println("  install, i          Install all dependencies for a project")
+    pm_cli_println("  ci                  Clean install with --frozen-lockfile")
+    pm_cli_println("  add <pkg...>        Add packages (-D, -O, -E, --save-peer, -w)")
+    pm_cli_println("  remove, rm <pkg..>  Remove packages from dependencies")
+    pm_cli_println("  update, up [pkg..]  Update packages (--latest/-L)")
+    pm_cli_println("  run <script>        Run package.json script (--if-present, --no-sync)")
+    pm_cli_println("  exec <cmd>          Execute binary with node_modules/.bin on PATH")
+    pm_cli_println("  dlx, x <pkg>        Fetch and run a package binary ephemerally")
+    pm_cli_println("  list, ls            List installed packages (--depth, --json)")
+    pm_cli_println("  why <pkg>           Show dependency paths to a package")
+    pm_cli_println("  outdated            Check for outdated packages")
+    pm_cli_println("  prune               Remove extraneous packages (--prod)")
+    pm_cli_println("  store <cmd>         Manage CAS/GVS store (path | status | prune)")
+    pm_cli_println("  config <cmd>        Manage config (get | set | list | delete)")
+    pm_cli_println("  pm cache <cmd>      Manage cache (dir | ls | clean)")
+    pm_cli_println("  init                Create a minimal package.json")
+    pm_cli_println("  pack                Create a .tgz archive from a package")
+    pm_cli_println("  verify              Verify node_modules, GVS, and CAS integrity")
+    pm_cli_println("")
+    pm_cli_println("Workspace & Security Options:")
+    pm_cli_println("  -C, --dir <path>              Run in specified directory")
+    pm_cli_println("  -r, --recursive               Run across all workspace packages")
+    pm_cli_println("  -F, --filter <selector>       Filter workspace packages")
+    pm_cli_println("  --parallel / --stream         Parallel/streamed workspace execution")
+    pm_cli_println("  --node-linker <mode>          gvs (default) | isolated | hoisted")
+    pm_cli_println("  --shamefully-hoist            Hoist transitive deps to root node_modules")
+    pm_cli_println("  --frozen-lockfile             Fail if lockfile is missing or stale")
+    pm_cli_println("  --offline / --prefer-offline  Offline / cache-first mode")
+    pm_cli_println("  --min-release-age <dur>       Supply-chain cooldown (e.g. 7d, 24h)")
+    pm_cli_println("  --allow-build=<pkg>           Permit lifecycle scripts for <pkg>")
+    pm_cli_println("  --allow-scripts / --ignore-scripts")
+}
+
+// ============================================================================
+// 9. Top-Level Dispatcher (`pm_run_invocation` & `pm_try_dispatch`)
+// ============================================================================
+
+pub fn pm_run_invocation(inv: PmCliInvocation) -> Result<u8, PmError>
+    needs { std.sys.Host, std.sys.Threads }
+{
+    match inv.command {
+        .Help => {
+            pm_cli_print_help(inv.mode)
+            return .Ok(0u8)
+        },
+        .Version => {
+            pm_cli_println(PM_CLI_VERSION)
+            return .Ok(0u8)
+        },
+        _ => {},
+    }
+
+    let dir = pm_cli_target_dir(inv)
+
+    match inv.command {
+        .Install => {
+            let cfg = match pm_config_load(dir) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            pm_cli_apply_config_overrides(mut cfg, inv)
+            let empty_u: Vec<str> = []
+            pm_cli_install_core(cfg, inv, false, false, empty_u.view_of(), false)
+        },
+        .Ci => {
+            let cfg = match pm_config_load(dir) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            pm_cli_apply_config_overrides(mut cfg, inv)
+            cfg.frozen_lockfile = true
+            cfg.frozen_lockfile_explicit = true
+            let ci_inv = inv.clone()
+            ci_inv.force = true
+            let empty_u: Vec<str> = []
+            pm_cli_install_core(cfg, ci_inv, true, false, empty_u.view_of(), false)
+        },
+        .Add => pm_cli_cmd_add(inv, dir),
+        .Remove => pm_cli_cmd_remove(inv, dir),
+        .Update => pm_cli_cmd_update(inv, dir),
+        .Run => {
+            if inv.recursive || inv.filters.len() > 0 {
+                pm_cli_cmd_run_workspace(inv, dir)
+            } else {
+                pm_cli_cmd_run_single(inv, dir)
+            }
+        },
+        .Exec => pm_cli_cmd_exec(inv, dir),
+        .Dlx => pm_cli_cmd_dlx(inv, dir),
+        .List => pm_cli_cmd_list(inv, dir),
+        .Why => pm_cli_cmd_why(inv, dir),
+        .Outdated => pm_cli_cmd_outdated(inv, dir),
+        .Prune => pm_cli_cmd_prune(inv, dir),
+        .StorePath => pm_cli_cmd_store(inv, dir),
+        .StorePrune => pm_cli_cmd_store(inv, dir),
+        .StoreStatus => pm_cli_cmd_store(inv, dir),
+        .ConfigGet => pm_cli_cmd_config(inv, dir),
+        .ConfigSet => pm_cli_cmd_config(inv, dir),
+        .ConfigList => pm_cli_cmd_config(inv, dir),
+        .ConfigDelete => pm_cli_cmd_config(inv, dir),
+        .CacheDir => pm_cli_cmd_cache(inv, dir),
+        .CacheLs => pm_cli_cmd_cache(inv, dir),
+        .CacheClean => pm_cli_cmd_cache(inv, dir),
+        .Init => {
+            match pm_cli_init_project(dir, inv.force) {
+                .Ok(path) => {
+                    if !inv.silent {
+                        pm_cli_println("Wrote to ${path}")
+                    }
+                    .Ok(0u8)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .Pack => {
+            match pm_cli_pack_project(dir, inv.pack_dest) {
+                .Ok((path, file_count, byte_len)) => {
+                    if inv.json_output {
+                        let w = std.json.Writer.new()
+                        w.begin_object()
+                        w.field_str("filename", pm_cli_basename(path))
+                        w.field_str("path", path)
+                        w.field_u64("entryCount", file_count)
+                        w.field_u64("size", byte_len)
+                        w.end_object()
+                        pm_cli_println(w.finish())
+                    } else if !inv.silent {
+                        pm_cli_println(pm_cli_basename(path))
+                    }
+                    .Ok(0u8)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .Verify => pm_cli_cmd_verify(inv, dir),
+        .Help => {
+            pm_cli_print_help(inv.mode)
+            .Ok(0u8)
+        },
+        .Version => {
+            pm_cli_println(PM_CLI_VERSION)
+            .Ok(0u8)
+        },
+    }
+}
+
+// Entry hook called from `src/main.blood` BEFORE `Vm.new()`.
+// Returns `.None` if invocation belongs to Aorta JS/TS/WASM runtime; `.Some(exit_code)` if handled by PM.
+pub fn pm_try_dispatch(argv0: str, args: [str]) -> Option<u8> needs { std.sys.Host, std.sys.Threads } {
+    let mode = pm_detect_invoke_mode(argv0)
+
+    let eff_mode = mode
+    let eff_args: Vec<str> = []
+
+    match mode {
+        .Aorta => {
+            match pm_cli_should_dispatch_aorta(args, ".") {
+                .None => return .None,
+                .Some((m, fwd)) => {
+                    eff_mode = m
+                    eff_args = fwd
+                },
+            }
+        },
+        _ => {
+            for i in 0..args.len {
+                eff_args.push(args[i].clone())
+            }
+        },
+    }
+
+    let inv = match pm_parse_args(eff_mode, eff_args.view_of()) {
+        .Ok(i) => i,
+        .Err(e) => {
+            pm_cli_eprintln(PmError.format(e))
+            return .Some(e.exit_code)
+        },
+    }
+
+    match pm_run_invocation(inv) {
+        .Ok(rc) => .Some(rc),
+        .Err(e) => {
+            pm_cli_eprintln(PmError.format(e))
+            .Some(e.exit_code)
+        },
+    }
+}
