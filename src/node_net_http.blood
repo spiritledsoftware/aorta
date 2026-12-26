@@ -54,6 +54,8 @@ pub const NNC_NET_SOCKET_ADOPT_CONNECTED: u32 = 8045
 pub const NNC_HTTP_SRES_FLUSH_CHUNK_CB: u32 = 8046
 pub const NNC_HTTP_KA_REUSE_FLUSH: u32 = 8047
 pub const NNC_HTTP_CREQ_ASSIGN_SOCKET: u32 = 8048
+pub const NNC_NET_DEFER_CLOSE_IMM: u32 = 8049
+pub const NNC_NET_SOCKET_DEFER_EOF: u32 = 8050
 
 priv fn nnc_add_hidden_f64(mut vm: Vm, oid: u32, key: str, delta: u64) -> f64 {
     let prev_v = nnc_get_hidden(mut vm, oid, key)
@@ -675,6 +677,79 @@ pub fn nnc_decode_chunked_ext(raw: [u8]) -> (Vec<u8>, bool, u64, u64, u64) {
         out.push_bytes(raw[data_start..data_start + chunk_sz])
         pos = data_start + chunk_sz + 2
     }
+}
+
+/// Decodes at most ONE HTTP/1.1 chunked frame (or the terminating 0\r\n + trailers)
+/// so streaming chunked bodies preserve per-chunk 'data' event boundaries (matching llhttp).
+priv fn nnc_decode_chunked_one(raw: [u8]) -> (Vec<u8>, bool, u64, u64, u64) {
+    let out: Vec<u8> = []
+    let n = raw.len()
+    if n == 0 { return (move out, false, 0, 0, 0) }
+    let crlf: u64 = n
+    let k: u64 = 0
+    while k < n {
+        if raw[k] == 13u8 && k + 1 < n && raw[k + 1] != 10u8 {
+            return (move out, false, 0, 1, 0)
+        }
+        if raw[k] == 10u8 {
+            if k > 0 && raw[k - 1] == 13u8 {
+                crlf = k - 1
+                break
+            }
+            return (move out, false, 0, 1, 0)
+        }
+        k += 1
+    }
+    if crlf == n {
+        if n > 16384 { return (move out, false, 0, 2, 0) }
+        return (move out, false, 0, 0, 0)
+    }
+    let chunk_sz: u64 = 0
+    let any_hex = false
+    let bad_hex = false
+    if crlf > 16384 {
+        return (move out, false, 0, 2, 0)
+    }
+    for j in 0..crlf {
+        let b = raw[j]
+        if b == ';' || b == ' ' || b == '\t' { break }
+        if b >= '0' && b <= '9' {
+            chunk_sz = (chunk_sz << 4) | (b - '0').to_u64()
+            any_hex = true
+        } else if b >= 'a' && b <= 'f' {
+            chunk_sz = (chunk_sz << 4) | (b - 'a' + 10).to_u64()
+            any_hex = true
+        } else if b >= 'A' && b <= 'F' {
+            chunk_sz = (chunk_sz << 4) | (b - 'A' + 10).to_u64()
+            any_hex = true
+        } else {
+            bad_hex = true
+            break
+        }
+    }
+    if !any_hex || bad_hex { return (move out, false, 0, 1, 0) }
+    let data_start = crlf + 2
+    if chunk_sz == 0 {
+        if data_start + 2 <= n && raw[data_start] == 13u8 && raw[data_start + 1] == 10u8 {
+            return (move out, true, data_start + 2, 0, 0)
+        }
+        let t = data_start
+        while t + 3 < n {
+            if raw[t] == 13u8 && raw[t + 1] == 10u8 && raw[t + 2] == 13u8 && raw[t + 3] == 10u8 {
+                return (move out, true, t + 4, data_start, t)
+            }
+            t += 1
+        }
+        return (move out, false, 0, 0, 0)
+    }
+    if data_start + chunk_sz + 2 > n {
+        return (move out, false, 0, 0, 0)
+    }
+    if raw[data_start + chunk_sz] != 13u8 || raw[data_start + chunk_sz + 1] != 10u8 {
+        return (move out, false, 0, 0, 0)
+    }
+    out.push_bytes(raw[data_start..data_start + chunk_sz])
+    (move out, false, data_start + chunk_sz + 2, 0, 0)
 }
 
 pub fn nnc_http_apply_trailers(mut vm: Vm, msg_val: Val, raw: [u8], ts: u64, te: u64) needs { std.sys.Host } fails { JsThrow } {
@@ -1575,6 +1650,10 @@ pub fn nnc_sock_flush_tx(mut vm: Vm, sock_oid: u32) -> bool needs { std.sys.Host
                 nnc_sock_close_internal(mut vm, sock_oid, true)?
             }
         } else {
+            if kind == NNC_SOCK_HTTP_SRV && fd >= 0 {
+                let drain_tmp = std.bytes.Bytes.new()
+                let _ = nnc_raw_recv_upto(fd, mut drain_tmp, 16384)
+            }
             nnc_sock_close_internal(mut vm, sock_oid, kind == NNC_SOCK_HTTP_SRV || kind == NNC_SOCK_HTTP_CLI)?
         }
         return true
@@ -3037,41 +3116,48 @@ pub fn nnc_http_srv_process_rx(mut vm: Vm, sock_oid: u32) needs { std.sys.Host }
         let consumed_end: u64 = body_off
         let body_bytes: Vec<u8> = []
         if is_chunked {
-            let (dec, done, cused, ts, te) = nnc_decode_chunked_ext(vm.node.node_blobs[rx_b_cur.to_u64()].view_of()[body_off..total_rx])
-            if (ts == 1 || ts == 2) && te == 0 && !done && cused == 0 {
-                // Chunk parse error (ts=1: bare LF / invalid hex -> 400; ts=2: chunk extension > 16KiB -> 413)
-                nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_http_stage", 2)
-                let (ecode, emsg) = if ts == 2 {
-                    ("HPE_CB_CHUNK_EXTENSION_NAME", "Parse Error: Chunk extension too long")
-                } else {
-                    ("HPE_INVALID_CHUNK_SIZE", "Parse Error: Invalid character in chunk size")
-                }
-                let perr = nnc_throw_code(mut vm, vm.heap.error_proto, "Error", ecode, emsg)
-                let srv_c = nnc_get_hidden(mut vm, sock_oid, "__nnc_srv_obj")
-                let emitted = if srv_c.is_object() { nnc_emit(mut vm, srv_c, "clientError", [perr.value, Val.object(sock_oid)])? } else { false }
-                if !emitted {
-                    nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_close_after_tx", 1)
-                    if ts == 2 {
-                        let _ = nnc_sock_write_bytes(mut vm, sock_oid, b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n")?
+            loop {
+                if nnc_get_hidden_i32(mut vm, sock_oid, "__nnc_state", NNC_STATE_CLOSED) != NNC_STATE_OPEN { return }
+                let cur_rx_b = nnc_get_hidden_i32(mut vm, sock_oid, "__nnc_rx_blob", -1)
+                if cur_rx_b < 0 || cur_rx_b.to_u64() >= vm.node.node_blobs.len() { break }
+                let cur_tot = vm.node.node_blobs[cur_rx_b.to_u64()].len()
+                let cur_boff = nnc_get_hidden_i32(mut vm, sock_oid, "__nnc_http_body_off", 0).to_u64()
+                if cur_boff >= cur_tot { break }
+                let (dec, done, cused, ts, te) = nnc_decode_chunked_one(vm.node.node_blobs[cur_rx_b.to_u64()].view_of()[cur_boff..cur_tot])
+                if (ts == 1 || ts == 2) && te == 0 && !done && cused == 0 {
+                    // Chunk parse error (ts=1: bare LF / invalid hex -> 400; ts=2: chunk extension > 16KiB -> 413)
+                    nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_http_stage", 2)
+                    let (ecode, emsg) = if ts == 2 {
+                        ("HPE_CB_CHUNK_EXTENSION_NAME", "Parse Error: Chunk extension too long")
                     } else {
-                        let _ = nnc_sock_write_bytes(mut vm, sock_oid, b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?
+                        ("HPE_INVALID_CHUNK_SIZE", "Parse Error: Invalid character in chunk size")
                     }
+                    let perr = nnc_throw_code(mut vm, vm.heap.error_proto, "Error", ecode, emsg)
+                    let srv_c = nnc_get_hidden(mut vm, sock_oid, "__nnc_srv_obj")
+                    let emitted = if srv_c.is_object() { nnc_emit(mut vm, srv_c, "clientError", [perr.value, Val.object(sock_oid)])? } else { false }
+                    if !emitted {
+                        nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_close_after_tx", 1)
+                        if ts == 2 {
+                            let _ = nnc_sock_write_bytes(mut vm, sock_oid, b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n")?
+                        } else {
+                            let _ = nnc_sock_write_bytes(mut vm, sock_oid, b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?
+                        }
+                    }
+                    return
                 }
-                return
-            }
-            if done && ts < te {
-                let tr_copy = Vec.with_capacity_u8(te - ts)
-                tr_copy.push_bytes(vm.node.node_blobs[rx_b_cur.to_u64()].view_of()[body_off + ts..body_off + te])
-                nnc_http_apply_trailers(mut vm, req_val, tr_copy.view_of(), 0, tr_copy.len())?
-            }
-            if cused > 0 {
-                let rem_start = body_off + cused
-                if rem_start >= total_rx {
-                    vm.node.node_blobs[rx_b_cur.to_u64()].clear()
+                if cused == 0 { break }
+                if done && ts < te {
+                    let tr_copy = Vec.with_capacity_u8(te - ts)
+                    tr_copy.push_bytes(vm.node.node_blobs[cur_rx_b.to_u64()].view_of()[cur_boff + ts..cur_boff + te])
+                    nnc_http_apply_trailers(mut vm, req_val, tr_copy.view_of(), 0, tr_copy.len())?
+                }
+                let rem_start = cur_boff + cused
+                if rem_start >= cur_tot {
+                    vm.node.node_blobs[cur_rx_b.to_u64()].clear()
                 } else {
-                    let rem = Vec.with_capacity_u8(total_rx - rem_start)
-                    rem.push_bytes(vm.node.node_blobs[rx_b_cur.to_u64()].view_of()[rem_start..total_rx])
-                    vm.node.node_blobs[rx_b_cur.to_u64()] = move rem
+                    let rem = Vec.with_capacity_u8(cur_tot - rem_start)
+                    rem.push_bytes(vm.node.node_blobs[cur_rx_b.to_u64()].view_of()[rem_start..cur_tot])
+                    vm.node.node_blobs[cur_rx_b.to_u64()] = move rem
                 }
                 nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_http_body_off", 0)
                 consumed_end = 0
@@ -3094,9 +3180,10 @@ pub fn nnc_http_srv_process_rx(mut vm: Vm, sock_oid: u32) needs { std.sys.Host }
                         }
                     }
                 }
-            }
-            if done {
-                body_done = true
+                if done {
+                    body_done = true
+                    break
+                }
             }
         } else if clen > 0 {
             let pushed = nnc_get_hidden_i32(mut vm, sock_oid, "__nnc_http_body_pushed", 0).to_u64()
@@ -3573,40 +3660,72 @@ pub fn nnc_http_cli_process_rx(mut vm: Vm, sock_oid: u32, at_eof: bool) needs { 
             complete = true
             clean_framing = !at_eof
         } else if is_chunked {
-            let (dec, done, cused, ts, te) = nnc_decode_chunked_ext(vm.node.node_blobs[rx_b2.to_u64()].view_of()[body_off..total_rx])
             if kind == NNC_SOCK_HTTP_CLI {
                 let res_val = nnc_get_hidden(mut vm, sock_oid, "__nnc_http_res")
-                if done && ts < te {
-                    let tr_copy = Vec.with_capacity_u8(te - ts)
-                    tr_copy.push_bytes(vm.node.node_blobs[rx_b2.to_u64()].view_of()[body_off + ts..body_off + te])
-                    nnc_http_apply_trailers(mut vm, res_val, tr_copy.view_of(), 0, tr_copy.len())?
-                }
-                if cused > 0 {
-                    let rem_start = body_off + cused
-                    if rem_start >= total_rx {
-                        vm.node.node_blobs[rx_b2.to_u64()].clear()
+                let prev_dec: Vec<u8> = []
+                let done_all = false
+                loop {
+                    let cur_rx_b = nnc_get_hidden_i32(mut vm, sock_oid, "__nnc_rx_blob", -1)
+                    if cur_rx_b < 0 || cur_rx_b.to_u64() >= vm.node.node_blobs.len() { break }
+                    let cur_tot = vm.node.node_blobs[cur_rx_b.to_u64()].len()
+                    let cur_boff = nnc_get_hidden_i32(mut vm, sock_oid, "__nnc_http_body_off", 0).to_u64()
+                    if cur_boff >= cur_tot { break }
+                    let (dec, done, cused, ts, te) = nnc_decode_chunked_one(vm.node.node_blobs[cur_rx_b.to_u64()].view_of()[cur_boff..cur_tot])
+                    if cused == 0 { break }
+                    if done && ts < te {
+                        let tr_copy = Vec.with_capacity_u8(te - ts)
+                        tr_copy.push_bytes(vm.node.node_blobs[cur_rx_b.to_u64()].view_of()[cur_boff + ts..cur_boff + te])
+                        nnc_http_apply_trailers(mut vm, res_val, tr_copy.view_of(), 0, tr_copy.len())?
+                    }
+                    let rem_start = cur_boff + cused
+                    if rem_start >= cur_tot {
+                        vm.node.node_blobs[cur_rx_b.to_u64()].clear()
                     } else {
-                        let rem = Vec.with_capacity_u8(total_rx - rem_start)
-                        rem.push_bytes(vm.node.node_blobs[rx_b2.to_u64()].view_of()[rem_start..total_rx])
-                        vm.node.node_blobs[rx_b2.to_u64()] = move rem
+                        let rem = Vec.with_capacity_u8(cur_tot - rem_start)
+                        rem.push_bytes(vm.node.node_blobs[cur_rx_b.to_u64()].view_of()[rem_start..cur_tot])
+                        vm.node.node_blobs[cur_rx_b.to_u64()] = move rem
                     }
                     nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_http_body_off", 0)
                     if done {
-                        body_bytes = move dec
-                    } else if dec.len() > 0 && res_val.is_object() {
+                        body_bytes = move prev_dec
+                        prev_dec = []
+                        done_all = true
+                        break
+                    }
+                    if prev_dec.len() > 0 && res_val.is_object() {
                         streamed_already = true
-                        let buf = Val.object(nnc_alloc_buffer_move(mut vm, move dec))
+                        let buf = Val.object(nnc_alloc_buffer_move(mut vm, move prev_dec))
+                        prev_dec = []
                         let _ = nnc_readable_push_impl(mut vm, res_val, buf)?
+                        if val_to_boolean(vm.heap, nnc_get_prop(mut vm, res_val, "destroyed")?)
+                            || nnc_get_hidden_i32(mut vm, sock_oid, "__nnc_state", NNC_STATE_CLOSED) != NNC_STATE_OPEN
+                        {
+                            return
+                        }
+                    }
+                    if dec.len() > 0 {
+                        prev_dec = move dec
                     }
                 }
+                if !done_all && prev_dec.len() > 0 && res_val.is_object() {
+                    streamed_already = true
+                    let buf = Val.object(nnc_alloc_buffer_move(mut vm, move prev_dec))
+                    let _ = nnc_readable_push_impl(mut vm, res_val, buf)?
+                    if val_to_boolean(vm.heap, nnc_get_prop(mut vm, res_val, "destroyed")?) {
+                        return
+                    }
+                }
+                if done_all || at_eof {
+                    clean_framing = done_all && !at_eof
+                    complete = true
+                }
+            } else {
+                let (dec, done, _, _, _) = nnc_decode_chunked_ext(vm.node.node_blobs[rx_b2.to_u64()].view_of()[body_off..total_rx])
                 if done || at_eof {
+                    body_bytes = move dec
                     clean_framing = done && !at_eof
                     complete = true
                 }
-            } else if done || at_eof {
-                body_bytes = move dec
-                clean_framing = done && !at_eof
-                complete = true
             }
         } else if clen >= 0 {
             if kind == NNC_SOCK_HTTP_CLI {
@@ -4607,7 +4726,8 @@ priv fn nnc_io_progress_pass_inner(mut vm: Vm, mut tmp: std.bytes.Bytes) -> bool
                                 }
                             }
                             let _ = nnc_emit(mut vm, cur_req, "close", [])?
-                            if cur_res.is_object() {
+                            if cur_res.is_object() && nnc_get_hidden_i32(mut vm, cur_res.as_id(), "__nnc_sres_closed", 0) == 0 {
+                                nnc_set_hidden_i32(mut vm, cur_res.as_id(), "__nnc_sres_closed", 1)
                                 node_def_val(mut vm, cur_res.as_id(), "destroyed", Val.bool(true), ATTR_DEFAULT)
                                 node_def_val(mut vm, cur_res.as_id(), "closed", Val.bool(true), ATTR_DEFAULT)
                                 let _ = nnc_emit(mut vm, cur_res, "close", [])?
@@ -7335,7 +7455,13 @@ pub fn nnc_sres_write(mut vm: Vm, this_val: Val, args: [Val]) -> Val needs { std
                 } else {
                     "${hdr_str_prefix}${raw_s}"
                 }
-                let js_w_str_helper = vm.eval_script("(function(res, sock, str, byteLen, userCb) { const hwm = (sock && typeof sock.writableHighWaterMark === 'number' && sock.writableHighWaterMark > 0) ? sock.writableHighWaterMark : 16384; res._nncJsPendBytes = (res._nncJsPendBytes || 0) + byteLen; const wres = sock.write(str, function(err) { res._nncJsPendBytes = Math.max(0, (res._nncJsPendBytes || 0) - byteLen); if (err) res._nncJsWriteErr = err; if (typeof userCb === 'function') userCb(err); if (res._nncJsNeedDrain && res._nncJsPendBytes === 0) { res._nncJsNeedDrain = false; if (!res.destroyed) res.emit('drain'); } }); const ok = (wres !== false) && (res._nncJsPendBytes < hwm); if (!ok) res._nncJsNeedDrain = true; return ok; })")?
+                let js_w_str_helper = if nnc_cache_get(mut vm, "__nnc_js_w_str_helper") is .Some(hf) {
+                    Val.object(hf)
+                } else {
+                    let hf_v = vm.eval_script("(function(res, sock, str, byteLen, userCb) { const hwm = (sock && typeof sock.writableHighWaterMark === 'number' && sock.writableHighWaterMark > 0) ? sock.writableHighWaterMark : 16384; res._nncJsPendBytes = (res._nncJsPendBytes || 0) + byteLen; const wres = sock.write(str, function(err) { res._nncJsPendBytes = Math.max(0, (res._nncJsPendBytes || 0) - byteLen); if (err) res._nncJsWriteErr = err; if (typeof userCb === 'function') userCb(err); if (res._nncJsNeedDrain && res._nncJsPendBytes === 0 && (!sock || !sock.writableLength)) { res._nncJsNeedDrain = false; if (!res.destroyed) res.emit('drain'); } }); const ok = (wres !== false) && (res._nncJsPendBytes < hwm); if (!ok) res._nncJsNeedDrain = true; return ok; })")?
+                    if hf_v.is_object() { nnc_cache_set(mut vm, "__nnc_js_w_str_helper", hf_v.as_id()) }
+                    hf_v
+                }
                 let wres = vm.call_val(js_w_str_helper, Val.undefined(), [this_val, js_sock_v, nnc_str(mut vm, payload_s), Val.int32(chunk.len().to_i32()), cb])?
                 let ok_js = !(wres.is_bool() && !wres.as_bool())
                 if !ok_js { nnc_set_hidden_i32(mut vm, oid, "__nnc_need_drain", 1) }
@@ -10252,6 +10378,7 @@ pub fn nnc_build_http_module(mut vm: Vm) -> Val needs { std.sys.Host } fails { J
     },
     enumerable: true, configurable: true
   });
+  let sresWriteNoCoreWrap = null;
   httpMod.ServerResponse.prototype.assignSocket = function(socket) {
     if (this.socket && this.socket !== null) {
       throw mkErr(Error, 'ERR_HTTP_SOCKET_ASSIGNED', 'ServerResponse has already had a socket assigned');
@@ -10259,6 +10386,9 @@ pub fn nnc_build_http_module(mut vm: Vm) -> Val needs { std.sys.Host } fails { J
     this.socket = socket;
     this.connection = socket;
     this._nncJsSocket = socket;
+    if (socket && !socket._handle && typeof socket.write === 'function' && sresWriteNoCoreWrap) {
+      this.write = sresWriteNoCoreWrap;
+    }
   };
   httpMod.ServerResponse.prototype.detachSocket = function(socket) {
     if (this.socket === socket) {
@@ -10375,6 +10505,7 @@ pub fn nnc_build_http_module(mut vm: Vm) -> Val needs { std.sys.Host } fails { J
     const dec = maybeDecodeEnc(chunk, enc);
     return dec !== null ? origSresWrite.call(this, dec, cb) : origSresWrite.call(this, chunk, enc, cb);
   };
+  sresWriteNoCoreWrap = httpMod.ServerResponse.prototype.write;
   httpMod.ServerResponse.prototype.end = function(chunk, enc, cb) {
     const n = arguments.length;
     if (n === 0) return origSresEnd.call(this);
@@ -12834,6 +12965,8 @@ pub fn nnc_net_http_dispatch(
             let oid = this_val.as_id()
             let err_v = node_arg(args, 0)
             let had_err = !err_v.is_undefined() && !err_v.is_null()
+            let had_open_fd = nnc_get_hidden_i32(mut vm, oid, "__nnc_fd", -1) >= 0
+            let sock_kind_d = nnc_get_hidden_i32(mut vm, oid, "__nnc_kind", NNC_SOCK_RAW)
             nnc_mark_loopback_peer_destroyed(mut vm, oid)
             // Fail any write callbacks queued while connecting
             let pw_v = nnc_get_hidden(mut vm, oid, "__nnc_pend_wcbs")
@@ -12919,10 +13052,54 @@ pub fn nnc_net_http_dispatch(
             nnc_sock_close_internal(mut vm, oid, false)?
             if nnc_get_hidden_i32(mut vm, oid, "__nnc_close_emitted", 0) == 0 {
                 nnc_set_hidden_i32(mut vm, oid, "__nnc_close_emitted", 1)
-                nnc_schedule_emit_next_tick(mut vm, this_val, "close", [Val.bool(had_err)])
+                let final_had_err = had_err || nnc_get_hidden_i32(mut vm, oid, "__nnc_had_err", 0) != 0
+                if had_open_fd && sock_kind_d == NNC_SOCK_RAW {
+                    let df_imm = nnc_cached_native_fn(mut vm, "__nnc_fn_defer_close_imm", NNC_NET_DEFER_CLOSE_IMM, "deferCloseImm", 2)
+                    nnc_schedule_real_next_tick(mut vm, df_imm, [this_val, Val.bool(final_had_err)])
+                } else {
+                    nnc_schedule_emit_next_tick(mut vm, this_val, "close", [Val.bool(final_had_err)])
+                }
             }
         }
         return this_val
+    }
+    if fn_id == NNC_NET_DEFER_CLOSE_IMM {
+        let sv = node_arg(args, 0)
+        let he_v = node_arg(args, 1)
+        if sv.is_object() {
+            let tid = vm.node.next_timer_id
+            vm.node.next_timer_id += 1
+            let em_fn = nnc_cached_native_fn(mut vm, "__nnc_fn_def_emit", NNC_DEFERRED_EMIT, "deferredEmit", 2)
+            vm.node.timers.push(NodeTimer {
+                id: tid,
+                callback: em_fn,
+                args: [sv, nnc_str(mut vm, "close"), he_v],
+                fire_at_ns: 0,
+                interval_ns: 0,
+                is_interval: false,
+                is_immediate: true,
+                active: true,
+                refed: true,
+            })
+        }
+        return Val.undefined()
+    }
+    if fn_id == NNC_NET_SOCKET_DEFER_EOF {
+        let sv = node_arg(args, 0)
+        if sv.is_object() {
+            let oid = sv.as_id()
+            nnc_set_hidden_i32(mut vm, oid, "__nnc_rx_eof_sched", 0)
+            if nnc_get_hidden_i32(mut vm, oid, "__nnc_rx_eof_queued", 0) != 0 {
+                let rx_b = nnc_get_hidden_i32(mut vm, oid, "__nnc_rx_blob", -1)
+                let empty = rx_b < 0 || rx_b.to_u64() >= vm.node.node_blobs.len() || vm.node.node_blobs[rx_b.to_u64()].len() == 0
+                if empty {
+                    nnc_set_hidden_i32(mut vm, oid, "__nnc_rx_eof_queued", 0)
+                    node_def_val(mut vm, oid, "readable", Val.bool(false), ATTR_DEFAULT)
+                    nnc_deliver_rx_eof(mut vm, oid, NNC_SOCK_RAW)?
+                }
+            }
+        }
+        return Val.undefined()
     }
     if fn_id == NNC_NET_SOCKET_RESET_AND_DESTROY {
         if this_val.is_object() {
@@ -12952,7 +13129,8 @@ pub fn nnc_net_http_dispatch(
             nnc_sock_close_internal(mut vm, oid, false)?
             if nnc_get_hidden_i32(mut vm, oid, "__nnc_close_emitted", 0) == 0 {
                 nnc_set_hidden_i32(mut vm, oid, "__nnc_close_emitted", 1)
-                nnc_schedule_emit_next_tick(mut vm, this_val, "close", [Val.bool(had_err)])
+                let final_had_err = had_err || nnc_get_hidden_i32(mut vm, oid, "__nnc_had_err", 0) != 0
+                nnc_schedule_emit_next_tick(mut vm, this_val, "close", [Val.bool(final_had_err)])
             }
         }
         return this_val
@@ -13440,10 +13618,12 @@ pub fn nnc_net_http_dispatch(
                     out.push_bytes(vm.node.node_blobs[rx_b.to_u64()].view_of()[0..take])
                     if take >= avail {
                         vm.node.node_blobs[rx_b.to_u64()].clear()
-                        if nnc_get_hidden_i32(mut vm, oid, "__nnc_rx_eof_queued", 0) != 0 {
-                            nnc_set_hidden_i32(mut vm, oid, "__nnc_rx_eof_queued", 0)
-                            node_def_val(mut vm, oid, "readable", Val.bool(false), ATTR_DEFAULT)
-                            nnc_deliver_rx_eof(mut vm, oid, NNC_SOCK_RAW)?
+                        if nnc_get_hidden_i32(mut vm, oid, "__nnc_rx_eof_queued", 0) != 0
+                            && nnc_get_hidden_i32(mut vm, oid, "__nnc_rx_eof_sched", 0) == 0
+                        {
+                            nnc_set_hidden_i32(mut vm, oid, "__nnc_rx_eof_sched", 1)
+                            let deof = nnc_cached_native_fn(mut vm, "__nnc_fn_sock_defer_eof", NNC_NET_SOCKET_DEFER_EOF, "deferSockEof", 1)
+                            nnc_schedule_real_next_tick(mut vm, deof, [this_val])
                         }
                     } else {
                         let rem = Vec.with_capacity_u8(avail - take)
@@ -13456,6 +13636,12 @@ pub fn nnc_net_http_dispatch(
                     }
                     return Val.object(nnc_alloc_buffer_move(mut vm, move out))
                 }
+            }
+            if nnc_get_hidden_i32(mut vm, oid, "__nnc_rx_eof_queued", 0) != 0 {
+                nnc_set_hidden_i32(mut vm, oid, "__nnc_rx_eof_queued", 0)
+                nnc_set_hidden_i32(mut vm, oid, "__nnc_rx_eof_sched", 0)
+                node_def_val(mut vm, oid, "readable", Val.bool(false), ATTR_DEFAULT)
+                nnc_deliver_rx_eof(mut vm, oid, NNC_SOCK_RAW)?
             }
         }
         return Val.null()
@@ -14343,13 +14529,29 @@ pub fn nnc_net_http_dispatch(
             if sv.is_object() {
                 nnc_mark_loopback_peer_reset(mut vm, sv.as_id())
                 nnc_sock_close_internal(mut vm, sv.as_id(), true)?
+            } else {
+                let js_sv = nnc_get_prop(mut vm, this_val, "_nncJsSocket")?
+                let eff_js = if js_sv.is_object() { js_sv } else { nnc_get_prop(mut vm, this_val, "socket")? }
+                if eff_js.is_object() {
+                    let dfn = nnc_get_prop(mut vm, eff_js, "destroy")?
+                    if val_is_callable(vm.heap, dfn) {
+                        if args.len() >= 1 && !args[0].is_undefined() && !args[0].is_null() {
+                            let _ = vm.call_val(dfn, eff_js, [args[0]])?
+                        } else {
+                            let _ = vm.call_val(dfn, eff_js, [])?
+                        }
+                    }
+                }
             }
             let req_d = nnc_get_prop(mut vm, this_val, "req")?
             if req_d.is_object() && nnc_get_hidden_i32(mut vm, oid, "__nnc_finished", 0) == 0 {
+                let req_already_aborted = val_to_boolean(vm.heap, nnc_get_prop(mut vm, req_d, "aborted")?)
                 node_def_val(mut vm, req_d.as_id(), "aborted", Val.bool(true), ATTR_DEFAULT)
                 node_def_val(mut vm, req_d.as_id(), "destroyed", Val.bool(true), ATTR_DEFAULT)
-                let _ = nnc_emit(mut vm, req_d, "aborted", [])?
-                let _ = nnc_emit(mut vm, req_d, "close", [])?
+                if !req_already_aborted {
+                    nnc_schedule_emit_next_tick(mut vm, req_d, "aborted", [])
+                    nnc_schedule_emit_next_tick(mut vm, req_d, "close", [])
+                }
             }
             let has_err = args.len() >= 1 && !args[0].is_undefined() && !args[0].is_null()
             if has_err {
@@ -15121,6 +15323,9 @@ pub fn nnc_net_http_dispatch(
         if rv.is_object() {
             let roid = rv.as_id()
             let _ = nnc_readable_push_impl(mut vm, rv, Val.null())?
+            if nnc_has_listener_fast(mut vm, roid, "readable") {
+                let _ = nnc_emit(mut vm, rv, "readable", [])?
+            }
             if nnc_get_hidden_i32(mut vm, roid, "__nnc_r_end_emitted", 0) == 0 {
                 nnc_set_hidden_i32(mut vm, roid, "__nnc_r_end_emitted", 1)
                 nnc_schedule_emit_next_tick(mut vm, rv, "end", [])
@@ -15904,7 +16109,11 @@ pub fn nnc_net_http_dispatch(
                     nnc_ka_pool_put(mut vm, soid_d)?
                     pooled_unused = true
                 } else {
-                    nnc_mark_loopback_peer_reset(mut vm, soid_d)
+                    if res_v.is_object() && nnc_get_hidden_i32(mut vm, oid, "__nnc_creq_chunked", 0) != 0 {
+                        nnc_mark_loopback_peer_destroyed(mut vm, soid_d)
+                    } else {
+                        nnc_mark_loopback_peer_reset(mut vm, soid_d)
+                    }
                     nnc_sock_close_internal(mut vm, soid_d, true)?
                 }
             }
