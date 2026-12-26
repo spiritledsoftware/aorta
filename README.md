@@ -9,7 +9,7 @@
 <h1 align="center">JavaScript pumped through Blood.</h1>
 
 <p align="center">
-  <strong>One 14 MB binary for JS, TypeScript, and Wasm. 4.6x less RAM than Node.</strong>
+  <strong>One 16 MB binary for JS, TypeScript, and Wasm. 5.12x faster and 5.12x less RAM than Node.</strong>
 </p>
 
 <p align="center">
@@ -24,36 +24,38 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
-Aorta (`aorta`) runs JavaScript, TypeScript, WebAssembly, and Node.js workloads from a single native binary built in pure [Blood](https://blood-lang.org). It pairs a 64-bit NaN-boxed register VM, hidden classes, and an adaptive mark-sweep GC with a pure-Blood ARM64 JIT compiler.
+Aorta (`aorta`) runs JavaScript, TypeScript, WebAssembly, and Node.js apps from a single 16 MB native binary written in pure [Blood](https://blood-lang.org). It boots in 4.9ms, uses a fraction of the RAM of Node and Bun, and compiles hot JS and WebAssembly straight to ARM64 machine code.
 
 ## Verified numbers
 
-- **Startup latency:** `3.8ms` vs Bun `11.9ms` (`3.13x`) vs Node `35.7ms` (`9.40x`) on Apple Silicon (5-run median, direct binaries).
-- **Throughput:** `3.95x` geomean faster than Node.js `v26.15.1` and `1.66x` faster than Bun `1.5.0` across 10 Node benchmarks (`2.77x` faster than JSCore on compute).
-- **Memory:** `4.65x` geomean less peak RAM than Node (`1.80 MB` startup RSS vs Node's `12.92 MB`, and `4.62x` less RAM than JSCore).
-- **Compliance:** `6,360 / 6,360` (`100%`) passing across all 3 upstream V8 `mjsunit` suites and all 25 official Node.js test suites (`0` failures, `0` crashes, `0` timeouts), plus `272 / 272` pure-Blood unit tests.
-- **Footprint:** One `14 MB` native binary written in 100% pure [Blood](https://blood-lang.org) (`v0.0.23`, plus a 108-line `MAP_JIT` C trampoline).
+Measured on Apple M1 (8-core, 16 GB RAM, macOS 27.2.1) at commit `a6540ec` against direct binaries for Bun `1.5.0` and Node.js `v26.15.1`.
+
+- **Startup latency:** `4.9ms` (`4.88 ms`) vs Bun `12.4ms` (`2.54x`) vs Node `34.6ms` (`7.09x`) on Apple Silicon (5-run median, direct binaries).
+- **Throughput:** `5.12x` geomean faster than Node.js `v26.15.1` (`10/10`) and `2.14x` faster than Bun `1.5.0` (`10/10`) across the 10-suite Node benchmark (`2.79x` faster than JSCore on compute, `32/33` script wins vs Bun and `33/33` vs Node in the 36-benchmark showcase, and `124,669 req/s` sustained `node:http` at `11.5 MB` RSS).
+- **Memory:** `5.12x` geomean less peak RAM than Node (`1.73 MB` startup RSS vs Node's `12.96 MB`, `4.78x` less RAM than JSCore), winning `36/36` memory benchmarks against both Bun (`3.66x` less) and Node (`5.56x` less), including Express 5.3.0 (`16.8 MB` cold vs Bun's `17.3 MB`, `39.4 MB` sustained RSS vs Bun's `90.6 MB`).
+- **Compliance:** `6,360 / 6,360` (`100%`) passing across all 3 upstream V8 `mjsunit` suites and all 25 official Node.js test suites (`0` failures, `0` crashes, `0` timeouts), plus `283` pure-Blood unit tests.
+- **Footprint:** One `16 MB` native binary (`15.25 MiB`) written in pure [Blood](https://blood-lang.org) (`v0.0.23`, plus a 108-line `MAP_JIT` C trampoline).
 
 ### Apple Silicon highlights (5-run median, direct binaries)
 
 | Benchmark | Aorta | Bun 1.5 | Node v26 | vs Bun | vs Node |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `01_startup.js` | 3.80 ms | 11.91 ms | 35.72 ms | **3.13x** | **9.40x** |
-| `06_zlib_gzip.js` | 6.94 ms | 17.51 ms | 46.18 ms | **2.53x** | **6.66x** |
-| `08_events_emit.js` | 5.58 ms | 20.79 ms | 64.73 ms | **3.73x** | **11.60x** |
-| `09_json_buffer.js` | 9.71 ms | 17.45 ms | 48.39 ms | **1.80x** | **4.98x** |
-| `10_http_loopback.js` | 43.82 ms | 52.48 ms | 69.88 ms | **1.20x** | **1.59x** |
-| **10-bench geomean** | | | | **1.66x** | **3.95x** |
+| `01_startup.js` | 4.88 ms | 12.38 ms | 34.61 ms | **2.54x** | **7.09x** |
+| `03_buffer_ops.js` | 9.56 ms | 18.23 ms | 46.74 ms | **1.91x** | **4.89x** |
+| `06_zlib_gzip.js` | 6.35 ms | 17.99 ms | 57.42 ms | **2.83x** | **9.04x** |
+| `08_events_emit.js` | 5.38 ms | 21.05 ms | 52.01 ms | **3.91x** | **9.66x** |
+| `10_http_loopback.js` | 19.70 ms | 49.59 ms | 69.63 ms | **2.52x** | **3.53x** |
+| **10-bench geomean** | | | | **2.14x** (10/10) | **5.12x** (10/10) |
 
 Full benchmark methodology, per-suite memory and retired-instruction tables, and all 28 compliance suites live in [Benchmarks](https://aorta.spiritledsoftware.com/docs/benchmarks/) and [Architecture](https://aorta.spiritledsoftware.com/docs/architecture/).
 
 ## What's inside
 
-- **Native TypeScript with zero build step.** Runs `.ts`, `.mts`, `.cts`, and `.tsx` directly through a line-preserving pure-Blood type stripper that handles interfaces, generics, enums, parameter properties, `as`, and `satisfies`.
-- **Drop-in Node.js and Web APIs.** Implements `http`, `https`, `net`, `fs` (sync, async, and promises), `stream`, `crypto`, `zlib`, `child_process`, real OS-threaded `worker_threads`, ESM and CJS loaders with `require(esm)`, `fetch`, global RFC 6455 `WebSocket`, and ECMA-402 `Intl`.
-- **Pure-Blood TLS 1.3 and X.509.** RFC 8446 TLS 1.3 client and server (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305`, X25519) with DER/PEM certificate verification against OS root CAs, so `node:tls`, `node:https`, and `fetch('https://...')` work without OpenSSL.
-- **Pure-Blood WebAssembly 1.0 MVP and SIMD.** Full `WebAssembly` engine with bidirectional JS host imports, JS-String Builtins, and `SharedArrayBuffer`-backed shared linear memory.
-- **Pure-Blood ARM64 JIT and OSR compiler.** Compiles hot functions and loops straight to AArch64 machine code with NEON 2D vectorization, unrolled integer kernels, and guarded `EventEmitter.emit` inlining. Any type guard miss deoptimizes cleanly back to the register VM.
+- **Native TypeScript without a build step.** Run `.ts`, `.mts`, `.cts`, and `.tsx` directly with a line-preserving type stripper that handles interfaces, generics, enums, parameter properties, `as`, and `satisfies`.
+- **Drop-in Node.js and Web APIs.** Ships with `http`, `https`, `net`, `fs` (sync, async, and promises), `stream`, `crypto`, `zlib`, `child_process`, OS-threaded `worker_threads`, ESM and CJS loaders with `require(esm)`, `fetch`, global `WebSocket`, and `Intl`.
+- **Built-in TLS 1.3 and X.509.** Pure-Blood TLS 1.3 client and server (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305`, X25519) with OS root CA verification, so `node:tls`, `node:https`, and `fetch('https://...')` work without OpenSSL.
+- **WebAssembly 1.0 MVP, SIMD, and ARM64 JIT.** Full `WebAssembly` support with bidirectional JS host imports, JS-String Builtins, `SharedArrayBuffer` shared memory, and a pure-Blood ARM64 Wasm JIT (`2.46x` faster than Bun on Wasm exec).
+- **Native ARM64 JavaScript JIT.** Compiles hot functions and loops straight to Apple Silicon machine code and falls back cleanly to the register VM whenever types change.
 
 See [Architecture](https://aorta.spiritledsoftware.com/docs/architecture/) for engine internals, memory management, and module structure.
 
