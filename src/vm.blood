@@ -287,18 +287,21 @@ pub struct ScriptSource {
     pub source_url: str
     pub eval_origin: str
     pub is_eval: bool
+    pub is_cjs_wrapped: bool
     pub line_starts: Vec<u32>
     pub line1_col_delta: i32
     pub line_delta: i32
     pub raw_source: str
 }
 
-/// Per-function PC-to-source-offset debug table (stored parallel to `Vm.funcs`).
+/// Per-function PC-to-source-offset debug table (stored parallel to `Vm.funcs`,
+/// with `(pc, offset)` entries flattened into `Vm.debug_pc_offsets`).
 pub struct FuncDebug {
     pub script_id: u32
     pub enclosing_offset: u32
     pub inferred_name: str
-    pub pc_offsets: Vec<(u32, u32)>
+    pub pc_off_start: u32
+    pub pc_off_len: u32
 }
 
 /// Lightweight native builtin frame marker for stack trace interleaving (e.g. `Array.map`, `new ReferenceError`).
@@ -362,9 +365,13 @@ pub struct Vm {
     pub jit_fns: Vec<Option<aorta.jit.CompiledJitFn>>
     pub jit_fn_tried: Vec<bool>
     pub jit_osr_loops: Map<u64, Option<aorta.jit.CompiledOsrLoop>>
+    priv native_osr_loops: Vec<NativeOsrLoop>
+    priv native_osr_index: Map<u64, i32>
     pub jit_backedge_counts: Map<u64, u32>
     pub jit_osr_bailouts: Map<u64, u32>
     pub jit_fill_hole_addr: u64
+    priv gc_safe_native_depth: u32
+    priv cjs_req_depth: u32
     pub step_limit: u64
     pub steps_executed: u64
     pub rng_state: u64
@@ -484,8 +491,10 @@ pub struct Vm {
     pub esm_entry_hook_ran: bool
     pub cjs_file_stack: Vec<str>
     pub cjs_func_files: Map<u32, str>
+    pub cjs_script_files: Map<u32, str>
     pub scripts: Vec<ScriptSource>
     pub func_debugs: Vec<FuncDebug>
+    pub debug_pc_offsets: Vec<(u32, u32)>
     pub native_frames: Vec<NativeFrameEntry>
     pub pending_eval_origin: str
     pub pending_is_eval: bool
@@ -565,9 +574,13 @@ pub fn Vm.new() -> Vm {
         jit_fns: Vec.with_capacity<Option<aorta.jit.CompiledJitFn>>(16)
         jit_fn_tried: Vec.with_capacity<bool>(16)
         jit_osr_loops: Map.new()
+        native_osr_loops: []
+        native_osr_index: Map.new()
         jit_backedge_counts: Map.new()
         jit_osr_bailouts: Map.new()
         jit_fill_hole_addr: 0
+        gc_safe_native_depth: 0
+        cjs_req_depth: 0
         step_limit: 0
         steps_executed: 0
         rng_state: 0x2545_F491_4F6C_DD1D
@@ -685,8 +698,10 @@ pub fn Vm.new() -> Vm {
         esm_entry_hook_ran: false
         cjs_file_stack: []
         cjs_func_files: Map.new()
+        cjs_script_files: Map.new()
         scripts: []
         func_debugs: []
+        debug_pc_offsets: []
         native_frames: []
         pending_eval_origin: ""
         pending_is_eval: false
@@ -1197,7 +1212,7 @@ priv fn vm_compile_osr_loop(
         let op = ins.op()
         if op == OP_GET_PROP || op == OP_SET_PROP {
             let ic_idx = ins.c().to_u64()
-            if ic_idx >= ic_count {
+            if ic_idx >= ic_count || ic_idx >= vm.ics[func_idx].len() {
                 continue
             }
             let ic = vm.ics[func_idx][ic_idx]
@@ -1710,6 +1725,1474 @@ priv fn vm_try_osr_backedge(
 }
 
 // ============================================================================
+// Native-Call Hot-Loop OSR Compiler & Tight Super-IR Executor
+// ============================================================================
+
+priv const NOSR_OP_BIT_AND_IMM: u8 = 1
+priv const NOSR_OP_ADD: u8 = 2
+priv const NOSR_OP_SUB: u8 = 3
+priv const NOSR_OP_BIT_AND: u8 = 4
+priv const NOSR_OP_BIT_OR: u8 = 5
+priv const NOSR_OP_BIT_OR_ZERO: u8 = 6
+priv const NOSR_OP_ADD_INT_IMM: u8 = 7
+priv const NOSR_OP_INC: u8 = 8
+priv const NOSR_OP_DEC: u8 = 9
+priv const NOSR_OP_MOV: u8 = 10
+priv const NOSR_OP_LOAD_VAL: u8 = 11
+priv const NOSR_OP_STR_CONCAT: u8 = 12
+priv const NOSR_OP_NEW_ARRAY: u8 = 13
+priv const NOSR_OP_GET_LEN: u8 = 14
+priv const NOSR_OP_ADD_LEN: u8 = 15
+priv const NOSR_OP_GET_OWN_PROP: u8 = 16
+priv const NOSR_OP_GET_PROTO_GETTER: u8 = 17
+priv const NOSR_OP_CALL_CORE_FAST: u8 = 18
+priv const NOSR_OP_CALL_NFU: u8 = 19
+priv const NOSR_OP_GET_GLOBAL_LEX: u8 = 20
+priv const NOSR_OP_SET_GLOBAL_LEX: u8 = 21
+priv const NOSR_OP_BIT_XOR: u8 = 22
+priv const NOSR_OP_SUB_INT_IMM: u8 = 23
+
+@derive(Copy, Eq)
+priv struct NativeOsrRegGuard {
+    reg: u16
+    expected_bits: u64
+}
+
+@derive(Copy, Eq)
+priv struct NativeOsrGlobalGuard {
+    is_lex: bool
+    slot: u32
+    expected_bits: u64
+}
+
+@derive(Copy, Eq)
+priv struct NativeOsrObjGuard {
+    obj_id: u32
+    expected_shape: u32
+    expected_proto: u32
+    holder_obj: u32
+    holder_shape: u32
+    slot: u32
+    expected_bits: u64
+}
+
+@derive(Copy, Eq)
+priv struct NativeOsrProtoGuard {
+    holder_obj: u32
+    holder_shape: u32
+    mid_obj: u32
+    slot: u32
+    expected_bits: u64
+    check_slot_val: bool
+}
+
+@derive(Copy, Eq)
+priv struct NativeOsrOp {
+    kind: u8
+    a: u16
+    b: u16
+    c: u16
+    argc: u8
+    dyn_mask: u8
+    flags: u8
+    u0: u32
+    u1: u32
+    u2: u32
+    imm: i32
+    bail_pc: u32
+}
+
+priv struct NativeOsrLoop {
+    header_pc: u32
+    backedge_pc: u32
+    exit_pc: u32
+    i_reg: u16
+    limit_reg: u16
+    limit_is_const: bool
+    limit_imm: i32
+    reg_count: u16
+    global_lex_epoch: u32
+    global_obj_shape: u32
+    dict_epoch: u32
+    accessor_epoch: u32
+    reg_guards: Vec<NativeOsrRegGuard>
+    global_guards: Vec<NativeOsrGlobalGuard>
+    obj_guards: Vec<NativeOsrObjGuard>
+    proto_guards: Vec<NativeOsrProtoGuard>
+    init_regs: Vec<(u16, Val)>
+    const_vals: Vec<Val>
+    promo_lex_slots: Vec<u32>
+    ops: Vec<NativeOsrOp>
+}
+
+priv fn native_osr_empty_plan() -> NativeOsrLoop {
+    NativeOsrLoop {
+        header_pc: 0
+        backedge_pc: 0
+        exit_pc: 0
+        i_reg: 0
+        limit_reg: 0
+        limit_is_const: false
+        limit_imm: 0
+        reg_count: 0
+        global_lex_epoch: 0
+        global_obj_shape: NO_SHAPE
+        dict_epoch: 0
+        accessor_epoch: 0
+        reg_guards: []
+        global_guards: []
+        obj_guards: []
+        proto_guards: []
+        init_regs: []
+        const_vals: []
+        promo_lex_slots: []
+        ops: []
+    }
+}
+
+@inline
+priv fn nosr_is_core_fast_fn(fn_id: u32) -> bool {
+    fn_id == 2250 || fn_id == 2255 || fn_id == 2256
+        || fn_id == 2060 || fn_id == 2051 || fn_id == 2055
+        || fn_id == 2066 || fn_id == 2063 || fn_id == 2122
+}
+
+@inline
+priv fn nosr_is_pure_nfu_fn(fn_id: u32) -> bool {
+    fn_id == 2750 || fn_id == 2751 || fn_id == 2752
+        || fn_id == 2753 || fn_id == 2755 || fn_id == 2756
+        || fn_id == 2758 || fn_id == 2760 || fn_id == 2762
+        || fn_id == 2764 || fn_id == 2766 || fn_id == 2768
+        || fn_id == 2770 || fn_id == 2772 || fn_id == 2773
+        || fn_id == 2775 || fn_id == 2780 || fn_id == 2783
+        || fn_id == 2784 || fn_id == 2785 || fn_id == 2788
+        || fn_id == 2793
+}
+
+@inline
+priv fn nosr_is_pure_nfu_getter(fn_id: u32) -> bool {
+    fn_id == 2753 || fn_id == 2755 || fn_id == 2756
+        || fn_id == 2758 || fn_id == 2760 || fn_id == 2762
+        || fn_id == 2764 || fn_id == 2766 || fn_id == 2768
+        || fn_id == 2770 || fn_id == 2772 || fn_id == 2773
+        || fn_id == 2793
+}
+
+priv fn nosr_mk_op(kind: u8, a: u16, b: u16, c: u16, bail_pc: u32) -> NativeOsrOp {
+    NativeOsrOp {
+        kind, a, b, c,
+        argc: 0, dyn_mask: 0, flags: 0,
+        u0: 0, u1: NO_SHAPE, u2: NO_OBJ,
+        imm: 0, bail_pc,
+    }
+}
+
+priv fn nosr_find_or_add_promo_lex(mut slots: Vec<u32>, slot: u32) -> Option<u32> {
+    for i in 0..slots.len() {
+        if slots[i] == slot {
+            return .Some(i.to_u32())
+        }
+    }
+    if slots.len() >= 4 {
+        return .None
+    }
+    let idx = slots.len().to_u32()
+    slots.push(slot)
+    .Some(idx)
+}
+
+@overflow(wrap)
+priv fn vm_compile_native_osr_loop(
+    vm: Vm,
+    func_idx: u64,
+    base: u64,
+    header_pc: u32,
+    backedge_pc: u32,
+) -> Option<NativeOsrLoop> {
+    if vm.with_stack.len() > 0 || vm.in_eval || vm.open_upvals.len() > 0 {
+        return .None
+    }
+    if vm.funcs[func_idx].handlers.len() > 0 || vm.ics[func_idx].len() < vm.funcs[func_idx].ic_keys.len() {
+        return .None
+    }
+    let rc_u16 = vm.funcs[func_idx].reg_count
+    let rc = rc_u16.to_u64()
+    if rc == 0 || rc > 64 || base + rc > vm.regs.len() {
+        return .None
+    }
+    let h_u64 = header_pc.to_u64()
+    let b_u64 = backedge_pc.to_u64()
+    if h_u64 >= b_u64 || b_u64 >= vm.funcs[func_idx].code.len() {
+        return .None
+    }
+    if vm.funcs[func_idx].code[b_u64].op() != OP_LOOP_BACKEDGE
+        || vm.funcs[func_idx].code[b_u64].imm_u32() != header_pc
+    {
+        return .None
+    }
+
+    // 1. Match loop header: scan up to 6 setup ops (`OP_MOV`, `OP_CHECK_TDZ`, `OP_LOAD_INT`, `OP_LOAD_CONST`)
+    // leading to `OP_LT_JMP_FALSE lhs, rhs, exit_pc` (with `exit_pc > backedge_pc`).
+    let limit_is_const = false
+    let limit_imm: i32 = 0
+    let limit_reg: u16 = 0
+    let i_reg: u16 = 0
+    let exit_pc: u32 = 0
+    let body_start: u64 = h_u64
+    let hdr_mov_src: [i32; 64] = [-1; 64]
+    let hdr_has_imm: [bool; 64] = [false; 64]
+    let hdr_imm: [i32; 64] = [0; 64]
+    let found_hdr = false
+    let hp: u64 = h_u64
+    let hp_limit = if h_u64 + 6 < b_u64 { h_u64 + 6 } else { b_u64 }
+    while hp < hp_limit {
+        let hins = vm.funcs[func_idx].code[hp]
+        let hop = hins.op()
+        if hop == OP_LT_JMP_FALSE {
+            let raw_l = hins.a().to_u64()
+            let raw_r = hins.b().to_u64()
+            if raw_l >= rc || raw_r >= rc { return .None }
+            i_reg = if hdr_mov_src[raw_l] >= 0 { hdr_mov_src[raw_l].to_u16() } else { hins.a() }
+            if hdr_has_imm[raw_r] {
+                limit_is_const = true
+                limit_imm = hdr_imm[raw_r]
+                limit_reg = hins.b()
+            } else {
+                limit_reg = if hdr_mov_src[raw_r] >= 0 { hdr_mov_src[raw_r].to_u16() } else { hins.b() }
+            }
+            exit_pc = hins.c().to_u32()
+            body_start = hp + 1
+            found_hdr = true
+            break
+        } else if hop == OP_MOV {
+            let ha = hins.a().to_u64()
+            let hb = hins.b().to_u64()
+            if ha >= rc || hb >= rc { return .None }
+            hdr_mov_src[ha] = if hdr_mov_src[hb] >= 0 { hdr_mov_src[hb] } else { hb.to_i32() }
+            hdr_has_imm[ha] = hdr_has_imm[hb]
+            hdr_imm[ha] = hdr_imm[hb]
+        } else if hop == OP_CHECK_TDZ {
+            if hins.a().to_u64() >= rc || vm.regs[base + hins.a().to_u64()].is_hole() { return .None }
+        } else if hop == OP_LOAD_INT {
+            let ha = hins.a().to_u64()
+            if ha >= rc { return .None }
+            hdr_has_imm[ha] = true
+            hdr_imm[ha] = hins.imm()
+            hdr_mov_src[ha] = -1
+        } else if hop == OP_LOAD_CONST {
+            let ha = hins.a().to_u64()
+            if ha >= rc { return .None }
+            let kv = vm.funcs[func_idx].consts[hins.imm_u32().to_u64()]
+            if !kv.is_int32() { return .None }
+            hdr_has_imm[ha] = true
+            hdr_imm[ha] = kv.as_int32()
+            hdr_mov_src[ha] = -1
+        } else {
+            return .None
+        }
+        hp += 1
+    }
+    if !found_hdr {
+        return .None
+    }
+    if exit_pc <= backedge_pc || i_reg.to_u64() >= rc || limit_reg.to_u64() >= rc {
+        return .None
+    }
+    if !vm.regs[base + i_reg.to_u64()].is_int32() {
+        return .None
+    }
+    if !limit_is_const && !vm.regs[base + limit_reg.to_u64()].is_int32() {
+        return .None
+    }
+
+    // 2. Pass 1: count register writes and verify straight-line body with at least one native/concat/array op.
+    let reg_writes: [u16; 64] = [0; 64]
+    let has_interesting = false
+    for p in body_start..b_u64 {
+        let ins = vm.funcs[func_idx].code[p]
+        let op = ins.op()
+        if op == OP_CALL_METHOD || op == OP_CALL || op == OP_NEW || op == OP_STR_CONCAT || op == OP_NEW_ARRAY {
+            has_interesting = true
+        }
+        if op == OP_LOAD_CONST || op == OP_LOAD_INT || op == OP_LOAD_UNDEF || op == OP_LOAD_NULL
+            || op == OP_LOAD_TRUE || op == OP_LOAD_FALSE || op == OP_MOV || op == OP_GET_GLOBAL
+            || op == OP_GET_PROP || op == OP_CALL_METHOD || op == OP_CALL || op == OP_NEW
+            || op == OP_STR_CONCAT || op == OP_NEW_ARRAY || op == OP_ADD || op == OP_SUB
+            || op == OP_BIT_AND || op == OP_BIT_OR || op == OP_BIT_XOR
+            || op == OP_ADD_INT_IMM || op == OP_SUB_INT_IMM || op == OP_INC || op == OP_DEC
+            || op == OP_TO_NUMBER
+        {
+            let ra = ins.a().to_u64()
+            if ra >= rc { return .None }
+            reg_writes[ra] += 1
+        } else if op == OP_SET_GLOBAL || op == OP_CHECK_TDZ {
+            if ins.a().to_u64() >= rc { return .None }
+        } else if op == OP_NOP || op == OP_LOAD_HOLE {
+            // Skip lexical loop close_patch placeholder & block-entry TDZ hole init
+            // (Pass 2 verifies every holed register is written before any read/check).
+        } else {
+            return .None
+        }
+    }
+    if !has_interesting {
+        return .None
+    }
+    if !limit_is_const && reg_writes[limit_reg.to_u64()] > 0 {
+        return .None
+    }
+
+    // 3. Pass 2: lower bytecodes with LICM (invariant constants, globals, methods) & guards.
+    let reg_guards: Vec<NativeOsrRegGuard> = []
+    let global_guards: Vec<NativeOsrGlobalGuard> = []
+    let obj_guards: Vec<NativeOsrObjGuard> = []
+    let proto_guards: Vec<NativeOsrProtoGuard> = []
+    let init_regs: Vec<(u16, Val)> = []
+    let const_vals: Vec<Val> = []
+    let promo_lex_slots: Vec<u32> = []
+    let ops: Vec<NativeOsrOp> = Vec.with_capacity<NativeOsrOp>(b_u64 - body_start + 2)
+
+    let has_cur_val: [bool; 64] = [false; 64]
+    let cur_val: [Val; 64] = [Val.undefined(); 64]
+    let is_preloaded: [bool; 64] = [false; 64]
+    let is_holed: [bool; 64] = [false; 64]
+    let outer_origin: [i32; 64] = [-1; 64]
+    let hoisted_fn: [u32; 64] = [0; 64]
+    let hoisted_fn_pc: [u32; 64] = [0; 64]
+    let pm_fn: [u32; 64] = [0; 64]
+    let pm_shape: [u32; 64] = [NO_SHAPE; 64]
+    let pm_proto: [u32; 64] = [NO_OBJ; 64]
+    let pm_pc: [u32; 64] = [0; 64]
+    let single_use_const_op: [i32; 64] = [-1; 64]
+
+    // Track loop-invariant outer registers (written 0 times inside the loop, e.g. `path` in CJS, `sample` in ESM!).
+    // If a method is hoisted from an outer register, we emit a `NativeOsrRegGuard` checked on entry!
+    for r in 0..rc {
+        if reg_writes[r] == 0 && r != i_reg.to_u64() {
+            let rv = vm.regs[base + r]
+            if !rv.is_hole() {
+                is_preloaded[r] = true
+                outer_origin[r] = r.to_i32()
+            }
+        }
+    }
+    if limit_is_const && reg_writes[limit_reg.to_u64()] == 0 {
+        init_regs.push((limit_reg, Val.int32(limit_imm)))
+        is_preloaded[limit_reg.to_u64()] = true
+    }
+
+    let gidx = vm.heap.global_obj.to_u64()
+    let gshape_cur = vm.heap.objects[gidx].shape_id
+
+    for p in body_start..b_u64 {
+        let ins = vm.funcs[func_idx].code[p]
+        let op = ins.op()
+        let a = ins.a()
+        let b = ins.b()
+        let c = ins.c()
+        let au = a.to_u64()
+        let p32 = p.to_u32()
+
+        if op == OP_NOP {
+            continue
+        }
+        if op == OP_LOAD_HOLE {
+            is_holed[au] = true
+            has_cur_val[au] = false
+            outer_origin[au] = -1
+            hoisted_fn[au] = 0
+            pm_fn[au] = 0
+            continue
+        }
+        if op == OP_CHECK_TDZ {
+            if is_holed[au] || vm.regs[base + au].is_hole() { return .None }
+            continue
+        }
+        // Any write to `au` clears `is_holed[au]`.
+        if op != OP_SET_GLOBAL {
+            is_holed[au] = false
+        }
+        if op == OP_TO_NUMBER {
+            // `OP_TO_NUMBER r, r` before `OP_INC r` in `i++`: no-op when r is already int32 (checked by OP_INC!).
+            if a == b {
+                continue
+            }
+            ops.push(nosr_mk_op(NOSR_OP_MOV, a, b, 0, p32))
+            has_cur_val[au] = false
+            outer_origin[au] = -1
+            hoisted_fn[au] = 0
+            pm_fn[au] = 0
+            continue
+        }
+
+        if op == OP_LOAD_CONST || op == OP_LOAD_INT || op == OP_LOAD_UNDEF
+            || op == OP_LOAD_NULL || op == OP_LOAD_TRUE || op == OP_LOAD_FALSE
+        {
+            let v = if op == OP_LOAD_CONST {
+                vm.funcs[func_idx].consts[ins.imm_u32().to_u64()]
+            } else if op == OP_LOAD_INT {
+                Val.int32(ins.imm())
+            } else if op == OP_LOAD_UNDEF {
+                Val.undefined()
+            } else if op == OP_LOAD_NULL {
+                Val.null()
+            } else if op == OP_LOAD_TRUE {
+                Val.bool(true)
+            } else {
+                Val.bool(false)
+            }
+            has_cur_val[au] = true
+            cur_val[au] = v
+            outer_origin[au] = -1
+            hoisted_fn[au] = 0
+            pm_fn[au] = 0
+            if reg_writes[au] == 1 {
+                init_regs.push((a, v))
+                is_preloaded[au] = true
+                single_use_const_op[au] = -1
+            } else {
+                let ci = const_vals.len().to_u32()
+                const_vals.push(v)
+                let mop = nosr_mk_op(NOSR_OP_LOAD_VAL, a, 0, 0, p32)
+                mop.u0 = ci
+                single_use_const_op[au] = ops.len().to_i32()
+                ops.push(mop)
+            }
+            continue
+        }
+
+        if op == OP_MOV {
+            let bu = b.to_u64()
+            if a == b { continue }
+            has_cur_val[au] = has_cur_val[bu]
+            cur_val[au] = cur_val[bu]
+            outer_origin[au] = outer_origin[bu]
+            hoisted_fn[au] = hoisted_fn[bu]
+            hoisted_fn_pc[au] = hoisted_fn_pc[bu]
+            pm_fn[au] = 0
+            single_use_const_op[au] = -1
+            if is_preloaded[bu] && reg_writes[au] == 1 && has_cur_val[bu] {
+                init_regs.push((a, cur_val[bu]))
+                is_preloaded[au] = true
+                continue
+            }
+            ops.push(nosr_mk_op(NOSR_OP_MOV, a, b, 0, p32))
+            continue
+        }
+
+        if op == OP_GET_GLOBAL {
+            let ic_idx = c.to_u64()
+            let ic = vm.ics[func_idx][ic_idx]
+            outer_origin[au] = -1
+            hoisted_fn[au] = 0
+            pm_fn[au] = 0
+            single_use_const_op[au] = -1
+            if ic.kind == IC_KIND_GLOBAL_LEX && ic.accessor_epoch == vm.global_lex_epoch {
+                let sl = ic.slot
+                let slu = sl.to_u64()
+                if slu >= vm.global_lex_vals.len() { return .None }
+                let lv = vm.global_lex_vals[slu]
+                if lv.is_hole() { return .None }
+                if vm.global_lex_is_const[slu] {
+                    global_guards.push(NativeOsrGlobalGuard { is_lex: true, slot: sl, expected_bits: lv.bits })
+                    has_cur_val[au] = true
+                    cur_val[au] = lv
+                    if reg_writes[au] == 1 {
+                        init_regs.push((a, lv))
+                        is_preloaded[au] = true
+                    } else {
+                        let ci = const_vals.len().to_u32()
+                        const_vals.push(lv)
+                        let mop = nosr_mk_op(NOSR_OP_LOAD_VAL, a, 0, 0, p32)
+                        mop.u0 = ci
+                        ops.push(mop)
+                    }
+                    continue
+                }
+                let .Some(pidx) = nosr_find_or_add_promo_lex(mut promo_lex_slots, sl) else { return .None }
+                has_cur_val[au] = false
+                let mop = nosr_mk_op(NOSR_OP_GET_GLOBAL_LEX, a, 0, 0, p32)
+                mop.u0 = pidx
+                ops.push(mop)
+                continue
+            } else if ic.kind == IC_KIND_GLOBAL_OBJ && ic.accessor_epoch == vm.global_lex_epoch
+                && ic.shape_id == gshape_cur && ic.slot.to_u64() < vm.heap.objects[gidx].slots.len()
+            {
+                let gv = vm.heap.objects[gidx].slots[ic.slot.to_u64()]
+                global_guards.push(NativeOsrGlobalGuard { is_lex: false, slot: ic.slot, expected_bits: gv.bits })
+                has_cur_val[au] = true
+                cur_val[au] = gv
+                if gv.is_object() {
+                    let goidx = gv.as_id().to_u64()
+                    if goidx < vm.heap.objects.len() && vm.heap.objects[goidx].kind == .NativeFn {
+                        let gfid = vm.heap.native_fns[vm.heap.objects[goidx].extra_id.to_u64()].fn_id
+                        if nosr_is_core_fast_fn(gfid) || nosr_is_pure_nfu_fn(gfid) {
+                            hoisted_fn[au] = gfid
+                            hoisted_fn_pc[au] = p32
+                        }
+                    }
+                }
+                if reg_writes[au] == 1 {
+                    init_regs.push((a, gv))
+                    is_preloaded[au] = true
+                } else {
+                    let ci = const_vals.len().to_u32()
+                    const_vals.push(gv)
+                    let mop = nosr_mk_op(NOSR_OP_LOAD_VAL, a, 0, 0, p32)
+                    mop.u0 = ci
+                    ops.push(mop)
+                }
+                continue
+            }
+            return .None
+        }
+
+        if op == OP_SET_GLOBAL {
+            let ic_idx = c.to_u64()
+            let ic = vm.ics[func_idx][ic_idx]
+            if ic.kind != IC_KIND_GLOBAL_LEX || ic.accessor_epoch != vm.global_lex_epoch || ic.holder_shape_id != 0 {
+                return .None
+            }
+            let .Some(pidx) = nosr_find_or_add_promo_lex(mut promo_lex_slots, ic.slot) else { return .None }
+            let mop = nosr_mk_op(NOSR_OP_SET_GLOBAL_LEX, a, 0, 0, p32)
+            mop.u0 = pidx
+            ops.push(mop)
+            continue
+        }
+
+        if op == OP_GET_PROP {
+            let ic_idx = c.to_u64()
+            let key_id = vm.funcs[func_idx].ic_keys[ic_idx]
+            let bu = b.to_u64()
+            let saved_outer_b = outer_origin[bu]
+            let saved_has_b = has_cur_val[bu]
+            let saved_val_b = cur_val[bu]
+            has_cur_val[au] = false
+            outer_origin[au] = -1
+            hoisted_fn[au] = 0
+            pm_fn[au] = 0
+            single_use_const_op[au] = -1
+            if key_id == STR_LENGTH {
+                ops.push(nosr_mk_op(NOSR_OP_GET_LEN, a, b, 0, p32))
+                continue
+            }
+            // Hoisted method on loop-invariant object (global OR outer local reg like `path` in CJS!).
+            let hoist_obj_opt: Option<(Val, i32)> = if saved_has_b && saved_val_b.is_object() {
+                .Some((saved_val_b, -1))
+            } else if saved_outer_b >= 0 {
+                let ov_out = vm.regs[base + saved_outer_b.to_u64()]
+                if ov_out.is_object() { .Some((ov_out, saved_outer_b)) } else { .None }
+            } else {
+                .None
+            }
+            if hoist_obj_opt is .Some((rec_v, orig_r)) {
+                let rec_oid = rec_v.as_id()
+                let rec_oidx = rec_oid.to_u64()
+                if rec_oidx < vm.heap.objects.len() && vm.heap.objects[rec_oidx].alive {
+                    let rec_sh = vm.heap.objects[rec_oidx].shape_id
+                    let pkey = prop_key_str(key_id)
+                    let found_val: Option<(u32, u32, u32, Val)> = .None
+                    if vm.heap.shapes.find(rec_sh, pkey) is .Some(ent) {
+                        if (ent.attrs & ATTR_ACCESSOR) == 0 && ent.slot.to_u64() < vm.heap.objects[rec_oidx].slots.len() {
+                            found_val = .Some((NO_OBJ, NO_SHAPE, ent.slot, vm.heap.objects[rec_oidx].slots[ent.slot.to_u64()]))
+                        }
+                    } else {
+                        let p1 = vm.heap.objects[rec_oidx].proto
+                        if p1 != NO_OBJ && p1.to_u64() < vm.heap.objects.len() {
+                            let p1_sh = vm.heap.objects[p1.to_u64()].shape_id
+                            if vm.heap.shapes.find(p1_sh, pkey) is .Some(pent) {
+                                if (pent.attrs & ATTR_ACCESSOR) == 0 && pent.slot.to_u64() < vm.heap.objects[p1.to_u64()].slots.len() {
+                                    found_val = .Some((p1, p1_sh, pent.slot, vm.heap.objects[p1.to_u64()].slots[pent.slot.to_u64()]))
+                                }
+                            }
+                        }
+                    }
+                    if found_val is .Some((h_obj, h_sh, sl, fv)) && fv.is_object() {
+                        let foidx = fv.as_id().to_u64()
+                        if foidx < vm.heap.objects.len() && vm.heap.objects[foidx].kind == .NativeFn {
+                            let fid = vm.heap.native_fns[vm.heap.objects[foidx].extra_id.to_u64()].fn_id
+                            if nosr_is_core_fast_fn(fid) || nosr_is_pure_nfu_fn(fid) {
+                                if orig_r >= 0 {
+                                    reg_guards.push(NativeOsrRegGuard { reg: orig_r.to_u16(), expected_bits: rec_v.bits })
+                                }
+                                obj_guards.push(NativeOsrObjGuard {
+                                    obj_id: rec_oid
+                                    expected_shape: rec_sh
+                                    expected_proto: vm.heap.objects[rec_oidx].proto
+                                    holder_obj: h_obj
+                                    holder_shape: h_sh
+                                    slot: sl
+                                    expected_bits: fv.bits
+                                })
+                                hoisted_fn[au] = fid
+                                hoisted_fn_pc[au] = p32
+                                has_cur_val[au] = true
+                                cur_val[au] = fv
+                                outer_origin[au] = -1
+                                if reg_writes[au] == 1 {
+                                    init_regs.push((a, fv))
+                                    is_preloaded[au] = true
+                                }
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            // Loop-variant object property read via warm IC!
+            let ic = vm.ics[func_idx][ic_idx]
+            if ic.shape_id == NO_SHAPE { return .None }
+            if ic.holder_obj == NO_OBJ && ic.kind == IC_KIND_DATA {
+                let mop = nosr_mk_op(NOSR_OP_GET_OWN_PROP, a, b, 0, p32)
+                mop.u0 = ic.shape_id
+                mop.u1 = ic.slot
+                ops.push(mop)
+                continue
+            }
+            if ic.holder_obj != NO_OBJ && ic.kind == IC_KIND_PROTO_GETTER
+                && ic.accessor_epoch == vm.heap.accessor_epoch
+                && nosr_is_pure_nfu_getter(ic.getter_fn_id)
+            {
+                proto_guards.push(NativeOsrProtoGuard {
+                    holder_obj: ic.holder_obj
+                    holder_shape: ic.holder_shape_id
+                    mid_obj: ic.mid_obj
+                    slot: 0
+                    expected_bits: 0
+                    check_slot_val: false
+                })
+                let mop = nosr_mk_op(NOSR_OP_GET_PROTO_GETTER, a, b, 0, p32)
+                mop.u0 = ic.shape_id
+                mop.u1 = ic.proto_obj
+                mop.u2 = ic.getter_fn_id
+                ops.push(mop)
+                continue
+            }
+            if ic.holder_obj != NO_OBJ && ic.kind == IC_KIND_DATA {
+                let hidx = ic.holder_obj.to_u64()
+                if hidx < vm.heap.objects.len() && ic.slot.to_u64() < vm.heap.objects[hidx].slots.len() {
+                    let mv = vm.heap.objects[hidx].slots[ic.slot.to_u64()]
+                    if mv.is_object() {
+                        let moidx = mv.as_id().to_u64()
+                        if moidx < vm.heap.objects.len() && vm.heap.objects[moidx].kind == .NativeFn {
+                            let mfid = vm.heap.native_fns[vm.heap.objects[moidx].extra_id.to_u64()].fn_id
+                            if nosr_is_core_fast_fn(mfid) || nosr_is_pure_nfu_fn(mfid) {
+                                proto_guards.push(NativeOsrProtoGuard {
+                                    holder_obj: ic.holder_obj
+                                    holder_shape: ic.holder_shape_id
+                                    mid_obj: ic.mid_obj
+                                    slot: ic.slot
+                                    expected_bits: mv.bits
+                                    check_slot_val: true
+                                })
+                                pm_fn[au] = mfid
+                                pm_shape[au] = ic.shape_id
+                                pm_proto[au] = ic.proto_obj
+                                pm_pc[au] = p32
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            return .None
+        }
+
+        if op == OP_CALL_METHOD {
+            let argc = ins.flags()
+            if argc > 4 { return .None }
+            let callee_u = (b + 1).to_u64()
+            if callee_u >= rc { return .None }
+            let fid: u32 = 0
+            let chk_sh: u32 = NO_SHAPE
+            let chk_pr: u32 = NO_OBJ
+            let bpc: u32 = p32
+            if pm_fn[callee_u] != 0 {
+                fid = pm_fn[callee_u]
+                chk_sh = pm_shape[callee_u]
+                chk_pr = pm_proto[callee_u]
+                bpc = pm_pc[callee_u]
+            } else if hoisted_fn[callee_u] != 0 {
+                fid = hoisted_fn[callee_u]
+                bpc = p32
+            } else {
+                return .None
+            }
+            let dmask: u8 = 0
+            for ai in 0..argc.to_u64() {
+                let ar = c.to_u64() + ai
+                if ar >= rc { return .None }
+                if !is_preloaded[ar] {
+                    dmask = dmask | (1u8 << ai.to_u8())
+                }
+            }
+            let kind = if nosr_is_core_fast_fn(fid) { NOSR_OP_CALL_CORE_FAST } else if nosr_is_pure_nfu_fn(fid) { NOSR_OP_CALL_NFU } else { return .None }
+            let mop = nosr_mk_op(kind, a, b, c, bpc)
+            mop.argc = argc
+            mop.dyn_mask = dmask
+            mop.flags = 1 // has_this = true, is_new = false
+            mop.u0 = fid
+            mop.u1 = chk_sh
+            mop.u2 = chk_pr
+            ops.push(mop)
+            has_cur_val[au] = false
+            outer_origin[au] = -1
+            hoisted_fn[au] = 0
+            pm_fn[au] = 0
+            single_use_const_op[au] = -1
+            continue
+        }
+
+        if op == OP_CALL || op == OP_NEW {
+            let argc = ins.flags()
+            if argc > 4 { return .None }
+            let bu = b.to_u64()
+            let fid = hoisted_fn[bu]
+            if fid == 0 { return .None }
+            let dmask: u8 = 0
+            for ai in 0..argc.to_u64() {
+                let ar = c.to_u64() + ai
+                if ar >= rc { return .None }
+                if !is_preloaded[ar] {
+                    dmask = dmask | (1u8 << ai.to_u8())
+                }
+            }
+            let is_new_f: u8 = if op == OP_NEW { 2 } else { 0 }
+            let kind = if op == OP_CALL && nosr_is_core_fast_fn(fid) {
+                NOSR_OP_CALL_CORE_FAST
+            } else if nosr_is_pure_nfu_fn(fid) {
+                NOSR_OP_CALL_NFU
+            } else {
+                return .None
+            }
+            let mop = nosr_mk_op(kind, a, b, c, p32)
+            mop.argc = argc
+            mop.dyn_mask = dmask
+            mop.flags = is_new_f
+            mop.u0 = fid
+            ops.push(mop)
+            has_cur_val[au] = false
+            outer_origin[au] = -1
+            hoisted_fn[au] = 0
+            pm_fn[au] = 0
+            single_use_const_op[au] = -1
+            continue
+        }
+
+        if op == OP_STR_CONCAT {
+            let cnt = c.to_u64()
+            if cnt == 0 || cnt > 8 || b.to_u64() + cnt > rc { return .None }
+            let dmask: u8 = 0
+            for ci in 0..cnt {
+                if !is_preloaded[b.to_u64() + ci] {
+                    dmask = dmask | (1u8 << ci.to_u8())
+                }
+            }
+            let mop = nosr_mk_op(NOSR_OP_STR_CONCAT, a, b, c, p32)
+            mop.dyn_mask = dmask
+            ops.push(mop)
+            has_cur_val[au] = false
+            outer_origin[au] = -1
+            hoisted_fn[au] = 0
+            pm_fn[au] = 0
+            single_use_const_op[au] = -1
+            continue
+        }
+
+        if op == OP_NEW_ARRAY {
+            let cnt = c.to_u64()
+            if cnt > 8 || b.to_u64() + cnt > rc { return .None }
+            ops.push(nosr_mk_op(NOSR_OP_NEW_ARRAY, a, b, c, p32))
+            has_cur_val[au] = false
+            outer_origin[au] = -1
+            hoisted_fn[au] = 0
+            pm_fn[au] = 0
+            single_use_const_op[au] = -1
+            continue
+        }
+
+        // Integer ALU + peephole fusion (`GET_LEN` + `ADD` -> `ADD_LEN`, `LOAD_VAL` + `BIT_AND`/`BIT_OR` -> imm!)
+        if op == OP_ADD {
+            let fused_len = false
+            let nops = ops.len()
+            if nops > 0 && ops[nops - 1].kind == NOSR_OP_GET_LEN {
+                let prev = ops[nops - 1]
+                if prev.a == c && prev.a != b && prev.a != a {
+                    ops[nops - 1] = nosr_mk_op(NOSR_OP_ADD_LEN, a, b, prev.b, prev.bail_pc)
+                    fused_len = true
+                } else if prev.a == b && prev.a != c && prev.a != a {
+                    ops[nops - 1] = nosr_mk_op(NOSR_OP_ADD_LEN, a, c, prev.b, prev.bail_pc)
+                    fused_len = true
+                }
+            }
+            if !fused_len {
+                ops.push(nosr_mk_op(NOSR_OP_ADD, a, b, c, p32))
+            }
+        } else if op == OP_SUB {
+            ops.push(nosr_mk_op(NOSR_OP_SUB, a, b, c, p32))
+        } else if op == OP_BIT_AND {
+            let cu = c.to_u64()
+            if has_cur_val[cu] && cur_val[cu].is_int32() {
+                let mop = nosr_mk_op(NOSR_OP_BIT_AND_IMM, a, b, 0, p32)
+                mop.imm = cur_val[cu].as_int32()
+                ops.push(mop)
+            } else {
+                ops.push(nosr_mk_op(NOSR_OP_BIT_AND, a, b, c, p32))
+            }
+        } else if op == OP_BIT_OR {
+            let cu = c.to_u64()
+            if has_cur_val[cu] && cur_val[cu].is_int32() && cur_val[cu].as_int32() == 0 {
+                ops.push(nosr_mk_op(NOSR_OP_BIT_OR_ZERO, a, b, 0, p32))
+            } else {
+                ops.push(nosr_mk_op(NOSR_OP_BIT_OR, a, b, c, p32))
+            }
+        } else if op == OP_BIT_XOR {
+            ops.push(nosr_mk_op(NOSR_OP_BIT_XOR, a, b, c, p32))
+        } else if op == OP_ADD_INT_IMM {
+            let mop = nosr_mk_op(NOSR_OP_ADD_INT_IMM, a, b, 0, p32)
+            mop.imm = ins.c_i16().to_i32()
+            ops.push(mop)
+        } else if op == OP_SUB_INT_IMM {
+            let mop = nosr_mk_op(NOSR_OP_SUB_INT_IMM, a, b, 0, p32)
+            mop.imm = ins.c_i16().to_i32()
+            ops.push(mop)
+        } else if op == OP_INC {
+            ops.push(nosr_mk_op(NOSR_OP_INC, a, 0, 0, p32))
+        } else if op == OP_DEC {
+            ops.push(nosr_mk_op(NOSR_OP_DEC, a, 0, 0, p32))
+        } else {
+            return .None
+        }
+        has_cur_val[au] = false
+        outer_origin[au] = -1
+        hoisted_fn[au] = 0
+        pm_fn[au] = 0
+        single_use_const_op[au] = -1
+    }
+
+    let _ = single_use_const_op
+    .Some(NativeOsrLoop {
+        header_pc
+        backedge_pc
+        exit_pc
+        i_reg
+        limit_reg
+        limit_is_const
+        limit_imm
+        reg_count: rc_u16
+        global_lex_epoch: vm.global_lex_epoch
+        global_obj_shape: gshape_cur
+        dict_epoch: vm.heap.dict_epoch
+        accessor_epoch: vm.heap.accessor_epoch
+        reg_guards: move reg_guards
+        global_guards: move global_guards
+        obj_guards: move obj_guards
+        proto_guards: move proto_guards
+        init_regs: move init_regs
+        const_vals: move const_vals
+        promo_lex_slots: move promo_lex_slots
+        ops: move ops
+    })
+}
+
+@inline
+@overflow(wrap)
+priv fn nosr_val_length(vm: Vm, v: Val) -> i32 {
+    if v.is_string() {
+        return vm.heap.strings.items[v.as_id().to_u64()].utf16_len.to_i32()
+    }
+    if v.is_object() {
+        let oidx = v.as_id().to_u64()
+        let ok = vm.heap.objects[oidx].kind
+        if ok == .Array {
+            let alen = vm.heap.objects[oidx].array_len
+            if alen <= 2_147_483_647 {
+                return alen.to_i32()
+            }
+        } else if ok == .TypedArray
+            && vm.heap.objects[oidx].shape_id == SHAPE_EMPTY
+            && vm.heap.accessor_epoch == 0
+            && (vm.heap.objects[oidx].proto == vm.uint8_array_proto || vm.heap.objects[oidx].proto == vm.node.buffer_proto)
+        {
+            let ta = vm.heap.typed_arrays[vm.heap.objects[oidx].extra_id.to_u64()]
+            let bid = vm.heap.objects[ta.buffer_obj.to_u64()].extra_id.to_u64()
+            if !vm.heap.buffers[bid].detached && !ta.is_length_tracking && ta.length <= 2_147_483_647 {
+                return ta.length.to_i32()
+            }
+        }
+    }
+    -1
+}
+
+@overflow(wrap)
+priv fn vm_exec_native_osr_loop(
+    mut vm: Vm,
+    plan: NativeOsrLoop,
+    cur_fidx: u64,
+    base: u64,
+    entry_frame_depth: u64,
+) -> bool needs { std.sys.Host } fails { JsThrow } {
+    if vm.with_stack.len() > 0 || vm.in_eval || vm.open_upvals.len() > 0
+        || vm.node.process_deadline_ns != 0 || vm.step_limit != 0
+    {
+        return false
+    }
+    let rc = plan.reg_count.to_u64()
+    if base + rc > vm.regs.len() {
+        return false
+    }
+    if vm.global_lex_epoch != plan.global_lex_epoch
+        || vm.heap.dict_epoch != plan.dict_epoch
+        || vm.heap.accessor_epoch != plan.accessor_epoch
+    {
+        return false
+    }
+    let gidx = vm.heap.global_obj.to_u64()
+    if vm.heap.objects[gidx].shape_id != plan.global_obj_shape {
+        return false
+    }
+    // Validate outer-register guards once before entering the loop.
+    for ri in 0..plan.reg_guards.len() {
+        let rg = plan.reg_guards[ri]
+        if vm.regs[base + rg.reg.to_u64()].bits != rg.expected_bits {
+            return false
+        }
+    }
+    // Validate global guards once before entering the loop.
+    for gi in 0..plan.global_guards.len() {
+        let gg = plan.global_guards[gi]
+        let sl = gg.slot.to_u64()
+        if gg.is_lex {
+            if sl >= vm.global_lex_vals.len() || vm.global_lex_vals[sl].bits != gg.expected_bits {
+                return false
+            }
+        } else {
+            if sl >= vm.heap.objects[gidx].slots.len() || vm.heap.objects[gidx].slots[sl].bits != gg.expected_bits {
+                return false
+            }
+        }
+    }
+    // Validate hoisted object-method guards once before entering the loop.
+    for oi in 0..plan.obj_guards.len() {
+        let og = plan.obj_guards[oi]
+        let oidx = og.obj_id.to_u64()
+        if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive
+            || vm.heap.objects[oidx].shape_id != og.expected_shape
+            || vm.heap.objects[oidx].proto != og.expected_proto
+        {
+            return false
+        }
+        let sl = og.slot.to_u64()
+        if og.holder_obj == NO_OBJ {
+            if sl >= vm.heap.objects[oidx].slots.len() || vm.heap.objects[oidx].slots[sl].bits != og.expected_bits {
+                return false
+            }
+        } else {
+            let hidx = og.holder_obj.to_u64()
+            if hidx >= vm.heap.objects.len() || !vm.heap.objects[hidx].alive
+                || vm.heap.objects[hidx].shape_id != og.holder_shape
+                || sl >= vm.heap.objects[hidx].slots.len()
+                || vm.heap.objects[hidx].slots[sl].bits != og.expected_bits
+            {
+                return false
+            }
+        }
+    }
+    // Validate prototype-holder guards once before entering the loop.
+    for pi in 0..plan.proto_guards.len() {
+        let pg = plan.proto_guards[pi]
+        let hidx = pg.holder_obj.to_u64()
+        if pg.mid_obj == NO_OBJ {
+            if hidx >= vm.heap.objects.len() || !vm.heap.objects[hidx].alive
+                || vm.heap.objects[hidx].shape_id != pg.holder_shape
+            {
+                return false
+            }
+        } else if !vm_check_proto_chain(vm, pg.mid_obj, false) {
+            return false
+        }
+        if pg.check_slot_val {
+            let sl = pg.slot.to_u64()
+            if sl >= vm.heap.objects[hidx].slots.len() || vm.heap.objects[hidx].slots[sl].bits != pg.expected_bits {
+                return false
+            }
+        }
+    }
+
+    let i_reg = plan.i_reg.to_u64()
+    if !vm.regs[base + i_reg].is_int32() {
+        return false
+    }
+    let limit_i32: i32 = if plan.limit_is_const {
+        plan.limit_imm
+    } else {
+        let lv = vm.regs[base + plan.limit_reg.to_u64()]
+        if !lv.is_int32() { return false }
+        lv.as_int32()
+    }
+
+    // Load live registers & promoted mutable global_lex slots onto stack!
+    let lregs: [Val; 64] = [Val.undefined(); 64]
+    for r in 0..rc {
+        lregs[r] = vm.regs[base + r]
+    }
+    let promo_cnt = plan.promo_lex_slots.len()
+    let promo_vals: [Val; 4] = [Val.undefined(); 4]
+    for k in 0..promo_cnt {
+        let sl = plan.promo_lex_slots[k].to_u64()
+        if sl >= vm.global_lex_vals.len() || vm.global_lex_vals[sl].is_hole() {
+            return false
+        }
+        promo_vals[k] = vm.global_lex_vals[sl]
+    }
+    // Pre-populate loop-invariant constant/hoisted registers into BOTH `lregs` and `vm.regs` ONCE!
+    for ii in 0..plan.init_regs.len() {
+        let (ir, iv) = plan.init_regs[ii]
+        let iru = ir.to_u64()
+        lregs[iru] = iv
+        vm.regs[base + iru] = iv
+    }
+
+    let ops = plan.ops.view_of()
+    let ops_len = ops.len()
+    let cvals = plan.const_vals.view_of()
+    let bail_pc: u32 = plan.exit_pc
+    let thrown_err: Option<JsThrow> = .None
+
+    while lregs[i_reg].as_int32() < limit_i32 {
+        let bailed = false
+        let oi: u64 = 0
+        while oi < ops_len {
+            let op = ops[oi]
+            match op.kind {
+                NOSR_OP_BIT_AND_IMM => {
+                    let v = lregs[op.b.to_u64()]
+                    if v.is_int32() {
+                        lregs[op.a.to_u64()] = Val.int32(v.as_int32() & op.imm)
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_ADD_LEN => {
+                    let acc = lregs[op.b.to_u64()]
+                    let len_i = nosr_val_length(vm, lregs[op.c.to_u64()])
+                    if acc.is_int32() && len_i >= 0 {
+                        let sum64 = acc.as_int32().to_i64() + len_i.to_i64()
+                        if sum64 >= -2_147_483_648 && sum64 <= 2_147_483_647 {
+                            lregs[op.a.to_u64()] = Val.int32(sum64.to_i32())
+                        } else {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_GET_LEN => {
+                    let len_i = nosr_val_length(vm, lregs[op.b.to_u64()])
+                    if len_i >= 0 {
+                        lregs[op.a.to_u64()] = Val.int32(len_i)
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_CALL_CORE_FAST => {
+                    let this_v = if (op.flags & 1) != 0 { lregs[op.b.to_u64()] } else { Val.undefined() }
+                    if op.u1 != NO_SHAPE {
+                        if !this_v.is_object() {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                        let tidx = this_v.as_id().to_u64()
+                        if vm.heap.objects[tidx].shape_id != op.u1 || vm.heap.objects[tidx].proto != op.u2 {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    }
+                    let ab = op.c.to_u64()
+                    if op.u0 == 2250 && op.argc >= 2 && op.argc <= 4 {
+                        // Inline `path.join` direct-mapped cache hit (zero vm.regs copy, zero call!).
+                        let prefix_n = op.argc.to_u32() - 1
+                        let last_v = lregs[ab + prefix_n.to_u64()]
+                        if vm.node.path_join_pcnt == prefix_n
+                            && vm.node.path_join_last_k.len() == 512
+                            && last_v.is_string()
+                            && lregs[ab].bits == Val.string(vm.node.path_join_p0).bits
+                            && (prefix_n < 2 || lregs[ab + 1].bits == Val.string(vm.node.path_join_p1).bits)
+                            && (prefix_n < 3 || lregs[ab + 2].bits == Val.string(vm.node.path_join_p2).bits)
+                        {
+                            let last_sid_u32 = last_v.as_id()
+                            let pslot = last_sid_u32.to_u64() & 511
+                            if vm.node.path_join_last_k[pslot] == (last_sid_u32 | 0x8000_0000) {
+                                lregs[op.a.to_u64()] = Val.string(vm.node.path_join_last_v[pslot])
+                                oi += 1
+                                continue
+                            }
+                        }
+                    } else if op.u0 == 2255 && op.argc == 1 {
+                        // Inline `path.basename` direct-mapped cache hit!
+                        let pv = lregs[ab]
+                        if pv.is_string() && vm.node.path_base_k.len() == 512 {
+                            let sid_u32 = pv.as_id()
+                            let pslot = sid_u32.to_u64() & 511
+                            if vm.node.path_base_k[pslot] == sid_u32 + 1 {
+                                lregs[op.a.to_u64()] = Val.string(vm.node.path_base_v[pslot])
+                                oi += 1
+                                continue
+                            }
+                        }
+                    } else if op.u0 == 2256 && op.argc == 1 {
+                        // Inline `path.extname` direct-mapped cache hit!
+                        let pv = lregs[ab]
+                        if pv.is_string() && vm.node.path_ext_k.len() == 512 {
+                            let sid_u32 = pv.as_id()
+                            let pslot = sid_u32.to_u64() & 511
+                            if vm.node.path_ext_k[pslot] == sid_u32 + 1 {
+                                lregs[op.a.to_u64()] = Val.string(vm.node.path_ext_v[pslot])
+                                oi += 1
+                                continue
+                            }
+                        }
+                    }
+                    if op.u0 == 2122 {
+                        // Direct `structuredClone` fast dispatch from stack `lregs` (zero `vm.regs` copy!).
+                        vm.native_depth += 1
+                        let sr: Result<Val, JsThrow> = if op.argc == 1 {
+                            try node_core_dispatch(mut vm, 2122, this_v, [lregs[ab]], false)
+                        } else if op.argc == 2 {
+                            try node_core_dispatch(mut vm, 2122, this_v, [lregs[ab], lregs[ab + 1]], false)
+                        } else {
+                            try node_core_dispatch(mut vm, 2122, this_v, [], false)
+                        }
+                        vm.native_depth -= 1
+                        match sr {
+                            .Ok(res_v) => { lregs[op.a.to_u64()] = res_v }
+                            .Err(e) => { bail_pc = op.bail_pc + 1; thrown_err = .Some(e); bailed = true; break }
+                        }
+                    } else {
+                        let dm = op.dyn_mask
+                        if dm != 0 {
+                            if (dm & 1) != 0 { vm.regs[base + ab] = lregs[ab] }
+                            if (dm & 2) != 0 { vm.regs[base + ab + 1] = lregs[ab + 1] }
+                            if (dm & 4) != 0 { vm.regs[base + ab + 2] = lregs[ab + 2] }
+                            if (dm & 8) != 0 { vm.regs[base + ab + 3] = lregs[ab + 3] }
+                        }
+                        if node_core_fast_call_from_regs(mut vm, op.u0, this_v, base + ab, op.argc.to_u32()) is .Some(res_v) {
+                            lregs[op.a.to_u64()] = res_v
+                        } else {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    }
+                }
+                NOSR_OP_STR_CONCAT => {
+                    let rb = op.b.to_u64()
+                    let cnt = op.c.to_u64()
+                    // Inline 3-part `str + small_int + str` direct-mapped cache hit (zero vm.regs copy, zero call!).
+                    let hit3 = false
+                    if cnt == 3 && vm.concat3_val.len() == 512 {
+                        let v0 = lregs[rb]
+                        let v1 = lregs[rb + 1]
+                        let v2 = lregs[rb + 2]
+                        if v0.is_string() && v1.is_int32() && v2.is_string() {
+                            let n = v1.as_int32()
+                            if n >= 0 && n <= 255 {
+                                let s0 = v0.as_id()
+                                let s2 = v2.as_id()
+                                let slot = (((s0 ^ (s2 * 2654435761)) ^ (n.to_u32() * 40503)) & 511).to_u64()
+                                let cv = vm.concat3_val[slot]
+                                if cv != NO_OBJ && vm.concat3_k0[slot] == s0 && vm.concat3_k1[slot] == n && vm.concat3_k2[slot] == s2 {
+                                    lregs[op.a.to_u64()] = Val.string(cv)
+                                    hit3 = true
+                                }
+                            }
+                        }
+                    }
+                    if !hit3 {
+                        let dm = op.dyn_mask
+                        if dm != 0 {
+                            let ci: u64 = 0
+                            while ci < cnt {
+                                if (dm & (1u8 << ci.to_u8())) != 0 {
+                                    vm.regs[base + rb + ci] = lregs[rb + ci]
+                                }
+                                ci += 1
+                            }
+                        }
+                        if vm_str_concat_fast(mut vm, base, rb, cnt) is .Some(out_v) {
+                            lregs[op.a.to_u64()] = out_v
+                        } else {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    }
+                }
+                NOSR_OP_GET_OWN_PROP => {
+                    let ov = lregs[op.b.to_u64()]
+                    if ov.is_object() {
+                        let oidx = ov.as_id().to_u64()
+                        if vm.heap.objects[oidx].shape_id == op.u0 && op.u1.to_u64() < vm.heap.objects[oidx].slots.len() {
+                            lregs[op.a.to_u64()] = vm.heap.objects[oidx].slots[op.u1.to_u64()]
+                        } else {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_GET_PROTO_GETTER => {
+                    let ov = lregs[op.b.to_u64()]
+                    if ov.is_object() {
+                        let oidx = ov.as_id().to_u64()
+                        if vm.heap.objects[oidx].shape_id == op.u0 && vm.heap.objects[oidx].proto == op.u1 {
+                            vm.native_depth += 1
+                            let gr = try node_fs_util_dispatch(mut vm, op.u2, ov, [], false)
+                            vm.native_depth -= 1
+                            match gr {
+                                .Ok(v) => { lregs[op.a.to_u64()] = v }
+                                .Err(e) => { bail_pc = op.bail_pc + 1; thrown_err = .Some(e); bailed = true; break }
+                            }
+                        } else {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_CALL_NFU => {
+                    let is_new_call = (op.flags & 2) != 0
+                    let this_v = if (op.flags & 1) != 0 { lregs[op.b.to_u64()] } else { Val.undefined() }
+                    if op.u1 != NO_SHAPE {
+                        if !this_v.is_object() {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                        let tidx = this_v.as_id().to_u64()
+                        if vm.heap.objects[tidx].shape_id != op.u1 || vm.heap.objects[tidx].proto != op.u2 {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    }
+                    let ab = op.c.to_u64()
+                    let ac = op.argc
+                    vm.native_depth += 1
+                    let nr: Result<Val, JsThrow> = if ac == 0 {
+                        try node_fs_util_dispatch(mut vm, op.u0, this_v, [], is_new_call)
+                    } else if ac == 1 {
+                        try node_fs_util_dispatch(mut vm, op.u0, this_v, [lregs[ab]], is_new_call)
+                    } else if ac == 2 {
+                        try node_fs_util_dispatch(mut vm, op.u0, this_v, [lregs[ab], lregs[ab + 1]], is_new_call)
+                    } else if ac == 3 {
+                        try node_fs_util_dispatch(mut vm, op.u0, this_v, [lregs[ab], lregs[ab + 1], lregs[ab + 2]], is_new_call)
+                    } else {
+                        try node_fs_util_dispatch(mut vm, op.u0, this_v, [lregs[ab], lregs[ab + 1], lregs[ab + 2], lregs[ab + 3]], is_new_call)
+                    }
+                    vm.native_depth -= 1
+                    match nr {
+                        .Ok(v) => { lregs[op.a.to_u64()] = v }
+                        .Err(e) => { bail_pc = op.bail_pc + 1; thrown_err = .Some(e); bailed = true; break }
+                    }
+                }
+                NOSR_OP_NEW_ARRAY => {
+                    let aid = vm.heap.alloc_array_from_regs(lregs[0..rc], op.b.to_u64(), op.c.to_u64())
+                    lregs[op.a.to_u64()] = Val.object(aid)
+                }
+                NOSR_OP_ADD => {
+                    let lv = lregs[op.b.to_u64()]
+                    let rv = lregs[op.c.to_u64()]
+                    if lv.is_int32() && rv.is_int32() {
+                        let r64 = lv.as_int32().to_i64() + rv.as_int32().to_i64()
+                        if r64 >= -2_147_483_648 && r64 <= 2_147_483_647 {
+                            lregs[op.a.to_u64()] = Val.int32(r64.to_i32())
+                        } else {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_SUB => {
+                    let lv = lregs[op.b.to_u64()]
+                    let rv = lregs[op.c.to_u64()]
+                    if lv.is_int32() && rv.is_int32() {
+                        let r64 = lv.as_int32().to_i64() - rv.as_int32().to_i64()
+                        if r64 >= -2_147_483_648 && r64 <= 2_147_483_647 {
+                            lregs[op.a.to_u64()] = Val.int32(r64.to_i32())
+                        } else {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_BIT_AND => {
+                    let lv = lregs[op.b.to_u64()]
+                    let rv = lregs[op.c.to_u64()]
+                    if lv.is_int32() && rv.is_int32() {
+                        lregs[op.a.to_u64()] = Val.int32(lv.as_int32() & rv.as_int32())
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_BIT_OR => {
+                    let lv = lregs[op.b.to_u64()]
+                    let rv = lregs[op.c.to_u64()]
+                    if lv.is_int32() && rv.is_int32() {
+                        lregs[op.a.to_u64()] = Val.int32(lv.as_int32() | rv.as_int32())
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_BIT_OR_ZERO => {
+                    let lv = lregs[op.b.to_u64()]
+                    if lv.is_int32() {
+                        lregs[op.a.to_u64()] = lv
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_BIT_XOR => {
+                    let lv = lregs[op.b.to_u64()]
+                    let rv = lregs[op.c.to_u64()]
+                    if lv.is_int32() && rv.is_int32() {
+                        lregs[op.a.to_u64()] = Val.int32(lv.as_int32() ^ rv.as_int32())
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_ADD_INT_IMM => {
+                    let lv = lregs[op.b.to_u64()]
+                    if lv.is_int32() {
+                        let r64 = lv.as_int32().to_i64() + op.imm.to_i64()
+                        if r64 >= -2_147_483_648 && r64 <= 2_147_483_647 {
+                            lregs[op.a.to_u64()] = Val.int32(r64.to_i32())
+                        } else {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_SUB_INT_IMM => {
+                    let lv = lregs[op.b.to_u64()]
+                    if lv.is_int32() {
+                        let r64 = lv.as_int32().to_i64() - op.imm.to_i64()
+                        if r64 >= -2_147_483_648 && r64 <= 2_147_483_647 {
+                            lregs[op.a.to_u64()] = Val.int32(r64.to_i32())
+                        } else {
+                            bail_pc = op.bail_pc; bailed = true; break
+                        }
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_INC => {
+                    let au = op.a.to_u64()
+                    let v = lregs[au]
+                    if v.is_int32() && v.as_int32() < 2_147_483_647 {
+                        lregs[au] = Val.int32(v.as_int32() + 1)
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_DEC => {
+                    let au = op.a.to_u64()
+                    let v = lregs[au]
+                    if v.is_int32() && v.as_int32() > -2_147_483_648 {
+                        lregs[au] = Val.int32(v.as_int32() - 1)
+                    } else {
+                        bail_pc = op.bail_pc; bailed = true; break
+                    }
+                }
+                NOSR_OP_MOV => {
+                    lregs[op.a.to_u64()] = lregs[op.b.to_u64()]
+                }
+                NOSR_OP_LOAD_VAL => {
+                    lregs[op.a.to_u64()] = cvals[op.u0.to_u64()]
+                }
+                NOSR_OP_GET_GLOBAL_LEX => {
+                    lregs[op.a.to_u64()] = promo_vals[op.u0.to_u64()]
+                }
+                NOSR_OP_SET_GLOBAL_LEX => {
+                    promo_vals[op.u0.to_u64()] = lregs[op.a.to_u64()]
+                }
+                _ => {
+                    bail_pc = op.bail_pc; bailed = true; break
+                }
+            }
+            oi += 1
+        }
+        if bailed {
+            break
+        }
+        if vm.heap.gc_pending || vm.heap.strings.gc_pending {
+            // Sync stack lregs & promoted globals into GC roots before collecting!
+            for r in 0..rc {
+                vm.regs[base + r] = lregs[r]
+            }
+            if promo_cnt > 0 {
+                for k in 0..promo_cnt {
+                    vm.global_lex_vals[plan.promo_lex_slots[k].to_u64()] = promo_vals[k]
+                }
+                vm.global_lex_dirty = true
+            }
+            vm_maybe_gc(mut vm)
+        }
+        if !lregs[i_reg].is_int32() {
+            bail_pc = plan.header_pc
+            break
+        }
+    }
+
+    // Write back all registers & promoted globals cleanly.
+    for r in 0..rc {
+        vm.regs[base + r] = lregs[r]
+    }
+    if promo_cnt > 0 {
+        for k in 0..promo_cnt {
+            vm.global_lex_vals[plan.promo_lex_slots[k].to_u64()] = promo_vals[k]
+        }
+        vm.global_lex_dirty = true
+    }
+    vm.frames[cur_fidx].pc = bail_pc
+    if thrown_err is .Some(e) {
+        if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) {
+            fail e
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn vm_try_native_osr_backedge(
+    mut vm: Vm,
+    cur_fidx: u64,
+    func_idx: u64,
+    base: u64,
+    header_pc: u32,
+    backedge_pc: u32,
+    entry_frame_depth: u64,
+) -> bool needs { std.sys.Host } fails { JsThrow } {
+    let osr_key: u64 = (func_idx << 32) | backedge_pc.to_u64()
+    let plan_idx: i32 = if vm.native_osr_index.lookup(osr_key) is .Some(idx) {
+        idx
+    } else {
+        if vm_compile_native_osr_loop(vm, func_idx, base, header_pc, backedge_pc) is .Some(compiled) {
+            let new_idx = vm.native_osr_loops.len().to_i32()
+            vm.native_osr_loops.push(move compiled)
+            vm.native_osr_index.insert(osr_key, new_idx)
+            new_idx
+        } else {
+            vm.native_osr_index.insert(osr_key, -1)
+            -1
+        }
+    }
+    if plan_idx < 0 {
+        return false
+    }
+    let pu = plan_idx.to_u64()
+    let plan = std.mem.replace(mut vm.native_osr_loops[pu], native_osr_empty_plan())
+    let res = try vm_exec_native_osr_loop(mut vm, plan, cur_fidx, base, entry_frame_depth)
+    vm.native_osr_loops[pu] = move plan
+    match res {
+        .Ok(ran) => ran
+        .Err(e) => fail e
+    }
+}
+
+// ============================================================================
 // Error Construction & Formatting
 // ============================================================================
 
@@ -2027,20 +3510,21 @@ pub fn vm_resolve_func_pos(vm: Vm, func_idx: u32, pc: u32) -> (str, str, str, bo
     let sc = vm.scripts[su]
     let qpc = if pc > 0 { pc - 1 } else { 0 }
     let off: u32 = fd.enclosing_offset
-    let plen = fd.pc_offsets.len()
-    if plen > 0 {
+    let pstart = fd.pc_off_start.to_u64()
+    let plen = fd.pc_off_len.to_u64()
+    if plen > 0 && pstart + plen <= vm.debug_pc_offsets.len() {
         let lo: u64 = 0
         let hi: u64 = plen - 1
         while lo < hi {
             let mid = (lo + hi + 1) / 2
-            if fd.pc_offsets[mid].0 <= qpc {
+            if vm.debug_pc_offsets[pstart + mid].0 <= qpc {
                 lo = mid
             } else {
                 hi = mid - 1
             }
         }
-        if fd.pc_offsets[lo].0 <= qpc {
-            off = fd.pc_offsets[lo].1
+        if vm.debug_pc_offsets[pstart + lo].0 <= qpc {
+            off = vm.debug_pc_offsets[pstart + lo].1
         }
     }
     let (line, col) = vm_offset_to_line_col(sc, off)
@@ -2095,7 +3579,34 @@ priv fn vm_make_empty_bc_func() -> BytecodeFunc {
     }
 }
 
-priv fn vm_materialize_fn_source(mut vm: Vm, this_val: Val) {
+@inline
+priv fn vm_ensure_func_ics(mut vm: Vm, fidx: u64) {
+    if vm.ics[fidx].len() == 0 {
+        let ic_count = vm.funcs[fidx].ic_keys.len()
+        if ic_count > 0 {
+            vm.ics[fidx] = Vec.filled<VmPropIc>(ic_count, VmPropIc.empty())
+        }
+    }
+}
+
+priv fn vm_cjs_file_for_func(vm: Vm, fidx: u32) -> Option<str> {
+    if vm.cjs_func_files.len() == 0 {
+        return .None
+    }
+    if vm.cjs_func_files.lookup(fidx) is .Some(cf) {
+        return .Some(cf)
+    }
+    let fu = fidx.to_u64()
+    if fu < vm.func_debugs.len() {
+        let sid = vm.func_debugs[fu].script_id
+        if sid != 0xFFFF_FFFF {
+            return vm.cjs_script_files.lookup(sid)
+        }
+    }
+    .None
+}
+
+priv fn vm_materialize_fn_source(mut vm: Vm, this_val: Val) needs { std.sys.Host } {
     if !this_val.is_object() { return }
     let oidx = this_val.as_id().to_u64()
     if oidx >= vm.heap.objects.len() || vm.heap.objects[oidx].kind != .Function { return }
@@ -2108,6 +3619,25 @@ priv fn vm_materialize_fn_source(mut vm: Vm, this_val: Val) {
     if e <= s || fidx >= vm.func_debugs.len() { return }
     let sc_id = vm.func_debugs[fidx].script_id.to_u64()
     if sc_id >= vm.scripts.len() { return }
+    if vm.scripts[sc_id].raw_source.len() == 0 && vm.scripts[sc_id].file_name.len() > 0 {
+        let fname = vm.scripts[sc_id].file_name.clone()
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(fname)
+        if raw_opt is .Some(raw_disk) {
+            if vm.scripts[sc_id].is_cjs_wrapped {
+                let body_start: u64 = if raw_disk.len() >= 2 && raw_disk.byte(0) == '#' && raw_disk.byte(1) == '!' {
+                    let bi: u64 = 2
+                    while bi < raw_disk.len() && raw_disk.byte(bi) != '\n' { bi += 1 }
+                    bi
+                } else {
+                    0
+                }
+                let body = raw_disk[body_start..raw_disk.len()]
+                vm.scripts[sc_id].raw_source = "(function(exports, require, module, __filename, __dirname) {\n${body}\n})"
+            } else {
+                vm.scripts[sc_id].raw_source = move raw_disk
+            }
+        }
+    }
     let raw = vm.scripts[sc_id].raw_source
     if e <= raw.len() {
         vm.funcs[fidx].source_text = raw[s..e].clone()
@@ -2244,15 +3774,26 @@ priv fn vm_register_script(mut vm: Vm, source: str, file_name: str, eval_origin:
     let sid = vm.scripts.len().to_u32()
     let surl = vm_extract_source_url(source)
     let line_starts = vm_build_line_starts(source)
+    let is_cjs_wrapped = source.starts_with("(function(exports, require, module, __filename, __dirname) {\n")
+    let is_main_cjs_wrapped = source.starts_with("(function(a){")
+    // Defer keeping raw_source in memory for disk-backed non-TS JS scripts; Function.prototype.toString
+    // lazily reloads from `file_name` if ever called.
+    let keep_raw = is_eval
+        || file_name.len() == 0
+        || is_main_cjs_wrapped
+        || file_name.starts_with("data:")
+        || aorta.ts.is_ts_path(file_name)
+    let raw_source = if keep_raw { source.clone() } else { "" }
     vm.scripts.push(ScriptSource {
         file_name: file_name.clone(),
         source_url: surl,
         eval_origin: eval_origin.clone(),
         is_eval,
+        is_cjs_wrapped,
         line_starts: move line_starts,
         line1_col_delta: col_delta,
         line_delta,
-        raw_source: source.clone(),
+        raw_source: move raw_source,
     })
     sid
 }
@@ -2289,19 +3830,31 @@ priv fn vm_relocate_program_with_debug(mut vm: Vm, move prog: CompiledProgram, m
                 }
             }
         }
-        let ic_count = f.ic_keys.len()
-        let func_ics = Vec.filled<VmPropIc>(ic_count, VmPropIc.empty())
         vm.funcs.push(move f)
-        vm.ics.push(move func_ics)
+        // Lazy IC allocation: stay empty until a function runs >= 2 times or hits a loop backedge!
+        vm.ics.push([])
         vm.jit_fns.push(.None)
         vm.jit_fn_tried.push(false)
         if i < debugs.len() {
             let enc_off = debugs[i].enclosing_offset
             let inf_name = std.mem.replace(mut debugs[i].inferred_name, "")
-            let pco: Vec<(u32, u32)> = std.mem.replace(mut debugs[i].pc_offsets, [])
-            vm.func_debugs.push(FuncDebug { script_id, enclosing_offset: enc_off, inferred_name: move inf_name, pc_offsets: move pco })
+            let pco_start = vm.debug_pc_offsets.len().to_u32()
+            let pco_len = debugs[i].pc_offsets.len().to_u32()
+            let need_pco = vm.debug_pc_offsets.len() + debugs[i].pc_offsets.len()
+            if need_pco > vm.debug_pc_offsets.cap() && vm.debug_pc_offsets.cap() >= 8192 && vm.debug_pc_offsets.cap() < 65536 {
+                let next_cap = need_pco + 4096
+                let grown: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(next_cap)
+                for gi in 0..vm.debug_pc_offsets.len() {
+                    grown.push(vm.debug_pc_offsets[gi])
+                }
+                vm.debug_pc_offsets = move grown
+            }
+            for pi in 0..debugs[i].pc_offsets.len() {
+                vm.debug_pc_offsets.push(debugs[i].pc_offsets[pi])
+            }
+            vm.func_debugs.push(FuncDebug { script_id, enclosing_offset: enc_off, inferred_name: move inf_name, pc_off_start: pco_start, pc_off_len: pco_len })
         } else {
-            vm.func_debugs.push(FuncDebug { script_id, enclosing_offset: 0, inferred_name: "", pc_offsets: [] })
+            vm.func_debugs.push(FuncDebug { script_id, enclosing_offset: 0, inferred_name: "", pc_off_start: 0, pc_off_len: 0 })
         }
     }
     entry
@@ -2447,7 +4000,7 @@ pub fn Vm.eval_script_jit(mut vm: Vm, source: str) -> Val needs { std.sys.Host, 
         let fi_scan = vm.frames.len()
         while fi_scan > 0 {
             fi_scan -= 1
-            if vm.cjs_func_files.lookup(vm.frames[fi_scan].func_idx) is .Some(cf) {
+            if vm_cjs_file_for_func(vm, vm.frames[fi_scan].func_idx) is .Some(cf) {
                 dyn_ref = cf.clone()
                 break
             }
@@ -2486,9 +4039,8 @@ pub fn Vm.eval_script_jit(mut vm: Vm, source: str) -> Val needs { std.sys.Host, 
     let main_prefix_chk_old = "(function(a){const __k=Symbol();Object.defineProperty(a[0],__k,{value:function(exports,require,module,__filename,__dirname){\n"
     if (source.starts_with(main_prefix_chk_new) || source.starts_with(main_prefix_chk_old)) && vm.node.current_file.len() > 0 {
         let cf = vm.node.current_file.clone()
-        for fi in entry_idx.to_u64()..vm.funcs.len() {
-            vm.cjs_func_files.insert(fi.to_u32(), cf.clone())
-        }
+        vm.cjs_func_files.insert(entry_idx, cf.clone())
+        vm.cjs_script_files.insert(sc_id, cf.clone())
         vm.cjs_file_stack.push(cf)
         pushed_cjs_file = true
     }
@@ -2828,7 +4380,7 @@ pub fn Vm.eval_script(mut vm: Vm, source: str) -> Val needs { std.sys.Host } fai
             let fi_scan = vm.frames.len()
             while fi_scan > 0 {
                 fi_scan -= 1
-                if vm.cjs_func_files.lookup(vm.frames[fi_scan].func_idx) is .Some(cf) {
+                if vm_cjs_file_for_func(vm, vm.frames[fi_scan].func_idx) is .Some(cf) {
                     dr = cf.clone()
                     break
                 }
@@ -2871,8 +4423,10 @@ pub fn Vm.eval_script(mut vm: Vm, source: str) -> Val needs { std.sys.Host } fai
     }
     if is_cjs_wrapper && vm.node.current_file.len() > 0 {
         let cf = vm.node.current_file.clone()
-        for fi in entry_idx.to_u64()..vm.funcs.len() {
-            vm.cjs_func_files.insert(fi.to_u32(), cf.clone())
+        vm.cjs_func_files.insert(entry_idx, cf.clone())
+        let cjs_sid = vm.func_debugs[entry_idx.to_u64()].script_id
+        if cjs_sid != 0xFFFF_FFFF {
+            vm.cjs_script_files.insert(cjs_sid, cf)
         }
     }
     let entry_depth = vm.frames.len()
@@ -5178,7 +6732,7 @@ priv fn esm_throw_require_async_err(mut vm: Vm, required_path: str) -> JsThrow n
         let fi = vm.frames.len()
         while fi > 0 {
             fi -= 1
-            if vm.cjs_func_files.lookup(vm.frames[fi].func_idx) is .Some(fname) {
+            if vm_cjs_file_for_func(vm, vm.frames[fi].func_idx) is .Some(fname) {
                 if fname != last_pushed {
                     stack_elems.push(Val.string(vm.heap.strings.intern(fname)))
                     last_pushed = fname.clone()
@@ -5275,7 +6829,7 @@ priv fn esm_find_cjs_caller(vm: Vm, exclude_path: str) -> str {
     let fi = vm.frames.len()
     while fi > 0 {
         fi -= 1
-        if vm.cjs_func_files.lookup(vm.frames[fi].func_idx) is .Some(fname) {
+        if vm_cjs_file_for_func(vm, vm.frames[fi].func_idx) is .Some(fname) {
             if fname != exclude_path {
                 return fname.clone()
             }
@@ -6722,7 +8276,7 @@ vm.heap.objects[u8_oid.to_u64()].proto = vm.uint8_array_proto
         let fi_c = vm.frames.len()
         while fi_c > 0 {
             fi_c -= 1
-            if vm.cjs_func_files.lookup(vm.frames[fi_c].func_idx) is .Some(cf) && cf == abs_path {
+            if vm_cjs_file_for_func(vm, vm.frames[fi_c].func_idx) is .Some(cf) && cf == abs_path {
                 fail esm_throw_code_error(mut vm, vm.heap.error_proto, "Error", "ERR_REQUIRE_CYCLE_MODULE", "Cannot import CommonJS Module ${spec} in a cycle. (from ${referrer_file})")
             }
         }
@@ -8315,7 +9869,7 @@ pub fn Vm.maybe_gc(mut vm: Vm) {
 }
 
 priv fn vm_maybe_gc(mut vm: Vm) {
-    if vm.native_depth == 0 && vm.heap.should_gc() {
+    if vm.native_depth == vm.gc_safe_native_depth && vm.heap.should_gc() {
         vm.gc_collect_vm()
     }
 }
@@ -8409,6 +9963,9 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
     }
     for i in 0..vm.with_stack.len() {
         roots.push(Val.object(vm.with_stack[i]))
+    }
+    if vm.global_lex_dirty {
+        vm_global_lex_sync_to_map(mut vm)
     }
     vm.global_lex.for_each { _, slot =>
         roots.push(slot.val)
@@ -10855,6 +12412,9 @@ priv fn vm_push_js_frame(
     let is_strict = vm.funcs[fidx].is_strict
     let is_arrow = vm.funcs[fidx].is_arrow
     vm.funcs[fidx].call_count += 1
+    if vm.funcs[fidx].call_count >= 2 {
+        vm_ensure_func_ics(mut vm, fidx)
+    }
 
     // Normalize `this` per ECMA-262 OrdinaryCallBindThis.
     let bound_this = if is_arrow {
@@ -10944,6 +12504,9 @@ priv fn vm_push_js_frame_from_regs_ext(
     let is_strict = vm.funcs[fidx].is_strict
     let is_arrow = vm.funcs[fidx].is_arrow
     vm.funcs[fidx].call_count += 1
+    if vm.funcs[fidx].call_count >= 2 {
+        vm_ensure_func_ics(mut vm, fidx)
+    }
 
     let bound_this = if is_arrow {
         this_val
@@ -13490,6 +15053,9 @@ priv fn vm_call_val_inner(mut vm: Vm, callee: Val, this_val: Val, args: [Val]) -
                 let is_arrow = vm.funcs[fu].is_arrow
                 let is_strict = vm.funcs[fu].is_strict
                 vm.funcs[fu].call_count += 1
+                if vm.funcs[fu].call_count >= 2 {
+                    vm_ensure_func_ics(mut vm, fu)
+                }
                 let bound_this = if is_arrow || is_strict {
                     this_val
                 } else if this_val.is_nullish() {
@@ -13537,6 +15103,19 @@ priv fn vm_call_val_inner(mut vm: Vm, callee: Val, this_val: Val, args: [Val]) -
                 return vm_run_frames(mut vm, entry_depth)?
             }
             vm_push_js_frame(mut vm, fidx, oid, this_val, Val.undefined(), args, false, 0)?
+            if args.len() == 5 && vm.native_depth == vm.cjs_req_depth && vm_cjs_file_for_func(vm, fidx).is_some() {
+                let prev_safe = vm.gc_safe_native_depth
+                vm.gc_safe_native_depth = vm.native_depth
+                let r_cjs = try vm_run_frames(mut vm, entry_depth)
+                vm.gc_safe_native_depth = prev_safe
+                if vm.heap.gc_pending || vm.heap.strings.gc_pending {
+                    vm_maybe_gc(mut vm)
+                }
+                return match r_cjs {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
+            }
             vm_run_frames(mut vm, entry_depth)?
         }
         .NativeFn => {
@@ -13569,6 +15148,20 @@ priv fn vm_call_val_inner(mut vm: Vm, callee: Val, this_val: Val, args: [Val]) -
             }
             for i in 0..args.len() {
                 combined.push(args[i])
+            }
+            let is_safe_cjs_req = vm.native_depth == vm.gc_safe_native_depth + 1
+                && tgt.to_u64() < vm.heap.objects.len()
+                && vm.heap.objects[tgt.to_u64()].kind == .NativeFn
+                && vm.heap.native_fns[vm.heap.objects[tgt.to_u64()].extra_id.to_u64()].fn_id == 2030
+            if is_safe_cjs_req {
+                let prev_req = vm.cjs_req_depth
+                vm.cjs_req_depth = vm.native_depth + 2
+                let bres = try vm.call_val(Val.object(tgt), b_this, combined.view_of())
+                vm.cjs_req_depth = prev_req
+                return match bres {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
             }
             vm.call_val(Val.object(tgt), b_this, combined.view_of())?
         }
@@ -14946,7 +16539,7 @@ priv fn vm_get_global_slow(mut vm: Vm, str_id: u32, func_idx: u64, ic_idx: u64) 
     }
     // 2b. Hide CommonJS module-wrapper globals inside ES module scope (Node.js semantics).
     let cur_fidx: u32 = if vm.frames.len() > 0 { vm.frames[vm.frames.len() - 1].func_idx } else { NO_OBJ }
-    let in_cjs_frame = cur_fidx != NO_OBJ && vm.cjs_func_files.lookup(cur_fidx).is_some()
+    let in_cjs_frame = cur_fidx != NO_OBJ && vm_cjs_file_for_func(vm, cur_fidx).is_some()
     let cur_esm_flags: u8 = if cur_fidx != NO_OBJ { vm.esm_func_flags.lookup(cur_fidx) ?? 0u8 } else { 0u8 }
     if (vm.esm_depth > 0 || (cur_esm_flags & 1u8) != 0) && !in_cjs_frame {
         let gname = vm.heap.strings.to_utf8(str_id)
@@ -15010,9 +16603,9 @@ priv fn vm_get_global_slow(mut vm: Vm, str_id: u32, func_idx: u64, ic_idx: u64) 
             return Val.undefined()
         }
         if vm.with_stack.len() == 0 && !vm.in_eval && ic_idx < vm.ics[func_idx].len()
-            && vm.heap.shapes.shapes[gshape.to_u64()].parent != NO_SHAPE
             && !vm_is_cjs_wrapper_global(vm, str_id)
         {
+            let is_dict_g = vm.heap.shapes.shapes[gshape.to_u64()].parent == NO_SHAPE
             vm.ics[func_idx][ic_idx] = VmPropIc {
                 shape_id: gshape
                 slot: entry.slot
@@ -15020,7 +16613,7 @@ priv fn vm_get_global_slow(mut vm: Vm, str_id: u32, func_idx: u64, ic_idx: u64) 
                 holder_obj: NO_OBJ
                 holder_shape_id: if (entry.attrs & ATTR_WRITABLE) != 0 { 1 } else { 0 }
                 mid_obj: NO_OBJ
-                mid_shape_id: NO_SHAPE
+                mid_shape_id: if is_dict_g { vm.heap.dict_epoch } else { NO_SHAPE }
                 kind: IC_KIND_GLOBAL_OBJ
                 getter_fn_id: NO_OBJ
                 accessor_epoch: vm.global_lex_epoch
@@ -15079,7 +16672,7 @@ priv fn vm_set_global_slow(mut vm: Vm, str_id: u32, val: Val, func_idx: u64, ic_
         return
     }
     let cur_fidx_s: u32 = if vm.frames.len() > 0 { vm.frames[vm.frames.len() - 1].func_idx } else { NO_OBJ }
-    let in_cjs_frame = cur_fidx_s != NO_OBJ && vm.cjs_func_files.lookup(cur_fidx_s).is_some()
+    let in_cjs_frame = cur_fidx_s != NO_OBJ && vm_cjs_file_for_func(vm, cur_fidx_s).is_some()
     let cur_esm_flags_s: u8 = if cur_fidx_s != NO_OBJ { vm.esm_func_flags.lookup(cur_fidx_s) ?? 0u8 } else { 0u8 }
     if (vm.esm_depth > 0 || (cur_esm_flags_s & 1u8) != 0) && is_strict && !in_cjs_frame {
         let gname = vm.heap.strings.to_utf8(str_id)
@@ -15156,11 +16749,11 @@ priv fn vm_set_global_slow(mut vm: Vm, str_id: u32, val: Val, func_idx: u64, ic_
     let gidx = gobj.to_u64()
     let gshape = vm.heap.objects[gidx].shape_id
     if vm.with_stack.len() == 0 && !vm.in_eval && ic_idx < vm.ics[func_idx].len()
-        && vm.heap.shapes.shapes[gshape.to_u64()].parent != NO_SHAPE
         && !vm_is_cjs_wrapper_global(vm, str_id)
     {
         if vm.heap.shapes.find(gshape, key) is .Some(entry) {
             if (entry.attrs & ATTR_ACCESSOR) == 0 && (entry.attrs & ATTR_WRITABLE) != 0 {
+                let is_dict_g = vm.heap.shapes.shapes[gshape.to_u64()].parent == NO_SHAPE
                 vm.ics[func_idx][ic_idx] = VmPropIc {
                     shape_id: gshape
                     slot: entry.slot
@@ -15168,7 +16761,7 @@ priv fn vm_set_global_slow(mut vm: Vm, str_id: u32, val: Val, func_idx: u64, ic_
                     holder_obj: NO_OBJ
                     holder_shape_id: 1
                     mid_obj: NO_OBJ
-                    mid_shape_id: NO_SHAPE
+                    mid_shape_id: if is_dict_g { vm.heap.dict_epoch } else { NO_SHAPE }
                     kind: IC_KIND_GLOBAL_OBJ
                     getter_fn_id: NO_OBJ
                     accessor_epoch: vm.global_lex_epoch
@@ -15874,7 +17467,9 @@ priv fn vm_run_frames_jit(mut vm: Vm, entry_frame_depth: u64) -> Val needs { std
                 }
             }
             .JitOsr { cur_fidx, func_idx, base, header_pc, backedge_pc } => {
-                let _ = vm_try_osr_backedge(mut vm, cur_fidx, func_idx, base, header_pc, backedge_pc)
+                if !vm_try_osr_backedge(mut vm, cur_fidx, func_idx, base, header_pc, backedge_pc) {
+                    let _ = vm_try_native_osr_backedge(mut vm, cur_fidx, func_idx, base, header_pc, backedge_pc, entry_frame_depth)?
+                }
                 if vm.heap.gc_pending || vm.heap.strings.gc_pending {
                     vm_maybe_gc(mut vm)
                 }
@@ -15906,6 +17501,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
             let sync_pc = true
             let inner_uniq_reg: u16 = NO_REG
             let inner_uniq_id: u32 = 0
+            let has_ics = vm.ics[func_idx].len() > 0
             while pc < code_len {
                 let ins = vm.funcs[func_idx].code[pc]
                 let op = ins.op()
@@ -16538,8 +18134,12 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                 fail te
                             }
                         }
+                        if !has_ics {
+                            vm_ensure_func_ics(mut vm, func_idx)
+                            has_ics = vm.ics[func_idx].len() > 0
+                        }
                         let osr_key: u64 = (func_idx << 32) | pc
-                        if allow_jit && vm.jit_enabled && vm.node.process_deadline_ns == 0 && std.os.target() is .MacOs && osr_key != last_rej_osr {
+                        if vm.jit_enabled && vm.node.process_deadline_ns == 0 && osr_key != last_rej_osr {
                             break
                         }
                         if vm.heap.gc_pending || vm.heap.strings.gc_pending {
@@ -16594,15 +18194,18 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                     continue
                                 }
                             }
+                            if !has_ics { break }
                             let ic = vm.ics[func_idx][ic_idx]
                             if ic.shape_id == vm.heap.objects[oidx].shape_id {
                                 let ic_holder = ic.holder_obj
                                 if ic_holder == NO_OBJ && ic.kind == IC_KIND_DATA {
-                                    let ic_slot = ic.slot.to_u64()
-                                    if ic_slot < vm.heap.objects[oidx].slots.len() {
-                                        vm.regs[base + ra.to_u64()] = vm.heap.objects[oidx].slots[ic_slot]
-                                        pc += 1
-                                        continue
+                                    if ic.mid_shape_id == NO_SHAPE || ic.mid_shape_id == vm.heap.dict_epoch {
+                                        let ic_slot = ic.slot.to_u64()
+                                        if ic_slot < vm.heap.objects[oidx].slots.len() {
+                                            vm.regs[base + ra.to_u64()] = vm.heap.objects[oidx].slots[ic_slot]
+                                            pc += 1
+                                            continue
+                                        }
                                     }
                                 } else if ic.kind == IC_KIND_PROTO_MISSING && vm.heap.objects[oidx].proto == ic.proto_obj {
                                     let miss_ok = if ic.proto_obj == NO_OBJ {
@@ -16623,6 +18226,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                     }
                                 } else if ic_holder != NO_OBJ && vm.heap.objects[oidx].proto == ic.proto_obj
                                     && (ic.kind == IC_KIND_DATA || ic.kind == IC_KIND_PROTO_GETTER || ic.kind == IC_KIND_PROTO_JS_GETTER)
+                                    && (ic.mid_shape_id == NO_SHAPE || ic.mid_shape_id == vm.heap.dict_epoch)
                                 {
                                     let hidx = ic_holder.to_u64()
                                     let chain_ok = if ic.mid_obj == NO_OBJ {
@@ -16661,6 +18265,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                                     vm.frames[cur_fidx].pc = (pc + 1).to_u32()
                                                     let reg_count = vm.funcs[gfu].reg_count.to_u64()
                                                     vm.funcs[gfu].call_count += 1
+                                                    if vm.funcs[gfu].call_count >= 2 {
+                                                        vm_ensure_func_ics(mut vm, gfu)
+                                                    }
                                                     let new_base = vm.regs.len()
                                                     vm.regs.reserve(reg_count)
                                                     let undef = Val.undefined()
@@ -16689,6 +18296,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                                     func_idx = gfu
                                                     base = new_base
                                                     code_len = vm.funcs[func_idx].code.len()
+                                                    has_ics = vm.ics[func_idx].len() > 0
                                                     pc = 0
                                                     continue
                                                 }
@@ -16954,7 +18562,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         let rb = ins.b()
                         if ra == inner_uniq_reg || rb == inner_uniq_reg { inner_uniq_reg = NO_REG }
                         let obj_val = vm.regs[base + ra.to_u64()]
-                        if obj_val.is_object() {
+                        if has_ics && obj_val.is_object() {
                             let oidx = obj_val.as_id().to_u64()
                             let ic = vm.ics[func_idx][ins.c().to_u64()]
                             if ic.kind == IC_KIND_INIT_PROP
@@ -16974,7 +18582,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         let rb = ins.b()
                         if ra == inner_uniq_reg || rb == inner_uniq_reg { inner_uniq_reg = NO_REG }
                         let obj_val = vm.regs[base + ra.to_u64()]
-                        if obj_val.is_object() {
+                        if has_ics && obj_val.is_object() {
                             let oidx = obj_val.as_id().to_u64()
                             let ic_idx = ins.c().to_u64()
                             let ic = vm.ics[func_idx][ic_idx]
@@ -17098,7 +18706,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                 vm.uniq_global_key = NO_OBJ
                             }
                         }
-                        if vm.with_stack.len() == 0 {
+                        if has_ics && vm.with_stack.len() == 0 {
                             let ic = vm.ics[func_idx][ic_idx]
                             if ic.kind == IC_KIND_GLOBAL_LEX && ic.accessor_epoch == vm.global_lex_epoch {
                                 let v = vm.global_lex_vals[ic.slot.to_u64()]
@@ -17108,7 +18716,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                     pc += 1
                                     continue
                                 }
-                            } else if ic.kind == IC_KIND_GLOBAL_OBJ && ic.accessor_epoch == vm.global_lex_epoch {
+                            } else if ic.kind == IC_KIND_GLOBAL_OBJ && ic.accessor_epoch == vm.global_lex_epoch
+                                && (ic.mid_shape_id == NO_SHAPE || ic.mid_shape_id == vm.heap.dict_epoch)
+                            {
                                 let gidx = vm.heap.global_obj.to_u64()
                                 if ic.shape_id == vm.heap.objects[gidx].shape_id {
                                     let ic_slot = ic.slot.to_u64()
@@ -17134,7 +18744,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                 vm.uniq_global_key = NO_OBJ
                             }
                         }
-                        if vm.with_stack.len() == 0 {
+                        if has_ics && vm.with_stack.len() == 0 {
                             let ic = vm.ics[func_idx][ic_idx]
                             if ic.kind == IC_KIND_GLOBAL_LEX && ic.accessor_epoch == vm.global_lex_epoch && ic.holder_shape_id == 0 {
                                 let su = ic.slot.to_u64()
@@ -17144,7 +18754,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                     pc += 1
                                     continue
                                 }
-                            } else if ic.kind == IC_KIND_GLOBAL_OBJ && ic.accessor_epoch == vm.global_lex_epoch && ic.holder_shape_id == 1 {
+                            } else if ic.kind == IC_KIND_GLOBAL_OBJ && ic.accessor_epoch == vm.global_lex_epoch && ic.holder_shape_id == 1
+                                && (ic.mid_shape_id == NO_SHAPE || ic.mid_shape_id == vm.heap.dict_epoch)
+                            {
                                 let gidx = vm.heap.global_obj.to_u64()
                                 if ic.shape_id == vm.heap.objects[gidx].shape_id && ic.slot.to_u64() < vm.heap.objects[gidx].slots.len() {
                                     vm.heap.objects[gidx].slots[ic.slot.to_u64()] = val
@@ -17435,9 +19047,23 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         let ckind = vm.heap.objects[oidx].kind
                         if ckind == .NativeFn {
                             let nfn_id = vm.heap.native_fns[vm.heap.objects[oidx].extra_id.to_u64()].fn_id
+                            let call_argc = ins.flags().to_u32()
+                            let call_ab = base + ins.c().to_u64()
+                            if nfn_id == 2401 || nfn_id == 2250 || nfn_id == 2255 || nfn_id == 2256 || nfn_id == 2051 || nfn_id == 2055 {
+                                if node_core_fast_call_from_regs(mut vm, nfn_id, Val.undefined(), call_ab, call_argc) is .Some(v) {
+                                    inner_uniq_reg = NO_REG
+                                    vm.regs[base + ins.a().to_u64()] = v
+                                    pc += 1
+                                    if vm.heap.gc_pending || vm.heap.strings.gc_pending {
+                                        vm.frames[cur_fidx].pc = pc.to_u32()
+                                        vm_maybe_gc(mut vm)
+                                    }
+                                    continue
+                                }
+                            }
                             inner_uniq_reg = NO_REG
                             vm.frames[cur_fidx].pc = (pc + 1).to_u32()
-                            let nres = try vm_call_native_from_regs(mut vm, nfn_id, Val.undefined(), base + ins.c().to_u64(), ins.flags().to_u32(), false)
+                            let nres = try vm_call_native_from_regs(mut vm, nfn_id, Val.undefined(), call_ab, call_argc, false)
                             match nres {
                                 .Ok(v) => {
                                     vm.regs[base + ins.a().to_u64()] = v
@@ -17477,6 +19103,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         let param_count = vm.funcs[tfu].param_count.to_u64()
                         let reg_count = vm.funcs[tfu].reg_count.to_u64()
                         vm.funcs[tfu].call_count += 1
+                        if vm.funcs[tfu].call_count >= 2 {
+                            vm_ensure_func_ics(mut vm, tfu)
+                        }
                         let bound_this = if vm.funcs[tfu].is_arrow || vm.funcs[tfu].is_strict {
                             Val.undefined()
                         } else {
@@ -17517,6 +19146,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         func_idx = tfu
                         base = new_base
                         code_len = vm.funcs[func_idx].code.len()
+                        has_ics = vm.ics[func_idx].len() > 0
                         pc = 0
                         continue
                     }
@@ -17542,6 +19172,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         func_idx = cframe.func_idx.to_u64()
                         base = cframe.base_reg
                         code_len = vm.funcs[func_idx].code.len()
+                        has_ics = vm.ics[func_idx].len() > 0
                         pc = cframe.pc.to_u64()
                         if !frame.discard_ret {
                             vm.regs[base + frame.ret_reg.to_u64()] = final_ret
@@ -17572,6 +19203,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         func_idx = cframe.func_idx.to_u64()
                         base = cframe.base_reg
                         code_len = vm.funcs[func_idx].code.len()
+                        has_ics = vm.ics[func_idx].len() > 0
                         pc = cframe.pc.to_u64()
                         if !frame.discard_ret {
                             vm.regs[base + frame.ret_reg.to_u64()] = Val.undefined()
@@ -17659,6 +19291,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             let param_count = vm.funcs[tfu].param_count.to_u64()
                             let reg_count = vm.funcs[tfu].reg_count.to_u64()
                             vm.funcs[tfu].call_count += 1
+                            if vm.funcs[tfu].call_count >= 2 {
+                                vm_ensure_func_ics(mut vm, tfu)
+                            }
                             let new_base = vm.regs.len()
                             let argc64 = argc.to_u64()
                             let copy_n = if argc64 < param_count { argc64 } else { param_count }
@@ -17694,6 +19329,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             func_idx = tfu
                             base = new_base
                             code_len = vm.funcs[func_idx].code.len()
+                            has_ics = vm.ics[func_idx].len() > 0
                             pc = 0
                             continue
                         }
@@ -17749,6 +19385,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                         let pcnt = vm.funcs[tfu].param_count.to_u64()
                                         let rcnt = vm.funcs[tfu].reg_count.to_u64()
                                         vm.funcs[tfu].call_count += 1
+                                        if vm.funcs[tfu].call_count >= 2 {
+                                            vm_ensure_func_ics(mut vm, tfu)
+                                        }
                                         let nbase = vm.regs.len()
                                         let c64 = call_argc.to_u64()
                                         let cn = if c64 < pcnt { c64 } else { pcnt }
@@ -17784,12 +19423,332 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                         func_idx = tfu
                                         base = nbase
                                         code_len = vm.funcs[func_idx].code.len()
+                                        has_ics = vm.ics[func_idx].len() > 0
                                         pc = 0
                                         continue
                                     }
                                 }
                             }
                             break
+                        }
+                        if fn_id == 72 {
+                            // Fast inline `Function.prototype.apply(thisArg, argArr)` for dense Array / Arguments / nullish.
+                            let fn_val = vm.regs[base + this_reg]
+                            if !fn_val.is_object() { break }
+                            let toid = fn_val.as_id()
+                            let toidx = toid.to_u64()
+                            let tkind = vm.heap.objects[toidx].kind
+                            let ab = base + ins.c().to_u64()
+                            let call_this = if argc > 0 { vm.regs[ab] } else { Val.undefined() }
+                            let arg_arr = if argc > 1 { vm.regs[ab + 1] } else { Val.undefined() }
+                            let fast_ok = false
+                            let apply_len: u64 = 0
+                            let apply_obj_idx: u64 = 0
+                            if arg_arr.is_nullish() {
+                                fast_ok = true
+                            } else if arg_arr.is_object() {
+                                apply_obj_idx = arg_arr.as_id().to_u64()
+                                let ak = vm.heap.objects[apply_obj_idx].kind
+                                if (ak == .Array && vm.heap.objects[apply_obj_idx].shape_id == SHAPE_EMPTY)
+                                    || (ak == .Arguments && !vm.heap.proto_has_indexed_prop)
+                                {
+                                    let alen = vm.heap.objects[apply_obj_idx].array_len.to_u64()
+                                    if alen <= 8 && alen == vm.heap.objects[apply_obj_idx].elements.len() {
+                                        let no_holes = true
+                                        for hi in 0..alen {
+                                            if vm.heap.objects[apply_obj_idx].elements[hi].is_hole() {
+                                                no_holes = false
+                                                break
+                                            }
+                                        }
+                                        if no_holes {
+                                            apply_len = alen
+                                            fast_ok = true
+                                        }
+                                    }
+                                }
+                            }
+                            if fast_ok && tkind == .Function {
+                                let tcid = vm.heap.objects[toidx].extra_id.to_u64()
+                                let tfidx = vm.heap.closures[tcid].func_idx
+                                let tfu = tfidx.to_u64()
+                                if vm.frames.len() < VM_MAX_CALL_DEPTH
+                                    && !vm.funcs[tfu].is_generator
+                                    && !vm.funcs[tfu].is_async
+                                    && !(tfu < vm.ctor_flags.len() && (vm.ctor_flags[tfu] & 1) != 0)
+                                    && !(allow_jit && vm.jit_enabled && std.os.target() is .MacOs && tfu < vm.jit_fn_tried.len()
+                                        && (!vm.jit_fn_tried[tfu] || vm.jit_fns[tfu].is_some()))
+                                {
+                                    let is_as = vm.funcs[tfu].is_arrow || vm.funcs[tfu].is_strict
+                                    if is_as || call_this.is_object() || call_this.is_nullish() {
+                                        let bthis = if is_as || call_this.is_object() { call_this } else { Val.object(vm.heap.global_obj) }
+                                        inner_uniq_reg = NO_REG
+                                        vm.frames[cur_fidx].pc = (pc + 1).to_u32()
+                                        let pcnt = vm.funcs[tfu].param_count.to_u64()
+                                        let rcnt = vm.funcs[tfu].reg_count.to_u64()
+                                        vm.funcs[tfu].call_count += 1
+                                        if vm.funcs[tfu].call_count >= 2 {
+                                            vm_ensure_func_ics(mut vm, tfu)
+                                        }
+                                        let r_restore = vm.regs.len()
+                                        let a_start = r_restore
+                                        vm.regs.reserve(apply_len + rcnt)
+                                        for ci in 0..apply_len {
+                                            let ev = vm.heap.objects[apply_obj_idx].elements[ci]
+                                            vm.regs.push(ev)
+                                        }
+                                        let nbase = vm.regs.len()
+                                        let cn = if apply_len < pcnt { apply_len } else { pcnt }
+                                        if cn > rcnt { cn = rcnt }
+                                        for ci in 0..cn {
+                                            let av = vm.regs[a_start + ci]
+                                            vm.regs.push(av)
+                                        }
+                                        let undef = Val.undefined()
+                                        for _ in cn..rcnt {
+                                            vm.regs.push(undef)
+                                        }
+                                        vm.frames.push(CallFrame {
+                                            func_idx: tfidx
+                                            closure_obj: toid
+                                            base_reg: nbase
+                                            regs_restore: r_restore
+                                            pc: 0
+                                            this_val: bthis
+                                            new_target: Val.undefined()
+                                            argc: apply_len.to_u32()
+                                            arg_vals_start: a_start
+                                            is_ctor: false
+                                            discard_ret: false
+                                            ret_reg: ins.a()
+                                            try_base: vm.try_stack.len()
+                                            with_base: vm.with_stack.len()
+                                            arguments_obj: NO_OBJ
+                                        })
+                                        vm.frame_super_called.push(false)
+                                        cur_fidx = vm.frames.len() - 1
+                                        func_idx = tfu
+                                        base = nbase
+                                        code_len = vm.funcs[func_idx].code.len()
+                                        has_ics = vm.ics[func_idx].len() > 0
+                                        pc = 0
+                                        continue
+                                    }
+                                }
+                            } else if fast_ok && tkind == .NativeFn {
+                                let tfn_id = vm.heap.native_fns[vm.heap.objects[toidx].extra_id.to_u64()].fn_id
+                                inner_uniq_reg = NO_REG
+                                vm.frames[cur_fidx].pc = (pc + 1).to_u32()
+                                let r_restore = vm.regs.len()
+                                if apply_len > 0 {
+                                    vm.regs.reserve(apply_len)
+                                    for ci in 0..apply_len {
+                                        let ev = vm.heap.objects[apply_obj_idx].elements[ci]
+                                        vm.regs.push(ev)
+                                    }
+                                }
+                                let cres = try vm_call_native_from_regs(mut vm, tfn_id, call_this, r_restore, apply_len.to_u32(), false)
+                                if vm.regs.len() > r_restore { vm.regs.truncate(r_restore) }
+                                match cres {
+                                    .Ok(v) => {
+                                        vm.regs[base + ins.a().to_u64()] = v
+                                        pc += 1
+                                        if vm.heap.gc_pending || vm.heap.strings.gc_pending {
+                                            vm_maybe_gc(mut vm)
+                                        }
+                                        continue
+                                    }
+                                    .Err(e) => {
+                                        if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
+                                        sync_pc = false
+                                        break
+                                    }
+                                }
+                            }
+                            break
+                        }
+                        if fn_id == NATIVE_ID_ARR_IS_ARRAY && argc == 1 {
+                            let av = vm.regs[base + ins.c().to_u64()]
+                            if !av.is_object() {
+                                if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                                vm.regs[base + ins.a().to_u64()] = Val.bool(false)
+                                pc += 1
+                                continue
+                            }
+                            let ak = vm.heap.objects[av.as_id().to_u64()].kind
+                            if ak != .Proxy {
+                                if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                                vm.regs[base + ins.a().to_u64()] = Val.bool(ak == .Array)
+                                pc += 1
+                                continue
+                            }
+                        }
+                        if fn_id == 31 && argc == 1 {
+                            // Fast inline `Object.create(proto)` (1-arg, e.g. `Object.create(null)` in Express).
+                            let pv = vm.regs[base + ins.c().to_u64()]
+                            if pv.is_null() || pv.is_object() {
+                                let pid = if pv.is_null() { NO_OBJ } else { pv.as_id() }
+                                let nobj = vm.heap.alloc_obj(pid, .Plain)
+                                if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                                vm.regs[base + ins.a().to_u64()] = Val.object(nobj)
+                                pc += 1
+                                if vm.heap.gc_pending || vm.heap.strings.gc_pending {
+                                    vm.frames[cur_fidx].pc = pc.to_u32()
+                                    vm_maybe_gc(mut vm)
+                                }
+                                continue
+                            }
+                        }
+                        if fn_id == NATIVE_ID_OBJ_SET_PROTO && argc == 2 {
+                            // Fast inline non-Proxy `Object.setPrototypeOf(obj, proto)` (hot in Express app.handle!).
+                            let ab = base + ins.c().to_u64()
+                            let ov = vm.regs[ab]
+                            let pv = vm.regs[ab + 1]
+                            if ov.is_object() && (pv.is_null() || pv.is_object()) {
+                                let o_id = ov.as_id()
+                                let o_idx = o_id.to_u64()
+                                if o_id != vm.heap.object_proto
+                                    && vm.heap.objects[o_idx].kind != .Proxy
+                                    && vm.heap.objects[o_idx].extensible
+                                {
+                                    let new_p = if pv.is_null() { NO_OBJ } else { pv.as_id() }
+                                    if vm.heap.objects[o_idx].proto == new_p {
+                                        if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                                        vm.regs[base + ins.a().to_u64()] = ov
+                                        pc += 1
+                                        continue
+                                    }
+                                    let cur = new_p
+                                    let d: u32 = 0
+                                    let ok_fast = true
+                                    while cur != NO_OBJ && d < 32 {
+                                        if cur == o_id || vm.heap.objects[cur.to_u64()].kind == .Proxy {
+                                            ok_fast = false
+                                            break
+                                        }
+                                        cur = vm.heap.objects[cur.to_u64()].proto
+                                        d += 1
+                                    }
+                                    if ok_fast && cur == NO_OBJ {
+                                        vm.heap.objects[o_idx].proto = new_p
+                                        if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                                        vm.regs[base + ins.a().to_u64()] = ov
+                                        pc += 1
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                        if fn_id == 246 && argc == 0 {
+                            // Fast ASCII `String.prototype.toLowerCase()` (zero alloc if already lowercase!).
+                            let this_s = vm.regs[base + this_reg]
+                            if this_s.is_string() {
+                                let su = this_s.as_id().to_u64()
+                                if vm.heap.strings.items[su].is_ascii {
+                                    let blen = vm.heap.strings.items[su].bytes.len()
+                                    let has_upper = false
+                                    for bi in 0..blen {
+                                        let ch = vm.heap.strings.items[su].bytes[bi]
+                                        if ch >= 65 && ch <= 90 {
+                                            has_upper = true
+                                            break
+                                        }
+                                    }
+                                    if !has_upper {
+                                        if ins.a() == inner_uniq_reg || this_reg == inner_uniq_reg.to_u64() { inner_uniq_reg = NO_REG }
+                                        vm.regs[base + ins.a().to_u64()] = this_s
+                                        pc += 1
+                                        continue
+                                    }
+                                    if blen <= 128 {
+                                        let lbuf: [u8; 128] = [0; 128]
+                                        for bi in 0..blen {
+                                            let ch = vm.heap.strings.items[su].bytes[bi]
+                                            lbuf[bi] = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+                                        }
+                                        let low_sid = vm.heap.strings.alloc_ephemeral_ascii(lbuf[0..blen])
+                                        if ins.a() == inner_uniq_reg || this_reg == inner_uniq_reg.to_u64() { inner_uniq_reg = NO_REG }
+                                        vm.regs[base + ins.a().to_u64()] = Val.string(low_sid)
+                                        pc += 1
+                                        if vm.heap.strings.gc_pending {
+                                            vm.frames[cur_fidx].pc = pc.to_u32()
+                                            vm_maybe_gc(mut vm)
+                                        }
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                        if fn_id == 197 && (argc == 1 || argc == 2) && !vm.heap.proto_has_indexed_prop {
+                            // Dense `Array.prototype.forEach(cb, thisArg)` without bumping `native_depth`
+                            // so GC can run cleanly during large module-init loops (e.g. mime-types populateMaps)!
+                            let arr_v = vm.regs[base + this_reg]
+                            let ab = base + ins.c().to_u64()
+                            let cb_v = vm.regs[ab]
+                            if arr_v.is_object() && cb_v.is_object() {
+                                let aoid = arr_v.as_id()
+                                let aoidx = aoid.to_u64()
+                                let cboid = cb_v.as_id()
+                                let cboidx = cboid.to_u64()
+                                if vm.heap.objects[aoidx].kind == .Array
+                                    && vm.heap.objects[aoidx].shape_id == SHAPE_EMPTY
+                                    && vm.heap.objects[aoidx].proto == vm.heap.array_proto
+                                    && vm.heap.objects[vm.heap.array_proto.to_u64()].elements.len() == 0
+                                    && vm.heap.objects[vm.heap.object_proto.to_u64()].elements.len() == 0
+                                    && vm.heap.objects[cboidx].kind == .Function
+                                {
+                                    let cbcid = vm.heap.objects[cboidx].extra_id.to_u64()
+                                    let cbfidx = vm.heap.closures[cbcid].func_idx
+                                    let cbfu = cbfidx.to_u64()
+                                    if !vm.funcs[cbfu].is_generator && !vm.funcs[cbfu].is_async
+                                        && !(cbfu < vm.ctor_flags.len() && (vm.ctor_flags[cbfu] & 1) != 0)
+                                    {
+                                        let cb_this = if argc == 2 { vm.regs[ab + 1] } else { Val.undefined() }
+                                        let flen = vm.heap.objects[aoidx].array_len.to_u64()
+                                        inner_uniq_reg = NO_REG
+                                        vm.frames[cur_fidx].pc = (pc + 1).to_u32()
+                                        let fe_err: Option<JsThrow> = .None
+                                        let fe_i: u64 = 0
+                                        while fe_i < flen {
+                                            if fe_i < vm.heap.objects[aoidx].elements.len() {
+                                                let ev = vm.heap.objects[aoidx].elements[fe_i]
+                                                if !ev.is_hole() {
+                                                    let fe_depth = vm.frames.len()
+                                                    let pr = try vm_push_js_frame(
+                                                        mut vm, cbfidx, cboid, cb_this, Val.undefined(),
+                                                        [ev, Val.int32(fe_i.to_i32()), arr_v], false, 0,
+                                                    )
+                                                    match pr {
+                                                        .Ok(_) => {
+                                                            let rr = try vm_run_frames(mut vm, fe_depth)
+                                                            if rr is .Err(e) {
+                                                                fe_err = .Some(e)
+                                                                break
+                                                            }
+                                                        }
+                                                        .Err(e) => {
+                                                            fe_err = .Some(e)
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if vm.heap.gc_pending || vm.heap.strings.gc_pending {
+                                                vm_maybe_gc(mut vm)
+                                            }
+                                            fe_i += 1
+                                        }
+                                        if fe_err is .Some(e) {
+                                            if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
+                                            sync_pc = false
+                                            break
+                                        }
+                                        vm.regs[base + ins.a().to_u64()] = Val.undefined()
+                                        pc += 1
+                                        continue
+                                    }
+                                }
+                            }
                         }
                         if inner_uniq_reg != NO_REG {
                             let ur = inner_uniq_reg.to_u32()
@@ -18128,21 +20087,47 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 }
             }
             vm.funcs[func_idx].backedge_count += 1
+            vm_ensure_func_ics(mut vm, func_idx)
             let header_pc = ins.imm_u32()
             vm.frames[cur_fidx].pc = header_pc
-            if allow_jit && vm.jit_enabled && vm.node.process_deadline_ns == 0 && std.os.target() is .MacOs && vm.step_limit == 0 {
+            if vm.jit_enabled && vm.node.process_deadline_ns == 0 && vm.step_limit == 0 {
                 let osr_key: u64 = (func_idx << 32) | pc
                 if osr_key != last_rej_osr {
-                    if vm.jit_osr_loops.lookup(osr_key) is .Some(cached_opt) {
-                        if cached_opt.is_some() {
-                            return .JitOsr { cur_fidx, func_idx, base, header_pc, backedge_pc: pc.to_u32() }
+                    if allow_jit && std.os.target() is .MacOs {
+                        let arm_state: i32 = match vm.jit_osr_loops.lookup(osr_key) {
+                            .Some(co) => if co.is_some() { 1 } else { -1 }
+                            .None => 0
                         }
-                        last_rej_osr = osr_key
-                    } else {
-                        let cnt: u32 = (vm.jit_backedge_counts.lookup(osr_key) ?? 0) + 1
-                        vm.jit_backedge_counts.insert(osr_key, cnt)
-                        if cnt >= 2 {
+                        let nat_state: i32 = match vm.native_osr_index.lookup(osr_key) {
+                            .Some(ni) => if ni >= 0 { 1 } else { -1 }
+                            .None => 0
+                        }
+                        if arm_state > 0 || nat_state > 0 {
                             return .JitOsr { cur_fidx, func_idx, base, header_pc, backedge_pc: pc.to_u32() }
+                        } else if arm_state < 0 && nat_state < 0 {
+                            last_rej_osr = osr_key
+                        } else {
+                            let cnt: u32 = (vm.jit_backedge_counts.lookup(osr_key) ?? 0) + 1
+                            vm.jit_backedge_counts.insert(osr_key, cnt)
+                            if cnt >= 2 {
+                                return .JitOsr { cur_fidx, func_idx, base, header_pc, backedge_pc: pc.to_u32() }
+                            }
+                        }
+                    } else {
+                        let nat_state: i32 = match vm.native_osr_index.lookup(osr_key) {
+                            .Some(ni) => if ni >= 0 { 1 } else { -1 }
+                            .None => 0
+                        }
+                        if nat_state > 0 {
+                            let _ = vm_try_native_osr_backedge(mut vm, cur_fidx, func_idx, base, header_pc, pc.to_u32(), entry_frame_depth)?
+                        } else if nat_state < 0 {
+                            last_rej_osr = osr_key
+                        } else {
+                            let cnt: u32 = (vm.jit_backedge_counts.lookup(osr_key) ?? 0) + 1
+                            vm.jit_backedge_counts.insert(osr_key, cnt)
+                            if cnt >= 2 {
+                                let _ = vm_try_native_osr_backedge(mut vm, cur_fidx, func_idx, base, header_pc, pc.to_u32(), entry_frame_depth)?
+                            }
                         }
                     }
                 }
@@ -18725,14 +20710,18 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 let oid = obj_val.as_id()
                 let oidx = oid.to_u64()
                 let shape_id = vm.heap.objects[oidx].shape_id
+                let has_func_ics = ic_idx < vm.ics[func_idx].len()
+                if has_func_ics {
                 let ic = vm.ics[func_idx][ic_idx]
                 if ic.shape_id == shape_id {
                     let ic_holder = ic.holder_obj
                     if ic_holder == NO_OBJ && ic.kind == IC_KIND_DATA {
-                        let ic_slot = ic.slot.to_u64()
-                        if ic_slot < vm.heap.objects[oidx].slots.len() {
-                            vm.regs[base + ins.a().to_u64()] = vm.heap.objects[oidx].slots[ic_slot]
-                            continue
+                        if ic.mid_shape_id == NO_SHAPE || ic.mid_shape_id == vm.heap.dict_epoch {
+                            let ic_slot = ic.slot.to_u64()
+                            if ic_slot < vm.heap.objects[oidx].slots.len() {
+                                vm.regs[base + ins.a().to_u64()] = vm.heap.objects[oidx].slots[ic_slot]
+                                continue
+                            }
                         }
                     } else if ic.kind == IC_KIND_PROTO_MISSING && vm.heap.objects[oidx].proto == ic.proto_obj {
                         let miss_ok = if ic.proto_obj == NO_OBJ {
@@ -18752,6 +20741,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         }
                     } else if ic_holder != NO_OBJ && vm.heap.objects[oidx].proto == ic.proto_obj
                         && (ic.kind == IC_KIND_DATA || ic.kind == IC_KIND_PROTO_GETTER || ic.kind == IC_KIND_PROTO_JS_GETTER)
+                        && (ic.mid_shape_id == NO_SHAPE || ic.mid_shape_id == vm.heap.dict_epoch)
                     {
                         let hidx = ic_holder.to_u64()
                         let chain_ok = if ic.mid_obj == NO_OBJ {
@@ -18817,6 +20807,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         }
                     }
                 }
+                }
                 let str_id = vm.funcs[func_idx].ic_keys[ic_idx]
                 let kind = vm.heap.objects[oidx].kind
                 if kind == .Array {
@@ -18839,8 +20830,23 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     let pkey = prop_key_str(str_id)
                     if kind != .TypedArray && vm.heap.shapes.find(shape_id, pkey) is .Some(entry) {
                         if (entry.attrs & ATTR_ACCESSOR) == 0 && entry.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
-                            if vm.heap.shapes.shapes[shape_id.to_u64()].parent != NO_SHAPE {
-                                vm.ics[func_idx][ic_idx] = VmPropIc.own(shape_id, entry.slot)
+                            if has_func_ics {
+                                if vm.heap.shapes.shapes[shape_id.to_u64()].parent != NO_SHAPE {
+                                    vm.ics[func_idx][ic_idx] = VmPropIc.own(shape_id, entry.slot)
+                                } else {
+                                    vm.ics[func_idx][ic_idx] = VmPropIc {
+                                        shape_id
+                                        slot: entry.slot
+                                        proto_obj: NO_OBJ
+                                        holder_obj: NO_OBJ
+                                        holder_shape_id: NO_SHAPE
+                                        mid_obj: NO_OBJ
+                                        mid_shape_id: vm.heap.dict_epoch
+                                        kind: IC_KIND_DATA
+                                        getter_fn_id: NO_OBJ
+                                        accessor_epoch: 0
+                                    }
+                                }
                             }
                             vm.regs[base + ins.a().to_u64()] = vm.heap.objects[oidx].slots[entry.slot.to_u64()]
                             continue
@@ -18855,7 +20861,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         // Deep prototype-chain IC population (depths 1..=6: data methods, native getters, & missing props).
                         let p1 = vm.heap.objects[oidx].proto
                         if p1 == NO_OBJ {
-                            if vm_shape_cacheable(vm.heap, shape_id) && kind != .TypedArray {
+                            if has_func_ics && vm_shape_cacheable(vm.heap, shape_id) && kind != .TypedArray {
                                 vm.ics[func_idx][ic_idx] = VmPropIc {
                                     shape_id
                                     slot: 0
@@ -18877,6 +20883,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         let depth: u64 = 0
                         let cur_p = p1
                         let all_cacheable = vm_shape_cacheable(vm.heap, shape_id)
+                        let has_global_in_chain = oid == vm.heap.global_obj
                         let walked_ok = true
                         let handled_proto = false
                         while cur_p != NO_OBJ && depth < 6 {
@@ -18890,6 +20897,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                 walked_ok = false
                                 break
                             }
+                            if cur_p == vm.heap.global_obj {
+                                has_global_in_chain = true
+                            }
                             let cshape = vm.heap.objects[cidx].shape_id
                             if !vm_shape_cacheable(vm.heap, cshape) {
                                 all_cacheable = false
@@ -18899,8 +20909,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             depth += 1
                             if vm.heap.shapes.find(cshape, pkey) is .Some(pe) {
                                 if pe.slot.to_u64() < vm.heap.objects[cidx].slots.len() {
+                                    let proto_ic_epoch = if all_cacheable { NO_SHAPE } else { vm.heap.dict_epoch }
                                     if (pe.attrs & ATTR_ACCESSOR) == 0 {
-                                        if all_cacheable {
+                                        if has_func_ics && (all_cacheable || !has_global_in_chain) {
                                             let mid_id = if depth == 1 {
                                                 NO_OBJ
                                             } else {
@@ -18917,7 +20928,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                                 holder_obj: cur_p
                                                 holder_shape_id: cshape
                                                 mid_obj: mid_id
-                                                mid_shape_id: NO_SHAPE
+                                                mid_shape_id: proto_ic_epoch
                                                 kind: IC_KIND_DATA
                                                 getter_fn_id: NO_OBJ
                                                 accessor_epoch: 0
@@ -18941,7 +20952,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                                             && !vm.funcs[gfu].is_async
                                                             && !(gfu < vm.ctor_flags.len() && (vm.ctor_flags[gfu] & 1) != 0)
                                                         {
-                                                            if all_cacheable {
+                                                            if has_func_ics && (all_cacheable || !has_global_in_chain) {
                                                                 let mid_id = if depth == 1 {
                                                                     NO_OBJ
                                                                 } else {
@@ -18958,7 +20969,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                                                     holder_obj: cur_p
                                                                     holder_shape_id: cshape
                                                                     mid_obj: mid_id
-                                                                    mid_shape_id: NO_SHAPE
+                                                                    mid_shape_id: proto_ic_epoch
                                                                     kind: IC_KIND_PROTO_JS_GETTER
                                                                     getter_fn_id: g.as_id()
                                                                     accessor_epoch: vm.heap.accessor_epoch
@@ -18976,7 +20987,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                                         let nid = vm.heap.objects[goid].extra_id.to_u64()
                                                         let gfn_id = vm.heap.native_fns[nid].fn_id
                                                         if gfn_id < 0xFFFF_0000 {
-                                                            if all_cacheable {
+                                                            if has_func_ics && (all_cacheable || !has_global_in_chain) {
                                                                 let mid_id = if depth == 1 {
                                                                     NO_OBJ
                                                                 } else {
@@ -18993,7 +21004,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                                                     holder_obj: cur_p
                                                                     holder_shape_id: cshape
                                                                     mid_obj: mid_id
-                                                                    mid_shape_id: NO_SHAPE
+                                                                    mid_shape_id: proto_ic_epoch
                                                                     kind: IC_KIND_PROTO_GETTER
                                                                     getter_fn_id: gfn_id
                                                                     accessor_epoch: vm.heap.accessor_epoch
@@ -19033,7 +21044,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         if handled_proto {
                             continue
                         }
-                        if walked_ok && cur_p == NO_OBJ && depth >= 1 && all_cacheable && kind != .TypedArray {
+                        if has_func_ics && walked_ok && cur_p == NO_OBJ && depth >= 1 && all_cacheable && kind != .TypedArray {
                             let mid_id = if depth == 1 {
                                 NO_OBJ
                             } else {
@@ -19078,15 +21089,17 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
             let obj_val = vm.regs[base + ins.a().to_u64()]
             let val = vm.regs[base + ins.b().to_u64()]
             let ic_idx = ins.c().to_u64()
+            let has_set_ics = ic_idx < vm.ics[func_idx].len()
             let pre_shape: u32 = NO_SHAPE
             let pre_slots_len: u64 = 0
             if obj_val.is_object() {
                 let oid = obj_val.as_id()
                 let oidx = oid.to_u64()
-                let ic = vm.ics[func_idx][ic_idx]
                 let shape_id = vm.heap.objects[oidx].shape_id
                 pre_shape = shape_id
                 pre_slots_len = vm.heap.objects[oidx].slots.len()
+                if has_set_ics {
+                let ic = vm.ics[func_idx][ic_idx]
                 if ic.shape_id == shape_id {
                     if ic.kind == IC_KIND_DATA && ic.holder_obj == NO_OBJ && ic.slot.to_u64() < pre_slots_len {
                         vm.heap.objects[oidx].slots[ic.slot.to_u64()] = val
@@ -19115,13 +21128,14 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         }
                     }
                 }
+                }
             }
             let str_id = vm.funcs[func_idx].ic_keys[ic_idx]
             let is_strict = ins.flags() != 0
             let res = try vm_set_prop_key(mut vm, obj_val, prop_key_str(str_id), val, is_strict)
             match res {
                 .Ok(_) => {
-                    if obj_val.is_object() {
+                    if has_set_ics && obj_val.is_object() {
                         let oid = obj_val.as_id()
                         let oidx = oid.to_u64()
                         let kind = vm.heap.objects[oidx].kind
@@ -19311,7 +21325,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     vm.uniq_global_key = NO_OBJ
                 }
             }
-            if vm.with_stack.len() == 0 {
+            if vm.with_stack.len() == 0 && ic_idx < vm.ics[func_idx].len() {
                 let ic = vm.ics[func_idx][ic_idx]
                 if ic.kind == IC_KIND_GLOBAL_LEX && ic.accessor_epoch == vm.global_lex_epoch {
                     let v = vm.global_lex_vals[ic.slot.to_u64()]
@@ -19319,7 +21333,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         vm.regs[base + ins.a().to_u64()] = v
                         continue
                     }
-                } else if ic.kind == IC_KIND_GLOBAL_OBJ && ic.accessor_epoch == vm.global_lex_epoch {
+                } else if ic.kind == IC_KIND_GLOBAL_OBJ && ic.accessor_epoch == vm.global_lex_epoch
+                    && (ic.mid_shape_id == NO_SHAPE || ic.mid_shape_id == vm.heap.dict_epoch)
+                {
                     let gidx = vm.heap.global_obj.to_u64()
                     if ic.shape_id == vm.heap.objects[gidx].shape_id && ic.slot.to_u64() < vm.heap.objects[gidx].slots.len() {
                         vm.regs[base + ins.a().to_u64()] = vm.heap.objects[gidx].slots[ic.slot.to_u64()]
@@ -20075,7 +22091,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         vm.uniq_global_key = NO_OBJ
                     }
                 }
-                if vm.with_stack.len() == 0 {
+                if vm.with_stack.len() == 0 && ic_idx < vm.ics[func_idx].len() {
                     let ic = vm.ics[func_idx][ic_idx]
                     if ic.kind == IC_KIND_GLOBAL_LEX && ic.accessor_epoch == vm.global_lex_epoch && ic.holder_shape_id == 0 {
                         let su = ic.slot.to_u64()
@@ -20084,7 +22100,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             vm.global_lex_dirty = true
                             continue
                         }
-                    } else if ic.kind == IC_KIND_GLOBAL_OBJ && ic.accessor_epoch == vm.global_lex_epoch && ic.holder_shape_id == 1 {
+                    } else if ic.kind == IC_KIND_GLOBAL_OBJ && ic.accessor_epoch == vm.global_lex_epoch && ic.holder_shape_id == 1
+                        && (ic.mid_shape_id == NO_SHAPE || ic.mid_shape_id == vm.heap.dict_epoch)
+                    {
                         let gidx = vm.heap.global_obj.to_u64()
                         if ic.shape_id == vm.heap.objects[gidx].shape_id && ic.slot.to_u64() < vm.heap.objects[gidx].slots.len() {
                             vm.heap.objects[gidx].slots[ic.slot.to_u64()] = val
@@ -20225,7 +22243,8 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 let str_id = vm.funcs[func_idx].ic_keys[ic_idx]
                 let _ = vm.heap.define_own_data_prop(obj_id, prop_key_str(str_id), val, ATTR_DEFAULT)
                 let new_shape = vm.heap.objects[oidx].shape_id
-                if new_shape != old_shape
+                if ic_idx < vm.ics[func_idx].len()
+                    && new_shape != old_shape
                     && vm_shape_cacheable(vm.heap, old_shape)
                     && vm_shape_cacheable(vm.heap, new_shape)
                     && vm.heap.shapes.shapes[new_shape.to_u64()].parent == old_shape
