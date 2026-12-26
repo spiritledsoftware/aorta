@@ -24,6 +24,8 @@ const TARGETS = [
     pkgName: "@spiritledsoftware/aorta-darwin-arm64",
     os: ["darwin"],
     cpu: ["arm64"],
+    archiveExt: "tar.gz",
+    binName: "aorta",
     label: "macOS (Apple Silicon / arm64)",
   },
   {
@@ -32,6 +34,8 @@ const TARGETS = [
     pkgName: "@spiritledsoftware/aorta-linux-x64",
     os: ["linux"],
     cpu: ["x64"],
+    archiveExt: "tar.gz",
+    binName: "aorta",
     label: "Linux (x86_64)",
   },
   {
@@ -40,18 +44,30 @@ const TARGETS = [
     pkgName: "@spiritledsoftware/aorta-linux-arm64",
     os: ["linux"],
     cpu: ["arm64"],
+    archiveExt: "tar.gz",
+    binName: "aorta",
     label: "Linux (arm64 / aarch64)",
+  },
+  {
+    triple: "x86_64-pc-windows-msvc",
+    dirName: "aorta-win32-x64",
+    pkgName: "@spiritledsoftware/aorta-win32-x64",
+    os: ["win32"],
+    cpu: ["x64"],
+    archiveExt: "zip",
+    binName: "aorta.exe",
+    label: "Windows (x64)",
   },
 ];
 
 function usage() {
   process.stderr.write(
-    "Usage: node scripts/stage-npm.mjs --version <ver> --dist <tarballs-dir> --out <staging-dir>\n"
+    "Usage: node scripts/stage-npm.mjs --version <ver> --dist <archives-dir> --out <staging-dir> [--allow-missing-targets]\n"
   );
 }
 
 function parseArgs(argv) {
-  const opts = { version: "", dist: "", out: "" };
+  const opts = { version: "", dist: "", out: "", allowMissingTargets: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
@@ -69,6 +85,8 @@ function parseArgs(argv) {
       opts.out = argv[++i];
     } else if (arg.startsWith("--out=")) {
       opts.out = arg.slice("--out=".length);
+    } else if (arg === "--allow-missing-targets") {
+      opts.allowMissingTargets = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -88,11 +106,34 @@ function parseArgs(argv) {
     version,
     distDir: resolve(opts.dist),
     outDir: resolve(opts.out),
+    allowMissingTargets: opts.allowMissingTargets,
   };
 }
 
+function extractArchive(archivePath, archiveExt, destDir) {
+  if (archiveExt === "tar.gz") {
+    execFileSync("tar", ["-xzf", archivePath, "-C", destDir], { stdio: "inherit" });
+    return;
+  }
+  if (archiveExt === "zip") {
+    try {
+      execFileSync("unzip", ["-q", archivePath, "-d", destDir], { stdio: "inherit" });
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        execFileSync("python3", ["-m", "zipfile", "-e", archivePath, destDir], {
+          stdio: "inherit",
+        });
+      } else {
+        throw err;
+      }
+    }
+    return;
+  }
+  throw new Error(`Unsupported archive format: ${archiveExt}`);
+}
+
 function main() {
-  const { version, distDir, outDir } = parseArgs(process.argv.slice(2));
+  const { version, distDir, outDir, allowMissingTargets } = parseArgs(process.argv.slice(2));
   const licensePath = join(REPO_ROOT, "LICENSE");
   const mainPkgSrcDir = join(REPO_ROOT, "npm", "aorta");
   const mainPkgJsonPath = join(mainPkgSrcDir, "package.json");
@@ -105,15 +146,24 @@ function main() {
     }
   }
 
-  // Verify all 3 release tarballs exist before staging anything so we never emit partial packages.
-  const tarballs = TARGETS.map((target) => {
+  // Require all 4 release archives by default so releases never ship partial npm packages.
+  const archives = [];
+  for (const target of TARGETS) {
     const archiveBase = `aorta-v${version}-${target.triple}`;
-    const tarballPath = join(distDir, `${archiveBase}.tar.gz`);
-    if (!existsSync(tarballPath)) {
-      throw new Error(`Missing release tarball: ${tarballPath}`);
+    const archivePath = join(distDir, `${archiveBase}.${target.archiveExt}`);
+    if (!existsSync(archivePath)) {
+      if (allowMissingTargets) {
+        process.stderr.write(`stage-npm: skipping missing target archive (${archivePath})\n`);
+        continue;
+      }
+      throw new Error(`Missing release archive: ${archivePath}`);
     }
-    return { target, archiveBase, tarballPath };
-  });
+    archives.push({ target, archiveBase, archivePath });
+  }
+
+  if (archives.length === 0) {
+    throw new Error(`No release archives found in ${distDir}`);
+  }
 
   mkdirSync(outDir, { recursive: true });
   const extractTmp = mkdtempSync(join(tmpdir(), "aorta-stage-npm-"));
@@ -121,21 +171,23 @@ function main() {
   try {
     const mainTemplate = JSON.parse(readFileSync(mainPkgJsonPath, "utf8"));
 
-    for (const { target, archiveBase, tarballPath } of tarballs) {
+    for (const { target, archiveBase, archivePath } of archives) {
       const targetExtractDir = join(extractTmp, target.dirName);
       mkdirSync(targetExtractDir, { recursive: true });
-      execFileSync("tar", ["-xzf", tarballPath, "-C", targetExtractDir], { stdio: "inherit" });
+      extractArchive(archivePath, target.archiveExt, targetExtractDir);
 
-      const extractedBin = join(targetExtractDir, archiveBase, "bin", "aorta");
+      const extractedBin = join(targetExtractDir, archiveBase, "bin", target.binName);
       if (!existsSync(extractedBin)) {
-        throw new Error(`Tarball ${tarballPath} does not contain ${archiveBase}/bin/aorta`);
+        throw new Error(
+          `Archive ${archivePath} does not contain ${archiveBase}/bin/${target.binName}`
+        );
       }
 
       const pkgOutDir = join(outDir, target.dirName);
       rmSync(pkgOutDir, { recursive: true, force: true });
       mkdirSync(join(pkgOutDir, "bin"), { recursive: true });
 
-      const stagedBin = join(pkgOutDir, "bin", "aorta");
+      const stagedBin = join(pkgOutDir, "bin", target.binName);
       copyFileSync(extractedBin, stagedBin);
       chmodSync(stagedBin, 0o755);
       copyFileSync(licensePath, join(pkgOutDir, "LICENSE"));
@@ -185,7 +237,9 @@ function main() {
     copyFileSync(mainReadmeSrcPath, join(mainOutDir, "README.md"));
     copyFileSync(licensePath, join(mainOutDir, "LICENSE"));
 
-    process.stdout.write(`Staged 4 npm packages for version ${version} into ${outDir}\n`);
+    process.stdout.write(
+      `Staged ${archives.length + 1} npm packages for version ${version} into ${outDir}\n`
+    );
   } finally {
     rmSync(extractTmp, { recursive: true, force: true });
   }

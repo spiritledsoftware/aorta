@@ -22,8 +22,9 @@ Prebuilt binaries are installed automatically via platform-specific optional dep
 - macOS Apple Silicon (`darwin-arm64`)
 - Linux x86_64 (`linux-x64`)
 - Linux arm64 (`linux-arm64`)
+- Windows x64 (`win32-x64`)
 
-Intel macOS (`darwin-x64`) and Windows are not currently prebuilt (Blood `v0.0.23` has no Intel macOS toolchain and the JIT memory layer targets POSIX).
+Intel macOS (`darwin-x64`) and Windows arm64 are not currently prebuilt (Blood `v0.0.23` has no Intel macOS or Windows arm64 toolchain).
 
 To point the CLI shim at a custom binary, set `AORTA_BINARY_PATH=/path/to/aorta`.
 
@@ -35,7 +36,13 @@ To point the CLI shim at a custom binary, set `AORTA_BINARY_PATH=/path/to/aorta`
 curl -fsSL https://aorta.spiritledsoftware.com/install.sh | sh
 ```
 
-**Homebrew:**
+**PowerShell installer (Windows x64):**
+
+```powershell
+irm https://aorta.spiritledsoftware.com/install.ps1 | iex
+```
+
+**Homebrew (macOS Apple Silicon / Linux):**
 
 ```sh
 brew install spiritledsoftware/tap/aorta

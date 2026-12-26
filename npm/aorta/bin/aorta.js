@@ -6,9 +6,10 @@ const { spawnSync } = require("node:child_process");
 const DOCS_URL = "https://aorta.spiritledsoftware.com/docs/getting-started/";
 
 const PLATFORM_PACKAGES = {
-  "darwin-arm64": "@spiritledsoftware/aorta-darwin-arm64",
-  "linux-x64": "@spiritledsoftware/aorta-linux-x64",
-  "linux-arm64": "@spiritledsoftware/aorta-linux-arm64",
+  "darwin-arm64": { pkg: "@spiritledsoftware/aorta-darwin-arm64", bin: "bin/aorta" },
+  "linux-x64": { pkg: "@spiritledsoftware/aorta-linux-x64", bin: "bin/aorta" },
+  "linux-arm64": { pkg: "@spiritledsoftware/aorta-linux-arm64", bin: "bin/aorta" },
+  "win32-x64": { pkg: "@spiritledsoftware/aorta-win32-x64", bin: "bin/aorta.exe" },
 };
 
 function fail(message) {
@@ -31,8 +32,8 @@ function resolveBinaryPath() {
   }
 
   const key = `${platform}-${arch}`;
-  const pkg = PLATFORM_PACKAGES[key];
-  if (!pkg) {
+  const entry = PLATFORM_PACKAGES[key];
+  if (!entry) {
     const supported = Object.keys(PLATFORM_PACKAGES).join(", ");
     fail(
       `unsupported platform "${platform}/${arch}". Supported platforms: ${supported}.\n` +
@@ -41,14 +42,14 @@ function resolveBinaryPath() {
   }
 
   try {
-    return require.resolve(`${pkg}/bin/aorta`);
+    return require.resolve(`${entry.pkg}/${entry.bin}`);
   } catch (err) {
     if (err && err.code === "MODULE_NOT_FOUND") {
       fail(
-        `platform binary package "${pkg}" is not installed.\n` +
+        `platform binary package "${entry.pkg}" is not installed.\n` +
           `This usually happens if optional dependencies were skipped (e.g. --no-optional or --omit=optional).\n` +
-          `Reinstall without skipping optional dependencies, install "${pkg}" directly, set AORTA_BINARY_PATH, ` +
-          `or use the curl/Homebrew installer at ${DOCS_URL}`
+          `Reinstall without skipping optional dependencies, install "${entry.pkg}" directly, set AORTA_BINARY_PATH, ` +
+          `or use the curl/PowerShell/Homebrew installer at ${DOCS_URL}`
       );
     }
     throw err;
