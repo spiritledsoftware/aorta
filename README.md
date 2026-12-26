@@ -1,5 +1,8 @@
 # Aorta
 
+[![CI](https://github.com/spiritledsoftware/aorta/actions/workflows/ci.yml/badge.svg)](https://github.com/spiritledsoftware/aorta/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Aorta** (`aorta`) is a full **JavaScript, TypeScript, WebAssembly, and Node.js-compatible runtime** written in 100% pure [Blood](https://github.com/anomalyco/blood) (`v0.0.23`) — featuring a 64-bit NaN-boxed value representation, hidden classes (`Shape`) with prototype-holder and native-getter inline caches, a register-based bytecode VM with suspendable `async`/`await`, `for await`, generators, and Top-Level `await`, an adaptive mark-sweep GC with ephemeral string & `ArrayBuffer` byte-budget reclamation, an ES2025/ES2026 + ECMA-402 `Intl` standard library, a **pure-Blood ARM64 optimizing JIT + OSR hot-loop compiler** (with 4-pixel / 8-lane NEON 2D vectorization, 4-level leaf-unrolled TRE recursion, 16× integer loop unrolling, and guarded `EventEmitter.emit` OSR inlining), a **pure-Blood RFC 8446 TLS 1.3 + X.509 verifier**, a **pure-Blood TypeScript type-stripper**, a **pure-Blood WebAssembly 1.0 MVP + SIMD engine**, real OS-threaded **`worker_threads.Worker`**, global RFC 6455 **`WebSocket`**, and a full **pure-Blood Node.js runtime**.
 
 - **100.00% Test Suite Compliance:** **`6,360 / 6,360` (`28 / 28` suites at `100.0%`, `0` failures, `0` crashes, `0` timeouts)** across all 3 upstream V8 `mjsunit` suites and all 25 official Node.js test suites
@@ -136,3 +139,15 @@ python3 tools/bench_release.py --runs 5
 python3 tools/bench_vs_node.py --aorta ./target/aorta --runs 5
 python3 tools/bench_vs_jsc.py --aorta ./target/aorta --runs 5
 ```
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup instructions, test commands, and pull request conventions, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community standards.
+
+## Security
+
+Please report security vulnerabilities privately rather than opening a public issue. See [SECURITY.md](SECURITY.md) for reporting instructions and scope.
+
+## License
+
+Aorta is [MIT licensed](LICENSE).
