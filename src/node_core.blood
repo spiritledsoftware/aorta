@@ -2154,6 +2154,16 @@ priv fn nc_emit_process_exit(mut vm: Vm) needs { std.sys.Host } fails { JsThrow 
     }
 }
 
+priv struct NcWorkerStateReport {
+    thread_id: u32
+    parent_thread_id: u32
+    name: str
+    executing_js: bool
+    stack: str
+    resources: Vec<str>
+    unresponsive: bool
+}
+
 priv enum NcWorkerMsg {
     Online
     Message { bytes: Vec<u8> }
@@ -2162,10 +2172,16 @@ priv enum NcWorkerMsg {
     Exit { code: i32 }
     Terminate
     PortClosed
+    DumpState
+    StateReport { reports: Vec<NcWorkerStateReport> }
+    ChildIdBump { next_id: u32 }
 }
 
 priv linear struct NcWorkerThreadArg {
     id: u32
+    parent_thread_id: u32
+    name: str
+    initial_next_worker_id: u32
     script: str
     is_eval: bool
     cwd: str
@@ -2182,15 +2198,103 @@ priv linear struct NcWorkerThreadArg {
     no_deprecation: bool
     throw_deprecation: bool
     pending_deprecation: bool
+    process_deadline_ns: u64
+    process_timeout_label: str
+    process_timeout_worker_stacks: bool
+    post_wr_fd: i32
     from_parent: std.sync.Channel<NcWorkerMsg>
     to_parent: std.sync.Sink<NcWorkerMsg>
 }
 
 priv linear struct NcLiveWorker {
     id: u32
+    parent_thread_id: u32
+    name: str
     thread: std.sys.Thread<()>
     to_worker: std.sync.Sink<NcWorkerMsg>
     from_worker: std.sync.Channel<NcWorkerMsg>
+    post_rd_fd: i32
+    post_rx_buf: Vec<u8>
+    cached_reports: Vec<NcWorkerStateReport>
+}
+
+priv fn nc_wt_make_post_pipe() -> (i32, i32) needs { std.sys.Host } {
+    match try std.sys.Unix.pair_nonblocking() {
+        .Ok((a, b)) => (std.os.into_raw(move a), std.os.into_raw(move b))
+        .Err(_) => (-1, -1)
+    }
+}
+
+priv fn nc_wt_pipe_write_all(fd: i32, data: [u8]) -> bool needs { std.sys.Host } {
+    if fd < 0 { return false }
+    let off: u64 = 0
+    while off < data.len() {
+        match nnc_raw_send_slice(fd, data[off..data.len()]) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                off += n
+            }
+            .Err(_) => return false
+        }
+    }
+    true
+}
+
+priv fn nc_wt_pipe_send_frame(fd: i32, payload: [u8]) -> bool needs { std.sys.Host } {
+    if fd < 0 { return false }
+    let plen = payload.len()
+    let frame: Vec<u8> = Vec.with_capacity<u8>(4 + plen)
+    frame.push((plen & 0xFF).to_u8())
+    frame.push(((plen >> 8) & 0xFF).to_u8())
+    frame.push(((plen >> 16) & 0xFF).to_u8())
+    frame.push(((plen >> 24) & 0xFF).to_u8())
+    for i in 0..plen {
+        frame.push(payload[i])
+    }
+    nc_wt_pipe_write_all(fd, frame.view_of())
+}
+
+priv fn nc_wt_pipe_drain_msgs(fd: i32, mut rx_buf: Vec<u8>) -> Vec<Vec<u8>> needs { std.sys.Host } {
+    let out: Vec<Vec<u8>> = []
+    if fd < 0 { return out }
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        tmp.clear()
+        match nnc_raw_recv_upto(fd, mut tmp, 4096) {
+            .Ok(n) => {
+                if n == 0 { break }
+                let view = tmp.view_of()
+                for i in 0..n {
+                    rx_buf.push(view[i])
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    let pos: u64 = 0
+    while pos + 4 <= rx_buf.len() {
+        let mlen = rx_buf[pos].to_u64()
+            | (rx_buf[pos + 1].to_u64() << 8)
+            | (rx_buf[pos + 2].to_u64() << 16)
+            | (rx_buf[pos + 3].to_u64() << 24)
+        if pos + 4 + mlen > rx_buf.len() { break }
+        let payload: Vec<u8> = Vec.with_capacity<u8>(mlen)
+        for j in 0..mlen {
+            payload.push(rx_buf[pos + 4 + j])
+        }
+        out.push(move payload)
+        pos += 4 + mlen
+    }
+    if pos > 0 {
+        let rem = rx_buf.len() - pos
+        for k in 0..rem {
+            rx_buf[k] = rx_buf[pos + k]
+        }
+        while rx_buf.len() > rem {
+            let _ = try rx_buf.pop()
+        }
+    }
+    out
 }
 
 priv fn nc_wt_push_u32(mut out: Vec<u8>, v: u32) {
@@ -3234,7 +3338,7 @@ priv fn nc_worker_thread_entry(move arg: NcWorkerThreadArg) needs {
 } {
     provide {
         NcWorkerEnv,
-        NcWorkerUnix,
+        std.sys.Unix.Live,
         std.sys.Signals.Test,
         NcWorkerTty,
     } {
@@ -3263,6 +3367,9 @@ priv fn nc_worker_path_to_file_url(abs_path: str) -> str {
 priv fn nc_worker_thread_body(move arg: NcWorkerThreadArg) needs { std.sys.Host, std.sys.Threads } {
     let NcWorkerThreadArg {
         id,
+        parent_thread_id,
+        name,
+        initial_next_worker_id,
         script,
         is_eval,
         cwd,
@@ -3279,6 +3386,10 @@ priv fn nc_worker_thread_body(move arg: NcWorkerThreadArg) needs { std.sys.Host,
         no_deprecation,
         throw_deprecation,
         pending_deprecation,
+        process_deadline_ns,
+        process_timeout_label,
+        process_timeout_worker_stacks,
+        post_wr_fd,
         from_parent,
         to_parent,
     } = move arg
@@ -3292,6 +3403,10 @@ priv fn nc_worker_thread_body(move arg: NcWorkerThreadArg) needs { std.sys.Host,
     vm.node.exec_argv = move exec_argv
     vm.node.is_worker_thread = true
     vm.node.worker_thread_id = id
+    vm.node.worker_parent_thread_id = parent_thread_id
+    vm.node.worker_name = if name.len() > 0 { name } else { "WorkerThread" }
+    vm.node.next_worker_id = if initial_next_worker_id > id { initial_next_worker_id } else { id + 1 }
+    vm.node.worker_parent_post_fd = post_wr_fd
     vm.node.worker_data_bytes = move worker_data
     vm.node.worker_has_data = has_worker_data
     vm.node.worker_parent_port_refed = true
@@ -3303,6 +3418,9 @@ priv fn nc_worker_thread_body(move arg: NcWorkerThreadArg) needs { std.sys.Host,
     vm.node.no_deprecation = no_deprecation
     vm.node.throw_deprecation = throw_deprecation
     vm.node.pending_deprecation = pending_deprecation
+    vm.node.process_deadline_ns = process_deadline_ns
+    vm.node.process_timeout_label = process_timeout_label
+    vm.node.process_timeout_worker_stacks = process_timeout_worker_stacks
     if !is_eval {
         let ep_abs = std.sys.Fs.resolve(script) ?? script.clone()
         vm.node.entrypoint = nc_worker_path_to_file_url(ep_abs)
@@ -3374,6 +3492,26 @@ priv fn nc_worker_thread_body(move arg: NcWorkerThreadArg) needs { std.sys.Host,
     }
 
     let final_code: i32 = 0
+    if vm.node.timeout_triggered {
+        if vm.node.process_timeout_worker_stacks {
+            let self_res = nc_collect_active_resources(mut vm)
+            let rep = NcWorkerStateReport {
+                thread_id: vm.node.worker_thread_id
+                parent_thread_id: vm.node.worker_parent_thread_id
+                name: vm.node.worker_name.clone()
+                executing_js: true
+                stack: vm.node.timeout_stack.clone()
+                resources: move self_res
+                unresponsive: false
+            }
+            let _ = to_parent.send(NcWorkerMsg.StateReport { reports: [move rep] })
+        }
+        if post_wr_fd >= 0 { nnc_raw_close(post_wr_fd) }
+        std.sync.Channel.release(move from_parent)
+        let _ = to_parent.send(NcWorkerMsg.Exit { code: 124 })
+        std.sync.Sink.release(move to_parent)
+        return
+    }
     if eval_err is .Some(e) {
         if !vm.node.exit_requested {
             let err_msg = vm.format_error(e.value)
@@ -3382,6 +3520,7 @@ priv fn nc_worker_thread_body(move arg: NcWorkerThreadArg) needs { std.sys.Host,
         } else {
             final_code = vm.node.exit_code
         }
+        if post_wr_fd >= 0 { nnc_raw_close(post_wr_fd) }
         std.sync.Channel.release(move from_parent)
         let _ = to_parent.send(NcWorkerMsg.Exit { code: final_code })
         std.sync.Sink.release(move to_parent)
@@ -3425,8 +3564,10 @@ priv fn nc_worker_thread_body(move arg: NcWorkerThreadArg) needs { std.sys.Host,
             .Some(fp_back) => std.sync.Channel.release(move fp_back)
             .None => {}
         }
+        if post_wr_fd >= 0 { nnc_raw_close(post_wr_fd) }
     } else {
         final_code = vm.node.exit_code
+        if post_wr_fd >= 0 { nnc_raw_close(post_wr_fd) }
         std.sync.Channel.release(move from_parent)
         let _ = to_parent.send(NcWorkerMsg.Exit { code: final_code })
         std.sync.Sink.release(move to_parent)
@@ -3490,7 +3631,12 @@ priv fn nc_wt_handle_worker_msg(mut vm: Vm, wid: u32, msg: NcWorkerMsg) needs { 
                 let _ = nc_ee_emit(mut vm, wobj, [nc_str(mut vm, "exit"), Val.int32(eff_code)])?
             }
         }
-        .Terminate | .PortClosed => {}
+        .ChildIdBump { next_id } => {
+            if next_id > vm.node.next_worker_id {
+                vm.node.next_worker_id = next_id
+            }
+        }
+        .Terminate | .PortClosed | .DumpState | .StateReport { .. } => {}
     }
 }
 
@@ -3524,8 +3670,17 @@ priv fn nc_wt_pump_workers(mut vm: Vm, mut live_workers: Vec<NcLiveWorker>) -> b
                 dw_copy.push(vm.node.workers[i].disabled_warnings[di].clone())
             }
             let wd_copy = vm.node.workers[i].worker_data.clone()
+            let (post_rd_fd, post_wr_fd) = nc_wt_make_post_pipe()
+            let w_name = vm.node.workers[i].name.clone()
+            let w_parent_id = vm.node.workers[i].parent_thread_id
+            let worker_dl_ns: u64 = if vm.node.process_deadline_ns != 0 {
+                vm.node.process_deadline_ns + 2_000_000u64
+            } else { 0u64 }
             let arg = NcWorkerThreadArg {
                 id: wid
+                parent_thread_id: w_parent_id
+                name: w_name.clone()
+                initial_next_worker_id: vm.node.next_worker_id
                 script: vm.node.workers[i].script.clone()
                 is_eval: vm.node.workers[i].is_eval
                 cwd: vm.node.workers[i].cwd.clone()
@@ -3542,6 +3697,10 @@ priv fn nc_wt_pump_workers(mut vm: Vm, mut live_workers: Vec<NcLiveWorker>) -> b
                 no_deprecation: vm.node.workers[i].no_deprecation
                 throw_deprecation: vm.node.workers[i].throw_deprecation
                 pending_deprecation: vm.node.workers[i].pending_deprecation
+                process_deadline_ns: worker_dl_ns
+                process_timeout_label: vm.node.process_timeout_label.clone()
+                process_timeout_worker_stacks: vm.node.process_timeout_worker_stacks
+                post_wr_fd
                 from_parent: move to_w_ch
                 to_parent: move from_w_sink
             }
@@ -3550,15 +3709,22 @@ priv fn nc_wt_pump_workers(mut vm: Vm, mut live_workers: Vec<NcLiveWorker>) -> b
                 .Ok(thr) => {
                     live_workers.push(NcLiveWorker {
                         id: wid
+                        parent_thread_id: w_parent_id
+                        name: w_name
                         thread: move thr
                         to_worker: move to_w_sink
                         from_worker: move from_w_ch
+                        post_rd_fd
+                        post_rx_buf: []
+                        cached_reports: []
                     })
                     did_work = true
                 }
                 .Err(serr) => {
                     let std.sys.Thread.SpawnError { arg: failed_arg, .. } = move serr
-                    let NcWorkerThreadArg { from_parent: ffp, to_parent: ftp, .. } = move failed_arg
+                    let NcWorkerThreadArg { from_parent: ffp, to_parent: ftp, post_wr_fd: fpw, .. } = move failed_arg
+                    if fpw >= 0 { nnc_raw_close(fpw) }
+                    if post_rd_fd >= 0 { nnc_raw_close(post_rd_fd) }
                     std.sync.Channel.release(move ffp)
                     std.sync.Sink.release(move ftp)
                     std.sync.Sink.release(move to_w_sink)
@@ -3592,13 +3758,40 @@ priv fn nc_wt_pump_workers(mut vm: Vm, mut live_workers: Vec<NcLiveWorker>) -> b
                 did_work = true
             }
         }
+        let pipe_msgs = nc_wt_pipe_drain_msgs(live_workers[li].post_rd_fd, mut live_workers[li].post_rx_buf)
+        for pmi in 0..pipe_msgs.len() {
+            did_work = true
+            let pbytes = pipe_msgs[pmi].clone()
+            nc_wt_handle_worker_msg(mut vm, wid, NcWorkerMsg.Message { bytes: move pbytes })?
+            nc_drain_next_ticks_and_microtasks(mut vm)?
+        }
         let closed_from = false
         loop {
             match live_workers[li].from_worker.try_recv() {
                 .Ok(msg) => {
                     did_work = true
-                    nc_wt_handle_worker_msg(mut vm, wid, msg)?
-                    nc_drain_next_ticks_and_microtasks(mut vm)?
+                    if msg is .StateReport { reports } {
+                        for ri in 0..reports.len() {
+                            live_workers[li].cached_reports.push(NcWorkerStateReport {
+                                thread_id: reports[ri].thread_id
+                                parent_thread_id: reports[ri].parent_thread_id
+                                name: reports[ri].name.clone()
+                                executing_js: reports[ri].executing_js
+                                stack: reports[ri].stack.clone()
+                                resources: {
+                                    let rc: Vec<str> = Vec.with_capacity<str>(reports[ri].resources.len())
+                                    for k in 0..reports[ri].resources.len() {
+                                        rc.push(reports[ri].resources[k].clone())
+                                    }
+                                    move rc
+                                }
+                                unresponsive: reports[ri].unresponsive
+                            })
+                        }
+                    } else {
+                        nc_wt_handle_worker_msg(mut vm, wid, msg)?
+                        nc_drain_next_ticks_and_microtasks(mut vm)?
+                    }
                 }
                 .Err(.Empty) => break
                 .Err(.Closed) => {
@@ -3613,7 +3806,8 @@ priv fn nc_wt_pump_workers(mut vm: Vm, mut live_workers: Vec<NcLiveWorker>) -> b
                 live_workers.swap(li, last_idx)
             }
             if (try live_workers.pop()) is .Ok(lw) {
-                let NcLiveWorker { id: dwid, thread: dthr, to_worker: dtw, from_worker: dfw } = move lw
+                let NcLiveWorker { id: dwid, thread: dthr, to_worker: dtw, from_worker: dfw, post_rd_fd: dprd, .. } = move lw
+                if dprd >= 0 { nnc_raw_close(dprd) }
                 std.sys.Thread.join(move dthr)
                 std.sync.Sink.release(move dtw)
                 std.sync.Channel.release(move dfw)
@@ -3627,15 +3821,458 @@ priv fn nc_wt_pump_workers(mut vm: Vm, mut live_workers: Vec<NcLiveWorker>) -> b
     did_work
 }
 
-priv fn nc_wt_cleanup_live_workers(move live_workers: Vec<NcLiveWorker>) {
+priv fn nc_wt_cleanup_live_workers(move live_workers: Vec<NcLiveWorker>) needs { std.sys.Host } {
     for lw in move live_workers {
-        let NcLiveWorker { thread, to_worker, from_worker, .. } = move lw
+        let NcLiveWorker { thread, to_worker, from_worker, post_rd_fd, .. } = move lw
         let _ = to_worker.try_send(NcWorkerMsg.Terminate)
         to_worker.close()
         std.sys.Thread.join(move thread)
+        if post_rd_fd >= 0 { nnc_raw_close(post_rd_fd) }
         std.sync.Sink.release(move to_worker)
         std.sync.Channel.release(move from_worker)
     }
+}
+
+priv fn nc_has_active_refed_message_ports(mut vm: Vm) -> bool {
+    let cl_k = prop_key_str(vm.heap.strings.intern("_closed"))
+    let st_k = prop_key_str(vm.heap.strings.intern("_started"))
+    let rf_k = prop_key_str(vm.heap.strings.intern("_refed"))
+    for i in 0..vm.node.message_ports.len() {
+        let pv = vm.node.message_ports[i]
+        if !pv.is_object() { continue }
+        let poid = pv.as_id()
+        let closed = val_to_boolean(vm.heap, nc_get_own_val(vm.heap, poid, cl_k) ?? Val.bool(false))
+        let started = val_to_boolean(vm.heap, nc_get_own_val(vm.heap, poid, st_k) ?? Val.bool(false))
+        let refed = val_to_boolean(vm.heap, nc_get_own_val(vm.heap, poid, rf_k) ?? Val.bool(true))
+        if !closed && started && refed {
+            return true
+        }
+    }
+    false
+}
+
+priv fn nc_collect_active_resources(mut vm: Vm) -> Vec<str> needs { std.sys.Host } {
+    let raw: Vec<str> = []
+    let now_t = node_now_ns()
+
+    for li in 0..vm.node.listeners.len() {
+        if vm.node.listeners[li].active && vm.node.listeners[li].refed {
+            let lport = vm.node.listeners[li].port
+            raw.push("TCPServerWrap (listening on 0.0.0.0:${lport})")
+        }
+    }
+
+    for si in 0..vm.node.stream_handles.len() {
+        let shv = vm.node.stream_handles[si]
+        if shv.is_object() {
+            let soid = shv.as_id()
+            let sfd = nnc_get_hidden_i32(mut vm, soid, "__nnc_fd", -1)
+            let sref = nnc_get_hidden_i32(mut vm, soid, "__nnc_refed", 0)
+            let skind = nnc_get_hidden_i32(mut vm, soid, "__nnc_kind", 0)
+            if sfd >= 0 && sref != 0 {
+                let lp = nnc_raw_local_port(sfd)
+                if skind == 5 {
+                    raw.push("UDPWrap (bound to 127.0.0.1:${lp})")
+                } else {
+                    let rp_v = nc_get_own_val(vm.heap, soid, prop_key_str(vm.heap.strings.intern("remotePort"))) ?? Val.int32(0)
+                    let rp = if rp_v.is_number() { rp_v.as_number().to_i32() } else { 0 }
+                    if lp > 0 || rp > 0 {
+                        raw.push("TCPSocketWrap (127.0.0.1:${lp} -> 127.0.0.1:${rp})")
+                    }
+                }
+            }
+        }
+    }
+
+    // Pending DNS Resolver queries -> libuv handle (poll).
+    if nc_get_own_val(vm.heap, vm.heap.global_obj, prop_key_str(vm.heap.strings.intern("__aorta_pt_dns_resolvers"))) is .Some(drv) && drv.is_object() {
+        let doid = drv.as_id().to_u64()
+        let act_k = prop_key_str(vm.heap.strings.intern("_active"))
+        let dns_pending: i32 = 0
+        for di in 0..vm.heap.objects[doid].elements.len() {
+            let rv = vm.heap.objects[doid].elements[di]
+            if rv.is_object() {
+                if nc_get_own_val(vm.heap, rv.as_id(), act_k) is .Some(av) && av.is_number() {
+                    let a = av.as_number().to_i32()
+                    if a > 0 { dns_pending += a }
+                }
+            }
+        }
+        if dns_pending == 1 {
+            raw.push("libuv handle (poll)")
+        } else if dns_pending > 1 {
+            raw.push("libuv handle x${dns_pending} (poll)")
+        }
+    }
+
+    // Active refed child processes -> ProcessWrap (pid N).
+    if nc_get_own_val(vm.heap, vm.heap.global_obj, prop_key_str(vm.heap.strings.intern("__aorta_pt_children"))) is .Some(cpv) && cpv.is_object() {
+        let coid = cpv.as_id().to_u64()
+        let ref_k = prop_key_str(vm.heap.strings.intern("__ptRefed"))
+        let ex_k = prop_key_str(vm.heap.strings.intern("_exited"))
+        let pid_k = prop_key_str(vm.heap.strings.intern("pid"))
+        for ci in 0..vm.heap.objects[coid].elements.len() {
+            let ch = vm.heap.objects[coid].elements[ci]
+            if ch.is_object() {
+                let chid = ch.as_id()
+                let is_refed = val_to_boolean(vm.heap, nc_get_own_val(vm.heap, chid, ref_k) ?? Val.bool(true))
+                let exited = val_to_boolean(vm.heap, nc_get_own_val(vm.heap, chid, ex_k) ?? Val.bool(false))
+                if is_refed && !exited {
+                    if nc_get_own_val(vm.heap, chid, pid_k) is .Some(pv) && pv.is_number() {
+                        let cpid = pv.as_number().to_i32()
+                        if cpid > 0 {
+                            raw.push("ProcessWrap (pid ${cpid})")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Active refed MessagePorts.
+    let mp_cl_k = prop_key_str(vm.heap.strings.intern("_closed"))
+    let mp_st_k = prop_key_str(vm.heap.strings.intern("_started"))
+    let mp_rf_k = prop_key_str(vm.heap.strings.intern("_refed"))
+    for mi in 0..vm.node.message_ports.len() {
+        let pv = vm.node.message_ports[mi]
+        if !pv.is_object() { continue }
+        let poid = pv.as_id()
+        let closed = val_to_boolean(vm.heap, nc_get_own_val(vm.heap, poid, mp_cl_k) ?? Val.bool(false))
+        let started = val_to_boolean(vm.heap, nc_get_own_val(vm.heap, poid, mp_st_k) ?? Val.bool(false))
+        let refed = val_to_boolean(vm.heap, nc_get_own_val(vm.heap, poid, mp_rf_k) ?? Val.bool(true))
+        if !closed && started && refed {
+            raw.push("MessagePort")
+        }
+    }
+
+    // Pending async fs requests (FSReqCallback) queued in next_ticks.
+    for ni in 0..vm.node.next_ticks.len() {
+        let cb = vm.node.next_ticks[ni].callback
+        if cb.is_object()
+            && vm.heap.objects[cb.as_id().to_u64()].kind == .NativeFn
+            && vm.heap.native_fns[vm.heap.objects[cb.as_id().to_u64()].extra_id.to_u64()].fn_id == 2545
+        {
+            raw.push("FSReqCallback")
+        }
+    }
+
+    // Timers, FSEventWrap, StatWatcher, FSReqCallback (timer-queued), Immediate.
+    for ti in 0..vm.node.timers.len() {
+        if vm.node.timers[ti].active && vm.node.timers[ti].refed {
+            let cb_v = vm.node.timers[ti].callback
+            let handled_special = false
+            if cb_v.is_object() && vm.heap.objects[cb_v.as_id().to_u64()].kind == .NativeFn {
+                let fid = vm.heap.native_fns[vm.heap.objects[cb_v.as_id().to_u64()].extra_id.to_u64()].fn_id
+                if fid == 2545 {
+                    raw.push("FSReqCallback")
+                    handled_special = true
+                } else if fid == 2988 && vm.node.timers[ti].args.len() > 0 && vm.node.timers[ti].args[0].is_object() {
+                    let pv = nc_get_own_val(vm.heap, vm.node.timers[ti].args[0].as_id(), prop_key_str(vm.heap.strings.intern("_path"))) ?? Val.undefined()
+                    let ps = if pv.is_string() { vm.heap.strings.to_utf8(pv.as_id()) } else { "" }
+                    raw.push("FSEventWrap (watching ${ps})")
+                    handled_special = true
+                } else if fid == 2989 && vm.node.timers[ti].args.len() > 0 && vm.node.timers[ti].args[0].is_object() {
+                    let pv = nc_get_own_val(vm.heap, vm.node.timers[ti].args[0].as_id(), prop_key_str(vm.heap.strings.intern("_path"))) ?? Val.undefined()
+                    let ps = if pv.is_string() { vm.heap.strings.to_utf8(pv.as_id()) } else { "" }
+                    raw.push("StatWatcher (watching ${ps})")
+                    handled_special = true
+                }
+            }
+            if !handled_special {
+                if vm.node.timers[ti].is_immediate {
+                    raw.push("Immediate")
+                } else if vm.node.in_timer_callback && vm.node.timers[ti].id == vm.node.active_timer_id {
+                    raw.push("Timeout")
+                } else {
+                    let rem_ns = if vm.node.timers[ti].fire_at_ns > now_t { vm.node.timers[ti].fire_at_ns - now_t } else { 0 }
+                    let rem_ms = rem_ns / 1_000_000u64
+                    raw.push("Timeout (next due in ${rem_ms}ms)")
+                }
+            }
+        }
+    }
+
+    // Active refed Workers.
+    for wi in 0..vm.node.workers.len() {
+        if !vm.node.workers[wi].exited && vm.node.workers[wi].refed {
+            let wid = vm.node.workers[wi].id
+            let wname = if vm.node.workers[wi].name.len() > 0 { vm.node.workers[wi].name.clone() } else { "WorkerThread" }
+            raw.push("Worker (thread ${wid}, name '${wname}')")
+        }
+    }
+
+    // Deduplicate identical entries preserving order of first appearance (e.g. `FSReqCallback x2`).
+    let uniq_lines: Vec<str> = []
+    let uniq_counts: Vec<u32> = []
+    for i in 0..raw.len() {
+        let s = raw[i]
+        let found = false
+        for j in 0..uniq_lines.len() {
+            if uniq_lines[j] == s {
+                uniq_counts[j] += 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            uniq_lines.push(s.clone())
+            uniq_counts.push(1)
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(uniq_lines.len())
+    for i in 0..uniq_lines.len() {
+        if uniq_counts[i] > 1 {
+            out.push("${uniq_lines[i]} x${uniq_counts[i]}")
+        } else {
+            out.push(uniq_lines[i].clone())
+        }
+    }
+    out
+}
+
+priv fn nc_wt_collect_child_reports(mut live_workers: Vec<NcLiveWorker>, wait_until_ns: u64) -> Vec<NcWorkerStateReport> needs { std.sys.Host } {
+    let n = live_workers.len()
+    let all_reports: Vec<NcWorkerStateReport> = []
+    if n == 0 { return all_reports }
+    let got: Vec<bool> = Vec.filled<bool>(n, false)
+    for li in 0..n {
+        if live_workers[li].cached_reports.len() > 0 {
+            got[li] = true
+            for ri in 0..live_workers[li].cached_reports.len() {
+                all_reports.push(NcWorkerStateReport {
+                    thread_id: live_workers[li].cached_reports[ri].thread_id
+                    parent_thread_id: live_workers[li].cached_reports[ri].parent_thread_id
+                    name: live_workers[li].cached_reports[ri].name.clone()
+                    executing_js: live_workers[li].cached_reports[ri].executing_js
+                    stack: live_workers[li].cached_reports[ri].stack.clone()
+                    resources: {
+                        let rc: Vec<str> = Vec.with_capacity<str>(live_workers[li].cached_reports[ri].resources.len())
+                        for k in 0..live_workers[li].cached_reports[ri].resources.len() {
+                            rc.push(live_workers[li].cached_reports[ri].resources[k].clone())
+                        }
+                        move rc
+                    }
+                    unresponsive: live_workers[li].cached_reports[ri].unresponsive
+                })
+            }
+        } else {
+            let _ = live_workers[li].to_worker.try_send(NcWorkerMsg.DumpState)
+        }
+    }
+    loop {
+        let remaining: u64 = 0
+        for li in 0..n {
+            if got[li] { continue }
+            loop {
+                match live_workers[li].from_worker.try_recv() {
+                    .Ok(msg) => {
+                        match msg {
+                            .StateReport { reports } => {
+                                got[li] = true
+                                for ri in 0..reports.len() {
+                                    all_reports.push(NcWorkerStateReport {
+                                        thread_id: reports[ri].thread_id
+                                        parent_thread_id: reports[ri].parent_thread_id
+                                        name: reports[ri].name.clone()
+                                        executing_js: reports[ri].executing_js
+                                        stack: reports[ri].stack.clone()
+                                        resources: {
+                                            let rc: Vec<str> = Vec.with_capacity<str>(reports[ri].resources.len())
+                                            for k in 0..reports[ri].resources.len() {
+                                                rc.push(reports[ri].resources[k].clone())
+                                            }
+                                            move rc
+                                        }
+                                        unresponsive: reports[ri].unresponsive
+                                    })
+                                }
+                                break
+                            }
+                            _ => {}
+                        }
+                    }
+                    .Err(.Empty) => break
+                    .Err(.Closed) => {
+                        got[li] = true
+                        break
+                    }
+                }
+            }
+            if !got[li] { remaining += 1 }
+        }
+        if remaining == 0 { break }
+        if std.sys.Clock.now() >= wait_until_ns { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    for li in 0..n {
+        if !got[li] {
+            all_reports.push(NcWorkerStateReport {
+                thread_id: live_workers[li].id
+                parent_thread_id: live_workers[li].parent_thread_id
+                name: live_workers[li].name.clone()
+                executing_js: false
+                stack: ""
+                resources: []
+                unresponsive: true
+            })
+        }
+    }
+    all_reports
+}
+
+priv fn nc_handle_main_process_timeout(
+    mut vm: Vm,
+    mut live_workers: Vec<NcLiveWorker>,
+    wd_sink: Option<std.sync.Sink<u8>>,
+) needs { std.sys.Host, std.sys.Threads } {
+    if wd_sink is .Some(ws) {
+        let _ = ws.send(2u8)
+    }
+    let pid = std.sys.Process.pid()
+    let expired_at_ns = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("(node:${pid}) Process timed out after ${vm.node.process_timeout_label} (--process-timeout). Exiting with code 124.")
+    if vm.node.timeout_triggered {
+        std.sys.Stdio.eprintln("Main thread was executing JavaScript:")
+        if vm.node.timeout_stack.len() > 0 {
+            std.sys.Stdio.eprintln(vm.node.timeout_stack)
+        }
+    } else {
+        std.sys.Stdio.eprintln("Main thread was not executing JavaScript.")
+    }
+    let res_lines = nc_collect_active_resources(mut vm)
+    if res_lines.len() == 0 {
+        std.sys.Stdio.eprintln("No resources keeping the event loop alive were found.")
+    } else {
+        std.sys.Stdio.eprintln("Resources keeping the event loop alive:")
+        for ri in 0..res_lines.len() {
+            std.sys.Stdio.eprintln("    ${res_lines[ri]}")
+        }
+    }
+    if vm.node.process_timeout_worker_stacks && live_workers.len() > 0 {
+        let wait_until = expired_at_ns + 2_000_000_000u64
+        let reports = nc_wt_collect_child_reports(mut live_workers, wait_until)
+        let rn = reports.len()
+        for i in 1..rn {
+            let j = i
+            while j > 0 && reports[j - 1].thread_id > reports[j].thread_id {
+                reports.swap(j - 1, j)
+                j -= 1
+            }
+        }
+        for ri in 0..reports.len() {
+            let r = reports[ri]
+            let who = if r.parent_thread_id > 0 {
+                "Worker thread ${r.thread_id} (name '${r.name}'), created by Worker thread ${r.parent_thread_id},"
+            } else {
+                "Worker thread ${r.thread_id} (name '${r.name}')"
+            }
+            if r.unresponsive {
+                std.sys.Stdio.eprintln("${who} did not respond within 2000ms.")
+            } else {
+                if r.executing_js {
+                    std.sys.Stdio.eprintln("${who} was executing JavaScript:")
+                    if r.stack.len() > 0 {
+                        std.sys.Stdio.eprintln(r.stack)
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("${who} was not executing JavaScript.")
+                }
+                if r.resources.len() == 0 {
+                    std.sys.Stdio.eprintln("No resources keeping its event loop alive were found.")
+                } else {
+                    std.sys.Stdio.eprintln("Resources keeping its event loop alive:")
+                    for k in 0..r.resources.len() {
+                        std.sys.Stdio.eprintln("    ${r.resources[k]}")
+                    }
+                }
+            }
+        }
+    }
+    if live_workers.len() > 0 {
+        for li in 0..live_workers.len() {
+            let _ = live_workers[li].to_worker.try_send(NcWorkerMsg.Terminate)
+            live_workers[li].to_worker.close()
+        }
+        let force_at = expired_at_ns + 5_000_000_000u64
+        loop {
+            let all_done = true
+            for li in 0..live_workers.len() {
+                if !live_workers[li].thread.is_finished() {
+                    all_done = false
+                    break
+                }
+            }
+            if all_done { break }
+            if std.sys.Clock.now() >= force_at {
+                std.sys.Stdio.eprintln("(node:${pid}) The process did not finish exiting within 5000ms after --process-timeout expired. Forcing exit.")
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 15_000_000 })
+        }
+    }
+    std.sys.Process.exit(124)
+}
+
+pub fn node_core_handle_main_timeout_no_workers(
+    mut vm: Vm,
+    move wd_sink: Option<std.sync.Sink<u8>>,
+) needs { std.sys.Host, std.sys.Threads } {
+    let empty: Vec<NcLiveWorker> = []
+    nc_handle_main_process_timeout(mut vm, mut empty, wd_sink)
+    match move wd_sink {
+        .Some(ws) => std.sync.Sink.release(move ws)
+        .None => {}
+    }
+    nc_wt_cleanup_live_workers(move empty)
+}
+
+priv fn nc_handle_worker_process_timeout(
+    mut vm: Vm,
+    mut live_workers: Vec<NcLiveWorker>,
+    parent_out: Option<std.sync.Sink<NcWorkerMsg>>,
+) needs { std.sys.Host } {
+    if vm.node.process_timeout_worker_stacks {
+        let self_res = nc_collect_active_resources(mut vm)
+        let reports: Vec<NcWorkerStateReport> = [NcWorkerStateReport {
+            thread_id: vm.node.worker_thread_id
+            parent_thread_id: vm.node.worker_parent_thread_id
+            name: vm.node.worker_name.clone()
+            executing_js: vm.node.timeout_triggered
+            stack: vm.node.timeout_stack.clone()
+            resources: move self_res
+            unresponsive: false
+        }]
+        if live_workers.len() > 0 {
+            let wait_until = std.sys.Clock.now() + 2_000_000_000u64
+            let child_reps = nc_wt_collect_child_reports(mut live_workers, wait_until)
+            for ci in 0..child_reps.len() {
+                reports.push(NcWorkerStateReport {
+                    thread_id: child_reps[ci].thread_id
+                    parent_thread_id: child_reps[ci].parent_thread_id
+                    name: child_reps[ci].name.clone()
+                    executing_js: child_reps[ci].executing_js
+                    stack: child_reps[ci].stack.clone()
+                    resources: {
+                        let rc: Vec<str> = Vec.with_capacity<str>(child_reps[ci].resources.len())
+                        for k in 0..child_reps[ci].resources.len() {
+                            rc.push(child_reps[ci].resources[k].clone())
+                        }
+                        move rc
+                    }
+                    unresponsive: child_reps[ci].unresponsive
+                })
+            }
+        }
+        if parent_out is .Some(pout) {
+            let _ = pout.send(NcWorkerMsg.StateReport { reports: move reports })
+        }
+    }
+    for li in 0..live_workers.len() {
+        let _ = live_workers[li].to_worker.try_send(NcWorkerMsg.Terminate)
+        live_workers[li].to_worker.close()
+    }
+    vm.node.exit_requested = true
+    vm.node.exit_code = 124
 }
 
 priv fn nc_wt_cleanup_live_workers_with_deadline(
@@ -3643,7 +4280,7 @@ priv fn nc_wt_cleanup_live_workers_with_deadline(
     move live_workers: Vec<NcLiveWorker>,
     move wd_sink: Option<std.sync.Sink<u8>>,
 ) needs { std.sys.Host, std.sys.Threads } {
-    if vm.node.process_deadline_ns == 0 || live_workers.len() == 0 {
+    if vm.node.is_worker_thread || vm.node.process_deadline_ns == 0 || live_workers.len() == 0 {
         nc_wt_cleanup_live_workers(move live_workers)
         match move wd_sink {
             .Some(ws) => std.sync.Sink.release(move ws)
@@ -3784,6 +4421,7 @@ pub fn node_core_run_event_loop_wd(mut vm: Vm, move wd_sink: Option<std.sync.Sin
         && vm.microtask_head >= vm.microtasks.len()
         && vm.heap.pending_finalizations.len() == 0
         && vm.node.workers.len() == 0
+        && vm.node.message_ports.len() == 0
         && !nc_has_active_refed_timers(vm)
         && !node_net_crypto_has_active_handles(vm)
     {
@@ -3826,105 +4464,12 @@ priv fn nc_run_event_loop_core(
 
     let before_exit_rounds: u32 = 0
     while !vm.node.exit_requested {
-        if vm.node.process_deadline_ns != 0 && std.sys.Clock.now() >= vm.node.process_deadline_ns {
-            if wd_sink is .Some(ws) {
-                let _ = ws.send(2u8)
+        if vm.node.timeout_triggered || (vm.node.process_deadline_ns != 0 && std.sys.Clock.now() >= vm.node.process_deadline_ns) {
+            if vm.node.is_worker_thread {
+                nc_handle_worker_process_timeout(mut vm, mut live_workers, parent_out)
+                break
             }
-            let pid = std.sys.Process.pid()
-            let now_t = node_now_ns()
-            std.sys.Stdio.eprintln("(node:${pid}) Process timed out after ${vm.node.process_timeout_label} (--process-timeout). Exiting with code 124.")
-            std.sys.Stdio.eprintln("Main thread was not executing JavaScript.")
-            std.sys.Stdio.eprintln("Resources keeping the event loop alive:")
-            for li in 0..vm.node.listeners.len() {
-                if vm.node.listeners[li].active && vm.node.listeners[li].refed {
-                    let lport = vm.node.listeners[li].port
-                    std.sys.Stdio.eprintln("    TCPServerWrap (listening on 0.0.0.0:${lport})")
-                }
-            }
-            for si in 0..vm.node.stream_handles.len() {
-                let shv = vm.node.stream_handles[si]
-                if shv.is_object() {
-                    let soid = shv.as_id()
-                    let sfd = nnc_get_hidden_i32(mut vm, soid, "__nnc_fd", -1)
-                    let sref = nnc_get_hidden_i32(mut vm, soid, "__nnc_refed", 0)
-                    let skind = nnc_get_hidden_i32(mut vm, soid, "__nnc_kind", 0)
-                    if sfd >= 0 && sref != 0 {
-                        let lp = nnc_raw_local_port(sfd)
-                        if skind == 5 {
-                            std.sys.Stdio.eprintln("    UDPWrap (bound to 127.0.0.1:${lp})")
-                        } else {
-                            let rp_v = nc_get_own_val(vm.heap, soid, prop_key_str(vm.heap.strings.intern("remotePort"))) ?? Val.int32(0)
-                            let rp = if rp_v.is_number() { rp_v.as_number().to_i32() } else { 0 }
-                            std.sys.Stdio.eprintln("    TCPSocketWrap (127.0.0.1:${lp} -> 127.0.0.1:${rp})")
-                        }
-                    }
-                }
-            }
-            for ti in 0..vm.node.timers.len() {
-                if vm.node.timers[ti].active && vm.node.timers[ti].refed {
-                    let cb_v = vm.node.timers[ti].callback
-                    let handled_special = false
-                    if cb_v.is_object() && vm.heap.objects[cb_v.as_id().to_u64()].kind == .NativeFn {
-                        let fid = vm.heap.native_fns[vm.heap.objects[cb_v.as_id().to_u64()].extra_id.to_u64()].fn_id
-                        if fid == 2988 && vm.node.timers[ti].args.len() > 0 && vm.node.timers[ti].args[0].is_object() {
-                            let pv = nc_get_own_val(vm.heap, vm.node.timers[ti].args[0].as_id(), prop_key_str(vm.heap.strings.intern("_path"))) ?? Val.undefined()
-                            let ps = if pv.is_string() { vm.heap.strings.to_utf8(pv.as_id()) } else { "" }
-                            std.sys.Stdio.eprintln("    FSEventWrap (watching ${ps})")
-                            handled_special = true
-                        } else if fid == 2989 && vm.node.timers[ti].args.len() > 0 && vm.node.timers[ti].args[0].is_object() {
-                            let pv = nc_get_own_val(vm.heap, vm.node.timers[ti].args[0].as_id(), prop_key_str(vm.heap.strings.intern("_path"))) ?? Val.undefined()
-                            let ps = if pv.is_string() { vm.heap.strings.to_utf8(pv.as_id()) } else { "" }
-                            std.sys.Stdio.eprintln("    StatWatcher (watching ${ps})")
-                            handled_special = true
-                        }
-                    }
-                    if !handled_special {
-                        if vm.node.timers[ti].is_immediate {
-                            std.sys.Stdio.eprintln("    Immediate")
-                        } else {
-                            let rem_ns = if vm.node.timers[ti].fire_at_ns > now_t { vm.node.timers[ti].fire_at_ns - now_t } else { 0 }
-                            let rem_ms = rem_ns / 1_000_000u64
-                            std.sys.Stdio.eprintln("    Timeout (next due in ${rem_ms}ms)")
-                        }
-                    }
-                }
-            }
-            for wi in 0..vm.node.workers.len() {
-                if !vm.node.workers[wi].exited && vm.node.workers[wi].refed {
-                    let wid = vm.node.workers[wi].id
-                    let wname = "WorkerThread"
-                    if vm.node.workers[wi].worker_obj.is_object() {
-                        if nc_get_own_val(vm.heap, vm.node.workers[wi].worker_obj.as_id(), prop_key_str(vm.heap.strings.intern("_name"))) is .Some(nv) && nv.is_string() {
-                            let ns = vm.heap.strings.to_utf8(nv.as_id())
-                            if ns.len() > 0 { wname = ns }
-                        }
-                    }
-                    std.sys.Stdio.eprintln("    Worker (thread ${wid}, name '${wname}')")
-                }
-            }
-            if live_workers.len() > 0 {
-                for li in 0..live_workers.len() {
-                    let _ = live_workers[li].to_worker.try_send(NcWorkerMsg.Terminate)
-                    live_workers[li].to_worker.close()
-                }
-                let force_at = std.sys.Clock.now() + 5_000_000_000u64
-                loop {
-                    let all_done = true
-                    for li in 0..live_workers.len() {
-                        if !live_workers[li].thread.is_finished() {
-                            all_done = false
-                            break
-                        }
-                    }
-                    if all_done { break }
-                    if std.sys.Clock.now() >= force_at {
-                        std.sys.Stdio.eprintln("(node:${pid}) The process did not finish exiting within 5000ms after --process-timeout expired. Forcing exit.")
-                        break
-                    }
-                    std.sys.Clock.sleep(std.time.Duration { ns: 15_000_000 })
-                }
-            }
-            std.sys.Process.exit(124)
+            nc_handle_main_process_timeout(mut vm, mut live_workers, wd_sink)
         }
         // Flush worker -> parent stdout & outbox messages if running inside a worker thread.
         if vm.node.is_worker_thread {
@@ -3955,6 +4500,7 @@ priv fn nc_run_event_loop_core(
         if vm.node.is_worker_thread {
             let parent_msgs: Vec<Vec<u8>> = []
             let got_terminate = false
+            let got_dump = false
             let got_closed = false
             if parent_in is .Some(pin) {
                 loop {
@@ -3962,6 +4508,7 @@ priv fn nc_run_event_loop_core(
                         .Ok(m) => {
                             match m {
                                 .Terminate => { got_terminate = true; break }
+                                .DumpState => { got_dump = true; break }
                                 .PortClosed => { got_closed = true }
                                 .Message { bytes } => parent_msgs.push(bytes.clone())
                                 _ => {}
@@ -3971,6 +4518,10 @@ priv fn nc_run_event_loop_core(
                         .Err(.Closed) => { got_closed = true; break }
                     }
                 }
+            }
+            if got_dump {
+                nc_handle_worker_process_timeout(mut vm, mut live_workers, parent_out)
+                break
             }
             if got_closed {
                 vm.node.worker_parent_port_closed = true
@@ -4149,7 +4700,20 @@ priv fn nc_run_event_loop_core(
                         fire_now.saturating_add(vm.node.timers[idx].interval_ns)
                     }
                 }
+                vm.node.in_timer_callback = true
+                vm.node.active_timer_id = tid
                 let res = nc_call_with_async_ctx(mut vm, ctx_opt, cb, timer_this, call_args.view_of())
+                if vm.node.timeout_triggered {
+                    if vm.node.is_worker_thread {
+                        nc_handle_worker_process_timeout(mut vm, mut live_workers, parent_out)
+                        vm.node.in_timer_callback = false
+                        vm.node.active_timer_id = 0
+                        break
+                    }
+                    nc_handle_main_process_timeout(mut vm, mut live_workers, wd_sink)
+                }
+                vm.node.in_timer_callback = false
+                vm.node.active_timer_id = 0
                 // Check post-callback mutations (`_repeat = N` turns timeout into interval; `_idleTimeout = -1` / `_onTimeout = null` stops interval).
                 if timer_this.is_object() {
                     let toid = timer_this.as_id()
@@ -4254,7 +4818,20 @@ priv fn nc_run_event_loop_core(
                         let _ = vm.heap.define_own_data_prop(timer_this.as_id(), prop_key_str(vm.heap.strings.intern("_destroyed")), Val.bool(true), ATTR_DEFAULT)
                     }
                     let _ = vm.heap.map_delete(tmap, Val.int32(tid.to_i32()))
-                    let res = nc_call_with_async_ctx(mut vm, ctx_opt, cb, timer_this, call_args.view_of())
+                    vm.node.in_timer_callback = true
+                vm.node.active_timer_id = tid
+                let res = nc_call_with_async_ctx(mut vm, ctx_opt, cb, timer_this, call_args.view_of())
+                if vm.node.timeout_triggered {
+                    if vm.node.is_worker_thread {
+                        nc_handle_worker_process_timeout(mut vm, mut live_workers, parent_out)
+                        vm.node.in_timer_callback = false
+                        vm.node.active_timer_id = 0
+                        break
+                    }
+                    nc_handle_main_process_timeout(mut vm, mut live_workers, wd_sink)
+                }
+                vm.node.in_timer_callback = false
+                vm.node.active_timer_id = 0
                     if res is .Err(e) {
                         if vm.node.exit_requested {
                             break
@@ -4327,9 +4904,10 @@ priv fn nc_run_event_loop_core(
         let has_workers = nc_has_active_refed_workers(vm)
         let has_parent_port = nc_worker_parent_port_is_refed_active(mut vm)
         let has_stdin = nc_stdin_is_active(mut vm)
+        let has_mports = nc_has_active_refed_message_ports(mut vm)
         let next_timer = nc_earliest_refed_timer_ns(vm)
 
-        if !has_ticks && !has_imm && !has_net && !has_workers && !has_parent_port && !has_stdin && !worker_did_work && !stdin_did_work && next_timer is .None {
+        if !has_ticks && !has_imm && !has_net && !has_workers && !has_parent_port && !has_stdin && !has_mports && !worker_did_work && !stdin_did_work && next_timer is .None {
             if vm.node.process_obj != NO_OBJ
                 && before_exit_rounds < 64
                 && nc_ee_has_listeners(mut vm, vm.node.process_obj, "beforeExit")
@@ -4385,15 +4963,24 @@ priv fn nc_run_event_loop_core(
             } else {
                 let diff = target - now2
                 if has_workers || has_parent_port || has_stdin {
-                    if diff > 5_000_000 { 5_000_000 } else { diff }
+                    if diff > 2_000_000 { 2_000_000 } else { diff }
                 } else {
                     if diff > 50_000_000 { 50_000_000 } else { diff }
                 }
             }
         } else if has_workers || has_parent_port || has_stdin {
-            5_000_000
+            2_000_000
         } else {
             50_000_000
+        }
+        if vm.node.process_deadline_ns != 0 && timeout_ns > 0 {
+            let now_dl = std.sys.Clock.now()
+            if now_dl >= vm.node.process_deadline_ns {
+                timeout_ns = 0
+            } else {
+                let rem_dl = vm.node.process_deadline_ns - now_dl
+                if rem_dl < timeout_ns { timeout_ns = rem_dl }
+            }
         }
 
         if has_net {
@@ -4409,6 +4996,9 @@ priv fn nc_run_event_loop_core(
                                 .Terminate => {
                                     vm.node.exit_requested = true
                                     vm.node.exit_code = 1
+                                }
+                                .DumpState => {
+                                    nc_handle_worker_process_timeout(mut vm, mut live_workers, parent_out)
                                 }
                                 .PortClosed => {
                                     vm.node.worker_parent_port_closed = true
@@ -4453,13 +5043,33 @@ priv fn nc_run_event_loop_core(
                 let wid0 = live_workers[0].id
                 match live_workers[0].from_worker.recv_timeout(timeout_ns) {
                     .Ok(msg) => {
-                        if (try nc_wt_handle_worker_msg(mut vm, wid0, msg)) is .Err(e) {
-                            loop_err = .Some(e)
-                            break
-                        }
-                        if (try nc_drain_next_ticks_and_microtasks(mut vm)) is .Err(e) {
-                            loop_err = .Some(e)
-                            break
+                        if msg is .StateReport { reports } {
+                            for ri in 0..reports.len() {
+                                live_workers[0].cached_reports.push(NcWorkerStateReport {
+                                    thread_id: reports[ri].thread_id
+                                    parent_thread_id: reports[ri].parent_thread_id
+                                    name: reports[ri].name.clone()
+                                    executing_js: reports[ri].executing_js
+                                    stack: reports[ri].stack.clone()
+                                    resources: {
+                                        let rc: Vec<str> = Vec.with_capacity<str>(reports[ri].resources.len())
+                                        for k in 0..reports[ri].resources.len() {
+                                            rc.push(reports[ri].resources[k].clone())
+                                        }
+                                        move rc
+                                    }
+                                    unresponsive: reports[ri].unresponsive
+                                })
+                            }
+                        } else {
+                            if (try nc_wt_handle_worker_msg(mut vm, wid0, msg)) is .Err(e) {
+                                loop_err = .Some(e)
+                                break
+                            }
+                            if (try nc_drain_next_ticks_and_microtasks(mut vm)) is .Err(e) {
+                                loop_err = .Some(e)
+                                break
+                            }
                         }
                     }
                     .Err(_) => {}
@@ -4745,11 +5355,72 @@ priv fn nc_percent_decode_path(s: str) -> str {
     out.into_str_lossy()
 }
 
+priv fn nc_is_array_index_key(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 10 { return false }
+    if n > 1 && s.byte(0) == '0' { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn nc_is_invalid_path_segment(seg: str) -> bool {
+    if seg == "." || seg == ".." { return true }
+    if seg.len() == 12 {
+        let low = seg.lower()
+        if low == "node_modules" { return true }
+    }
+    false
+}
+
+priv fn nc_validate_exports_config(mut h: Heap, exp_val: Val) -> str {
+    if !exp_val.is_object() { return "" }
+    let oid = exp_val.as_id()
+    if h.objects[oid.to_u64()].kind == .Array { return "" }
+    let keys = h.own_keys(oid, true, false)
+    let has_dot = false
+    let has_non_dot = false
+    for i in 0..keys.len() {
+        if prop_key_is_sym(keys[i]) { continue }
+        let ks = h.strings.to_utf8(prop_key_id(keys[i]))
+        if nc_is_array_index_key(ks) {
+            return "\"exports\" cannot contain numeric property keys."
+        }
+        if ks.starts_with(".") {
+            has_dot = true
+        } else {
+            has_non_dot = true
+        }
+    }
+    if has_dot && has_non_dot {
+        return "\"exports\" cannot contain some keys starting with '.' and some not. The exports object must either be an object of package subpath keys or an object of main entry condition name keys only."
+    }
+    ""
+}
+
 priv fn nc_is_invalid_pattern_match(star_match: str) -> bool {
     if star_match.len() == 0 { return false }
-    if star_match.starts_with("/") || star_match.contains("//") { return true }
-    if star_match == ".." || star_match.starts_with("../") || star_match.contains("/../") || star_match.ends_with("/..") {
+    if star_match.starts_with("/") || star_match.ends_with("/") || star_match.contains("//") || star_match.contains("\\") {
         return true
+    }
+    let decoded = nc_percent_decode_path(star_match)
+    if decoded.starts_with("/") || decoded.ends_with("/") || decoded.contains("//") || decoded.contains("\\") {
+        return true
+    }
+    let n = decoded.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || decoded.byte(i) == '/' {
+            let seg = decoded[start..i].clone()
+            if seg.len() == 0 || nc_is_invalid_path_segment(seg) {
+                return true
+            }
+            start = i + 1
+        }
+        i += 1
     }
     false
 }
@@ -4782,15 +5453,19 @@ priv fn nc_resolve_target_val(mut vm: Vm, val: Val, star_match: str, is_imports:
             return (3, raw)
         }
         let subbed = nc_substitute_star(raw, star_match)
-        if subbed.len() == 0 {
+        let decoded = nc_percent_decode_path(subbed)
+        if decoded.len() == 0 {
             return (3, raw)
         }
         if (!is_imports || raw.starts_with("./") || raw.starts_with("../") || raw == "..")
-            && (subbed.starts_with("../") || subbed == ".." || subbed.contains("/../") || subbed.ends_with("/..") || subbed.contains("/node_modules/") || subbed.contains("//"))
+            && (decoded.starts_with("../") || decoded == ".." || decoded.contains("/../") || decoded.ends_with("/..") || decoded.contains("/node_modules/") || decoded.ends_with("/node_modules") || decoded.contains("//"))
         {
-            return (5, subbed)
+            if star_match.len() > 0 {
+                return (5, decoded)
+            }
+            return (3, raw)
         }
-        return (1, nc_percent_decode_path(subbed))
+        return (1, decoded)
     }
     if val.is_object() {
         let oid = val.as_id()
@@ -4802,6 +5477,7 @@ priv fn nc_resolve_target_val(mut vm: Vm, val: Val, star_match: str, is_imports:
             for i in 0..alen {
                 let (st, res) = nc_resolve_target_val(mut vm, vm.heap.objects[oidx].elements[i], star_match, is_imports, custom_conds)
                 if st == 1 { return (1, res) }
+                if st == 4 || st == 5 { return (st, res) }
                 if st == 3 { saw_inv = true; last_inv = res }
             }
             if saw_inv { return (3, last_inv) }
@@ -4819,6 +5495,10 @@ priv fn nc_resolve_target_val(mut vm: Vm, val: Val, star_match: str, is_imports:
                 }
             }
         }
+        return (0, "")
+    }
+    if val.is_number() || val.is_bool() {
+        return (3, "invalid")
     }
     (0, "")
 }
@@ -5117,8 +5797,10 @@ priv fn nc_resolve_module_path_strict(mut vm: Vm, spec: str, base_dir: str) -> O
     }
     let preserve_sym = node_core_get_bool_flag(mut vm, "__aorta_preserve_symlinks__")
 
-    // Package `#imports` subpath imports.
-    if spec.byte(0) == '#' {
+    // Package `#imports` subpath imports (with CJS backcompat fallback to `node_modules/#pkg`).
+    let hash_not_defined_pkg = ""
+    let is_hash_spec = spec.byte(0) == '#'
+    if is_hash_spec {
         if spec == "#" || spec.starts_with("#/") && spec.len() == 2 {
             fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_MODULE_SPECIFIER", "Invalid module \"${spec}\"")
         }
@@ -5145,6 +5827,9 @@ priv fn nc_resolve_module_path_strict(mut vm: Vm, spec: str, base_dir: str) -> O
                             }
                             return nc_resolve_module_path_strict(mut vm, target, cur_imp)?
                         }
+                        if st == 2 {
+                            fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_PACKAGE_IMPORT_NOT_DEFINED", "Package import specifier \"${spec}\" is not defined in package ${pjson}")
+                        }
                         if st == 3 {
                             fail nc_throw_code_error(mut vm, vm.heap.error_proto, "Error", "ERR_INVALID_PACKAGE_TARGET", "Invalid \"imports\" target \"${target}\" defined for '${spec}' in ${pjson}")
                         }
@@ -5156,13 +5841,13 @@ priv fn nc_resolve_module_path_strict(mut vm: Vm, spec: str, base_dir: str) -> O
                         }
                     }
                 }
-                fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_PACKAGE_IMPORT_NOT_DEFINED", "Package import specifier \"${spec}\" is not defined in package ${pjson}")
+                hash_not_defined_pkg = pjson
+                break
             }
             let par = nc_posix_dirname_str(cur_imp)
             if par == cur_imp { break }
             cur_imp = par
         }
-        fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_PACKAGE_IMPORT_NOT_DEFINED", "Package import specifier \"${spec}\" is not defined")
     }
 
     let is_abs = spec.byte(0) == '/'
@@ -5192,6 +5877,10 @@ priv fn nc_resolve_module_path_strict(mut vm: Vm, spec: str, base_dir: str) -> O
                     && vm.heap.strings.to_utf8(nv.as_id()) == pkg_name
                 {
                     if nc_get_own_val(vm.heap, poid, prop_key_str(vm.heap.strings.intern("exports"))) is .Some(exp_val) {
+                        let cfg_err = nc_validate_exports_config(mut vm.heap, exp_val)
+                        if cfg_err.len() > 0 {
+                            fail nc_throw_code_error(mut vm, vm.heap.error_proto, "Error", "ERR_INVALID_PACKAGE_CONFIG", "Invalid package config ${spjson}: ${cfg_err}")
+                        }
                         if sub_key.ends_with("/") {
                             fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_MODULE_SPECIFIER", "Invalid module \"${sub_key}\" is not a valid subpath for the \"exports\" in ${spjson}")
                         }
@@ -5211,7 +5900,7 @@ priv fn nc_resolve_module_path_strict(mut vm: Vm, spec: str, base_dir: str) -> O
                             fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_MODULE_SPECIFIER", "Invalid module \"${spec}\" must not include encoded \"/\" or \"\\\"")
                         }
                         if st == 5 {
-                            fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_MODULE_SPECIFIER", "Invalid module \"${sub_key}\" request is not a valid match in pattern")
+                            fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_MODULE_SPECIFIER", "Invalid module \"${sub_key}\" is not a valid match in pattern for \"exports\" in ${spjson} (matched \"${target}\")")
                         }
                         if sub_key == "." {
                             fail nc_throw_code_error(mut vm, vm.heap.error_proto, "Error", "ERR_PACKAGE_PATH_NOT_EXPORTED", "No \"exports\" main defined in ${spjson}")
@@ -5232,6 +5921,12 @@ priv fn nc_resolve_module_path_strict(mut vm: Vm, spec: str, base_dir: str) -> O
     let guard: u32 = 0
     while guard < 128 {
         guard += 1
+        if cur.ends_with("/node_modules") || cur == "node_modules" {
+            let parent = nc_posix_dirname_str(cur)
+            if parent == cur { break }
+            cur = parent
+            continue
+        }
         let nm_dir = nc_posix_join_two(cur, "node_modules")
         let pkg_dir = nc_posix_join_two(nm_dir, pkg_name)
         let pkg_json = nc_posix_join_two(pkg_dir, "package.json")
@@ -5239,6 +5934,10 @@ priv fn nc_resolve_module_path_strict(mut vm: Vm, spec: str, base_dir: str) -> O
             if nc_read_pkg_json(mut vm, pkg_json) is .Some(pkg) && pkg.is_object() {
                 let exp_sid = vm.heap.strings.intern("exports")
                 if nc_get_own_val(vm.heap, pkg.as_id(), prop_key_str(exp_sid)) is .Some(exp_val) {
+                    let cfg_err = nc_validate_exports_config(mut vm.heap, exp_val)
+                    if cfg_err.len() > 0 {
+                        fail nc_throw_code_error(mut vm, vm.heap.error_proto, "Error", "ERR_INVALID_PACKAGE_CONFIG", "Invalid package config ${pkg_json}: ${cfg_err}")
+                    }
                     if sub_key.ends_with("/") {
                         fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_MODULE_SPECIFIER", "Invalid module \"${sub_key}\" is not a valid subpath for the \"exports\" in ${pkg_json}")
                     }
@@ -5258,7 +5957,7 @@ priv fn nc_resolve_module_path_strict(mut vm: Vm, spec: str, base_dir: str) -> O
                         fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_MODULE_SPECIFIER", "Invalid module \"${spec}\" must not include encoded \"/\" or \"\\\"")
                     }
                     if st == 5 {
-                        fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_MODULE_SPECIFIER", "Invalid module \"${sub_key}\" request is not a valid match in pattern")
+                        fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_MODULE_SPECIFIER", "Invalid module \"${sub_key}\" is not a valid match in pattern for \"exports\" in ${pkg_json} (matched \"${target}\")")
                     }
                     if sub_key == "." {
                         fail nc_throw_code_error(mut vm, vm.heap.error_proto, "Error", "ERR_PACKAGE_PATH_NOT_EXPORTED", "No \"exports\" main defined in ${pkg_json}")
@@ -5288,6 +5987,12 @@ priv fn nc_resolve_module_path_strict(mut vm: Vm, spec: str, base_dir: str) -> O
             break
         }
         cur = parent
+    }
+    if is_hash_spec {
+        if hash_not_defined_pkg.len() > 0 {
+            fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_PACKAGE_IMPORT_NOT_DEFINED", "Package import specifier \"${spec}\" is not defined in package ${hash_not_defined_pkg}")
+        }
+        fail nc_throw_code_error(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_PACKAGE_IMPORT_NOT_DEFINED", "Package import specifier \"${spec}\" is not defined")
     }
     .None
 }
@@ -6327,6 +7032,22 @@ priv fn nc_require_impl_ext(mut vm: Vm, base_dir: str, spec: str, from_esm_loade
                 let gkey = prop_key_str(vm.heap.strings.intern("getCallSites"))
                 if nc_get_own_val(vm.heap, eoid, gkey) is .None {
                     let _ = node_def_fn(mut vm, eoid, "getCallSites", NC_SHIM_UTIL_GET_CALL_SITES, 1)
+                }
+            } else if canon == "child_process" && vm.node.process_deadline_ns != 0 {
+                let hkey = prop_key_str(vm.heap.strings.intern("__aortaPtHooked"))
+                if nc_get_own_val(vm.heap, eoid, hkey) is .None {
+                    let hook_src = "(function(cp){if(cp.__aortaPtHooked)return;cp.__aortaPtHooked=true;const list=globalThis.__aorta_pt_children||(globalThis.__aorta_pt_children=[]);const withPpid=(opts)=>{const base=(opts&&typeof opts==='object'&&!Array.isArray(opts))?opts:{};const env=Object.assign({},base.env||process.env,{__AORTA_LOGICAL_PPID__:String(process.pid)});return Object.assign({},base,{env});};for(const name of ['spawn','exec','execFile','fork']){const orig=cp[name];if(typeof orig!=='function')continue;cp[name]=function(){const a=Array.prototype.slice.call(arguments);if(name==='spawn'||name==='fork'){if(a.length===1){a.push([],withPpid(null));}else if(a.length===2){if(Array.isArray(a[1]))a.push(withPpid(null));else a[1]=withPpid(a[1]);}else if(a.length>=3){a[2]=withPpid(a[2]);}}const child=orig.apply(this,a);if(child&&typeof child==='object'){child.__ptRefed=true;const ou=child.unref;if(typeof ou==='function'){child.unref=function(){child.__ptRefed=false;return ou.apply(this,arguments);};}const orf=child.ref;if(typeof orf==='function'){child.ref=function(){child.__ptRefed=true;return orf.apply(this,arguments);};}list.push(child);const rm=()=>{const i=list.indexOf(child);if(i!==-1)list.splice(i,1);};if(typeof child.once==='function'){child.once('exit',rm);child.once('close',rm);child.once('error',rm);}}return child;};}})"
+                    if (try vm.eval_script(hook_src)) is .Ok(hfn) {
+                        let _ = try vm.call_val(hfn, Val.undefined(), [exports])
+                    }
+                }
+            } else if canon == "dns" && vm.node.process_deadline_ns != 0 {
+                let hkey = prop_key_str(vm.heap.strings.intern("__aortaPtHooked"))
+                if nc_get_own_val(vm.heap, eoid, hkey) is .None {
+                    let hook_src = "(function(dns){if(dns.__aortaPtHooked)return;dns.__aortaPtHooked=true;const list=globalThis.__aorta_pt_dns_resolvers||(globalThis.__aorta_pt_dns_resolvers=[]);if(dns.Resolver&&dns.Resolver.prototype&&typeof dns.Resolver.prototype._runQuery==='function'){const orig=dns.Resolver.prototype._runQuery;dns.Resolver.prototype._runQuery=function(){if(list.indexOf(this)===-1)list.push(this);return orig.apply(this,arguments);};}})"
+                    if (try vm.eval_script(hook_src)) is .Ok(hfn) {
+                        let _ = try vm.call_val(hfn, Val.undefined(), [exports])
+                    }
                 }
             } else if canon == "fs" && std.os.linux() {
                 let ckey = prop_key_str(vm.heap.strings.intern("constants"))
@@ -9963,6 +10684,19 @@ priv fn nc_ee_add_listener(
         if nc_get_own_val(vm.heap, oid, prop_key_str(vm.heap.strings.intern("_queue"))) is .Some(qv) && qv.is_object() {
             if nc_get_own_val(vm.heap, oid, prop_key_str(vm.heap.strings.intern("_started"))).is_some() {
                 let _ = vm.heap.define_own_data_prop(oid, prop_key_str(vm.heap.strings.intern("_started")), Val.bool(true), ATTR_WRITABLE)
+                let mp_closed = val_to_boolean(vm.heap, nc_get_own_val(vm.heap, oid, prop_key_str(vm.heap.strings.intern("_closed"))) ?? Val.bool(false))
+                if !mp_closed {
+                    let seen_mp = false
+                    for mpi in 0..vm.node.message_ports.len() {
+                        if vm.node.message_ports[mpi].is_object() && vm.node.message_ports[mpi].as_id() == oid {
+                            seen_mp = true
+                            break
+                        }
+                    }
+                    if !seen_mp {
+                        vm.node.message_ports.push(this_val)
+                    }
+                }
                 if vm.heap.objects[qv.as_id().to_u64()].elements.len() > 0 {
                     let del_base = vm.heap.alloc_native_fn(NC_WT_MP_DELIVER, vm.heap.strings.intern("deliverPort"), 0, false)
                     let del_fn = vm.heap.alloc_bound_fn(del_base, this_val, [])
@@ -13081,6 +13815,7 @@ priv fn nc_make_message_port(mut vm: Vm) -> u32 {
     node_def_val(mut vm, port, "_peer", Val.null(), ATTR_WRITABLE)
     node_def_val(mut vm, port, "_closed", Val.bool(false), ATTR_WRITABLE)
     node_def_val(mut vm, port, "_started", Val.bool(false), ATTR_WRITABLE)
+    node_def_val(mut vm, port, "_refed", Val.bool(true), ATTR_WRITABLE)
     node_def_val(mut vm, port, "onmessage", Val.null(), ATTR_DEFAULT)
     port
 }
@@ -17180,8 +17915,29 @@ pub fn node_core_dispatch(
             Val.object(vm.heap.alloc_array(move elems))
         }
         NC_PROC_GET_PPID => {
+            if std.sys.Env.var("__AORTA_LOGICAL_PPID__") is .Some(lp_s) && lp_s.len() > 0 {
+                let acc: u64 = 0
+                let ok = true
+                for i in 0..lp_s.len() {
+                    let b = lp_s.byte(i)
+                    if b < '0' || b > '9' { ok = false; break }
+                    acc = acc * 10 + (b - '0').to_u64()
+                }
+                if ok && acc > 1 {
+                    if (try std.sys.Process.kill(acc, 0)) is .Ok(()) {
+                        return Val.int32(acc.to_i32())
+                    }
+                    return Val.int32(1)
+                }
+            }
             let ck = vm.heap.strings.intern("__aorta_cached_ppid__")
             if vm.node.builtin_cache.lookup(ck) is .Some(pv) {
+                if pv.is_int32() && pv.as_int32() > 1 {
+                    let cp = pv.as_int32().to_u64()
+                    if (try std.sys.Process.kill(cp, 0)) is .Err(_) {
+                        return Val.int32(1)
+                    }
+                }
                 return pv
             }
             let ppid = Val.int32(nc_read_ppid())
@@ -17355,6 +18111,7 @@ pub fn node_core_dispatch(
                 let vars = std.sys.Env.vars()
                 for i in 0..vars.len() {
                     let (k, v) = vars[i]
+                    if k == "__AORTA_LOGICAL_PPID__" { continue }
                     let ksid = vm.heap.strings.intern(k)
                     let vsid = vm.heap.strings.intern(v)
                     let _ = vm.heap.define_own_data_prop(env_oid, prop_key_str(ksid), Val.string(vsid), ATTR_DEFAULT)
@@ -18933,6 +19690,19 @@ pub fn node_core_dispatch(
             if this_val.is_object() {
                 let oid = this_val.as_id()
                 let _ = vm.heap.define_own_data_prop(oid, prop_key_str(vm.heap.strings.intern("_started")), Val.bool(true), ATTR_WRITABLE)
+                let mp_closed = val_to_boolean(vm.heap, nc_get_own_val(vm.heap, oid, prop_key_str(vm.heap.strings.intern("_closed"))) ?? Val.bool(false))
+                if !mp_closed {
+                    let seen_mp = false
+                    for mpi in 0..vm.node.message_ports.len() {
+                        if vm.node.message_ports[mpi].is_object() && vm.node.message_ports[mpi].as_id() == oid {
+                            seen_mp = true
+                            break
+                        }
+                    }
+                    if !seen_mp {
+                        vm.node.message_ports.push(this_val)
+                    }
+                }
                 let del_base = vm.heap.alloc_native_fn(NC_WT_MP_DELIVER, vm.heap.strings.intern("deliverPort"), 0, false)
                 let del_fn = vm.heap.alloc_bound_fn(del_base, this_val, [])
                 vm.node.next_ticks.push(NodeNextTick { callback: Val.object(del_fn), args: [] })
@@ -18967,11 +19737,33 @@ pub fn node_core_dispatch(
             if this_val.is_object() {
                 let oid = this_val.as_id()
                 let _ = vm.heap.define_own_data_prop(oid, prop_key_str(vm.heap.strings.intern("_closed")), Val.bool(true), ATTR_WRITABLE)
+                let _ = vm.heap.define_own_data_prop(oid, prop_key_str(vm.heap.strings.intern("_started")), Val.bool(false), ATTR_WRITABLE)
+                let mi: u64 = 0
+                while mi < vm.node.message_ports.len() {
+                    if vm.node.message_ports[mi].is_object() && vm.node.message_ports[mi].as_id() == oid {
+                        let last = vm.node.message_ports.len() - 1
+                        if mi != last { vm.node.message_ports.swap(mi, last) }
+                        let _ = try vm.node.message_ports.pop()
+                    } else {
+                        mi += 1
+                    }
+                }
                 let _ = nc_ee_emit(mut vm, this_val, [nc_str(mut vm, "close")])?
             }
             Val.undefined()
         }
-        NC_WT_MP_REF | NC_WT_MP_UNREF => this_val
+        NC_WT_MP_REF => {
+            if this_val.is_object() {
+                let _ = vm.heap.define_own_data_prop(this_val.as_id(), prop_key_str(vm.heap.strings.intern("_refed")), Val.bool(true), ATTR_WRITABLE)
+            }
+            this_val
+        }
+        NC_WT_MP_UNREF => {
+            if this_val.is_object() {
+                let _ = vm.heap.define_own_data_prop(this_val.as_id(), prop_key_str(vm.heap.strings.intern("_refed")), Val.bool(false), ATTR_WRITABLE)
+            }
+            this_val
+        }
         NC_WT_BC_CTOR => {
             let name = nc_val_to_str(mut vm, node_arg(args, 0))?
             let obj = if is_new && this_val.is_object() {
@@ -19109,6 +19901,7 @@ pub fn node_core_dispatch(
                         let vars = std.sys.Env.vars()
                         for ei in 0..vars.len() {
                             let (ek, ev) = vars[ei]
+                            if ek == "__AORTA_LOGICAL_PPID__" { continue }
                             env_pairs.push((ek.clone(), ev.clone()))
                         }
                     }
@@ -19231,6 +20024,8 @@ pub fn node_core_dispatch(
 
             vm.node.workers.push(NodeWorkerHandle {
                 id: wid
+                parent_thread_id: vm.node.worker_thread_id
+                name: if worker_name.len() > 0 { worker_name } else { "WorkerThread" }
                 worker_obj: Val.object(obj)
                 script: final_script
                 is_eval
@@ -19326,7 +20121,9 @@ pub fn node_core_dispatch(
         NC_WT_PARENT_POST => {
             if vm.node.is_worker_thread && !vm.node.worker_parent_port_closed {
                 let bytes = nc_wt_serialize(mut vm, node_arg(args, 0))?
-                vm.node.worker_parent_outbox.push(move bytes)
+                if vm.node.worker_parent_post_fd < 0 || !nc_wt_pipe_send_frame(vm.node.worker_parent_post_fd, bytes.view_of()) {
+                    vm.node.worker_parent_outbox.push(move bytes)
+                }
             }
             Val.undefined()
         }
