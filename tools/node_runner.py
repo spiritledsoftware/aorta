@@ -9,6 +9,7 @@ import os
 import re
 import resource
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -95,23 +96,24 @@ def run_one(binary: str, test_file: str, timeout: float, include_internals: bool
     env["TEST_THREAD_ID"] = str(worker_id)
     env["TEST_SERIAL_ID"] = str(worker_id)
     t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        cwd=NODE_TESTS_ROOT,
+        env=env,
+        start_new_session=True,
+        preexec_fn=_limit_mem,
+    )
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            text=True,
-            errors="replace",
-            cwd=NODE_TESTS_ROOT,
-            env=env,
-            preexec_fn=_limit_mem,
-        )
+        stdout, stderr = proc.communicate(timeout=timeout)
         dt = time.monotonic() - t0
         ok = proc.returncode == 0
         err_line = ""
         if not ok:
-            combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+            combined = (stderr or "") + "\n" + (stdout or "")
             for line in combined.splitlines():
                 line = line.strip()
                 if line:
@@ -127,6 +129,14 @@ def run_one(binary: str, test_file: str, timeout: float, include_internals: bool
             "err": err_line,
         }
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=0.5)
+        except Exception:
+            pass
         return {"test": rel, "status": "timeout", "rc": -1, "dt": timeout, "err": "TIMEOUT"}
 
 
