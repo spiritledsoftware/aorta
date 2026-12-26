@@ -1,68 +1,161 @@
 ---
 title: Benchmarks
-description: Full Apple Silicon benchmark tables comparing Aorta against Bun 1.5.0, Node.js v26.15.1, and JavaScriptCore, plus reproduction commands.
+description: Full Apple Silicon benchmark tables comparing Aorta against Bun 1.5.0, Node.js v26.15.1, and JavaScriptCore across 36 benchmarks, plus reproduction commands.
 ---
 
-Every benchmark runs the exact same script across runtimes and verifies identical stdout before recording timings. All numbers below are 5-run medians on Apple Silicon using the release binary (`BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta`).
+Every benchmark runs the exact same script across runtimes and verifies identical stdout before recording timings. All numbers below are 5-run medians from commit `a6540ec` on Apple M1 (8 cores, 16 GB RAM, macOS 27.2.1) using direct resolved binaries (zero shim overhead) and the release build (`BLOOD_JOBS=2 BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta`).
 
-## vs Bun 1.5.0 & Node.js (direct binaries, zero shim overhead)
+## Hardware and binary metadata
+
+| Field | Value |
+| :--- | :--- |
+| **Machine** | Apple M1 · 8 cores · 16.0 GB RAM · `arm64` |
+| **OS** | macOS 27.2.1 |
+| **Aorta binary** | `15,986,290` bytes (`15.99 MB` / `15.25 MiB`, rounded `16 MB`) |
+| **Bun** | `1.5.0` (direct binary) |
+| **Node.js** | `v26.15.1` (direct binary) |
+| **JavaScriptCore** | `22625.2.8.11.9` (`jsc`) |
+| **Express (server suite)** | `express@5.3.0` |
+
+## 1. Direct-binary 10-suite comparison (`bench/node/*.js`)
+
+5-run median wall-clock time via direct subprocess execution. Strict stdout parity verified across Aorta, Bun, and Node.js (`10 / 10`). Aorta sweeps all 10 suites against both Bun and Node.
 
 | Node Benchmark | Aorta (ms) | Bun 1.5 (ms) | Node (ms) | vs Bun 1.5 | vs Node |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `01_startup.js` | 3.80 | 11.91 | 35.72 | **3.13x** | **9.40x** |
-| `02_fs_io.js` | 31.14 | 37.71 | 58.40 | **1.21x** | **1.88x** |
-| `03_buffer_ops.js` | 21.15 | 19.24 | 51.08 | 0.91x | **2.42x** |
-| `04_path_ops.js` | 34.41 | 43.18 | 154.88 | **1.25x** | **4.50x** |
-| `05_crypto_sha256.js` | 18.46 | 26.84 | 48.67 | **1.45x** | **2.64x** |
-| `06_zlib_gzip.js` | 6.94 | 17.51 | 46.18 | **2.53x** | **6.66x** |
-| `07_url_parse.js` | 27.24 | 34.67 | 80.87 | **1.27x** | **2.97x** |
-| `08_events_emit.js` | 5.58 | 20.79 | 64.73 | **3.73x** | **11.60x** |
-| `09_json_buffer.js` | 9.71 | 17.45 | 48.39 | **1.80x** | **4.98x** |
-| `10_http_loopback.js` | 43.82 | 52.48 | 69.88 | **1.20x** | **1.59x** |
-| **Geomean (10 benches)** | | | | **1.66x** | **3.95x** |
+| `01_startup.js` | 4.88 | 12.38 | 34.61 | **2.54x** | **7.09x** |
+| `02_fs_io.js` | 26.08 | 35.21 | 57.12 | **1.35x** | **2.19x** |
+| `03_buffer_ops.js` | 9.56 | 18.23 | 46.74 | **1.91x** | **4.89x** |
+| `04_path_ops.js` | 18.38 | 39.33 | 144.97 | **2.14x** | **7.89x** |
+| `05_crypto_sha256.js` | 15.11 | 23.90 | 50.54 | **1.58x** | **3.35x** |
+| `06_zlib_gzip.js` | 6.35 | 17.99 | 57.42 | **2.83x** | **9.04x** |
+| `07_url_parse.js` | 21.31 | 38.43 | 90.79 | **1.80x** | **4.26x** |
+| `08_events_emit.js` | 5.38 | 21.05 | 52.01 | **3.91x** | **9.66x** |
+| `09_json_buffer.js` | 8.45 | 15.21 | 40.05 | **1.80x** | **4.74x** |
+| `10_http_loopback.js` | 19.70 | 49.59 | 69.63 | **2.52x** | **3.53x** |
+| **Geomean (10 suites)** | | | | **2.14x** | **5.12x** |
 
-## RAM, CPU & speed vs Node.js v26.15.1
+## 2. RAM, CPU, and speed vs Node.js v26.15.1
 
-Measured with `tools/bench_vs_node.py --aorta ./target/aorta --runs 5`. All 10 benchmarks win on wall time, peak RSS, and retired CPU instructions.
+Measured with `tools/bench_vs_node.py --aorta ./target/aorta --runs 5` via `/usr/bin/time -l`. All 10 benchmarks win on wall time, peak RSS, and retired CPU instructions.
 
 | Node Benchmark | Aorta (ms) | Node (ms) | Speedup | Aorta (MB) | Node (MB) | Mem Ratio | Aorta (GIns) | Node (GIns) | CPU Ratio |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `01_startup` | 7.46 | 43.87 | **5.88x** | 1.80 | 12.92 | **7.19x** | 0.024 | 0.322 | **13.46x** |
-| `02_fs_io` | 33.32 | 67.69 | **2.03x** | 7.19 | 19.30 | **2.68x** | 0.272 | 0.558 | **2.05x** |
-| `03_buffer_ops` | 24.20 | 55.73 | **2.30x** | 3.05 | 16.67 | **5.47x** | 0.284 | 0.562 | **1.98x** |
-| `04_path_ops` | 35.95 | 155.87 | **4.34x** | 1.98 | 17.31 | **8.72x** | 0.625 | 2.508 | **4.01x** |
-| `05_crypto_sha256` | 20.21 | 54.45 | **2.69x** | 5.39 | 18.21 | **3.38x** | 0.104 | 0.463 | **4.44x** |
-| `06_zlib_gzip` | 12.44 | 56.26 | **4.52x** | 4.67 | 22.86 | **4.89x** | 0.061 | 0.479 | **7.89x** |
-| `07_url_parse` | 27.77 | 94.33 | **3.40x** | 4.08 | 20.91 | **5.13x** | 0.447 | 1.165 | **2.60x** |
-| `08_events_emit` | 7.20 | 51.64 | **7.17x** | 1.94 | 15.88 | **8.19x** | 0.034 | 0.606 | **17.77x** |
-| `09_json_buffer` | 10.00 | 44.92 | **4.49x** | 5.13 | 15.41 | **3.01x** | 0.083 | 0.407 | **4.89x** |
-| `10_http_loopback` | 40.67 | 81.66 | **2.01x** | 7.86 | 19.17 | **2.44x** | 0.345 | 0.585 | **1.70x** |
-| **Geomean** | | | **3.55x** | | | **4.65x** | | | **4.43x** |
+| `01_startup` | 5.37 | 36.02 | **6.71x** | 1.73 | 12.96 | **7.47x** | 0.023 | 0.319 | **13.61x** |
+| `02_fs_io` | 28.13 | 59.12 | **2.10x** | 5.36 | 19.11 | **3.57x** | 0.265 | 0.551 | **2.08x** |
+| `03_buffer_ops` | 11.28 | 50.21 | **4.45x** | 3.91 | 16.69 | **4.27x** | 0.124 | 0.563 | **4.55x** |
+| `04_path_ops` | 20.62 | 153.69 | **7.45x** | 1.94 | 17.39 | **8.98x** | 0.303 | 2.505 | **8.26x** |
+| `05_crypto_sha256` | 16.91 | 51.66 | **3.06x** | 3.59 | 18.25 | **5.08x** | 0.079 | 0.461 | **5.83x** |
+| `06_zlib_gzip` | 8.24 | 46.08 | **5.59x** | 3.77 | 22.75 | **6.04x** | 0.054 | 0.476 | **8.74x** |
+| `07_url_parse` | 19.45 | 81.16 | **4.17x** | 4.30 | 20.97 | **4.88x** | 0.289 | 1.157 | **4.00x** |
+| `08_events_emit` | 6.70 | 48.73 | **7.28x** | 1.92 | 15.96 | **8.30x** | 0.033 | 0.605 | **18.11x** |
+| `09_json_buffer` | 8.84 | 41.66 | **4.71x** | 4.98 | 15.31 | **3.07x** | 0.074 | 0.408 | **5.51x** |
+| `10_http_loopback` | 21.43 | 70.68 | **3.30x** | 6.00 | 18.96 | **3.16x** | 0.130 | 0.583 | **4.47x** |
+| **Geomean** | | | **4.55x** | | | **5.12x** | | | **6.29x** |
 
-## vs JavaScriptCore (`jsc`)
+## 3. vs JavaScriptCore (`jsc`)
 
 Measured with `tools/bench_vs_jsc.py --aorta ./target/aorta --runs 5`. All 10 compute benchmarks win on speed, peak RSS, and retired CPU instructions.
 
 | Benchmark | Aorta (ms) | JSC (ms) | Speedup | Aorta (MB) | JSC (MB) | Mem Ratio | Aorta (GIns) | JSC (GIns) | CPU Ratio |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `01_startup` | 5.64 | 13.04 | **2.31x** | 1.80 | 5.80 | **3.23x** | 0.024 | 0.066 | **2.71x** |
-| `02_fib` (`fib(35)`) | 9.88 | 60.82 | **6.16x** | 1.88 | 7.53 | **4.02x** | 0.060 | 0.980 | **16.33x** |
-| `03_sieve` (20x100k) | 11.97 | 23.07 | **1.93x** | 2.73 | 24.20 | **8.85x** | 0.066 | 0.184 | **2.78x** |
-| `04_mandelbrot` (600x600) | 13.38 | 42.59 | **3.18x** | 1.98 | 9.00 | **4.53x** | 0.085 | 0.244 | **2.87x** |
-| `05_int_loop` (50M) | 6.70 | 35.87 | **5.35x** | 1.89 | 8.09 | **4.28x** | 0.041 | 0.339 | **8.34x** |
-| `06_prop_ic` (5M) | 8.06 | 19.91 | **2.47x** | 1.94 | 9.08 | **4.68x** | 0.065 | 0.192 | **2.94x** |
-| `07_array_ops` (10x200k) | 8.20 | 17.83 | **2.17x** | 4.67 | 17.13 | **3.67x** | 0.059 | 0.178 | **3.03x** |
-| `08_json` (30x500 obj) | 7.47 | 15.23 | **2.04x** | 4.03 | 8.42 | **2.09x** | 0.051 | 0.097 | **1.89x** |
-| `09_gc_churn` (60x50k) | 7.60 | 19.10 | **2.51x** | 2.34 | 31.86 | **13.59x** | 0.041 | 0.146 | **3.60x** |
-| `10_fp_pi` (20M) | 15.65 | 32.27 | **2.06x** | 2.09 | 8.48 | **4.05x** | 0.073 | 0.229 | **3.13x** |
-| **Geomean** | | | **2.77x** | | | **4.62x** | | | **3.76x** |
+| `01_startup` | 5.57 | 13.65 | **2.45x** | 1.73 | 5.84 | **3.37x** | 0.023 | 0.066 | **2.80x** |
+| `02_fib` (`fib(35)`) | 9.64 | 60.89 | **6.31x** | 1.81 | 7.58 | **4.18x** | 0.059 | 0.980 | **16.56x** |
+| `03_sieve` (20x100k) | 11.88 | 22.74 | **1.91x** | 2.64 | 24.20 | **9.16x** | 0.066 | 0.184 | **2.80x** |
+| `04_mandelbrot` (600x600) | 13.36 | 42.69 | **3.20x** | 1.89 | 9.00 | **4.76x** | 0.084 | 0.244 | **2.90x** |
+| `05_int_loop` (50M) | 6.58 | 35.98 | **5.46x** | 1.81 | 8.11 | **4.47x** | 0.040 | 0.339 | **8.51x** |
+| `06_prop_ic` (5M) | 8.20 | 20.09 | **2.45x** | 1.88 | 9.17 | **4.89x** | 0.064 | 0.191 | **2.97x** |
+| `07_array_ops` (10x200k) | 8.37 | 17.86 | **2.13x** | 4.64 | 17.22 | **3.71x** | 0.058 | 0.177 | **3.04x** |
+| `08_json` (30x500 obj) | 7.50 | 15.35 | **2.05x** | 4.20 | 8.52 | **2.03x** | 0.049 | 0.097 | **2.00x** |
+| `09_gc_churn` (60x50k) | 7.48 | 18.41 | **2.46x** | 2.27 | 31.88 | **14.07x** | 0.040 | 0.146 | **3.68x** |
+| `10_fp_pi` (20M) | 15.52 | 32.94 | **2.12x** | 1.95 | 8.48 | **4.34x** | 0.072 | 0.229 | **3.18x** |
+| **Geomean** | | | **2.79x** | | | **4.78x** | | | **3.83x** |
+
+## 4. 36-benchmark public-release showcase (`tools/bench_release.py`)
+
+Measured with `tools/bench_release.py --runs 5` against direct `bun` 1.5.0 and `node` v26.15.1 binaries. Across all 36 benchmarks, Aorta wins **36 / 36** memory comparisons against both Bun and Node, **33 / 36** speed comparisons against Bun, and **35 / 36** against Node.
+
+### Overall showcase summary
+
+| Metric | vs Bun 1.5.0 | vs Node.js v26.15.1 |
+| :--- | :--- | :--- |
+| **33 script benchmarks (speed geomean)** | **2.08x faster** (32 / 33 wins) | **4.54x faster** (33 / 33 wins) |
+| **33 script benchmarks (peak RAM geomean)** | **3.66x less RAM** (33 / 33 wins) | **5.56x less RAM** (33 / 33 wins) |
+| **33 script benchmarks (retired CPU insns)** | **2.67x fewer** | **7.42x fewer** |
+| **All 36 benchmarks (speed / throughput wins)** | **33 / 36** | **35 / 36** |
+| **All 36 benchmarks (memory / RSS wins)** | **36 / 36** | **36 / 36** |
+
+### Startup, native TypeScript, and module graph (6 benchmarks)
+
+| Benchmark | Aorta ms | Bun ms | vs Bun | Node ms | vs Node | Ao MB | Bu MB | No MB | Ao GIns | Bu GIns | No GIns |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_cold_startup` | 6.82 | 14.90 | **2.19x** | 41.60 | **6.10x** | 1.74 | 9.22 | 12.92 | 0.024 | 0.080 | 0.319 |
+| `02_native_typescript` | 8.72 | 15.47 | **1.77x** | 66.78 | **7.66x** | 3.75 | 9.22 | 31.11 | 0.051 | 0.089 | 0.582 |
+| `03_esm_50_modules` | 9.88 | 16.38 | **1.66x** | 44.38 | **4.49x** | 2.42 | 9.22 | 14.97 | 0.048 | 0.099 | 0.370 |
+| `04_require_builtins` | 8.75 | 24.11 | **2.76x** | 45.06 | **5.15x** | 3.64 | 9.22 | 16.52 | 0.034 | 0.141 | 0.405 |
+| `05_http_cold_start` | 10.31 | 33.70 | **3.27x** | 66.20 | **6.42x** | 4.67 | 9.22 | 21.03 | 0.049 | 0.179 | 0.543 |
+| `express_cold_start` | 60.23 | 65.39 | **1.09x** | 106.68 | **1.77x** | 16.80 | 17.25 | 29.21 | 0.470 | 0.432 | 0.834 |
+| **Geomean (6)** | | | **1.99x** | | **4.80x** | | **2.52x** | **4.88x** | | **2.35x** | **8.07x** |
+
+### Web standards, Node.js APIs, and concurrency (18 benchmarks)
+
+| Benchmark | Aorta ms | Bun ms | vs Bun | Node ms | vs Node | Ao MB | Bu MB | No MB | Ao GIns | Bu GIns | No GIns |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_fs_promises` | 18.37 | 29.20 | **1.59x** | 52.68 | **2.87x** | 2.81 | 9.22 | 15.33 | 0.127 | 0.200 | 0.461 |
+| `02_fs_sync_io` | 46.34 | 42.36 | 0.91x | 62.30 | **1.34x** | 5.64 | 10.83 | 19.14 | 0.270 | 0.345 | 0.548 |
+| `03_stream_pipeline` | 14.84 | 30.78 | **2.07x** | 57.92 | **3.90x** | 4.44 | 19.00 | 23.64 | 0.081 | 0.236 | 0.560 |
+| `04_zlib_gzip` | 8.42 | 17.97 | **2.13x** | 45.85 | **5.45x** | 3.78 | 11.92 | 22.82 | 0.054 | 0.118 | 0.477 |
+| `05_zlib_brotli` | 7.00 | 17.80 | **2.54x** | 82.69 | **11.81x** | 3.33 | 10.33 | 22.08 | 0.039 | 0.115 | 0.949 |
+| `06_crypto_sha256` | 16.97 | 25.87 | **1.52x** | 48.99 | **2.89x** | 3.62 | 9.22 | 18.19 | 0.079 | 0.157 | 0.455 |
+| `07_text_codec` | 16.64 | 49.67 | **2.98x** | 73.70 | **4.43x** | 2.55 | 14.42 | 16.42 | 0.142 | 0.571 | 0.879 |
+| `08_url_parse` | 20.45 | 34.19 | **1.67x** | 80.71 | **3.95x** | 4.30 | 27.16 | 20.75 | 0.289 | 0.430 | 1.154 |
+| `09_buffer_ops` | 12.09 | 20.68 | **1.71x** | 47.53 | **3.93x** | 3.91 | 15.02 | 16.70 | 0.124 | 0.181 | 0.555 |
+| `10_path_ops` | 20.54 | 41.52 | **2.02x** | 147.32 | **7.17x** | 1.94 | 22.69 | 17.20 | 0.303 | 0.563 | 2.503 |
+| `11_events_emit` | 6.56 | 20.99 | **3.20x** | 46.45 | **7.08x** | 1.92 | 16.17 | 15.92 | 0.033 | 0.215 | 0.601 |
+| `12_json_api` | 9.14 | 16.33 | **1.79x** | 40.20 | **4.40x** | 5.02 | 11.11 | 15.44 | 0.074 | 0.123 | 0.403 |
+| `13_structured_clone` | 15.00 | 18.18 | **1.21x** | 68.87 | **4.59x** | 3.14 | 13.56 | 15.94 | 0.189 | 0.154 | 0.858 |
+| `14_worker_threads` | 11.73 | 29.16 | **2.49x** | 53.87 | **4.59x** | 8.64 | 28.77 | 52.02 | 0.109 | 0.400 | 0.854 |
+| `15_spawn_sync` | 51.09 | 61.75 | **1.21x** | 84.77 | **1.66x** | 2.33 | 9.22 | 15.97 | 0.069 | 0.149 | 0.389 |
+| `16_wasm_exec` | 5.84 | 14.34 | **2.46x** | 36.34 | **6.22x** | 2.22 | 9.22 | 13.24 | 0.027 | 0.089 | 0.330 |
+| `17_ws_chat_broadcast` | 24.79 | 42.81 | **1.73x** | 98.51 | **3.97x** | 5.62 | 12.19 | 48.08 | 0.220 | 0.375 | 1.250 |
+| `18_http_loopback` | 21.57 | 47.98 | **2.22x** | 67.33 | **3.12x** | 5.97 | 20.42 | 18.99 | 0.130 | 0.465 | 0.584 |
+| **Geomean (18)** | | | **1.88x** | | **4.12x** | | **3.85x** | **5.49x** | | **2.22x** | **6.42x** |
+
+### Core JavaScript engine compute (9 benchmarks)
+
+| Benchmark | Aorta ms | Bun ms | vs Bun | Node ms | vs Node | Ao MB | Bu MB | No MB | Ao GIns | Bu GIns | No GIns |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_fib` | 10.12 | 59.97 | **5.93x** | 125.39 | **12.39x** | 1.80 | 9.22 | 13.02 | 0.059 | 1.069 | 1.758 |
+| `02_sieve` | 12.06 | 22.50 | **1.87x** | 46.55 | **3.86x** | 2.66 | 14.41 | 14.52 | 0.066 | 0.198 | 0.502 |
+| `03_mandelbrot` | 13.55 | 42.40 | **3.13x** | 58.55 | **4.32x** | 1.88 | 9.22 | 14.64 | 0.084 | 0.262 | 0.478 |
+| `04_int_loop` | 6.62 | 36.10 | **5.46x** | 58.75 | **8.88x** | 1.83 | 9.22 | 13.10 | 0.040 | 0.356 | 0.625 |
+| `05_prop_ic` | 8.65 | 19.62 | **2.27x** | 41.94 | **4.85x** | 1.88 | 9.22 | 13.24 | 0.064 | 0.205 | 0.453 |
+| `06_array_ops` | 8.41 | 16.98 | **2.02x** | 39.95 | **4.75x** | 4.62 | 9.28 | 19.42 | 0.059 | 0.183 | 0.408 |
+| `07_json` | 7.35 | 14.56 | **1.98x** | 37.48 | **5.10x** | 4.17 | 9.22 | 15.19 | 0.049 | 0.102 | 0.361 |
+| `08_gc_churn` | 7.74 | 17.76 | **2.29x** | 40.26 | **5.20x** | 2.28 | 14.69 | 17.19 | 0.040 | 0.151 | 0.419 |
+| `09_fp_pi` | 15.48 | 25.05 | **1.62x** | 46.46 | **3.00x** | 1.97 | 9.22 | 15.42 | 0.072 | 0.250 | 0.524 |
+| **Geomean (9)** | | | **2.65x** | | **5.31x** | | **4.25x** | **6.23x** | | **4.21x** | **9.39x** |
+
+### Sustained HTTP/1.1 servers (3 benchmarks, `c=16`, `d=2.5s` keep-alive)
+
+| Server Benchmark | Runtime | Req/sec | vs Aorta | p50 ms | p99 ms | RSS MB | RAM Ratio | Errs |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `http_hello` | **aorta** | **124,669** | 1.00x | 0.11 | 0.27 | **11.5** | 1.00x | 0 |
+| `http_hello` | bun | 107,068 | Aorta **1.16x** | 0.13 | 0.31 | 69.0 | **6.00x less** | 0 |
+| `http_hello` | node | 67,428 | Aorta **1.85x** | 0.21 | 0.63 | 89.5 | **7.78x less** | 0 |
+| `http_json` | **aorta** | **101,380** | 1.00x | 0.14 | 0.42 | **11.8** | 1.00x | 0 |
+| `http_json` | bun | 102,588 | Aorta 0.99x | 0.14 | 0.38 | 68.5 | **5.81x less** | 0 |
+| `http_json` | node | 81,588 | Aorta **1.24x** | 0.18 | 0.40 | 90.2 | **7.64x less** | 0 |
+| `express_hello` | **aorta** | **27,378** | 1.00x | 0.52 | 1.26 | **39.4** | 1.00x | 0 |
+| `express_hello` | bun | 68,630 | Aorta 0.40x | 0.20 | 0.56 | 90.6 | **2.30x less** | 0 |
+| `express_hello` | node | 39,796 | Aorta 0.69x | 0.34 | 1.09 | 106.3 | **2.70x less** | 0 |
 
 ## Reproducing locally
 
 Build the optimized Apple Silicon binary first, then run any of the benchmark or compliance scripts in `tools/`:
 
 ```sh
-BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta
+BLOOD_JOBS=2 BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta
 
 # Head-to-head vs Node.js (speed, peak RSS, retired CPU instructions)
 python3 tools/bench_vs_node.py --aorta ./target/aorta --runs 5

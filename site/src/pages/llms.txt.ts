@@ -8,7 +8,7 @@ export const GET: APIRoute = async () => {
   const lines = [
     "# Aorta",
     "",
-    "> A 14 MB JavaScript, TypeScript, WebAssembly, and Node.js-compatible runtime written in pure Blood with a pure-Blood ARM64 JIT, RFC 8446 TLS 1.3, and 6,360 / 6,360 passing V8 and Node.js suite tests.",
+    "> A 16 MB JavaScript, TypeScript, WebAssembly, and Node.js-compatible runtime written in pure Blood with a pure-Blood ARM64 JIT, RFC 8446 TLS 1.3, 5.1x less RAM than Node, and 6,360 / 6,360 passing V8 and Node.js suite tests.",
     "",
     `- Website: ${PROD_URL}/`,
     `- Installer script (macOS/Linux): ${PROD_URL}/install.sh`,

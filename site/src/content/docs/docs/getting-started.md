@@ -3,7 +3,7 @@ title: Getting Started
 description: Install Aorta via curl, PowerShell, Homebrew, or npm, run JavaScript, TypeScript, and WebAssembly, or build from source.
 ---
 
-Install Aorta as a single prebuilt 14 MB native binary for macOS (Apple Silicon `arm64`), Linux (`x86_64`, `arm64`), or Windows (`x86_64`) with zero external runtime dependencies.
+Install Aorta as a single prebuilt 16 MB native binary for macOS (Apple Silicon `arm64`), Linux (`x86_64`, `arm64`), or Windows (`x86_64`) with zero external runtime dependencies.
 
 ## Install
 
@@ -130,7 +130,7 @@ Run a single pure-Blood unit test file while iterating:
 blood test src/parser_tests.blood
 ```
 
-Run the full pure-Blood unit test suite (`272 / 272`):
+Run the full pure-Blood unit test suite (`283 / 283`):
 
 ```sh
 blood test

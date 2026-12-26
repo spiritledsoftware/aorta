@@ -56,8 +56,17 @@ assert.ok(
 assert.ok(
   indexHtml.includes('id="tab-bun-node"') &&
     indexHtml.includes('id="tab-ram-cpu"') &&
-    indexHtml.includes('id="tab-jsc"'),
-  "Landing page must include all three benchmark tabs",
+    indexHtml.includes('id="tab-jsc"') &&
+    indexHtml.includes('id="tab-showcase"'),
+  "Landing page must include all four benchmark tabs",
+);
+
+assert.ok(
+  indexHtml.includes("4.9ms") &&
+    indexHtml.includes("7.1x FASTER") &&
+    indexHtml.includes("16 MB") &&
+    indexHtml.includes("2.14x"),
+  "Landing page must reflect verified Waves 20-22 (a6540ec) benchmark numbers",
 );
 
 // Verify zero em-dashes, en-dashes, or spaced hyphens in visible landing page prose.
@@ -77,6 +86,8 @@ assert.ok(!proseOnly.includes("—") && !proseOnly.includes("&mdash;"), "Landing
 assert.ok(!proseOnly.includes("–") && !proseOnly.includes("&ndash;"), "Landing page must not contain en-dashes");
 assert.ok(!proseOnly.includes(" - "), "Landing page prose must not contain spaced hyphens");
 assert.ok(!proseOnly.includes(";"), "Landing page prose must not contain semicolons");
+assert.ok(!proseOnly.includes("!"), "Landing page prose must not contain exclamation marks");
+assert.ok(!proseOnly.includes(".blood"), "Landing page prose must not expose internal .blood filenames");
 
 // Verify flat-surface and explicit-transition rules across site/src/.
 function walkFiles(dir, pattern, out = []) {

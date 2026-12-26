@@ -35,44 +35,142 @@ export interface JscRow {
   cpuRatio: string;
 }
 
-// 5-run median, direct binaries, zero shim overhead (Apple Silicon)
+export interface ShowcaseServerRow {
+  name: string;
+  detail: string;
+  aortaRps: number;
+  bunRps: number;
+  nodeRps: number;
+  aortaP50Ms: number;
+  aortaRssMb: number;
+  bunRssMb: number;
+  nodeRssMb: number;
+  ramVsBun: string;
+  ramVsNode: string;
+}
+
+export interface ShowcaseHighlight {
+  category: string;
+  detail: string;
+  vsBunSpeed: string;
+  vsNodeSpeed: string;
+  vsBunRam: string;
+  vsNodeRam: string;
+  winsNote: string;
+}
+
+// Verified Waves 20-22 (a6540ec), 5-run median, direct binaries, zero shim overhead
+// Apple M1 8-core / 16 GB, macOS 27.2.1, Bun 1.5.0, Node.js v26.15.1
 export const BUN_NODE_BENCHMARKS: BunNodeRow[] = [
-  { name: "01_startup.js", aortaMs: 3.8, bunMs: 11.91, nodeMs: 35.72, vsBun: "3.13x", vsNode: "9.40x", aortaWinsBun: true },
-  { name: "02_fs_io.js", aortaMs: 31.14, bunMs: 37.71, nodeMs: 58.4, vsBun: "1.21x", vsNode: "1.88x", aortaWinsBun: true },
-  { name: "03_buffer_ops.js", aortaMs: 21.15, bunMs: 19.24, nodeMs: 51.08, vsBun: "0.91x", vsNode: "2.42x", aortaWinsBun: false },
-  { name: "04_path_ops.js", aortaMs: 34.41, bunMs: 43.18, nodeMs: 154.88, vsBun: "1.25x", vsNode: "4.50x", aortaWinsBun: true },
-  { name: "05_crypto_sha256.js", aortaMs: 18.46, bunMs: 26.84, nodeMs: 48.67, vsBun: "1.45x", vsNode: "2.64x", aortaWinsBun: true },
-  { name: "06_zlib_gzip.js", aortaMs: 6.94, bunMs: 17.51, nodeMs: 46.18, vsBun: "2.53x", vsNode: "6.66x", aortaWinsBun: true },
-  { name: "07_url_parse.js", aortaMs: 27.24, bunMs: 34.67, nodeMs: 80.87, vsBun: "1.27x", vsNode: "2.97x", aortaWinsBun: true },
-  { name: "08_events_emit.js", aortaMs: 5.58, bunMs: 20.79, nodeMs: 64.73, vsBun: "3.73x", vsNode: "11.60x", aortaWinsBun: true },
-  { name: "09_json_buffer.js", aortaMs: 9.71, bunMs: 17.45, nodeMs: 48.39, vsBun: "1.80x", vsNode: "4.98x", aortaWinsBun: true },
-  { name: "10_http_loopback.js", aortaMs: 43.82, bunMs: 52.48, nodeMs: 69.88, vsBun: "1.20x", vsNode: "1.59x", aortaWinsBun: true },
+  { name: "01_startup.js", aortaMs: 4.88, bunMs: 12.38, nodeMs: 34.61, vsBun: "2.54x", vsNode: "7.09x", aortaWinsBun: true },
+  { name: "02_fs_io.js", aortaMs: 26.08, bunMs: 35.21, nodeMs: 57.12, vsBun: "1.35x", vsNode: "2.19x", aortaWinsBun: true },
+  { name: "03_buffer_ops.js", aortaMs: 9.56, bunMs: 18.23, nodeMs: 46.74, vsBun: "1.91x", vsNode: "4.89x", aortaWinsBun: true },
+  { name: "04_path_ops.js", aortaMs: 18.38, bunMs: 39.33, nodeMs: 144.97, vsBun: "2.14x", vsNode: "7.89x", aortaWinsBun: true },
+  { name: "05_crypto_sha256.js", aortaMs: 15.11, bunMs: 23.9, nodeMs: 50.54, vsBun: "1.58x", vsNode: "3.35x", aortaWinsBun: true },
+  { name: "06_zlib_gzip.js", aortaMs: 6.35, bunMs: 17.99, nodeMs: 57.42, vsBun: "2.83x", vsNode: "9.04x", aortaWinsBun: true },
+  { name: "07_url_parse.js", aortaMs: 21.31, bunMs: 38.43, nodeMs: 90.79, vsBun: "1.80x", vsNode: "4.26x", aortaWinsBun: true },
+  { name: "08_events_emit.js", aortaMs: 5.38, bunMs: 21.05, nodeMs: 52.01, vsBun: "3.91x", vsNode: "9.66x", aortaWinsBun: true },
+  { name: "09_json_buffer.js", aortaMs: 8.45, bunMs: 15.21, nodeMs: 40.05, vsBun: "1.80x", vsNode: "4.74x", aortaWinsBun: true },
+  { name: "10_http_loopback.js", aortaMs: 19.7, bunMs: 49.59, nodeMs: 69.63, vsBun: "2.52x", vsNode: "3.53x", aortaWinsBun: true },
 ];
 
 // tools/bench_vs_node.py --aorta ./target/aorta --runs 5 (vs Node.js v26.15.1)
 export const NODE_RESOURCE_BENCHMARKS: NodeResourceRow[] = [
-  { name: "01_startup", aortaMs: 7.46, nodeMs: 43.87, speedup: "5.88x", aortaMb: 1.8, nodeMb: 12.92, memRatio: "7.19x", aortaGins: 0.024, nodeGins: 0.322, cpuRatio: "13.46x" },
-  { name: "02_fs_io", aortaMs: 33.32, nodeMs: 67.69, speedup: "2.03x", aortaMb: 7.19, nodeMb: 19.3, memRatio: "2.68x", aortaGins: 0.272, nodeGins: 0.558, cpuRatio: "2.05x" },
-  { name: "03_buffer_ops", aortaMs: 24.2, nodeMs: 55.73, speedup: "2.30x", aortaMb: 3.05, nodeMb: 16.67, memRatio: "5.47x", aortaGins: 0.284, nodeGins: 0.562, cpuRatio: "1.98x" },
-  { name: "04_path_ops", aortaMs: 35.95, nodeMs: 155.87, speedup: "4.34x", aortaMb: 1.98, nodeMb: 17.31, memRatio: "8.72x", aortaGins: 0.625, nodeGins: 2.508, cpuRatio: "4.01x" },
-  { name: "05_crypto_sha256", aortaMs: 20.21, nodeMs: 54.45, speedup: "2.69x", aortaMb: 5.39, nodeMb: 18.21, memRatio: "3.38x", aortaGins: 0.104, nodeGins: 0.463, cpuRatio: "4.44x" },
-  { name: "06_zlib_gzip", aortaMs: 12.44, nodeMs: 56.26, speedup: "4.52x", aortaMb: 4.67, nodeMb: 22.86, memRatio: "4.89x", aortaGins: 0.061, nodeGins: 0.479, cpuRatio: "7.89x" },
-  { name: "07_url_parse", aortaMs: 27.77, nodeMs: 94.33, speedup: "3.40x", aortaMb: 4.08, nodeMb: 20.91, memRatio: "5.13x", aortaGins: 0.447, nodeGins: 1.165, cpuRatio: "2.60x" },
-  { name: "08_events_emit", aortaMs: 7.2, nodeMs: 51.64, speedup: "7.17x", aortaMb: 1.94, nodeMb: 15.88, memRatio: "8.19x", aortaGins: 0.034, nodeGins: 0.606, cpuRatio: "17.77x" },
-  { name: "09_json_buffer", aortaMs: 10.0, nodeMs: 44.92, speedup: "4.49x", aortaMb: 5.13, nodeMb: 15.41, memRatio: "3.01x", aortaGins: 0.083, nodeGins: 0.407, cpuRatio: "4.89x" },
-  { name: "10_http_loopback", aortaMs: 40.67, nodeMs: 81.66, speedup: "2.01x", aortaMb: 7.86, nodeMb: 19.17, memRatio: "2.44x", aortaGins: 0.345, nodeGins: 0.585, cpuRatio: "1.70x" },
+  { name: "01_startup", aortaMs: 5.37, nodeMs: 36.02, speedup: "6.71x", aortaMb: 1.73, nodeMb: 12.96, memRatio: "7.47x", aortaGins: 0.023, nodeGins: 0.319, cpuRatio: "13.61x" },
+  { name: "02_fs_io", aortaMs: 28.13, nodeMs: 59.12, speedup: "2.10x", aortaMb: 5.36, nodeMb: 19.11, memRatio: "3.57x", aortaGins: 0.265, nodeGins: 0.551, cpuRatio: "2.08x" },
+  { name: "03_buffer_ops", aortaMs: 11.28, nodeMs: 50.21, speedup: "4.45x", aortaMb: 3.91, nodeMb: 16.69, memRatio: "4.27x", aortaGins: 0.124, nodeGins: 0.563, cpuRatio: "4.55x" },
+  { name: "04_path_ops", aortaMs: 20.62, nodeMs: 153.69, speedup: "7.45x", aortaMb: 1.94, nodeMb: 17.39, memRatio: "8.98x", aortaGins: 0.303, nodeGins: 2.505, cpuRatio: "8.26x" },
+  { name: "05_crypto_sha256", aortaMs: 16.91, nodeMs: 51.66, speedup: "3.06x", aortaMb: 3.59, nodeMb: 18.25, memRatio: "5.08x", aortaGins: 0.079, nodeGins: 0.461, cpuRatio: "5.83x" },
+  { name: "06_zlib_gzip", aortaMs: 8.24, nodeMs: 46.08, speedup: "5.59x", aortaMb: 3.77, nodeMb: 22.75, memRatio: "6.04x", aortaGins: 0.054, nodeGins: 0.476, cpuRatio: "8.74x" },
+  { name: "07_url_parse", aortaMs: 19.45, nodeMs: 81.16, speedup: "4.17x", aortaMb: 4.3, nodeMb: 20.97, memRatio: "4.88x", aortaGins: 0.289, nodeGins: 1.157, cpuRatio: "4.00x" },
+  { name: "08_events_emit", aortaMs: 6.7, nodeMs: 48.73, speedup: "7.28x", aortaMb: 1.92, nodeMb: 15.96, memRatio: "8.30x", aortaGins: 0.033, nodeGins: 0.605, cpuRatio: "18.11x" },
+  { name: "09_json_buffer", aortaMs: 8.84, nodeMs: 41.66, speedup: "4.71x", aortaMb: 4.98, nodeMb: 15.31, memRatio: "3.07x", aortaGins: 0.074, nodeGins: 0.408, cpuRatio: "5.51x" },
+  { name: "10_http_loopback", aortaMs: 21.43, nodeMs: 70.68, speedup: "3.30x", aortaMb: 6.0, nodeMb: 18.96, memRatio: "3.16x", aortaGins: 0.13, nodeGins: 0.583, cpuRatio: "4.47x" },
 ];
 
 // tools/bench_vs_jsc.py --aorta ./target/aorta --runs 5
 export const JSC_BENCHMARKS: JscRow[] = [
-  { name: "01_startup", detail: "cold launch", aortaMs: 5.64, jscMs: 13.04, speedup: "2.31x", aortaMb: 1.8, jscMb: 5.8, memRatio: "3.23x", aortaGins: 0.024, jscGins: 0.066, cpuRatio: "2.71x" },
-  { name: "02_fib", detail: "fib(35)", aortaMs: 9.88, jscMs: 60.82, speedup: "6.16x", aortaMb: 1.88, jscMb: 7.53, memRatio: "4.02x", aortaGins: 0.06, jscGins: 0.98, cpuRatio: "16.33x" },
-  { name: "03_sieve", detail: "20x100k", aortaMs: 11.97, jscMs: 23.07, speedup: "1.93x", aortaMb: 2.73, jscMb: 24.2, memRatio: "8.85x", aortaGins: 0.066, jscGins: 0.184, cpuRatio: "2.78x" },
-  { name: "04_mandelbrot", detail: "600x600", aortaMs: 13.38, jscMs: 42.59, speedup: "3.18x", aortaMb: 1.98, jscMb: 9.0, memRatio: "4.53x", aortaGins: 0.085, jscGins: 0.244, cpuRatio: "2.87x" },
-  { name: "05_int_loop", detail: "50M iter", aortaMs: 6.7, jscMs: 35.87, speedup: "5.35x", aortaMb: 1.89, jscMb: 8.09, memRatio: "4.28x", aortaGins: 0.041, jscGins: 0.339, cpuRatio: "8.34x" },
-  { name: "06_prop_ic", detail: "5M lookup", aortaMs: 8.06, jscMs: 19.91, speedup: "2.47x", aortaMb: 1.94, jscMb: 9.08, memRatio: "4.68x", aortaGins: 0.065, jscGins: 0.192, cpuRatio: "2.94x" },
-  { name: "07_array_ops", detail: "10x200k", aortaMs: 8.2, jscMs: 17.83, speedup: "2.17x", aortaMb: 4.67, jscMb: 17.13, memRatio: "3.67x", aortaGins: 0.059, jscGins: 0.178, cpuRatio: "3.03x" },
-  { name: "08_json", detail: "30x500 obj", aortaMs: 7.47, jscMs: 15.23, speedup: "2.04x", aortaMb: 4.03, jscMb: 8.42, memRatio: "2.09x", aortaGins: 0.051, jscGins: 0.097, cpuRatio: "1.89x" },
-  { name: "09_gc_churn", detail: "60x50k", aortaMs: 7.6, jscMs: 19.1, speedup: "2.51x", aortaMb: 2.34, jscMb: 31.86, memRatio: "13.59x", aortaGins: 0.041, jscGins: 0.146, cpuRatio: "3.60x" },
-  { name: "10_fp_pi", detail: "20M iter", aortaMs: 15.65, jscMs: 32.27, speedup: "2.06x", aortaMb: 2.09, jscMb: 8.48, memRatio: "4.05x", aortaGins: 0.073, jscGins: 0.229, cpuRatio: "3.13x" },
+  { name: "01_startup", detail: "cold launch", aortaMs: 5.57, jscMs: 13.65, speedup: "2.45x", aortaMb: 1.73, jscMb: 5.84, memRatio: "3.37x", aortaGins: 0.023, jscGins: 0.066, cpuRatio: "2.80x" },
+  { name: "02_fib", detail: "fib(35)", aortaMs: 9.64, jscMs: 60.89, speedup: "6.31x", aortaMb: 1.81, jscMb: 7.58, memRatio: "4.18x", aortaGins: 0.059, jscGins: 0.98, cpuRatio: "16.56x" },
+  { name: "03_sieve", detail: "20x100k", aortaMs: 11.88, jscMs: 22.74, speedup: "1.91x", aortaMb: 2.64, jscMb: 24.2, memRatio: "9.16x", aortaGins: 0.066, jscGins: 0.184, cpuRatio: "2.80x" },
+  { name: "04_mandelbrot", detail: "600x600", aortaMs: 13.36, jscMs: 42.69, speedup: "3.20x", aortaMb: 1.89, jscMb: 9.0, memRatio: "4.76x", aortaGins: 0.084, jscGins: 0.244, cpuRatio: "2.90x" },
+  { name: "05_int_loop", detail: "50M iter", aortaMs: 6.58, jscMs: 35.98, speedup: "5.46x", aortaMb: 1.81, jscMb: 8.11, memRatio: "4.47x", aortaGins: 0.04, jscGins: 0.339, cpuRatio: "8.51x" },
+  { name: "06_prop_ic", detail: "5M lookup", aortaMs: 8.2, jscMs: 20.09, speedup: "2.45x", aortaMb: 1.88, jscMb: 9.17, memRatio: "4.89x", aortaGins: 0.064, jscGins: 0.191, cpuRatio: "2.97x" },
+  { name: "07_array_ops", detail: "10x200k", aortaMs: 8.37, jscMs: 17.86, speedup: "2.13x", aortaMb: 4.64, jscMb: 17.22, memRatio: "3.71x", aortaGins: 0.058, jscGins: 0.177, cpuRatio: "3.04x" },
+  { name: "08_json", detail: "30x500 obj", aortaMs: 7.5, jscMs: 15.35, speedup: "2.05x", aortaMb: 4.2, jscMb: 8.52, memRatio: "2.03x", aortaGins: 0.049, jscGins: 0.097, cpuRatio: "2.00x" },
+  { name: "09_gc_churn", detail: "60x50k", aortaMs: 7.48, jscMs: 18.41, speedup: "2.46x", aortaMb: 2.27, jscMb: 31.88, memRatio: "14.07x", aortaGins: 0.04, jscGins: 0.146, cpuRatio: "3.68x" },
+  { name: "10_fp_pi", detail: "20M iter", aortaMs: 15.52, jscMs: 32.94, speedup: "2.12x", aortaMb: 1.95, jscMb: 8.48, memRatio: "4.34x", aortaGins: 0.072, jscGins: 0.229, cpuRatio: "3.18x" },
+];
+
+// tools/bench_release.py --runs 5 (36-benchmark Public-Release Showcase)
+export const SHOWCASE_SERVERS: ShowcaseServerRow[] = [
+  {
+    name: "http_hello",
+    detail: "node:http text (c=16, 2.5s)",
+    aortaRps: 124669,
+    bunRps: 107068,
+    nodeRps: 67428,
+    aortaP50Ms: 0.11,
+    aortaRssMb: 11.5,
+    bunRssMb: 69.0,
+    nodeRssMb: 89.5,
+    ramVsBun: "6.00x",
+    ramVsNode: "7.78x",
+  },
+  {
+    name: "http_json",
+    detail: "node:http JSON API (c=16, 2.5s)",
+    aortaRps: 101380,
+    bunRps: 102588,
+    nodeRps: 81588,
+    aortaP50Ms: 0.14,
+    aortaRssMb: 11.8,
+    bunRssMb: 68.5,
+    nodeRssMb: 90.2,
+    ramVsBun: "5.81x",
+    ramVsNode: "7.64x",
+  },
+  {
+    name: "express_hello",
+    detail: "Express 5.3.0 (c=16, 2.5s)",
+    aortaRps: 27378,
+    bunRps: 68630,
+    nodeRps: 39796,
+    aortaP50Ms: 0.52,
+    aortaRssMb: 39.4,
+    bunRssMb: 90.6,
+    nodeRssMb: 106.3,
+    ramVsBun: "2.30x",
+    ramVsNode: "2.70x",
+  },
+];
+
+export const SHOWCASE_HIGHLIGHTS: ShowcaseHighlight[] = [
+  {
+    category: "Startup, TS & Modules",
+    detail: "6 suites incl. Express 5.3 cold start (16.80 MB)",
+    vsBunSpeed: "1.99x",
+    vsNodeSpeed: "4.80x",
+    vsBunRam: "2.52x",
+    vsNodeRam: "4.88x",
+    winsNote: "6 / 6 speed & RAM",
+  },
+  {
+    category: "Web, Node & Concurrency",
+    detail: "18 suites: streams, zlib, Wasm JIT, workers, WS",
+    vsBunSpeed: "1.88x",
+    vsNodeSpeed: "4.12x",
+    vsBunRam: "3.85x",
+    vsNodeRam: "5.49x",
+    winsNote: "17 / 18 vs Bun · 18 / 18 RAM",
+  },
+  {
+    category: "Core JS Compute",
+    detail: "9 suites: fib, sieve, Mandelbrot, JSON, GC churn",
+    vsBunSpeed: "2.65x",
+    vsNodeSpeed: "5.31x",
+    vsBunRam: "4.25x",
+    vsNodeRam: "6.23x",
+    winsNote: "9 / 9 speed & RAM",
+  },
 ];

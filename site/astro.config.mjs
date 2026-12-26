@@ -8,7 +8,7 @@ export default defineConfig({
     starlight({
       title: "aorta",
       description:
-        "A 14 MB JavaScript, TypeScript, WebAssembly, and Node.js-compatible runtime written in pure Blood with a pure-Blood ARM64 JIT, TLS 1.3, and 100% V8 and Node.js suite compliance.",
+        "A 16 MB JavaScript, TypeScript, WebAssembly, and Node.js-compatible runtime written in pure Blood with a pure-Blood ARM64 JIT, TLS 1.3, and 100% V8 and Node.js suite compliance.",
       favicon: "/favicon.svg",
       disable404Route: true,
       logo: {
