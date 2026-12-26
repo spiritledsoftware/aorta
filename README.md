@@ -129,6 +129,9 @@ blood test
 python3 tools/v8_runner.py --binary ./target/aorta --suite standard --jobs 6 --timeout 4
 python3 tools/node_runner.py --binary ./target/aorta --suite http --jobs 6 --timeout 20
 
+# Run the full 36-benchmark public-release suite vs Bun & Node.js (generates JSON, Markdown & HTML report)
+python3 tools/bench_release.py --runs 5
+
 # Run Apple Silicon head-to-head benchmarks vs Node.js and JSCore
 python3 tools/bench_vs_node.py --aorta ./target/aorta --runs 5
 python3 tools/bench_vs_jsc.py --aorta ./target/aorta --runs 5
