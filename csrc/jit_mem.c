@@ -1,16 +1,26 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
-#include <sys/mman.h>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
+#endif
 #endif
 
 // Allocate an executable RWX/MAP_JIT page region for Blood-emitted ARM64/x86_64 code.
 uint64_t aorta_jit_alloc(uint64_t size) {
     if (size == 0) return 0;
+#if defined(_WIN32)
+    void *p = VirtualAlloc(NULL, (SIZE_T)size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (p == NULL) return 0;
+    return (uint64_t)(uintptr_t)p;
+#else
     int flags = MAP_PRIVATE | MAP_ANON;
 #if defined(__APPLE__) && defined(MAP_JIT)
     flags |= MAP_JIT;
@@ -18,17 +28,29 @@ uint64_t aorta_jit_alloc(uint64_t size) {
     void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0);
     if (p == MAP_FAILED) return 0;
     return (uint64_t)(uintptr_t)p;
+#endif
 }
 
 void aorta_jit_free(uint64_t addr, uint64_t size) {
     if (addr == 0 || size == 0) return;
+#if defined(_WIN32)
+    (void)size;
+    VirtualFree((LPVOID)(uintptr_t)addr, 0, MEM_RELEASE);
+#else
     munmap((void *)(uintptr_t)addr, (size_t)size);
+#endif
 }
 
 // Copy machine-code bytes into a MAP_JIT buffer at `dst_addr + offset`, handling W^X & icache.
 int32_t aorta_jit_write(uint64_t dst_addr, uint64_t offset, const uint8_t *src, size_t len) {
     if (dst_addr == 0 || (len > 0 && src == NULL)) return -1;
     uint8_t *dst = (uint8_t *)(uintptr_t)(dst_addr + offset);
+#if defined(_WIN32)
+    if (len > 0) {
+        memcpy(dst, src, len);
+        FlushInstructionCache(GetCurrentProcess(), dst, (SIZE_T)len);
+    }
+#else
 #if defined(__APPLE__) && defined(__aarch64__)
     pthread_jit_write_protect_np(0);
 #endif
@@ -40,6 +62,7 @@ int32_t aorta_jit_write(uint64_t dst_addr, uint64_t offset, const uint8_t *src, 
     sys_icache_invalidate(dst, len);
 #elif defined(__GNUC__)
     __builtin___clear_cache((char *)dst, (char *)(dst + len));
+#endif
 #endif
     return 0;
 }
