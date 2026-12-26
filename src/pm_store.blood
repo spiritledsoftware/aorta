@@ -524,24 +524,89 @@ priv fn pm_st_symlink_replace(target: str, link_path: str) -> Result<(), PmError
     }
 }
 
-// Imports a CAS blob into `dst` using hardlink (`Fs.link_os`) or CoW copy (`Fs.copy_file_with`).
-priv fn pm_st_import_file(
+// Cached 256-entry shard directory flags + known-blob set so CAS commits avoid redundant syscalls.
+pub struct PmShardCache {
+    pub blob_shards: [bool; 256],
+    pub idx_shards: [bool; 256],
+    pub known_blobs: Map<str, bool>,
+}
+
+pub fn pm_shard_cache_new() -> PmShardCache {
+    PmShardCache {
+        blob_shards: [false; 256],
+        idx_shards: [false; 256],
+        known_blobs: Map.new(),
+    }
+}
+
+priv fn pm_st_hex_nibble(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10u64 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10u64 }
+    256u64
+}
+
+priv fn pm_st_hex2_index(s: str) -> u64 {
+    if s.len() < 2u64 { return 256u64 }
+    let hi = pm_st_hex_nibble(s.byte(0u64))
+    let lo = pm_st_hex_nibble(s.byte(1u64))
+    if hi >= 16u64 || lo >= 16u64 { return 256u64 }
+    (hi << 4u64) | lo
+}
+
+priv fn pm_st_ensure_blob_shard(store_dir: str, sha_hex: str, mut sc: PmShardCache) needs { std.sys.Fs } {
+    let idx = pm_st_hex2_index(sha_hex)
+    if idx < 256u64 && sc.blob_shards[idx] {
+        return
+    }
+    let shard = if sha_hex.len() >= 2u64 { pm_st_slice(sha_hex, 0u64, 2u64) } else { "00" }
+    let dir = pm_st_path_join(store_dir, "files/${shard}")
+    let cr: Result<(), bool> = try {
+        std.sys.Fs.create_dir(dir)?
+        .Ok(())
+    } catch {
+        e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+    }
+    if cr is .Err(_) {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+    }
+    if idx < 256u64 {
+        sc.blob_shards[idx] = true
+    }
+}
+
+priv fn pm_st_ensure_idx_shard(store_dir: str, hex: str, mut sc: PmShardCache) needs { std.sys.Fs } {
+    let idx = pm_st_hex2_index(hex)
+    if idx < 256u64 && sc.idx_shards[idx] {
+        return
+    }
+    let shard = if hex.len() >= 2u64 { pm_st_slice(hex, 0u64, 2u64) } else { "00" }
+    let dir = pm_st_path_join(store_dir, "index/${shard}")
+    let cr: Result<(), bool> = try {
+        std.sys.Fs.create_dir(dir)?
+        .Ok(())
+    } catch {
+        e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+    }
+    if cr is .Err(_) {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+    }
+    if idx < 256u64 {
+        sc.idx_shards[idx] = true
+    }
+}
+
+// Fast file import assuming parent directory already exists (zero `make_dir_all` overhead).
+priv fn pm_st_import_file_nodir(
     src: str,
     dst: str,
     mode: u32,
     method: ImportMethod,
 ) -> Result<(), PmError> needs { std.sys.Fs } {
-    let parent = pm_st_parent_dir(dst)
-    if parent.len() > 0u64 {
-        if pm_st_ensure_dir(parent) is .Err(e) {
-            return .Err(e)
-        }
-    }
-
     let is_exec = (mode & 0o111u32) != 0u32
     let use_hardlink = match method {
         .Hardlink => true,
-        .Auto => !is_exec, // Hardlink non-exec blobs (fast, zero-copy); CoW-copy exec blobs so chmod never mutates CAS
+        .Auto => !is_exec,
         .Clone => false,
         .Copy => false,
     }
@@ -561,7 +626,6 @@ priv fn pm_st_import_file(
             }
             return .Ok(())
         }
-        // Retry once after removing existing destination (handles re-materialization)
         pm_st_remove_entry(dst)
         let lr2: Result<(), bool> = try {
             std.sys.Fs.link_os(from_os, to_os)?
@@ -575,7 +639,6 @@ priv fn pm_st_import_file(
             }
             return .Ok(())
         }
-        // Fallback to CoW clone / copy_file_with (e.g. cross-device EXDEV)
     }
 
     let copts = std.sys.CopyOptions {
@@ -595,6 +658,22 @@ priv fn pm_st_import_file(
         let _ = pm_st_chmod(dst, mode)
     }
     .Ok(())
+}
+
+// Imports a CAS blob into `dst` using hardlink (`Fs.link_os`) or CoW copy (`Fs.copy_file_with`).
+priv fn pm_st_import_file(
+    src: str,
+    dst: str,
+    mode: u32,
+    method: ImportMethod,
+) -> Result<(), PmError> needs { std.sys.Fs } {
+    let parent = pm_st_parent_dir(dst)
+    if parent.len() > 0u64 {
+        if pm_st_ensure_dir(parent) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    pm_st_import_file_nodir(src, dst, mode, method)
 }
 
 priv fn pm_st_vec_contains_str(v: [str], needle: str) -> bool {
@@ -837,19 +916,49 @@ priv fn pm_st_extract_pkg_json_meta(pkg_json_bytes: [u8]) -> (Vec<BinEntry>, boo
     }
 }
 
-pub fn pm_cas_commit_entries(
+// Direct exclusive write (`O_CREAT | O_EXCL`, 1 APFS dir op instead of temp+rename's 3 dir ops!).
+// Safe for immutable content-addressed CAS blobs: EEXIST means the exact same SHA-512 blob already exists.
+priv fn pm_st_write_immutable_excl(path: str, data: [u8]) -> Result<(), PmError> needs { std.sys.Fs } {
+    let os_p = std.path.OsPath.from_str(path)
+    let r: Result<(), std.sys.IoKind> = try {
+        let fd = std.sys.Fs.open_mode_os(os_p, std.sys.OpenHow.CreateNew, 0o644u32)?
+        let wr: Result<(), std.sys.IoKind> = try {
+            std.sys.Fs.write_all(fd, data)?
+            .Ok(())
+        } catch {
+            e => .Err(e.kind)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if wr is .Err(_) {
+            let _ = try std.sys.Fs.remove(path)
+        }
+        wr
+    } catch {
+        e => .Err(e.kind)
+    }
+    match r {
+        .Ok(()) => .Ok(()),
+        .Err(.Exists) => .Ok(()),
+        .Err(_) => pm_st_write_atomic(path, data),
+    }
+}
+
+pub fn pm_cas_commit_entries_cached(
     store_dir: str,
     pkg_key: str,
     integrity: str,
     entries: [TarEntry],
+    mut sc: PmShardCache,
 ) -> Result<CasPackageIndex, PmError> needs { std.sys.Fs } {
     // 1. Defense-in-depth validation of all tar entries before writing a single byte
     for i in 0..entries.len {
         let e = entries[i]
-        match pm_tar_validate_relpath(e.path, 0u32) {
-            .Ok(.Some(_)) => {},
-            .Ok(.None) => continue,
-            .Err(err) => return .Err(err.clone()),
+        if !pm_st_is_fast_safe_relpath(e.path) {
+            match pm_tar_validate_relpath(e.path, 0u32) {
+                .Ok(.Some(_)) => {},
+                .Ok(.None) => continue,
+                .Err(err) => return .Err(err.clone()),
+            }
         }
         if e.kind == TarEntryKind.Symlink || e.kind == TarEntryKind.Hardlink {
             if pm_tar_validate_link_target(e.path, e.link_target) is .Err(err) {
@@ -858,7 +967,7 @@ pub fn pm_cas_commit_entries(
         }
     }
 
-    // 2. Write content-addressed blobs & extract package.json metadata
+    // 2. Write content-addressed blobs via single-syscall `O_CREAT | O_EXCL` (no temp+rename APFS contention!)
     let files: Vec<CasFileEntry> = []
     let bins: Vec<BinEntry> = []
     let has_install_script = false
@@ -868,7 +977,11 @@ pub fn pm_cas_commit_entries(
         if e.kind != TarEntryKind.File {
             continue
         }
-        let rel = pm_st_strip_leading_dotslash(e.path)
+        let rel = if pm_st_is_fast_safe_relpath(e.path) {
+            e.path.clone()
+        } else {
+            pm_st_strip_leading_dotslash(e.path)
+        }
         if rel.len() == 0u64 {
             continue
         }
@@ -878,15 +991,15 @@ pub fn pm_cas_commit_entries(
             has_install_script = pscript
         }
         let sha_hex = pm_st_sha512_hex(e.data.view_of())
-        let blob_path = pm_cas_blob_path(store_dir, sha_hex)
-        if !(std.sys.Fs.exists(blob_path) ?? false) {
-            let wr = pm_st_write_atomic(blob_path, e.data.view_of())
-            if wr is .Err(err) {
-                // Concurrent worker may have raced to create the exact same content-addressed blob
+        if !sc.known_blobs.contains(sha_hex) {
+            let blob_path = pm_cas_blob_path(store_dir, sha_hex)
+            pm_st_ensure_blob_shard(store_dir, sha_hex, mut sc)
+            if pm_st_write_immutable_excl(blob_path, e.data.view_of()) is .Err(err) {
                 if !(std.sys.Fs.exists(blob_path) ?? false) {
                     return .Err(err)
                 }
             }
+            sc.known_blobs.insert(sha_hex.clone(), true)
         }
         files.push(CasFileEntry {
             rel_path: rel,
@@ -896,7 +1009,7 @@ pub fn pm_cas_commit_entries(
         })
     }
 
-    // 3. Atomically commit `.apkg` manifest LAST so its presence implies all blobs exist
+    // 3. Commit `.apkg` manifest LAST so its presence implies all blobs exist
     let idx = CasPackageIndex {
         pkg_key: pkg_key.clone(),
         integrity: integrity.clone(),
@@ -904,14 +1017,27 @@ pub fn pm_cas_commit_entries(
         has_install_script: has_install_script,
         files: files,
     }
-    let idx_path = pm_cas_index_path(store_dir, integrity)
+    let hex = pm_st_integrity_to_hex(integrity)
+    let shard = if hex.len() >= 2u64 { pm_st_slice(hex, 0u64, 2u64) } else { "00" }
+    let idx_path = pm_st_path_join(store_dir, "index/${shard}/${hex}.apkg")
+    pm_st_ensure_idx_shard(store_dir, hex, mut sc)
     let encoded = pm_st_encode_cas_index_json(idx)
-    if pm_st_write_atomic(idx_path, encoded.view_of()) is .Err(err) {
+    if pm_st_write_immutable_excl(idx_path, encoded.view_of()) is .Err(err) {
         if !(std.sys.Fs.exists(idx_path) ?? false) {
             return .Err(err)
         }
     }
     .Ok(idx)
+}
+
+pub fn pm_cas_commit_entries(
+    store_dir: str,
+    pkg_key: str,
+    integrity: str,
+    entries: [TarEntry],
+) -> Result<CasPackageIndex, PmError> needs { std.sys.Fs } {
+    let sc = pm_shard_cache_new()
+    pm_cas_commit_entries_cached(store_dir, pkg_key, integrity, entries, mut sc)
 }
 
 // ============================================================================
@@ -935,6 +1061,76 @@ priv struct PmStIngestWorkerResult {
     outcome: TarballIngestOutcome,
 }
 
+pub fn pm_st_ingest_one_for_pool(
+    mut conn: KeepAliveConn,
+    store_dir: str,
+    roots: TlsRootCache,
+    spec: TarballDownloadSpec,
+    limits: TarExtractLimits,
+    mut sc: PmShardCache,
+    skip_cas_check: bool,
+) -> (TarballIngestOutcome, Option<CasPackageIndex>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
+{
+    if !skip_cas_check && spec.integrity.len() > 0u64 && pm_cas_has_package(store_dir, spec.integrity) {
+        if pm_cas_read_pkg_index(store_dir, spec.integrity) is .Ok(cidx) {
+            let total_sz: u64 = 0u64
+            for i in 0..cidx.files.len() {
+                total_sz += cidx.files[i].size
+            }
+            let oc = TarballIngestOutcome {
+                pkg_key: spec.pkg_key.clone(),
+                integrity: spec.integrity.clone(),
+                file_count: cidx.files.len(),
+                unpacked_bytes: total_sz,
+                bins: cidx.bins.clone(),
+                has_install_script: cidx.has_install_script,
+                error: .None,
+            }
+            return (oc, .Some(cidx))
+        }
+    }
+
+    let vr = pm_registry_stream_tarball_verified(mut conn, roots, spec.clone(), limits)
+    let vt = match vr {
+        .Ok(v) => v,
+        .Err(err) => {
+            return (TarballIngestOutcome {
+                pkg_key: spec.pkg_key.clone(),
+                integrity: spec.integrity.clone(),
+                file_count: 0u64,
+                unpacked_bytes: 0u64,
+                bins: [],
+                has_install_script: false,
+                error: .Some(err),
+            }, .None)
+        },
+    }
+
+    let eff_integrity = if spec.integrity.len() > 0u64 { spec.integrity.clone() } else { vt.integrity.clone() }
+    let cr = pm_cas_commit_entries_cached(store_dir, spec.pkg_key, eff_integrity, vt.entries.view_of(), mut sc)
+    match cr {
+        .Ok(cidx) => (TarballIngestOutcome {
+            pkg_key: spec.pkg_key.clone(),
+            integrity: eff_integrity,
+            file_count: cidx.files.len(),
+            unpacked_bytes: vt.unpacked_bytes,
+            bins: cidx.bins.clone(),
+            has_install_script: cidx.has_install_script,
+            error: .None,
+        }, .Some(cidx)),
+        .Err(err) => (TarballIngestOutcome {
+            pkg_key: spec.pkg_key.clone(),
+            integrity: eff_integrity,
+            file_count: 0u64,
+            unpacked_bytes: 0u64,
+            bins: [],
+            has_install_script: false,
+            error: .Some(err),
+        }, .None),
+    }
+}
+
 priv fn pm_st_ingest_one_with_conn(
     mut conn: KeepAliveConn,
     store_dir: str,
@@ -944,63 +1140,9 @@ priv fn pm_st_ingest_one_with_conn(
 ) -> TarballIngestOutcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
 {
-    // Fast-path check if another worker or previous run already committed this integrity
-    if spec.integrity.len() > 0u64 && pm_cas_has_package(store_dir, spec.integrity) {
-        if pm_cas_read_pkg_index(store_dir, spec.integrity) is .Ok(cidx) {
-            let total_sz: u64 = 0u64
-            for i in 0..cidx.files.len() {
-                total_sz += cidx.files[i].size
-            }
-            return TarballIngestOutcome {
-                pkg_key: spec.pkg_key.clone(),
-                integrity: spec.integrity.clone(),
-                file_count: cidx.files.len(),
-                unpacked_bytes: total_sz,
-                bins: cidx.bins,
-                has_install_script: cidx.has_install_script,
-                error: .None,
-            }
-        }
-    }
-
-    let vr = pm_registry_stream_tarball_verified(mut conn, roots, spec.clone(), limits)
-    let vt = match vr {
-        .Ok(v) => v,
-        .Err(err) => {
-            return TarballIngestOutcome {
-                pkg_key: spec.pkg_key.clone(),
-                integrity: spec.integrity.clone(),
-                file_count: 0u64,
-                unpacked_bytes: 0u64,
-                bins: [],
-                has_install_script: false,
-                error: .Some(err),
-            }
-        },
-    }
-
-    let eff_integrity = if spec.integrity.len() > 0u64 { spec.integrity.clone() } else { vt.integrity.clone() }
-    let cr = pm_cas_commit_entries(store_dir, spec.pkg_key, eff_integrity, vt.entries.view_of())
-    match cr {
-        .Ok(cidx) => TarballIngestOutcome {
-            pkg_key: spec.pkg_key.clone(),
-            integrity: eff_integrity,
-            file_count: cidx.files.len(),
-            unpacked_bytes: vt.unpacked_bytes,
-            bins: cidx.bins,
-            has_install_script: cidx.has_install_script,
-            error: .None,
-        },
-        .Err(err) => TarballIngestOutcome {
-            pkg_key: spec.pkg_key.clone(),
-            integrity: eff_integrity,
-            file_count: 0u64,
-            unpacked_bytes: 0u64,
-            bins: [],
-            has_install_script: false,
-            error: .Some(err),
-        },
-    }
+    let sc = pm_shard_cache_new()
+    let (oc, _) = pm_st_ingest_one_for_pool(mut conn, store_dir, roots, spec, limits, mut sc, false)
+    oc
 }
 
 // Worker thread entry: zero local captures, shareable services ONLY (no Host / Env / Unix).
@@ -1009,12 +1151,13 @@ priv fn pm_st_ingest_worker(move arg: PmStIngestWorkerArg) -> Vec<PmStIngestWork
 {
     let out: Vec<PmStIngestWorkerResult> = []
     let conn = pm_keepalive_new()
+    let sc = pm_shard_cache_new()
     while true {
         let next_task: Option<PmStIngestTask> = std.sync.Shared.with_mutex(arg.queue, |mut q| {
             if q.len() == 0u64 { .None } else { try q.pop() }
         })
         let .Some(task) = next_task else { break }
-        let outcome = pm_st_ingest_one_with_conn(mut conn, arg.store_dir, arg.roots, task.spec, arg.limits)
+        let (outcome, _) = pm_st_ingest_one_for_pool(mut conn, arg.store_dir, arg.roots, task.spec, arg.limits, mut sc, false)
         out.push(PmStIngestWorkerResult { idx: task.idx, outcome: outcome })
     }
     pm_keepalive_close(mut conn)
@@ -1478,6 +1621,24 @@ pub fn pm_write_bin_shim(bin_path: str, rel_target: str, node_path_dir: str) -> 
         }
     }
 
+    let bin_os = std.path.OsPath.from_str(bin_path)
+    let w_fast: Result<(), bool> = try {
+        let fd = std.sys.Fs.open_mode_os(bin_os, std.sys.OpenHow.ReadWriteCreateTrunc, 0o755u32)?
+        let wr: Result<(), bool> = try {
+            std.sys.Fs.write_all(fd, out.view_of())?
+            std.sys.set_file_mode(fd, 0o755u32)?
+            .Ok(())
+        } catch {
+            _ => .Err(false)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        wr
+    } catch {
+        _ => .Err(false)
+    }
+    if w_fast is .Ok(()) {
+        return .Ok(())
+    }
     if pm_st_write_atomic(bin_path, out.view_of()) is .Err(e) {
         return .Err(e)
     }
@@ -1514,6 +1675,102 @@ pub fn pm_write_modules_yaml(
 // 7. Package Materialization (GVS / Isolated / Hoisted)
 // ============================================================================
 
+// Creates `<parent>/<pkg_name>` (handling `@scope/pkg`) with minimal syscalls.
+priv fn pm_st_create_pkg_dir_under(nm_dir: str, pkg_name: str) -> Result<str, PmError> needs { std.sys.Fs } {
+    if pkg_name.len() > 1u64 && pkg_name.byte(0u64) == '@' {
+        for i in 1..pkg_name.len() {
+            if pkg_name.byte(i) == '/' {
+                let scope_dir = pm_st_path_join(nm_dir, pm_st_slice(pkg_name, 0u64, i))
+                let _ = try std.sys.Fs.create_dir(scope_dir)
+                break
+            }
+        }
+    }
+    let pkg_dir = pm_st_path_join(nm_dir, pkg_name)
+    let cr: Result<(), bool> = try {
+        std.sys.Fs.create_dir(pkg_dir)?
+        .Ok(())
+    } catch {
+        e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+    }
+    if cr is .Err(_) {
+        if pm_st_ensure_dir(pkg_dir) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(pkg_dir)
+}
+
+// Zero-allocation fast path check for already-normalized safe relative paths (e.g. `lib/index.js`).
+priv fn pm_st_is_fast_safe_relpath(p: str) -> bool {
+    let n = p.len()
+    if n == 0u64 { return false }
+    let first = p.byte(0u64)
+    if first == '/' || first == '.' { return false }
+    if n >= 2u64 && p.byte(1u64) == ':' { return false }
+    for i in 0..n {
+        let c = p.byte(i)
+        if c == 0u8 || c == '\\' { return false }
+        if c == '.' && i + 1u64 < n && p.byte(i + 1u64) == '.' { return false }
+        if c == '/' && i + 1u64 < n && p.byte(i + 1u64) == '/' { return false }
+    }
+    true
+}
+
+// Fast file materialization from an already-loaded `CasPackageIndex` using a per-package
+// directory cache (`Map<str, bool>`) so each subdirectory is created at most once.
+priv fn pm_st_materialize_pkg_files_from_idx(
+    store_dir: str,
+    cidx: CasPackageIndex,
+    pkg_dest_dir: str,
+    method: ImportMethod,
+    dir_already_created: bool,
+) -> Result<(), PmError> needs { std.sys.Fs } {
+    if !dir_already_created {
+        if pm_st_ensure_dir(pkg_dest_dir) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    let created_dirs: Map<str, bool> = Map.new()
+    created_dirs.insert(pkg_dest_dir.clone(), true)
+
+    for i in 0..cidx.files.len() {
+        let f = cidx.files[i]
+        let clean_rel = if pm_st_is_fast_safe_relpath(f.rel_path) {
+            f.rel_path.clone()
+        } else {
+            match pm_tar_validate_relpath(f.rel_path, 0u32) {
+                .Ok(.Some(cr)) => cr,
+                .Ok(.None) => continue,
+                .Err(err) => return .Err(err),
+            }
+        }
+        let blob_path = pm_cas_blob_path(store_dir, f.sha512_hex)
+        let dst_path = pm_st_path_join(pkg_dest_dir, clean_rel)
+        let parent = pm_st_parent_dir(dst_path)
+        if parent.len() > 0u64 && parent != pkg_dest_dir {
+            if !created_dirs.contains(parent) {
+                let cr: Result<(), bool> = try {
+                    std.sys.Fs.create_dir(parent)?
+                    .Ok(())
+                } catch {
+                    e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+                }
+                if cr is .Err(_) {
+                    if pm_st_ensure_dir(parent) is .Err(e) {
+                        return .Err(e)
+                    }
+                }
+                created_dirs.insert(parent, true)
+            }
+        }
+        if pm_st_import_file_nodir(blob_path, dst_path, f.mode, method) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
 // Materializes a single package's files from CAS into `pkg_dest_dir` (e.g. `.../node_modules/<pkg>`).
 priv fn pm_st_materialize_pkg_files_from_cas(
     store_dir: str,
@@ -1525,40 +1782,27 @@ priv fn pm_st_materialize_pkg_files_from_cas(
         .Ok(c) => c,
         .Err(e) => return .Err(e),
     }
-    if pm_st_ensure_dir(pkg_dest_dir) is .Err(e) {
+    if pm_st_materialize_pkg_files_from_idx(store_dir, cidx, pkg_dest_dir, method, false) is .Err(e) {
         return .Err(e)
-    }
-    for i in 0..cidx.files.len() {
-        let f = cidx.files[i]
-        // Defense-in-depth path check
-        match pm_tar_validate_relpath(f.rel_path, 0u32) {
-            .Ok(.Some(clean_rel)) => {
-                let blob_path = pm_cas_blob_path(store_dir, f.sha512_hex)
-                let dst_path = pm_st_path_join(pkg_dest_dir, clean_rel)
-                if pm_st_import_file(blob_path, dst_path, f.mode, method) is .Err(e) {
-                    return .Err(e)
-                }
-            },
-            .Ok(.None) => continue,
-            .Err(err) => return .Err(err),
-        }
     }
     .Ok(cidx)
 }
 
-priv struct PmStGvsBuildSpec {
-    node_idx: u64,
-    gvs_hash64: u64,
-    gvs_dir_name: str,
-    pkg_name: str,
-    integrity: str,
-    dep_links: Vec<(str, str)>, // (alias_name, relative_target)
+pub struct PmStGvsBuildSpec {
+    pub node_idx: u64,
+    pub gvs_hash64: u64,
+    pub gvs_dir_name: str,
+    pub pkg_name: str,
+    pub integrity: str,
+    pub dep_links: Vec<(str, str)>, // (alias_name, relative_target)
+    pub cas_index: Option<CasPackageIndex>,
+    pub skip_exists_check: bool,
 }
 
-priv struct PmStGvsBuildOutcome {
-    node_idx: u64,
-    entry: Option<GvsIndexEntry>,
-    error: Option<PmError>,
+pub struct PmStGvsBuildOutcome {
+    pub node_idx: u64,
+    pub entry: Option<GvsIndexEntry>,
+    pub error: Option<PmError>,
 }
 
 priv struct PmStGvsWorkerArg {
@@ -1571,22 +1815,24 @@ priv struct PmStGvsWorkerArg {
 // Atomically builds ONE pre-linked GVS directory:
 // `<gvs_dir>/<gvs_dir_name>/node_modules/<pkg_name>/...`
 // + sibling symlinks `<gvs_dir>/<gvs_dir_name>/node_modules/<dep_alias> -> ../../[../]<dep_gvs_dir>/node_modules/<dep_name>`
-priv fn pm_st_build_one_gvs_dir(
+pub fn pm_st_build_one_gvs_dir(
     store_dir: str,
     gvs_dir: str,
     method: ImportMethod,
     spec: PmStGvsBuildSpec,
 ) -> PmStGvsBuildOutcome needs { std.sys.Fs, std.sys.Clock } {
     let final_dir = pm_st_path_join(gvs_dir, spec.gvs_dir_name)
-    let cidx = match pm_cas_read_pkg_index(store_dir, spec.integrity) {
-        .Ok(c) => c,
-        .Err(e) => return PmStGvsBuildOutcome { node_idx: spec.node_idx, entry: .None, error: .Some(e) },
+    let cidx = match spec.cas_index {
+        .Some(c) => c,
+        .None => match pm_cas_read_pkg_index(store_dir, spec.integrity) {
+            .Ok(c) => c,
+            .Err(e) => return PmStGvsBuildOutcome { node_idx: spec.node_idx, entry: .None, error: .Some(e) },
+        },
     }
 
     // If final GVS directory already exists on disk (e.g. index.bin was deleted/rebuilt), reuse it
     let final_pkg_dir = pm_st_path_join(pm_st_path_join(final_dir, "node_modules"), spec.pkg_name)
-    if (std.sys.Fs.exists(final_pkg_dir) ?? false) {
-        // Ensure all sibling symlinks are present
+    if !spec.skip_exists_check && (std.sys.Fs.exists(final_pkg_dir) ?? false) {
         let final_nm = pm_st_path_join(final_dir, "node_modules")
         for di in 0..spec.dep_links.len() {
             let (alias_name, rel_target) = spec.dep_links[di]
@@ -1614,20 +1860,74 @@ priv fn pm_st_build_one_gvs_dir(
     let tmp_name = ".tmp-${spec.gvs_dir_name}-${pm_st_u64_to_hex16(now_ns ^ spec.gvs_hash64)}"
     let tmp_dir = pm_st_path_join(gvs_dir, tmp_name)
     let tmp_nm = pm_st_path_join(tmp_dir, "node_modules")
-    let tmp_pkg_dir = pm_st_path_join(tmp_nm, spec.pkg_name)
 
-    if pm_st_materialize_pkg_files_from_cas(store_dir, spec.integrity, tmp_pkg_dir, method) is .Err(e) {
+    // Fast direct mkdirs for fresh temp GVS directory (avoid walking from `/`)
+    let r1: Result<(), bool> = try { std.sys.Fs.create_dir(tmp_dir)?; .Ok(()) } catch {
+        e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+    }
+    if r1 is .Err(_) {
+        if pm_st_ensure_dir(tmp_dir) is .Err(e) {
+            return PmStGvsBuildOutcome { node_idx: spec.node_idx, entry: .None, error: .Some(e) }
+        }
+    }
+    let r2: Result<(), bool> = try { std.sys.Fs.create_dir(tmp_nm)?; .Ok(()) } catch {
+        e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+    }
+    if r2 is .Err(_) {
+        if pm_st_ensure_dir(tmp_nm) is .Err(e) {
+            let _ = try std.sys.Fs.remove_tree(tmp_dir)
+            return PmStGvsBuildOutcome { node_idx: spec.node_idx, entry: .None, error: .Some(e) }
+        }
+    }
+    let tmp_pkg_dir = match pm_st_create_pkg_dir_under(tmp_nm, spec.pkg_name) {
+        .Ok(d) => d,
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove_tree(tmp_dir)
+            return PmStGvsBuildOutcome { node_idx: spec.node_idx, entry: .None, error: .Some(e) }
+        },
+    }
+
+    if pm_st_materialize_pkg_files_from_idx(store_dir, cidx, tmp_pkg_dir, method, true) is .Err(e) {
         let _ = try std.sys.Fs.remove_tree(tmp_dir)
         return PmStGvsBuildOutcome { node_idx: spec.node_idx, entry: .None, error: .Some(e) }
     }
 
     // Pre-wire ALL sibling dependency symlinks inside `<tmp_dir>/node_modules/`
+    let created_scopes: Vec<str> = []
+    if spec.pkg_name.len() > 1u64 && spec.pkg_name.byte(0u64) == '@' {
+        for si in 1..spec.pkg_name.len() {
+            if spec.pkg_name.byte(si) == '/' {
+                created_scopes.push(pm_st_slice(spec.pkg_name, 0u64, si))
+                break
+            }
+        }
+    }
     for di in 0..spec.dep_links.len() {
         let (alias_name, rel_target) = spec.dep_links[di]
+        if alias_name.len() > 1u64 && alias_name.byte(0u64) == '@' {
+            for si in 1..alias_name.len() {
+                if alias_name.byte(si) == '/' {
+                    let sc = pm_st_slice(alias_name, 0u64, si)
+                    if !pm_st_vec_contains_str(created_scopes.view_of(), sc) {
+                        let _ = try std.sys.Fs.create_dir(pm_st_path_join(tmp_nm, sc))
+                        created_scopes.push(sc)
+                    }
+                    break
+                }
+            }
+        }
         let link_path = pm_st_path_join(tmp_nm, alias_name)
-        if pm_st_symlink_replace(rel_target, link_path) is .Err(e) {
-            let _ = try std.sys.Fs.remove_tree(tmp_dir)
-            return PmStGvsBuildOutcome { node_idx: spec.node_idx, entry: .None, error: .Some(e) }
+        let sym_fast: Result<(), bool> = try {
+            std.sys.Fs.symlink(rel_target, link_path)?
+            .Ok(())
+        } catch {
+            _ => .Err(false)
+        }
+        if sym_fast is .Err(_) {
+            if pm_st_symlink_replace(rel_target, link_path) is .Err(e) {
+                let _ = try std.sys.Fs.remove_tree(tmp_dir)
+                return PmStGvsBuildOutcome { node_idx: spec.node_idx, entry: .None, error: .Some(e) }
+            }
         }
     }
 
@@ -1722,21 +2022,40 @@ priv fn pm_st_materialize_gvs(
     cfg: PmConfig,
     graph: ResolvedGraph,
     mut gvs_index: GvsIndex,
+    cas_cache: Map<str, CasPackageIndex>,
     mut stats: MaterializeStats,
 ) -> Result<(), PmError> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
-    let work_graph = graph.clone()
-    pm_st_ensure_gvs_keys(mut work_graph)
+    // Only clone & recompute GVS keys if any node lacks gvs_dir_name
+    let need_keys = false
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].gvs_dir_name.len() == 0u64 {
+            need_keys = true
+            break
+        }
+    }
+    let work_graph = if need_keys {
+        let g = graph.clone()
+        pm_compute_gvs_keys(mut g)
+        g
+    } else {
+        graph
+    }
 
     let n = work_graph.nodes.len()
     let missing_specs: Vec<PmStGvsBuildSpec> = []
+    let any_has_script = false
+
+    let gvs_was_empty = gvs_index.entries.len() == 0u64
 
     // 1. Single in-memory scan against loaded `index.bin` (ZERO per-package stat() on warm hit!)
     for i in 0..n {
         let node = work_graph.nodes[i]
-        if pm_gvs_index_lookup(gvs_index, node.gvs_hash64) is .Some(_) {
+        if pm_gvs_index_lookup(gvs_index, node.gvs_hash64) is .Some(idx_pos) {
             stats.gvs_hits += 1u64
+            if (gvs_index.entries[idx_pos].flags & PM_ST_GVS_FLAG_HAS_SCRIPT) != 0u32 {
+                any_has_script = true
+            }
         } else {
-            // Prepare sibling symlink list for this node (handling @scope/pkg depth accurately!)
             let dep_links: Vec<(str, str)> = []
             for ei in 0..node.edges.len() {
                 let edge = node.edges[ei]
@@ -1747,13 +2066,11 @@ priv fn pm_st_materialize_gvs(
                     continue
                 }
                 let dep = work_graph.nodes[edge.target_node_idx]
-                // Depth from `<gvs_dir>/<node_dir>/node_modules/<alias>` up to `<gvs_dir>`:
-                // unscoped `foo` -> 2 levels (`../../`)
-                // scoped `@scope/foo` -> 3 levels (`../../../`)
                 let up_levels = 2u64 + pm_st_count_slashes(edge.alias_name)
                 let rel_target = "${pm_st_dotdot_prefix(up_levels)}${dep.gvs_dir_name}/node_modules/${dep.name}"
                 dep_links.push((edge.alias_name.clone(), rel_target))
             }
+            let cached_cidx: Option<CasPackageIndex> = try cas_cache.get(node.integrity)
             missing_specs.push(PmStGvsBuildSpec {
                 node_idx: i,
                 gvs_hash64: node.gvs_hash64,
@@ -1761,6 +2078,8 @@ priv fn pm_st_materialize_gvs(
                 pkg_name: node.name.clone(),
                 integrity: node.integrity.clone(),
                 dep_links: dep_links,
+                cas_index: cached_cidx,
+                skip_exists_check: gvs_was_empty,
             })
         }
     }
@@ -1771,7 +2090,8 @@ priv fn pm_st_materialize_gvs(
         if pm_st_ensure_dir(cfg.gvs_dir) is .Err(e) {
             return .Err(e)
         }
-        let eff_conc = if cfg.concurrency == 0u64 { 1u64 } else if cfg.concurrency > 8u64 { 8u64 } else { cfg.concurrency }
+        let max_disk: u64 = if std.os.macos() { 4u64 } else { 8u64 }
+        let eff_conc = if cfg.concurrency == 0u64 { 1u64 } else if cfg.concurrency > max_disk { max_disk } else { cfg.concurrency }
         let outcomes: Vec<PmStGvsBuildOutcome> = []
 
         if mcount == 1u64 || eff_conc <= 1u64 {
@@ -1831,6 +2151,9 @@ priv fn pm_st_materialize_gvs(
                 return .Err(err.clone())
             }
             if oc.entry is .Some(ent) {
+                if (ent.flags & PM_ST_GVS_FLAG_HAS_SCRIPT) != 0u32 {
+                    any_has_script = true
+                }
                 pm_gvs_index_upsert(mut gvs_index, ent.clone())
                 stats.gvs_built += 1u64
             }
@@ -1844,13 +2167,80 @@ priv fn pm_st_materialize_gvs(
         }
     }
 
+    // ULTRA-FAST WARM GVS PATH: when no scripts and no shamefully-hoist, materialize ONLY direct edges
+    // without allocating `node_pkg_dirs`/`node_nm_dirs` for all N transitive nodes!
+    if !any_has_script && !cfg.shamefully_hoist {
+        for ii in 0..work_graph.importers.len() {
+            let imp = work_graph.importers[ii]
+            let imp_dir = if imp.abs_dir.len() > 0u64 {
+                imp.abs_dir.clone()
+            } else if imp.rel_dir == "." {
+                cfg.workspace_root.clone()
+            } else {
+                pm_st_path_join(cfg.workspace_root, imp.rel_dir)
+            }
+            let nm_dir = pm_st_path_join(imp_dir, "node_modules")
+            let mk_nm: Result<(), bool> = try { std.sys.Fs.create_dir(nm_dir)?; .Ok(()) } catch {
+                e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+            }
+            if mk_nm is .Err(_) {
+                if pm_st_ensure_dir(nm_dir) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+
+            for ei in 0..imp.edges.len() {
+                let edge = imp.edges[ei]
+                let link_path = pm_st_path_join(nm_dir, edge.alias_name)
+                match edge.workspace_rel {
+                    .Some(ws_rel) => {
+                        let target = pm_st_workspace_link_target(ws_rel, edge.alias_name)
+                        if pm_st_symlink_replace(target, link_path) is .Err(e) {
+                            return .Err(e)
+                        }
+                        stats.direct_links += 1u64
+                    },
+                    .None => {
+                        if edge.target_node_idx == std.u64.MAX || edge.target_node_idx >= n {
+                            continue
+                        }
+                        let node = work_graph.nodes[edge.target_node_idx]
+                        let gvs_nm = pm_st_path_join(pm_st_path_join(cfg.gvs_dir, node.gvs_dir_name), "node_modules")
+                        let gvs_pkg = pm_st_path_join(gvs_nm, node.name)
+                        if pm_st_symlink_replace(gvs_pkg, link_path) is .Err(e) {
+                            return .Err(e)
+                        }
+                        stats.direct_links += 1u64
+
+                        let bins: Vec<BinEntry> = []
+                        if pm_gvs_index_lookup(gvs_index, node.gvs_hash64) is .Some(idx_pos) {
+                            bins = gvs_index.entries[idx_pos].bins.clone()
+                        }
+                        if bins.len() == 0u64 && node.bins.len() > 0u64 {
+                            bins = node.bins.clone()
+                        }
+                        if bins.len() > 0u64 {
+                            if pm_st_write_direct_bins(nm_dir, edge.alias_name, bins.view_of(), gvs_nm, mut stats.bin_shims) is .Err(e) {
+                                return .Err(e)
+                            }
+                        }
+                    },
+                }
+            }
+
+            if pm_write_modules_yaml(nm_dir, cfg.gvs_dir, NodeLinker.Gvs) is .Err(e) {
+                return .Err(e)
+            }
+        }
+        return .Ok(())
+    }
+
     // 3. Build effective package paths & materialize allowed-script packages project-locally
     //    (keeps immutable global `~/.aorta/gvs/` clean and unpolluted when postinstall mutates files!)
     let root_nm = pm_st_path_join(cfg.workspace_root, "node_modules")
     let node_pkg_dirs: Vec<str> = []
     let node_nm_dirs: Vec<str> = []
     let node_has_script: Vec<bool> = []
-    let any_has_script = false
 
     for i in 0..n {
         let node = work_graph.nodes[i]
@@ -1863,7 +2253,6 @@ priv fn pm_st_materialize_gvs(
             let ent = gvs_index.entries[idx_pos]
             if (ent.flags & PM_ST_GVS_FLAG_HAS_SCRIPT) != 0u32 {
                 has_sc = true
-                any_has_script = true
             }
         }
         node_has_script.push(has_sc)
@@ -2036,12 +2425,130 @@ priv fn pm_st_materialize_gvs(
     .Ok(())
 }
 
-// --- Mode 2: Classic Isolated `.pnpm/` Linker (`--node-linker isolated`) ---
+// --- Mode 2: Classic Isolated `.pnpm/` Linker (`--node-linker isolated`) — Parallelized ---
+
+priv struct PmStIsoTask {
+    node_idx: u64,
+    snap_dir: str,
+    pkg_name: str,
+    integrity: str,
+    dep_links: Vec<(str, str)>,
+    cas_index: Option<CasPackageIndex>,
+}
+
+priv struct PmStIsoOutcome {
+    node_idx: u64,
+    pkg_name: str,
+    pkg_dir: str,
+    bins: Vec<BinEntry>,
+    has_install_script: bool,
+    error: Option<PmError>,
+}
+
+priv struct PmStIsoWorkerArg {
+    store_dir: str,
+    method: ImportMethod,
+    queue: std.sync.Shared<std.sync.Mutex<Vec<PmStIsoTask>>>,
+}
+
+priv fn pm_st_run_one_iso_task(
+    store_dir: str,
+    method: ImportMethod,
+    task: PmStIsoTask,
+) -> PmStIsoOutcome needs { std.sys.Fs } {
+    let snap_nm = pm_st_path_join(task.snap_dir, "node_modules")
+    let r1: Result<(), bool> = try { std.sys.Fs.create_dir(task.snap_dir)?; .Ok(()) } catch {
+        e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+    }
+    if r1 is .Err(_) {
+        if pm_st_ensure_dir(task.snap_dir) is .Err(e) {
+            return PmStIsoOutcome { node_idx: task.node_idx, pkg_name: task.pkg_name.clone(), pkg_dir: "", bins: [], has_install_script: false, error: .Some(e) }
+        }
+    }
+    let r2: Result<(), bool> = try { std.sys.Fs.create_dir(snap_nm)?; .Ok(()) } catch {
+        e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+    }
+    if r2 is .Err(_) {
+        if pm_st_ensure_dir(snap_nm) is .Err(e) {
+            return PmStIsoOutcome { node_idx: task.node_idx, pkg_name: task.pkg_name.clone(), pkg_dir: "", bins: [], has_install_script: false, error: .Some(e) }
+        }
+    }
+    let pkg_dir = match pm_st_create_pkg_dir_under(snap_nm, task.pkg_name) {
+        .Ok(d) => d,
+        .Err(e) => return PmStIsoOutcome { node_idx: task.node_idx, pkg_name: task.pkg_name.clone(), pkg_dir: "", bins: [], has_install_script: false, error: .Some(e) },
+    }
+    let cidx = match task.cas_index {
+        .Some(c) => c,
+        .None => match pm_cas_read_pkg_index(store_dir, task.integrity) {
+            .Ok(c) => c,
+            .Err(e) => return PmStIsoOutcome { node_idx: task.node_idx, pkg_name: task.pkg_name.clone(), pkg_dir: pkg_dir, bins: [], has_install_script: false, error: .Some(e) },
+        },
+    }
+    if pm_st_materialize_pkg_files_from_idx(store_dir, cidx, pkg_dir, method, true) is .Err(e) {
+        return PmStIsoOutcome { node_idx: task.node_idx, pkg_name: task.pkg_name.clone(), pkg_dir: pkg_dir, bins: [], has_install_script: false, error: .Some(e) }
+    }
+
+    let created_scopes: Vec<str> = []
+    if task.pkg_name.len() > 1u64 && task.pkg_name.byte(0u64) == '@' {
+        for si in 1..task.pkg_name.len() {
+            if task.pkg_name.byte(si) == '/' {
+                created_scopes.push(pm_st_slice(task.pkg_name, 0u64, si))
+                break
+            }
+        }
+    }
+    for di in 0..task.dep_links.len() {
+        let (alias_name, rel_target) = task.dep_links[di]
+        if alias_name.len() > 1u64 && alias_name.byte(0u64) == '@' {
+            for si in 1..alias_name.len() {
+                if alias_name.byte(si) == '/' {
+                    let sc = pm_st_slice(alias_name, 0u64, si)
+                    if !pm_st_vec_contains_str(created_scopes.view_of(), sc) {
+                        let _ = try std.sys.Fs.create_dir(pm_st_path_join(snap_nm, sc))
+                        created_scopes.push(sc)
+                    }
+                    break
+                }
+            }
+        }
+        let link_path = pm_st_path_join(snap_nm, alias_name)
+        let sf: Result<(), bool> = try { std.sys.Fs.symlink(rel_target, link_path)?; .Ok(()) } catch { _ => .Err(false) }
+        if sf is .Err(_) {
+            if pm_st_symlink_replace(rel_target, link_path) is .Err(e) {
+                return PmStIsoOutcome { node_idx: task.node_idx, pkg_name: task.pkg_name.clone(), pkg_dir: pkg_dir, bins: [], has_install_script: false, error: .Some(e) }
+            }
+        }
+    }
+
+    PmStIsoOutcome {
+        node_idx: task.node_idx,
+        pkg_name: task.pkg_name.clone(),
+        pkg_dir: pkg_dir,
+        bins: cidx.bins,
+        has_install_script: cidx.has_install_script,
+        error: .None,
+    }
+}
+
+priv fn pm_st_iso_worker(move arg: PmStIsoWorkerArg) -> Vec<PmStIsoOutcome> needs { std.sys.Fs } {
+    let out: Vec<PmStIsoOutcome> = []
+    while true {
+        let next_t: Option<PmStIsoTask> = std.sync.Shared.with_mutex(arg.queue, |mut q| {
+            if q.len() == 0u64 { .None } else { try q.pop() }
+        })
+        let .Some(t) = next_t else { break }
+        out.push(pm_st_run_one_iso_task(arg.store_dir, arg.method, t))
+    }
+    std.sync.Shared.release_mutex(move arg.queue)
+    out
+}
+
 priv fn pm_st_materialize_isolated(
     cfg: PmConfig,
     graph: ResolvedGraph,
+    cas_cache: Map<str, CasPackageIndex>,
     mut stats: MaterializeStats,
-) -> Result<(), PmError> needs { std.sys.Fs } {
+) -> Result<(), PmError> needs { std.sys.Fs, std.sys.Threads } {
     let root_nm = pm_st_path_join(cfg.workspace_root, "node_modules")
     let pnpm_dir = pm_st_path_join(root_nm, ".pnpm")
     if pm_st_ensure_dir(pnpm_dir) is .Err(e) {
@@ -2058,36 +2565,87 @@ priv fn pm_st_materialize_isolated(
         node_bins.push([])
     }
 
-    // 1. Materialize each snapshot inside `node_modules/.pnpm/<escaped_snap_key>/node_modules/<pkg>`
+    // 1. Build parallel task list for all snapshots inside `node_modules/.pnpm/<escaped>/node_modules/<pkg>`
+    let tasks: Vec<PmStIsoTask> = []
     for i in 0..n {
         let node = graph.nodes[i]
-        let snap_dir = pm_st_path_join(pnpm_dir, escaped_keys[i])
-        let snap_nm = pm_st_path_join(snap_dir, "node_modules")
-        let pkg_dir = pm_st_path_join(snap_nm, node.name)
-        let cidx = match pm_st_materialize_pkg_files_from_cas(cfg.store_dir, node.integrity, pkg_dir, cfg.import_method) {
-            .Ok(c) => c,
-            .Err(e) => return .Err(e),
-        }
-        node_bins[i] = if cidx.bins.len() > 0u64 { cidx.bins.clone() } else { node.bins.clone() }
-        if cidx.has_install_script {
-            pm_st_push_unique_script_pkg(mut stats.packages_with_scripts, node.name.clone(), pkg_dir)
-        }
-
-        // Create sibling dependency symlinks inside `<snap_dir>/node_modules/`
+        let dep_links: Vec<(str, str)> = []
         for ei in 0..node.edges.len() {
             let edge = node.edges[ei]
-            if edge.target_node_idx == std.u64.MAX || edge.target_node_idx >= n {
-                continue
-            }
-            if edge.alias_name == node.name {
-                continue
-            }
+            if edge.target_node_idx == std.u64.MAX || edge.target_node_idx >= n { continue }
+            if edge.alias_name == node.name { continue }
             let dep = graph.nodes[edge.target_node_idx]
             let up_levels = 2u64 + pm_st_count_slashes(edge.alias_name)
             let rel_target = "${pm_st_dotdot_prefix(up_levels)}${escaped_keys[edge.target_node_idx]}/node_modules/${dep.name}"
-            let link_path = pm_st_path_join(snap_nm, edge.alias_name)
-            if pm_st_symlink_replace(rel_target, link_path) is .Err(e) {
-                return .Err(e)
+            dep_links.push((edge.alias_name.clone(), rel_target))
+        }
+        let iso_cidx: Option<CasPackageIndex> = try cas_cache.get(node.integrity)
+        tasks.push(PmStIsoTask {
+            node_idx: i,
+            snap_dir: pm_st_path_join(pnpm_dir, escaped_keys[i]),
+            pkg_name: node.name.clone(),
+            integrity: node.integrity.clone(),
+            dep_links: dep_links,
+            cas_index: iso_cidx,
+        })
+    }
+
+    let max_disk_iso: u64 = if std.os.macos() { 4u64 } else { 8u64 }
+    let eff_conc = if cfg.concurrency == 0u64 { 1u64 } else if cfg.concurrency > max_disk_iso { max_disk_iso } else { cfg.concurrency }
+    let outcomes: Vec<PmStIsoOutcome> = []
+    if n <= 2u64 || eff_conc <= 1u64 {
+        for i in 0..n {
+            outcomes.push(pm_st_run_one_iso_task(cfg.store_dir, cfg.import_method, tasks[i].clone()))
+        }
+    } else {
+        let qvec: Vec<PmStIsoTask> = []
+        let ri = n
+        while ri > 0u64 {
+            ri -= 1u64
+            qvec.push(tasks[ri].clone())
+        }
+        let shared_q = std.sync.Shared.new_mutex(move qvec)
+        let wcount = if eff_conc < n { eff_conc } else { n }
+        let threads: Vec<std.sys.Thread<Vec<PmStIsoOutcome>>> = []
+        for _ in 0..wcount {
+            let qh = std.sync.Shared.share(shared_q)
+            let warg = PmStIsoWorkerArg {
+                store_dir: cfg.store_dir.clone(),
+                method: cfg.import_method,
+                queue: move qh,
+            }
+            match std.sys.Thread.spawn(move warg, std.sys.Thread.Options {}, pm_st_iso_worker) {
+                .Ok(thr) => threads.push(move thr),
+                .Err(sp_err) => { std.sync.Shared.release_mutex(move sp_err.arg.queue) },
+            }
+        }
+        if threads.len() == 0u64 {
+            while true {
+                let nt: Option<PmStIsoTask> = std.sync.Shared.with_mutex(shared_q, |mut q| {
+                    if q.len() == 0u64 { .None } else { try q.pop() }
+                })
+                let .Some(t) = nt else { break }
+                outcomes.push(pm_st_run_one_iso_task(cfg.store_dir, cfg.import_method, t))
+            }
+        }
+        for thr in move threads {
+            let wout = std.sys.Thread.join(move thr)
+            for k in 0..wout.len() {
+                outcomes.push(wout[k].clone())
+            }
+        }
+        std.sync.Shared.release_mutex(move shared_q)
+    }
+
+    for oi in 0..outcomes.len() {
+        let oc = outcomes[oi]
+        if oc.error is .Some(err) {
+            return .Err(err.clone())
+        }
+        if oc.node_idx < n {
+            node_bins[oc.node_idx] = if oc.bins.len() > 0u64 { oc.bins.clone() } else { graph.nodes[oc.node_idx].bins.clone() }
+            if oc.has_install_script {
+                pm_st_push_unique_script_pkg(mut stats.packages_with_scripts, oc.pkg_name.clone(), oc.pkg_dir.clone())
             }
         }
     }
@@ -2274,11 +2832,81 @@ priv fn pm_st_hoisted_nest_conflicts(
     .Ok(())
 }
 
+priv struct PmStHoistTask {
+    primary_idx: u64,
+    pkg_name: str,
+    dest_dir: str,
+    integrity: str,
+    cas_index: Option<CasPackageIndex>,
+}
+
+priv struct PmStHoistOutcome {
+    primary_idx: u64,
+    pkg_name: str,
+    dest_dir: str,
+    bins: Vec<BinEntry>,
+    has_install_script: bool,
+    error: Option<PmError>,
+}
+
+priv struct PmStHoistWorkerArg {
+    store_dir: str,
+    method: ImportMethod,
+    queue: std.sync.Shared<std.sync.Mutex<Vec<PmStHoistTask>>>,
+}
+
+priv fn pm_st_run_one_hoist_task(
+    store_dir: str,
+    method: ImportMethod,
+    task: PmStHoistTask,
+) -> PmStHoistOutcome needs { std.sys.Fs } {
+    let cidx = match task.cas_index {
+        .Some(c) => c,
+        .None => match pm_cas_read_pkg_index(store_dir, task.integrity) {
+            .Ok(c) => c,
+            .Err(e) => return PmStHoistOutcome { primary_idx: task.primary_idx, pkg_name: task.pkg_name.clone(), dest_dir: task.dest_dir.clone(), bins: [], has_install_script: false, error: .Some(e) },
+        },
+    }
+    let cr: Result<(), bool> = try { std.sys.Fs.create_dir(task.dest_dir)?; .Ok(()) } catch {
+        e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+    }
+    if cr is .Err(_) {
+        if pm_st_ensure_dir(task.dest_dir) is .Err(e) {
+            return PmStHoistOutcome { primary_idx: task.primary_idx, pkg_name: task.pkg_name.clone(), dest_dir: task.dest_dir.clone(), bins: [], has_install_script: false, error: .Some(e) }
+        }
+    }
+    if pm_st_materialize_pkg_files_from_idx(store_dir, cidx, task.dest_dir, method, true) is .Err(e) {
+        return PmStHoistOutcome { primary_idx: task.primary_idx, pkg_name: task.pkg_name.clone(), dest_dir: task.dest_dir.clone(), bins: [], has_install_script: false, error: .Some(e) }
+    }
+    PmStHoistOutcome {
+        primary_idx: task.primary_idx,
+        pkg_name: task.pkg_name.clone(),
+        dest_dir: task.dest_dir.clone(),
+        bins: cidx.bins,
+        has_install_script: cidx.has_install_script,
+        error: .None,
+    }
+}
+
+priv fn pm_st_hoist_worker(move arg: PmStHoistWorkerArg) -> Vec<PmStHoistOutcome> needs { std.sys.Fs } {
+    let out: Vec<PmStHoistOutcome> = []
+    while true {
+        let next_t: Option<PmStHoistTask> = std.sync.Shared.with_mutex(arg.queue, |mut q| {
+            if q.len() == 0u64 { .None } else { try q.pop() }
+        })
+        let .Some(t) = next_t else { break }
+        out.push(pm_st_run_one_hoist_task(arg.store_dir, arg.method, t))
+    }
+    std.sync.Shared.release_mutex(move arg.queue)
+    out
+}
+
 priv fn pm_st_materialize_hoisted(
     cfg: PmConfig,
     graph: ResolvedGraph,
+    cas_cache: Map<str, CasPackageIndex>,
     mut stats: MaterializeStats,
-) -> Result<(), PmError> needs { std.sys.Fs } {
+) -> Result<(), PmError> needs { std.sys.Fs, std.sys.Threads } {
     let root_nm = pm_st_path_join(cfg.workspace_root, "node_modules")
     if pm_st_ensure_dir(root_nm) is .Err(e) {
         return .Err(e)
@@ -2338,24 +2966,98 @@ priv fn pm_st_materialize_hoisted(
         primary_nodes.push(best)
     }
 
-    // 3. Materialize all primary hoisted packages into `<root_nm>/<name>/`
+    // 3. Pre-create any `@scope` directories under `<root_nm>` then materialize primary hoisted packages in parallel!
+    let pcount = primary_names.len()
     let hoisted_bins: Vec<Vec<BinEntry>> = []
-    for _ in 0..primary_names.len() {
+    let htasks: Vec<PmStHoistTask> = []
+    let created_scopes: Map<str, bool> = Map.new()
+    for pi in 0..pcount {
         hoisted_bins.push([])
-    }
-    for pi in 0..primary_names.len() {
         let pname = primary_names[pi]
+        if pname.len() > 1u64 && pname.byte(0u64) == '@' {
+            for si in 1..pname.len() {
+                if pname.byte(si) == '/' {
+                    let sc = pm_st_slice(pname, 0u64, si)
+                    if !created_scopes.contains(sc) {
+                        let sc_dir = pm_st_path_join(root_nm, sc)
+                        let _ = try std.sys.Fs.create_dir(sc_dir)
+                        created_scopes.insert(sc, true)
+                    }
+                    break
+                }
+            }
+        }
         let nidx = primary_nodes[pi]
         let node = graph.nodes[nidx]
-        let dest_dir = pm_st_path_join(root_nm, pname)
-        let cidx = match pm_st_materialize_pkg_files_from_cas(cfg.store_dir, node.integrity, dest_dir, cfg.import_method) {
-            .Ok(c) => c,
-            .Err(e) => return .Err(e),
+        let hoist_cidx: Option<CasPackageIndex> = try cas_cache.get(node.integrity)
+        htasks.push(PmStHoistTask {
+            primary_idx: pi,
+            pkg_name: node.name.clone(),
+            dest_dir: pm_st_path_join(root_nm, pname),
+            integrity: node.integrity.clone(),
+            cas_index: hoist_cidx,
+        })
+    }
+
+    let max_disk_hoist: u64 = if std.os.macos() { 4u64 } else { 8u64 }
+    let eff_conc = if cfg.concurrency == 0u64 { 1u64 } else if cfg.concurrency > max_disk_hoist { max_disk_hoist } else { cfg.concurrency }
+    let houtcomes: Vec<PmStHoistOutcome> = []
+    if pcount <= 2u64 || eff_conc <= 1u64 {
+        for pi in 0..pcount {
+            houtcomes.push(pm_st_run_one_hoist_task(cfg.store_dir, cfg.import_method, htasks[pi].clone()))
         }
-        stats.direct_links += 1u64
-        hoisted_bins[pi] = if cidx.bins.len() > 0u64 { cidx.bins.clone() } else { node.bins.clone() }
-        if cidx.has_install_script {
-            pm_st_push_unique_script_pkg(mut stats.packages_with_scripts, node.name.clone(), dest_dir)
+    } else {
+        let qvec: Vec<PmStHoistTask> = []
+        let ri = pcount
+        while ri > 0u64 {
+            ri -= 1u64
+            qvec.push(htasks[ri].clone())
+        }
+        let shared_q = std.sync.Shared.new_mutex(move qvec)
+        let wcount = if eff_conc < pcount { eff_conc } else { pcount }
+        let threads: Vec<std.sys.Thread<Vec<PmStHoistOutcome>>> = []
+        for _ in 0..wcount {
+            let qh = std.sync.Shared.share(shared_q)
+            let warg = PmStHoistWorkerArg {
+                store_dir: cfg.store_dir.clone(),
+                method: cfg.import_method,
+                queue: move qh,
+            }
+            match std.sys.Thread.spawn(move warg, std.sys.Thread.Options {}, pm_st_hoist_worker) {
+                .Ok(thr) => threads.push(move thr),
+                .Err(sp_err) => { std.sync.Shared.release_mutex(move sp_err.arg.queue) },
+            }
+        }
+        if threads.len() == 0u64 {
+            while true {
+                let nt: Option<PmStHoistTask> = std.sync.Shared.with_mutex(shared_q, |mut q| {
+                    if q.len() == 0u64 { .None } else { try q.pop() }
+                })
+                let .Some(t) = nt else { break }
+                houtcomes.push(pm_st_run_one_hoist_task(cfg.store_dir, cfg.import_method, t))
+            }
+        }
+        for thr in move threads {
+            let wout = std.sys.Thread.join(move thr)
+            for k in 0..wout.len() {
+                houtcomes.push(wout[k].clone())
+            }
+        }
+        std.sync.Shared.release_mutex(move shared_q)
+    }
+
+    for oi in 0..houtcomes.len() {
+        let oc = houtcomes[oi]
+        if oc.error is .Some(err) {
+            return .Err(err.clone())
+        }
+        if oc.primary_idx < pcount {
+            stats.direct_links += 1u64
+            let nidx = primary_nodes[oc.primary_idx]
+            hoisted_bins[oc.primary_idx] = if oc.bins.len() > 0u64 { oc.bins.clone() } else { graph.nodes[nidx].bins.clone() }
+            if oc.has_install_script {
+                pm_st_push_unique_script_pkg(mut stats.packages_with_scripts, oc.pkg_name.clone(), oc.dest_dir.clone())
+            }
         }
     }
 
@@ -2464,11 +3166,12 @@ priv fn pm_st_materialize_hoisted(
     .Ok(())
 }
 
-pub fn pm_materialize_project(
+pub fn pm_materialize_project_with_cache(
     cfg: PmConfig,
     graph: ResolvedGraph,
     mut gvs_index: GvsIndex,
     lock: Lockfile,
+    cas_cache: Map<str, CasPackageIndex>,
 ) -> Result<MaterializeStats, PmError> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
     let _ = lock.lockfile_version.len() // keep contracted parameter used
     let stats = MaterializeStats {
@@ -2481,23 +3184,33 @@ pub fn pm_materialize_project(
 
     match cfg.node_linker {
         .Gvs => {
-            if pm_st_materialize_gvs(cfg, graph, mut gvs_index, mut stats) is .Err(e) {
+            if pm_st_materialize_gvs(cfg, graph, mut gvs_index, cas_cache, mut stats) is .Err(e) {
                 return .Err(e)
             }
         },
         .Isolated => {
-            if pm_st_materialize_isolated(cfg, graph, mut stats) is .Err(e) {
+            if pm_st_materialize_isolated(cfg, graph, cas_cache, mut stats) is .Err(e) {
                 return .Err(e)
             }
         },
         .Hoisted => {
-            if pm_st_materialize_hoisted(cfg, graph, mut stats) is .Err(e) {
+            if pm_st_materialize_hoisted(cfg, graph, cas_cache, mut stats) is .Err(e) {
                 return .Err(e)
             }
         },
     }
 
     .Ok(stats)
+}
+
+pub fn pm_materialize_project(
+    cfg: PmConfig,
+    graph: ResolvedGraph,
+    mut gvs_index: GvsIndex,
+    lock: Lockfile,
+) -> Result<MaterializeStats, PmError> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let empty_cache: Map<str, CasPackageIndex> = Map.new()
+    pm_materialize_project_with_cache(cfg, graph, mut gvs_index, lock, empty_cache)
 }
 
 // ============================================================================

@@ -3719,6 +3719,11 @@ priv fn verify_x509_sig(
     }
 }
 
+/// Parses DER certificates from a PEM bundle (e.g. `/etc/ssl/cert.pem`).
+pub fn tls_parse_pem_certs(pem: [u8]) -> Vec<Vec<u8>> {
+    parse_pem_certs(pem)
+}
+
 /// Loads OS system trust roots once as `(roots_der, denied_der)` so callers can
 /// cache and pass them into `TlsConfig.{ca_der, denied_der}` across worker threads.
 pub fn tls_load_system_roots_cached() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) needs { std.sys.TlsRoots } fails { TlsErr } {
@@ -4495,6 +4500,30 @@ priv enum ClientState {
     Closed,
 }
 
+pub struct TlsVerifiedChain {
+    pub server_name: str,
+    pub chain_sha256: [u8; 32],
+    pub leaf_pub_key: PublicKey,
+    pub not_before_unix: i64,
+    pub not_after_unix: i64,
+}
+
+priv fn tls_hash_cert_chain(chain_der: Vec<Vec<u8>>) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    for i in 0u64..chain_der.len() {
+        let len_u32 = chain_der[i].len().to_u32()
+        let lb: [u8; 4] = [
+            ((len_u32 >> 24) & 0xFFu32).to_u8(),
+            ((len_u32 >> 16) & 0xFFu32).to_u8(),
+            ((len_u32 >> 8) & 0xFFu32).to_u8(),
+            (len_u32 & 0xFFu32).to_u8(),
+        ]
+        h.update(lb)
+        h.update(chain_der[i].view_of())
+    }
+    h.finish()
+}
+
 pub struct TlsClient {
     priv cfg: TlsConfig,
     priv state: ClientState,
@@ -4534,6 +4563,8 @@ pub struct TlsClient {
     priv hs_buf: Vec<u8>,
     priv tx_out: Vec<u8>,
     priv app_rx: Vec<u8>,
+    priv verified_cache: Vec<TlsVerifiedChain>,
+    priv last_verified_chain: Option<TlsVerifiedChain>,
 }
 
 /// Creates a new `TlsClient` offering all 3 TLS 1.3 cipher suites and queues `ClientHello` in `tx_out`.
@@ -4612,6 +4643,57 @@ pub fn TlsClient.new_with_opts(cfg: TlsConfig, ciphers: Vec<u16>, custom_sid: [u
         hs_buf: [],
         tx_out: tx_out,
         app_rx: [],
+        verified_cache: [],
+        last_verified_chain: .None,
+    }
+}
+
+/// Creates an inactive placeholder `TlsClient` with zero heap allocations.
+pub fn TlsClient.empty() -> TlsClient {
+    TlsClient {
+        cfg: TlsConfig {
+            server_name: "",
+            alpn: [],
+            verify_cert: true,
+            ca_der: [],
+            denied_der: [],
+            cert_der: [],
+            key_ed25519: [],
+        },
+        state: .Closed,
+        offered_ciphers: [],
+        client_random: [0u8; 32],
+        session_id: [0u8; 32],
+        x25519_priv: [0u8; 32],
+        x25519_pub: [0u8; 32],
+        received_hrr: false,
+        cipher_suite: 0u16,
+        negotiated_alpn: "",
+        transcript: Transcript.new(),
+        hs_secret: [],
+        client_hs_secret: [],
+        server_hs_secret: [],
+        client_app_secret: [],
+        server_app_secret: [],
+        exporter_secret: [],
+        tx_keys: TrafficKeys.inactive(),
+        rx_keys: TrafficKeys.inactive(),
+        peer_certs: [],
+        peer_cert_verified_sig: false,
+        server_sent_cert_req: false,
+        allow_partial_chain: false,
+        session_reused: false,
+        handshake_completed: false,
+        tx_closed: true,
+        rx_closed: true,
+        local_finished: [],
+        peer_finished: [],
+        rx_buf: [],
+        hs_buf: [],
+        tx_out: [],
+        app_rx: [],
+        verified_cache: [],
+        last_verified_chain: .None,
     }
 }
 
@@ -4802,12 +4884,39 @@ priv fn TlsClient.process_handshake_msg(mut c: TlsClient, msg_type: u8, full_msg
             let th = c.transcript.hash(alg)
             let content = build_cert_verify_content(true, th.view_of())
 
-            let leaf_cert = if c.cfg.verify_cert {
-                verify_cert_chain_v3(c.peer_certs, c.cfg.server_name, c.cfg.ca_der, c.cfg.denied_der, c.allow_partial_chain)?
+            let leaf_pub_key = if c.cfg.verify_cert {
+                let ch_hash = tls_hash_cert_chain(c.peer_certs)
+                let now_unix = std.sys.Clock.wall().ns / 1_000_000_000
+                let hit_pk: Option<PublicKey> = .None
+                for vi in 0u64..c.verified_cache.len() {
+                    let vc = c.verified_cache[vi]
+                    if vc.server_name == c.cfg.server_name
+                        && slices_equal(vc.chain_sha256, ch_hash)
+                        && (now_unix <= 0 || (now_unix >= vc.not_before_unix && now_unix <= vc.not_after_unix))
+                    {
+                        hit_pk = .Some(vc.leaf_pub_key.clone())
+                        break
+                    }
+                }
+                match hit_pk {
+                    .Some(pk) => pk,
+                    .None => {
+                        let lc = verify_cert_chain_v3(c.peer_certs, c.cfg.server_name, c.cfg.ca_der, c.cfg.denied_der, c.allow_partial_chain)?
+                        c.last_verified_chain = .Some(TlsVerifiedChain {
+                            server_name: c.cfg.server_name.clone(),
+                            chain_sha256: ch_hash,
+                            leaf_pub_key: lc.pub_key.clone(),
+                            not_before_unix: lc.not_before_unix,
+                            not_after_unix: lc.not_after_unix,
+                        })
+                        lc.pub_key
+                    }
+                }
             } else {
-                parse_x509_der(c.peer_certs[0].view_of())?
+                let lc = parse_x509_der(c.peer_certs[0].view_of())?
+                lc.pub_key
             }
-            if !verify_tls_cert_verify(leaf_cert.pub_key, scheme, content.view_of(), sig) {
+            if !verify_tls_cert_verify(leaf_pub_key, scheme, content.view_of(), sig) {
                 fail TlsErr.CertVerifyFailed("CertificateVerify signature invalid")
             }
             c.peer_cert_verified_sig = true
@@ -5694,13 +5803,19 @@ priv fn resolve_socket_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> ne
     addrs
 }
 
-/// Opens a blocking TCP connection to `host:port`, completes the TLS 1.3 handshake,
-/// and returns `(raw_fd, connected_client)`.
-pub fn tls_connect_tcp(host: str, port: u16, cfg: TlsConfig) -> (i32, TlsClient) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots } fails { TlsErr } {
-    let addrs = resolve_socket_addrs(host, port)?
+/// Opens a blocking TCP connection using pre-resolved `addrs` and an optional in-process
+/// cache of already-verified X.509 certificate chains. Always verifies the live per-handshake
+/// TLS 1.3 `CertificateVerify` signature and `Finished` MAC.
+pub fn tls_connect_tcp_addrs_cached(
+    addrs: [std.sys.SocketAddr],
+    host: str,
+    port: u16,
+    cfg: TlsConfig,
+    verified_cache: [TlsVerifiedChain],
+) -> (i32, TlsClient, Option<TlsVerifiedChain>) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.TlsRoots } fails { TlsErr } {
     let timeout = std.os.Timespec { sec: 15, nsec: 0 }
     let raw_fd: i32 = -1i32
-    for i in 0u64..addrs.len() {
+    for i in 0u64..addrs.len {
         let conn = try std.sys.Net.connect(addrs[i], .Some(timeout))
         match conn {
             .Ok(fd) => {
@@ -5715,6 +5830,9 @@ pub fn tls_connect_tcp(host: str, port: u16, cfg: TlsConfig) -> (i32, TlsClient)
     }
 
     let client = TlsClient.new(cfg)
+    for vi in 0u64..verified_cache.len {
+        client.verified_cache.push(verified_cache[vi].clone())
+    }
     let init_tx = client.take_tx()
     let send_r = try raw_fd_send_all(raw_fd, init_tx.view_of())
     if send_r is .Err(e) {
@@ -5755,7 +5873,29 @@ pub fn tls_connect_tcp(host: str, port: u16, cfg: TlsConfig) -> (i32, TlsClient)
             fail TlsErr.Closed
         }
     }
-    (raw_fd, client)
+    let newly_verified = client.last_verified_chain.clone()
+    // Root CAs and verification cache are no longer needed after handshake; release to keep RSS minimal.
+    client.cfg.ca_der = []
+    client.cfg.denied_der = []
+    client.verified_cache = []
+    client.last_verified_chain = .None
+    (raw_fd, client, newly_verified)
+}
+
+/// Opens a blocking TCP connection using pre-resolved `addrs`, completes the TLS 1.3
+/// handshake, drops the CA root bundle from `client.cfg` to keep RSS low, and returns
+/// `(raw_fd, connected_client)`.
+pub fn tls_connect_tcp_addrs(addrs: [std.sys.SocketAddr], host: str, port: u16, cfg: TlsConfig) -> (i32, TlsClient) needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.TlsRoots } fails { TlsErr } {
+    let empty_vc: Vec<TlsVerifiedChain> = []
+    let (fd, cli, _) = tls_connect_tcp_addrs_cached(addrs, host, port, cfg, empty_vc.view_of())?
+    (fd, cli)
+}
+
+/// Opens a blocking TCP connection to `host:port`, completes the TLS 1.3 handshake,
+/// and returns `(raw_fd, connected_client)`.
+pub fn tls_connect_tcp(host: str, port: u16, cfg: TlsConfig) -> (i32, TlsClient) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots } fails { TlsErr } {
+    let addrs = resolve_socket_addrs(host, port)?
+    tls_connect_tcp_addrs(addrs.view_of(), host, port, cfg)?
 }
 
 /// Encrypts `data` and writes all resulting TLS records to `raw_fd`.

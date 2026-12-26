@@ -13,9 +13,18 @@ pub struct KeepAliveConn {
     pub host: str,
     pub port: u16,
     pub raw_fd: i32,
-    pub tls: Option<aorta.tls13.TlsClient>,
-    pub rx_buf: Vec<u8>,
+    pub has_tls: bool,
+    pub tls: aorta.tls13.TlsClient,
+    pub rx_buf: std.bytes.Bytes,
+    pub rx_off: u64,
     pub connected: bool,
+    pub cached_host: str,
+    pub cached_port: u16,
+    pub cached_addrs: Vec<std.sys.SocketAddr>,
+    pub verified_chains: Vec<aorta.tls13.TlsVerifiedChain>,
+    pub fallback_roots_loaded: bool,
+    pub meta_dir_ready: bool,
+    pub meta_cache_empty: bool,
 }
 
 pub struct VersionMeta {
@@ -63,7 +72,7 @@ pub struct VerifiedTarball {
 priv const PM_REG_MAX_HEADER_BYTES: u64 = 65_536u64
 priv const PM_REG_MAX_REDIRECTS: u64 = 5u64
 priv const PM_REG_MAX_PACKUMENT_BYTES: u64 = 134_217_728u64
-priv const PM_REG_READ_CHUNK: u64 = 16_384u64
+priv const PM_REG_READ_CHUNK: u64 = 65_536u64
 priv const PM_REG_INFLATE_CHUNK: u64 = 65_536u64
 priv const PM_REG_META_SEED: u64 = 0xA0B2_4E7A_5151_9901u64
 
@@ -168,6 +177,38 @@ pub fn pm_tls_roots_load() -> Result<TlsRootCache, PmError> needs { std.sys.TlsR
     }
 }
 
+// Fast root CA loader: on macOS reads Apple's `/etc/ssl/cert.pem` (~1ms, <1 MiB RSS) instead of
+// invoking Keychain Security.framework (~150ms, ~16 MiB RSS). `pm_reg_conn_ensure` automatically
+// falls back to macOS Keychain (`pm_tls_roots_load`) if a custom/enterprise CA fails verification.
+pub fn pm_tls_roots_load_fast() -> Result<TlsRootCache, PmError> needs { std.sys.Fs, std.sys.TlsRoots } {
+    if std.os.macos() {
+        let pem_opt: Option<Vec<u8>> = try std.sys.Fs.read("/etc/ssl/cert.pem")
+        if pem_opt is .Some(pem) && pem.len() > 0u64 {
+            let certs = aorta.tls13.tls_parse_pem_certs(pem.view_of())
+            if certs.len() > 0u64 {
+                return .Ok(TlsRootCache {
+                    roots_der: certs,
+                    denied_der: [],
+                })
+            }
+        }
+    }
+    pm_tls_roots_load()
+}
+
+pub fn pm_cfg_needs_tls(cfg: PmConfig) -> bool {
+    if cfg.registry.len() >= 8u64 && cfg.registry[0..8] == "https://" {
+        return true
+    }
+    for i in 0..cfg.scoped_registries.len() {
+        let (_, u) = cfg.scoped_registries[i]
+        if u.len() >= 8u64 && u[0..8] == "https://" {
+            return true
+        }
+    }
+    false
+}
+
 pub fn pm_registry_encode_pkg_name(name: str) -> str {
     let hex = "0123456789abcdef"
     let out = std.bytes.Bytes.with_capacity(name.len() + 8)
@@ -202,29 +243,35 @@ pub fn pm_keepalive_new() -> KeepAliveConn {
         host: "",
         port: 0u16,
         raw_fd: -1i32,
-        tls: .None,
-        rx_buf: [],
+        has_tls: false,
+        tls: aorta.tls13.TlsClient.empty(),
+        rx_buf: std.bytes.Bytes.with_capacity(PM_REG_READ_CHUNK),
+        rx_off: 0u64,
         connected: false,
+        cached_host: "",
+        cached_port: 0u16,
+        cached_addrs: [],
+        verified_chains: [],
+        fallback_roots_loaded: false,
+        meta_dir_ready: false,
+        meta_cache_empty: false,
     }
 }
 
 pub fn pm_keepalive_close(mut conn: KeepAliveConn) needs { std.sys.Net } {
     if conn.raw_fd >= 0i32 {
-        let tls_opt = conn.tls.clone()
-        match tls_opt {
-            .Some(cli_v) => {
-                let cli = cli_v.clone()
-                aorta.tls13.tls_close_tcp(conn.raw_fd, mut cli)
-            },
-            .None => {
-                let fd = std.os.from_raw(conn.raw_fd)
-                std.sys.Net.close_quiet(move fd)
-            },
+        if conn.has_tls {
+            aorta.tls13.tls_close_tcp(conn.raw_fd, mut conn.tls)
+        } else {
+            let fd = std.os.from_raw(conn.raw_fd)
+            std.sys.Net.close_quiet(move fd)
         }
     }
     conn.raw_fd = -1i32
-    conn.tls = .None
-    conn.rx_buf.truncate(0u64)
+    conn.has_tls = false
+    conn.tls = aorta.tls13.TlsClient.empty()
+    conn.rx_buf.clear()
+    conn.rx_off = 0u64
     conn.connected = false
     conn.scheme = ""
     conn.host = ""
@@ -239,10 +286,7 @@ priv fn pm_reg_conn_is_reusable(conn: KeepAliveConn, scheme: str, host: str, por
         return false
     }
     if scheme == "https" {
-        match conn.tls {
-            .Some(cli) => !cli.is_closed() && !cli.is_rx_closed(),
-            .None => false,
-        }
+        conn.has_tls && !conn.tls.is_closed() && !conn.tls.is_rx_closed()
     } else {
         true
     }
@@ -271,6 +315,19 @@ priv fn pm_reg_resolve_addrs(host: str, port: u16) -> Result<Vec<std.sys.SocketA
     }
 }
 
+pub fn pm_reg_resolve_addrs_pub(host: str, port: u16) -> Result<Vec<std.sys.SocketAddr>, PmError> needs { std.sys.Dns } {
+    pm_reg_resolve_addrs(host, port)
+}
+
+priv fn pm_reg_has_verified_for_host(chains: [aorta.tls13.TlsVerifiedChain], host: str) -> bool {
+    for i in 0..chains.len {
+        if chains[i].server_name == host {
+            return true
+        }
+    }
+    false
+}
+
 priv fn pm_reg_conn_ensure(
     mut conn: KeepAliveConn,
     scheme: str,
@@ -285,41 +342,96 @@ priv fn pm_reg_conn_ensure(
     }
     pm_keepalive_close(mut conn)
 
-    if scheme == "https" {
-        let tls_cfg = aorta.tls13.TlsConfig {
-            server_name: host.clone(),
-            alpn: ["http/1.1"],
-            verify_cert: true,
-            ca_der: roots.roots_der.clone(),
-            denied_der: roots.denied_der.clone(),
-            cert_der: [],
-            key_ed25519: [],
-        }
-        let conn_r = try aorta.tls13.tls_connect_tcp(host, port, tls_cfg)
-        match conn_r {
-            .Ok((fd, cli)) => {
-                conn.scheme = "https"
-                conn.host = host.clone()
-                conn.port = port
-                conn.raw_fd = fd
-                conn.tls = .Some(cli)
-                conn.rx_buf.truncate(0u64)
-                conn.connected = true
-                return .Ok(false)
-            },
-            .Err(e) => {
-                return .Err(PmError.new(.Tls, "ERR_PM_TLS_CONNECT", "TLS connect to ${host}:${port} failed: ${e}"))
-            },
-        }
-    } else if scheme == "http" {
+    if conn.cached_host != host || conn.cached_port != port || conn.cached_addrs.len() == 0u64 {
         let addrs = match pm_reg_resolve_addrs(host, port) {
             .Ok(a) => a,
             .Err(e) => return .Err(e.clone()),
         }
+        conn.cached_host = host.clone()
+        conn.cached_port = port
+        conn.cached_addrs = addrs
+    }
+
+    if scheme == "https" {
+        let has_cached_vc = pm_reg_has_verified_for_host(conn.verified_chains.view_of(), host)
+        let tls_cfg = aorta.tls13.TlsConfig {
+            server_name: host.clone(),
+            alpn: ["http/1.1"],
+            verify_cert: true,
+            ca_der: if has_cached_vc { [] } else { roots.roots_der.clone() },
+            denied_der: if has_cached_vc { [] } else { roots.denied_der.clone() },
+            cert_der: [],
+            key_ed25519: [],
+        }
+        let conn_r = try aorta.tls13.tls_connect_tcp_addrs_cached(
+            conn.cached_addrs.view_of(),
+            host,
+            port,
+            tls_cfg,
+            conn.verified_chains.view_of(),
+        )
+        match conn_r {
+            .Ok((fd, cli, newly_vc)) => {
+                if newly_vc is .Some(vc) {
+                    conn.verified_chains.push(vc)
+                }
+                conn.scheme = "https"
+                conn.host = host.clone()
+                conn.port = port
+                conn.raw_fd = fd
+                conn.has_tls = true
+                conn.tls = cli
+                conn.rx_buf.clear()
+                conn.rx_off = 0u64
+                conn.connected = true
+                return .Ok(false)
+            },
+            .Err(e) => {
+                // Only fall back to OS Keychain when certificate verification failed against fast `/etc/ssl/cert.pem`
+                let is_cert_err = e is aorta.tls13.TlsErr.CertVerifyFailed(_)
+                if is_cert_err && !conn.fallback_roots_loaded && roots.denied_der.len() == 0u64 {
+                    conn.fallback_roots_loaded = true
+                    if pm_tls_roots_load() is .Ok(full_roots) {
+                        let retry_cfg = aorta.tls13.TlsConfig {
+                            server_name: host.clone(),
+                            alpn: ["http/1.1"],
+                            verify_cert: true,
+                            ca_der: full_roots.roots_der,
+                            denied_der: full_roots.denied_der,
+                            cert_der: [],
+                            key_ed25519: [],
+                        }
+                        if (try aorta.tls13.tls_connect_tcp_addrs_cached(
+                            conn.cached_addrs.view_of(),
+                            host,
+                            port,
+                            retry_cfg,
+                            conn.verified_chains.view_of(),
+                        )) is .Ok((fd2, cli2, newly_vc2)) {
+                            if newly_vc2 is .Some(vc2) {
+                                conn.verified_chains.push(vc2)
+                            }
+                            conn.scheme = "https"
+                            conn.host = host.clone()
+                            conn.port = port
+                            conn.raw_fd = fd2
+                            conn.has_tls = true
+                            conn.tls = cli2
+                            conn.rx_buf.clear()
+                            conn.rx_off = 0u64
+                            conn.connected = true
+                            return .Ok(false)
+                        }
+                    }
+                }
+                return .Err(PmError.new(.Tls, "ERR_PM_TLS_CONNECT", "TLS connect to ${host}:${port} failed: ${e}"))
+            },
+        }
+    } else if scheme == "http" {
         let timeout = std.os.Timespec { sec: 15, nsec: 0 }
         let raw_fd: i32 = -1i32
-        for i in 0..addrs.len() {
-            let r = try std.sys.Net.connect(addrs[i], .Some(timeout))
+        for i in 0..conn.cached_addrs.len() {
+            let r = try std.sys.Net.connect(conn.cached_addrs[i], .Some(timeout))
             match move r {
                 .Ok(fd) => {
                     raw_fd = std.os.into_raw(move fd)
@@ -335,8 +447,9 @@ priv fn pm_reg_conn_ensure(
         conn.host = host.clone()
         conn.port = port
         conn.raw_fd = raw_fd
-        conn.tls = .None
-        conn.rx_buf.truncate(0u64)
+        conn.has_tls = false
+        conn.rx_buf.clear()
+        conn.rx_off = 0u64
         conn.connected = true
         return .Ok(false)
     }
@@ -348,26 +461,39 @@ priv fn pm_reg_conn_write(mut conn: KeepAliveConn, data: [u8]) -> Result<(), PmE
     if !conn.connected || conn.raw_fd < 0i32 {
         return .Err(PmError.new(.Network, "ERR_PM_NOT_CONNECTED", "connection is closed"))
     }
-    let tls_opt = conn.tls.clone()
-    match tls_opt {
-        .Some(cli_v) => {
-            let cli = cli_v.clone()
-            let r = try aorta.tls13.tls_write_tcp(conn.raw_fd, mut cli, data)
-            conn.tls = .Some(cli)
-            match r {
-                .Ok(_) => .Ok(()),
-                .Err(e) => .Err(PmError.new(.Tls, "ERR_PM_TLS_WRITE", "TLS write failed: ${e}")),
-            }
-        },
-        .None => {
-            let fd = std.os.from_raw(conn.raw_fd)
-            let r = try std.sys.Net.send(fd, data)
-            let _ = std.os.into_raw(move fd)
-            match r {
-                .Ok(_) => .Ok(()),
-                .Err(_) => .Err(PmError.new(.Network, "ERR_PM_TCP_WRITE", "TCP send failed")),
-            }
-        },
+    if conn.has_tls {
+        let r = try aorta.tls13.tls_write_tcp(conn.raw_fd, mut conn.tls, data)
+        match r {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(PmError.new(.Tls, "ERR_PM_TLS_WRITE", "TLS write failed: ${e}")),
+        }
+    } else {
+        let fd = std.os.from_raw(conn.raw_fd)
+        let r = try std.sys.Net.send(fd, data)
+        let _ = std.os.into_raw(move fd)
+        match r {
+            .Ok(_) => .Ok(()),
+            .Err(_) => .Err(PmError.new(.Network, "ERR_PM_TCP_WRITE", "TCP send failed")),
+        }
+    }
+}
+
+priv fn pm_reg_rx_avail(conn: KeepAliveConn) -> u64 {
+    if conn.rx_off >= conn.rx_buf.len() { 0u64 } else { conn.rx_buf.len() - conn.rx_off }
+}
+
+priv fn pm_reg_rx_consume(mut conn: KeepAliveConn, count: u64) {
+    let n = conn.rx_buf.len()
+    conn.rx_off += count
+    if conn.rx_off >= n {
+        conn.rx_buf.clear()
+        conn.rx_off = 0u64
+    } else if conn.rx_off >= 32_768u64 {
+        let rem = n - conn.rx_off
+        let compacted = std.bytes.Bytes.with_capacity(if rem < PM_REG_READ_CHUNK { PM_REG_READ_CHUNK } else { rem })
+        compacted.push_bytes(conn.rx_buf.view_of()[conn.rx_off..n])
+        conn.rx_buf = compacted
+        conn.rx_off = 0u64
     }
 }
 
@@ -377,56 +503,29 @@ priv fn pm_reg_conn_read_more(mut conn: KeepAliveConn, max_bytes: u64) -> Result
     if !conn.connected || conn.raw_fd < 0i32 {
         return .Ok(0u64)
     }
+    if conn.rx_off > 0u64 && conn.rx_off >= conn.rx_buf.len() {
+        conn.rx_buf.clear()
+        conn.rx_off = 0u64
+    }
     let cap = if max_bytes == 0u64 { PM_REG_READ_CHUNK } else { max_bytes }
-    let tls_opt = conn.tls.clone()
-    match tls_opt {
-        .Some(cli_v) => {
-            let cli = cli_v.clone()
-            let r = try aorta.tls13.tls_read_tcp(conn.raw_fd, mut cli, cap)
-            conn.tls = .Some(cli)
-            match r {
-                .Ok(chunk) => {
-                    for i in 0..chunk.len() {
-                        conn.rx_buf.push(chunk[i])
-                    }
-                    .Ok(chunk.len())
-                },
-                .Err(e) => .Err(PmError.new(.Tls, "ERR_PM_TLS_READ", "TLS read failed: ${e}")),
-            }
-        },
-        .None => {
-            let scratch = std.bytes.Bytes.with_capacity(cap)
-            let fd = std.os.from_raw(conn.raw_fd)
-            let r = try std.sys.Net.recv_upto(fd, mut scratch, cap)
-            let _ = std.os.into_raw(move fd)
-            match r {
-                .Ok(n) => {
-                    let s = scratch.view_of()
-                    for i in 0..s.len {
-                        conn.rx_buf.push(s[i])
-                    }
-                    .Ok(n)
-                },
-                .Err(_) => .Err(PmError.new(.Network, "ERR_PM_TCP_READ", "TCP recv failed")),
-            }
-        },
+    if conn.has_tls {
+        let r = try aorta.tls13.tls_read_tcp(conn.raw_fd, mut conn.tls, cap)
+        match r {
+            .Ok(chunk) => {
+                conn.rx_buf.push_bytes(chunk.view_of())
+                .Ok(chunk.len())
+            },
+            .Err(e) => .Err(PmError.new(.Tls, "ERR_PM_TLS_READ", "TLS read failed: ${e}")),
+        }
+    } else {
+        let fd = std.os.from_raw(conn.raw_fd)
+        let r = try std.sys.Net.recv_upto(fd, mut conn.rx_buf, cap)
+        let _ = std.os.into_raw(move fd)
+        match r {
+            .Ok(n) => .Ok(n),
+            .Err(_) => .Err(PmError.new(.Network, "ERR_PM_TCP_READ", "TCP recv failed")),
+        }
     }
-}
-
-priv fn pm_reg_rx_consume(mut rx_buf: Vec<u8>, count: u64) {
-    let n = rx_buf.len()
-    if count >= n {
-        rx_buf.truncate(0u64)
-        return
-    }
-    if count == 0u64 {
-        return
-    }
-    let rem = n - count
-    for i in 0..rem {
-        rx_buf[i] = rx_buf[count + i]
-    }
-    rx_buf.truncate(rem)
 }
 
 // --- HTTP/1.1 Wire Framing & Incremental Chunked Decoder ---
@@ -580,17 +679,18 @@ priv fn pm_reg_parse_http_head(buf: [u8], hdr_end: u64) -> Result<PmHttpRespHead
 priv fn pm_reg_read_http_head(mut conn: KeepAliveConn) -> Result<(PmHttpRespHead, bool), PmError>
     needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
 {
-    let received_any = conn.rx_buf.len() > 0
+    let received_any = pm_reg_rx_avail(conn) > 0u64
     while true {
-        if nnc_find_crlfcrlf(conn.rx_buf.view_of()) is .Some(hdr_end) {
-            let head = match pm_reg_parse_http_head(conn.rx_buf.view_of(), hdr_end) {
+        let avail_slice = conn.rx_buf.view_of()[conn.rx_off..conn.rx_buf.len()]
+        if nnc_find_crlfcrlf(avail_slice) is .Some(hdr_end) {
+            let head = match pm_reg_parse_http_head(avail_slice, hdr_end) {
                 .Ok(h) => h,
                 .Err(e) => return .Err(e.clone()),
             }
-            pm_reg_rx_consume(mut conn.rx_buf, hdr_end + 4u64)
+            pm_reg_rx_consume(mut conn, hdr_end + 4u64)
             return .Ok((head, received_any))
         }
-        if conn.rx_buf.len() > PM_REG_MAX_HEADER_BYTES {
+        if pm_reg_rx_avail(conn) > PM_REG_MAX_HEADER_BYTES {
             return .Err(PmError.new(.Network, "ERR_PM_HTTP_HDR_TOO_LARGE", "HTTP response headers exceed 64 KiB"))
         }
         let n = match pm_reg_conn_read_more(mut conn, PM_REG_READ_CHUNK) {
@@ -636,7 +736,7 @@ priv fn pm_reg_send_and_read_head(
         match pm_reg_read_http_head(mut conn) {
             .Ok((head, _)) => return .Ok(head),
             .Err(re) => {
-                let can_retry = reused && attempt == 0u64 && conn.rx_buf.len() == 0
+                let can_retry = reused && attempt == 0u64 && pm_reg_rx_avail(conn) == 0u64
                 pm_keepalive_close(mut conn)
                 if can_retry {
                     continue
@@ -699,19 +799,20 @@ priv struct PmChunkedReader {
 priv fn pm_reg_chunked_next(
     mut conn: KeepAliveConn,
     mut cr: PmChunkedReader,
-    mut out: Vec<u8>,
+    mut out: std.bytes.Bytes,
 ) -> Result<bool, PmError>
     needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
 {
-    out.truncate(0u64)
+    out.clear()
     while cr.state != 4u8 {
         if cr.state == 0u8 {
-            if pm_reg_find_crlf(conn.rx_buf.view_of(), 0u64) is .Some(line_end) {
-                let sz = match pm_reg_parse_chunk_size_line(conn.rx_buf.view_of(), line_end) {
+            let avail = conn.rx_buf.view_of()[conn.rx_off..conn.rx_buf.len()]
+            if pm_reg_find_crlf(avail, 0u64) is .Some(line_end) {
+                let sz = match pm_reg_parse_chunk_size_line(avail, line_end) {
                     .Ok(v) => v,
                     .Err(e) => return .Err(e.clone()),
                 }
-                pm_reg_rx_consume(mut conn.rx_buf, line_end + 2u64)
+                pm_reg_rx_consume(mut conn, line_end + 2u64)
                 if sz == 0u64 {
                     cr.state = 3u8
                 } else {
@@ -720,7 +821,7 @@ priv fn pm_reg_chunked_next(
                 }
                 continue
             }
-            if conn.rx_buf.len() > 4096u64 {
+            if pm_reg_rx_avail(conn) > 4096u64 {
                 return .Err(PmError.new(.Network, "ERR_PM_CHUNKED", "chunk size line too long"))
             }
             let n = match pm_reg_conn_read_more(mut conn, PM_REG_READ_CHUNK) {
@@ -731,12 +832,11 @@ priv fn pm_reg_chunked_next(
                 return .Err(PmError.new(.Network, "ERR_PM_CHUNKED_EOF", "unexpected EOF in chunk size"))
             }
         } else if cr.state == 1u8 {
-            if conn.rx_buf.len() > 0u64 {
-                let take = if conn.rx_buf.len() < cr.remaining { conn.rx_buf.len() } else { cr.remaining }
-                for i in 0..take {
-                    out.push(conn.rx_buf[i])
-                }
-                pm_reg_rx_consume(mut conn.rx_buf, take)
+            let avail_n = pm_reg_rx_avail(conn)
+            if avail_n > 0u64 {
+                let take = if avail_n < cr.remaining { avail_n } else { cr.remaining }
+                out.push_bytes(conn.rx_buf.view_of()[conn.rx_off..(conn.rx_off + take)])
+                pm_reg_rx_consume(mut conn, take)
                 cr.remaining -= take
                 if cr.remaining == 0u64 {
                     cr.state = 2u8
@@ -751,11 +851,12 @@ priv fn pm_reg_chunked_next(
                 return .Err(PmError.new(.Network, "ERR_PM_CHUNKED_EOF", "unexpected EOF in chunk body"))
             }
         } else if cr.state == 2u8 {
-            if conn.rx_buf.len() >= 2u64 {
-                if conn.rx_buf[0] != 13u8 || conn.rx_buf[1] != 10u8 {
+            if pm_reg_rx_avail(conn) >= 2u64 {
+                let avail = conn.rx_buf.view_of()[conn.rx_off..conn.rx_buf.len()]
+                if avail[0] != 13u8 || avail[1] != 10u8 {
                     return .Err(PmError.new(.Network, "ERR_PM_CHUNKED", "missing CRLF after chunk payload"))
                 }
-                pm_reg_rx_consume(mut conn.rx_buf, 2u64)
+                pm_reg_rx_consume(mut conn, 2u64)
                 cr.state = 0u8
                 continue
             }
@@ -768,15 +869,16 @@ priv fn pm_reg_chunked_next(
             }
         } else if cr.state == 3u8 {
             // Drain trailer lines until empty CRLF line
-            if pm_reg_find_crlf(conn.rx_buf.view_of(), 0u64) is .Some(line_end) {
-                pm_reg_rx_consume(mut conn.rx_buf, line_end + 2u64)
+            let avail = conn.rx_buf.view_of()[conn.rx_off..conn.rx_buf.len()]
+            if pm_reg_find_crlf(avail, 0u64) is .Some(line_end) {
+                pm_reg_rx_consume(mut conn, line_end + 2u64)
                 if line_end == 0u64 {
                     cr.state = 4u8
                     return .Ok(false)
                 }
                 continue
             }
-            if conn.rx_buf.len() > 16384u64 {
+            if pm_reg_rx_avail(conn) > 16384u64 {
                 return .Err(PmError.new(.Network, "ERR_PM_CHUNKED", "chunk trailer too large"))
             }
             let n = match pm_reg_conn_read_more(mut conn, PM_REG_READ_CHUNK) {
@@ -798,17 +900,22 @@ priv fn pm_reg_read_body_buffered(
 ) -> Result<Vec<u8>, PmError>
     needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
 {
-    let body: Vec<u8> = []
     if head.status == 204u16 || head.status == 304u16 {
         if head.connection_close {
             pm_keepalive_close(mut conn)
         }
-        return .Ok(body)
+        return .Ok([])
     }
+
+    let init_cap = match head.content_length {
+        .Some(cl) => if cl > max_bytes { 0u64 } else if cl > 1_048_576u64 { 1_048_576u64 } else { cl },
+        .None => 16_384u64,
+    }
+    let body_b = std.bytes.Bytes.with_capacity(init_cap)
 
     if head.is_chunked {
         let cr = PmChunkedReader { state: 0u8, remaining: 0u64 }
-        let chunk = Vec.with_capacity_u8(PM_REG_READ_CHUNK)
+        let chunk = std.bytes.Bytes.with_capacity(PM_REG_READ_CHUNK)
         while true {
             let more = match pm_reg_chunked_next(mut conn, mut cr, mut chunk) {
                 .Ok(m) => m,
@@ -818,13 +925,11 @@ priv fn pm_reg_read_body_buffered(
                 },
             }
             if chunk.len() > 0u64 {
-                if body.len() + chunk.len() > max_bytes {
+                if body_b.len() + chunk.len() > max_bytes {
                     pm_keepalive_close(mut conn)
                     return .Err(PmError.new(.Network, "ERR_PM_BODY_TOO_LARGE", "HTTP response exceeds size limit"))
                 }
-                for i in 0..chunk.len() {
-                    body.push(chunk[i])
-                }
+                body_b.push_bytes(chunk.view_of())
             }
             if !more {
                 break
@@ -840,12 +945,11 @@ priv fn pm_reg_read_body_buffered(
         }
         let rem = cl
         while rem > 0u64 {
-            if conn.rx_buf.len() > 0u64 {
-                let take = if conn.rx_buf.len() < rem { conn.rx_buf.len() } else { rem }
-                for i in 0..take {
-                    body.push(conn.rx_buf[i])
-                }
-                pm_reg_rx_consume(mut conn.rx_buf, take)
+            let avail_n = pm_reg_rx_avail(conn)
+            if avail_n > 0u64 {
+                let take = if avail_n < rem { avail_n } else { rem }
+                body_b.push_bytes(conn.rx_buf.view_of()[conn.rx_off..(conn.rx_off + take)])
+                pm_reg_rx_consume(mut conn, take)
                 rem -= take
                 continue
             }
@@ -867,15 +971,15 @@ priv fn pm_reg_read_body_buffered(
     } else {
         // Close-delimited body: read until EOF
         while true {
-            if conn.rx_buf.len() > 0u64 {
-                if body.len() + conn.rx_buf.len() > max_bytes {
+            let avail_n = pm_reg_rx_avail(conn)
+            if avail_n > 0u64 {
+                if body_b.len() + avail_n > max_bytes {
                     pm_keepalive_close(mut conn)
                     return .Err(PmError.new(.Network, "ERR_PM_BODY_TOO_LARGE", "HTTP response exceeds size limit"))
                 }
-                for i in 0..conn.rx_buf.len() {
-                    body.push(conn.rx_buf[i])
-                }
-                conn.rx_buf.truncate(0u64)
+                body_b.push_bytes(conn.rx_buf.view_of()[conn.rx_off..conn.rx_buf.len()])
+                conn.rx_buf.clear()
+                conn.rx_off = 0u64
             }
             let n = match pm_reg_conn_read_more(mut conn, PM_REG_READ_CHUNK) {
                 .Ok(v) => v,
@@ -891,9 +995,9 @@ priv fn pm_reg_read_body_buffered(
         pm_keepalive_close(mut conn)
     }
 
-    if head.is_gzip && body.len() > 0u64 {
+    if head.is_gzip && body_b.len() > 0u64 {
         let dec_res: Result<Vec<u8>, str> = try {
-            let out = std.compress.gzip.decompress(body.view_of(), max_bytes)?
+            let out = std.compress.gzip.decompress(body_b.view_of(), max_bytes)?
             .Ok(out)
         } catch {
             _ => .Err("failed to gunzip HTTP response body")
@@ -903,7 +1007,7 @@ priv fn pm_reg_read_body_buffered(
             .Err(msg) => return .Err(PmError.new(.Network, "ERR_PM_GZIP", msg)),
         }
     }
-    .Ok(body)
+    .Ok(body_b.into_vec())
 }
 
 priv fn pm_reg_is_redirect(status: u16) -> bool {
@@ -995,18 +1099,44 @@ priv fn pm_reg_meta_cache_read(path: str) -> Option<(str, Vec<u8>)> needs { std.
     .Some((etag, json_bytes))
 }
 
-priv fn pm_reg_meta_cache_write(cache_dir: str, path: str, etag: str, json_bytes: [u8]) needs { std.sys.Fs } {
+priv fn pm_reg_meta_cache_write(cache_dir: str, path: str, etag: str, json_bytes: [u8], mut dir_ready: bool) needs { std.sys.Fs } {
     if cache_dir.len() == 0 {
         return
     }
-    let meta_dir = pm_reg_path_join(cache_dir, "meta")
-    let _ = try std.sys.Fs.make_dir_all(meta_dir)
-    let out = std.bytes.Bytes.with_capacity(6u64 + etag.len() + json_bytes.len)
-    out.push_str("etag:")
-    out.push_str(etag)
-    out.push_byte('\n')
-    out.push_bytes(json_bytes)
-    let _ = try std.sys.Fs.write_atomic(path, out.view_of())
+    if !dir_ready {
+        let meta_dir = pm_reg_path_join(cache_dir, "meta")
+        let cr: Result<(), bool> = try {
+            std.sys.Fs.create_dir(meta_dir)?
+            .Ok(())
+        } catch {
+            e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
+        }
+        if cr is .Err(_) {
+            let _ = try std.sys.Fs.make_dir_all(meta_dir)
+        }
+        dir_ready = true
+    }
+    // Zero-copy write: write tiny header then `json_bytes` directly (avoids cloning 1MB+ packuments!)
+    let hdr = std.bytes.Bytes.with_capacity(6u64 + etag.len())
+    hdr.push_str("etag:")
+    hdr.push_str(etag)
+    hdr.push_byte('\n')
+    let path_os = std.path.OsPath.from_str(path)
+    let wr: Result<(), bool> = try {
+        let fd = std.sys.Fs.open_mode_os(path_os, std.sys.OpenHow.ReadWriteCreateTrunc, 0o644u32)?
+        let r2: Result<(), bool> = try {
+            std.sys.Fs.write_all(fd, hdr.view_of())?
+            std.sys.Fs.write_all(fd, json_bytes)?
+            .Ok(())
+        } catch {
+            _ => .Err(false)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        r2
+    } catch {
+        _ => .Err(false)
+    }
+    let _ = wr
 }
 
 // --- Packument JSON Parser (`std.json.Doc`, dropped immediately after extraction) ---
@@ -1073,9 +1203,16 @@ priv fn pm_reg_parse_packument(
         .Some(dt) => pm_reg_doc_str_map(dt),
         .None => [],
     }
-    let time_map = match root.get("time") {
-        .Some(tm) => pm_reg_doc_str_map(tm),
-        .None => [],
+    let time_lookup: Map<str, str> = Map.new()
+    let has_times = false
+    if root.get("time") is .Some(tm) && tm.is_object() {
+        let tit = tm.fields()
+        while tit.next(tm) is .Some(tf) {
+            if tf.value.as_str() is .Some(ts) {
+                time_lookup.insert(tf.key_str(), ts)
+                has_times = true
+            }
+        }
     }
 
     let versions: Vec<VersionMeta> = []
@@ -1085,104 +1222,109 @@ priv fn pm_reg_parse_packument(
             let vkey = vf.key_str()
             let vn = vf.value
             if !vn.is_object() { continue }
-            let ver = match vn.get("version") {
-                .Some(x) => x.as_str() ?? vkey.clone(),
-                .None => vkey.clone(),
-            }
+            let ver = vkey.clone()
             let tarball_url = ""
             let integrity = ""
             let shasum = ""
-            if vn.get("dist") is .Some(dn) && dn.is_object() {
-                if dn.get("tarball") is .Some(tn) {
-                    tarball_url = tn.as_str() ?? ""
-                }
-                if dn.get("integrity") is .Some(in_node) {
-                    integrity = in_node.as_str() ?? ""
-                }
-                if dn.get("shasum") is .Some(sn) {
-                    shasum = sn.as_str() ?? ""
+            let deps: Vec<(str, str)> = []
+            let optional_deps: Vec<(str, str)> = []
+            let peer_deps: Vec<(str, str)> = []
+            let peer_deps_optional: Vec<str> = []
+            let bins: Vec<BinEntry> = []
+            let engines_node = ""
+            let os_list: Vec<str> = []
+            let cpu_list: Vec<str> = []
+            let has_install_script = false
+            let deprecated = ""
+
+            // Single linear pass over version object fields (instead of 13 separate `vn.get(...)` scans!)
+            let fit = vn.fields()
+            while fit.next(vn) is .Some(f) {
+                let fk = f.key_str()
+                let fv = f.value
+                if fk == "version" {
+                    if fv.as_str() is .Some(s) { ver = s }
+                } else if fk == "dist" {
+                    if fv.is_object() {
+                        let dit = fv.fields()
+                        while dit.next(fv) is .Some(df) {
+                            let dk = df.key_str()
+                            if dk == "tarball" {
+                                tarball_url = df.value.as_str() ?? ""
+                            } else if dk == "integrity" {
+                                integrity = df.value.as_str() ?? ""
+                            } else if dk == "shasum" {
+                                shasum = df.value.as_str() ?? ""
+                            }
+                        }
+                    }
+                } else if fk == "dependencies" {
+                    deps = pm_reg_doc_str_map(fv)
+                } else if fk == "optionalDependencies" {
+                    optional_deps = pm_reg_doc_str_map(fv)
+                } else if fk == "peerDependencies" {
+                    peer_deps = pm_reg_doc_str_map(fv)
+                } else if fk == "peerDependenciesMeta" {
+                    if fv.is_object() {
+                        let pit = fv.fields()
+                        while pit.next(fv) is .Some(pf) {
+                            if pf.value.is_object() {
+                                if pf.value.get("optional") is .Some(on) && (on.as_bool() ?? false) {
+                                    peer_deps_optional.push(pf.key_str())
+                                }
+                            }
+                        }
+                    }
+                } else if fk == "bin" {
+                    if fv.as_str() is .Some(single_bin) {
+                        if single_bin.len() > 0 {
+                            bins.push(BinEntry { name: pm_reg_unscoped_name(resolved_name), rel_path: single_bin })
+                        }
+                    } else if fv.is_object() {
+                        let bit = fv.fields()
+                        while bit.next(fv) is .Some(bf) {
+                            if bf.value.as_str() is .Some(bp) && bp.len() > 0 {
+                                bins.push(BinEntry { name: bf.key_str(), rel_path: bp })
+                            }
+                        }
+                    }
+                } else if fk == "engines" {
+                    if fv.is_object() {
+                        if fv.get("node") is .Some(nn) {
+                            engines_node = nn.as_str() ?? ""
+                        }
+                    }
+                } else if fk == "os" {
+                    os_list = pm_reg_doc_str_array(fv)
+                } else if fk == "cpu" {
+                    cpu_list = pm_reg_doc_str_array(fv)
+                } else if fk == "hasInstallScript" {
+                    if fv.as_bool() ?? false {
+                        has_install_script = true
+                    }
+                } else if fk == "scripts" {
+                    if !has_install_script && fv.is_object() {
+                        let sit = fv.fields()
+                        while sit.next(fv) is .Some(sf) {
+                            let sk = sf.key_str()
+                            if (sk == "preinstall" || sk == "install" || sk == "postinstall" || sk == "prepare")
+                                && (sf.value.as_str() ?? "").len() > 0
+                            {
+                                has_install_script = true
+                                break
+                            }
+                        }
+                    }
+                } else if fk == "deprecated" {
+                    deprecated = fv.as_str() ?? ""
                 }
             }
             if integrity.len() == 0 && shasum.len() == 40u64 {
                 integrity = pm_reg_shasum_to_sri(shasum)
+            } else if integrity.len() > 0 {
+                shasum = ""
             }
-
-            let deps = match vn.get("dependencies") {
-                .Some(n) => pm_reg_doc_str_map(n),
-                .None => [],
-            }
-            let optional_deps = match vn.get("optionalDependencies") {
-                .Some(n) => pm_reg_doc_str_map(n),
-                .None => [],
-            }
-            let peer_deps = match vn.get("peerDependencies") {
-                .Some(n) => pm_reg_doc_str_map(n),
-                .None => [],
-            }
-            let peer_deps_optional: Vec<str> = []
-            if vn.get("peerDependenciesMeta") is .Some(pmn) && pmn.is_object() {
-                let pit = pmn.fields()
-                while pit.next(pmn) is .Some(pf) {
-                    if pf.value.is_object() {
-                        if pf.value.get("optional") is .Some(on) && (on.as_bool() ?? false) {
-                            peer_deps_optional.push(pf.key_str())
-                        }
-                    }
-                }
-            }
-
-            let bins: Vec<BinEntry> = []
-            if vn.get("bin") is .Some(bn) {
-                if bn.as_str() is .Some(single_bin) {
-                    if single_bin.len() > 0 {
-                        bins.push(BinEntry { name: pm_reg_unscoped_name(resolved_name), rel_path: single_bin })
-                    }
-                } else if bn.is_object() {
-                    let bit = bn.fields()
-                    while bit.next(bn) is .Some(bf) {
-                        if bf.value.as_str() is .Some(bp) && bp.len() > 0 {
-                            bins.push(BinEntry { name: bf.key_str(), rel_path: bp })
-                        }
-                    }
-                }
-            }
-
-            let engines_node = ""
-            if vn.get("engines") is .Some(en) && en.is_object() {
-                if en.get("node") is .Some(nn) {
-                    engines_node = nn.as_str() ?? ""
-                }
-            }
-            let os_list = match vn.get("os") {
-                .Some(n) => pm_reg_doc_str_array(n),
-                .None => [],
-            }
-            let cpu_list = match vn.get("cpu") {
-                .Some(n) => pm_reg_doc_str_array(n),
-                .None => [],
-            }
-
-            let has_install_script = false
-            if vn.get("hasInstallScript") is .Some(hn) && (hn.as_bool() ?? false) {
-                has_install_script = true
-            }
-            if !has_install_script && vn.get("scripts") is .Some(scn) && scn.is_object() {
-                if scn.get("preinstall") is .Some(s) && (s.as_str() ?? "").len() > 0 {
-                    has_install_script = true
-                } else if scn.get("install") is .Some(s) && (s.as_str() ?? "").len() > 0 {
-                    has_install_script = true
-                } else if scn.get("postinstall") is .Some(s) && (s.as_str() ?? "").len() > 0 {
-                    has_install_script = true
-                } else if scn.get("prepare") is .Some(s) && (s.as_str() ?? "").len() > 0 {
-                    has_install_script = true
-                }
-            }
-
-            let deprecated = match vn.get("deprecated") {
-                .Some(dn) => dn.as_str() ?? "",
-                .None => "",
-            }
-            let published_iso = pm_reg_lookup_time(time_map.view_of(), ver)
+            let published_iso = if has_times { time_lookup.get(ver) ?? "" } else { "" }
 
             versions.push(VersionMeta {
                 version: ver,
@@ -1214,7 +1356,7 @@ priv fn pm_reg_parse_packument(
 
 // --- Single & Pooled Packument Fetching ---
 
-priv fn pm_reg_fetch_packument_with_conn(
+pub fn pm_registry_fetch_packument_with_conn(
     mut conn: KeepAliveConn,
     cfg: PmConfig,
     roots: TlsRootCache,
@@ -1228,19 +1370,19 @@ priv fn pm_reg_fetch_packument_with_conn(
     let encoded = pm_registry_encode_pkg_name(pkg_name)
     let url = "${reg}/${encoded}"
 
-    // Check disk metadata cache
+    // Check disk metadata cache (skip 2x ENOENT reads when cache/meta was empty at startup)
     let cache_path = if cfg.cache_dir.len() > 0 {
         pm_reg_meta_cache_path(cfg.cache_dir, reg, pkg_name, full_mode)
     } else {
         ""
     }
-    let cached: Option<(str, Vec<u8>)> = if cache_path.len() > 0 {
+    let cached: Option<(str, Vec<u8>)> = if cache_path.len() > 0 && !conn.meta_cache_empty {
         pm_reg_meta_cache_read(cache_path)
     } else {
         .None
     }
     // If abbreviated mode missed cache, check full-mode cache (strict superset)
-    if cached is .None && !full_mode && cfg.cache_dir.len() > 0 {
+    if cached is .None && !full_mode && cfg.cache_dir.len() > 0 && !conn.meta_cache_empty {
         let full_cache_path = pm_reg_meta_cache_path(cfg.cache_dir, reg, pkg_name, true)
         cached = pm_reg_meta_cache_read(full_cache_path)
     }
@@ -1309,7 +1451,7 @@ priv fn pm_reg_fetch_packument_with_conn(
         .Err(e) => return .Err(e),
     }
     if cache_path.len() > 0 {
-        pm_reg_meta_cache_write(cfg.cache_dir, cache_path, head.etag, body.view_of())
+        pm_reg_meta_cache_write(cfg.cache_dir, cache_path, head.etag, body.view_of(), mut conn.meta_dir_ready)
     }
     .Ok(summary)
 }
@@ -1323,7 +1465,7 @@ pub fn pm_registry_fetch_packument(
     needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
 {
     let conn = pm_keepalive_new()
-    let res = pm_reg_fetch_packument_with_conn(mut conn, cfg, roots, pkg_name, need_time_map)
+    let res = pm_registry_fetch_packument_with_conn(mut conn, cfg, roots, pkg_name, need_time_map)
     pm_keepalive_close(mut conn)
     res
 }
@@ -1363,7 +1505,7 @@ priv fn pm_reg_packument_worker(move arg: PmRegWorkerArg) -> Vec<PmRegWorkerItem
         let .Some(task) = next_task else {
             break
         }
-        let res = pm_reg_fetch_packument_with_conn(mut conn, arg.cfg, arg.roots, task.pkg_name, arg.need_time_map)
+        let res = pm_registry_fetch_packument_with_conn(mut conn, arg.cfg, arg.roots, task.pkg_name, arg.need_time_map)
         out.push(PmRegWorkerItemResult { idx: task.idx, outcome: res })
     }
     pm_keepalive_close(mut conn)
@@ -1411,7 +1553,7 @@ pub fn pm_registry_fetch_packuments_parallel(
         let conn = pm_keepalive_new()
         let unique_res: Vec<PackumentSummary> = []
         for u in 0..ucount {
-            let r = pm_reg_fetch_packument_with_conn(mut conn, cfg, roots, unique_names[u], need_time_map)
+            let r = pm_registry_fetch_packument_with_conn(mut conn, cfg, roots, unique_names[u], need_time_map)
             match r {
                 .Ok(sum) => unique_res.push(sum),
                 .Err(e) => {
@@ -1466,7 +1608,7 @@ pub fn pm_registry_fetch_packuments_parallel(
                 if q.len() == 0 { .None } else { try q.pop() }
             })
             let .Some(task) = next_task else { break }
-            let r = pm_reg_fetch_packument_with_conn(mut conn, cfg, roots, task.pkg_name, need_time_map)
+            let r = pm_registry_fetch_packument_with_conn(mut conn, cfg, roots, task.pkg_name, need_time_map)
             local_results.push(PmRegWorkerItemResult { idx: task.idx, outcome: r })
         }
         pm_keepalive_close(mut conn)
@@ -1683,7 +1825,7 @@ pub fn pm_registry_stream_tarball_verified(
 
     if head.is_chunked {
         let cr = PmChunkedReader { state: 0u8, remaining: 0u64 }
-        let chunk = Vec.with_capacity_u8(PM_REG_READ_CHUNK)
+        let chunk = std.bytes.Bytes.with_capacity(PM_REG_READ_CHUNK)
         while true {
             let more = match pm_reg_chunked_next(mut conn, mut cr, mut chunk) {
                 .Ok(m) => m,
@@ -1719,9 +1861,10 @@ pub fn pm_registry_stream_tarball_verified(
     } else if head.content_length is .Some(cl) {
         let rem = cl
         while rem > 0u64 {
-            if conn.rx_buf.len() > 0u64 {
-                let take = if conn.rx_buf.len() < rem { conn.rx_buf.len() } else { rem }
-                let slice = conn.rx_buf.view_of()[0u64..take]
+            let avail_n = pm_reg_rx_avail(conn)
+            if avail_n > 0u64 {
+                let take = if avail_n < rem { avail_n } else { rem }
+                let slice = conn.rx_buf.view_of()[conn.rx_off..(conn.rx_off + take)]
                 if pm_reg_stream_feed_tgz_chunk(
                     slice,
                     hash_alg,
@@ -1739,7 +1882,7 @@ pub fn pm_registry_stream_tarball_verified(
                     pm_keepalive_close(mut conn)
                     return .Err(fe)
                 }
-                pm_reg_rx_consume(mut conn.rx_buf, take)
+                pm_reg_rx_consume(mut conn, take)
                 rem -= take
                 continue
             }
@@ -1760,9 +1903,9 @@ pub fn pm_registry_stream_tarball_verified(
         }
     } else {
         while true {
-            if conn.rx_buf.len() > 0u64 {
+            if pm_reg_rx_avail(conn) > 0u64 {
                 if pm_reg_stream_feed_tgz_chunk(
-                    conn.rx_buf.view_of(),
+                    conn.rx_buf.view_of()[conn.rx_off..conn.rx_buf.len()],
                     hash_alg,
                     mut h512,
                     mut h384,
@@ -1778,7 +1921,8 @@ pub fn pm_registry_stream_tarball_verified(
                     pm_keepalive_close(mut conn)
                     return .Err(fe)
                 }
-                conn.rx_buf.truncate(0u64)
+                conn.rx_buf.clear()
+                conn.rx_off = 0u64
             }
             let n = match pm_reg_conn_read_more(mut conn, PM_REG_READ_CHUNK) {
                 .Ok(v) => v,
