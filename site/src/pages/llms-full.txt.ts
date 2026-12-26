@@ -9,6 +9,7 @@ export const GET: APIRoute = async () => {
     "# Aorta Full Documentation Corpus",
     "",
     `Source: ${PROD_URL}/docs/`,
+    `Installer: ${PROD_URL}/install.sh`,
     `Index: ${PROD_URL}/llms.txt`,
     "",
     ...entries.flatMap((entry) => [

@@ -18,6 +18,7 @@ for (const rel of [
   "docs/architecture/index.html",
   "llms.txt",
   "llms-full.txt",
+  "install.sh",
   "robots.txt",
   "sitemap-index.xml",
   "sitemap-0.xml",
@@ -30,6 +31,7 @@ for (const rel of [
   "fonts/openmono-brand-700.woff2",
   "fonts/openmono-cond-500.woff2",
   "_headers",
+  "_redirects",
 ]) {
   assert.ok(existsSync(resolve(distDir, rel)), `Missing built artifact: ${rel}`);
 }
@@ -112,10 +114,43 @@ const llmsTxt = readFileSync(resolve(distDir, "llms.txt"), "utf8");
 assert.ok(llmsTxt.includes(`${PROD_URL}/docs/getting-started/`), "llms.txt missing getting-started");
 assert.ok(llmsTxt.includes(`${PROD_URL}/docs/cli-reference/`), "llms.txt missing cli-reference");
 assert.ok(llmsTxt.includes(`${PROD_URL}/docs/benchmarks/`), "llms.txt missing benchmarks");
+assert.ok(
+  llmsTxt.includes(`curl -fsSL ${PROD_URL}/install.sh | sh`) &&
+    llmsTxt.includes("brew install spiritledsoftware/tap/aorta") &&
+    llmsTxt.includes("npm install -g @spiritledsoftware/aorta"),
+  "llms.txt missing curl, Homebrew, or npm install commands",
+);
 
 const llmsFull = readFileSync(resolve(distDir, "llms-full.txt"), "utf8");
 assert.ok(llmsFull.length > 8_000, "llms-full.txt unexpectedly short");
 assert.ok(llmsFull.includes("BLOOD_CPU=native blood build"), "llms-full.txt missing build command");
+assert.ok(
+  llmsFull.includes(`curl -fsSL ${PROD_URL}/install.sh | sh`) &&
+    llmsFull.includes("brew install spiritledsoftware/tap/aorta") &&
+    llmsFull.includes("npm install -g @spiritledsoftware/aorta"),
+  "llms-full.txt missing curl, Homebrew, or npm install commands",
+);
+
+const rootInstallSh = readFileSync(resolve(siteDir, "..", "install.sh"), "utf8");
+const distInstallSh = readFileSync(resolve(distDir, "install.sh"), "utf8");
+assert.ok(distInstallSh.startsWith("#!/bin/sh\n"), "dist/install.sh must start with #!/bin/sh");
+assert.ok(
+  distInstallSh.includes("spiritledsoftware/aorta"),
+  "dist/install.sh must reference spiritledsoftware/aorta",
+);
+assert.equal(distInstallSh, rootInstallSh, "dist/install.sh must match root install.sh byte-for-byte");
+
+const distRedirects = readFileSync(resolve(distDir, "_redirects"), "utf8");
+assert.ok(
+  /^\/install\s+\/install\.sh\s+301\b/m.test(distRedirects),
+  "dist/_redirects must redirect /install to /install.sh with 301",
+);
+
+const distHeaders = readFileSync(resolve(distDir, "_headers"), "utf8");
+assert.ok(
+  distHeaders.includes("/install.sh") && distHeaders.includes("Content-Type: text/plain; charset=utf-8"),
+  "dist/_headers must configure text/plain headers for /install.sh",
+);
 
 const robotsTxt = readFileSync(resolve(distDir, "robots.txt"), "utf8");
 assert.ok(
@@ -148,6 +183,43 @@ for (const file of walkFiles(docsRoot, /\.(md|mdx)$/)) {
 
 const docsIndexHtml = readFileSync(resolve(distDir, "docs/index.html"), "utf8");
 const docsGettingStartedHtml = readFileSync(resolve(distDir, "docs/getting-started/index.html"), "utf8");
+
+function htmlToText(html) {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+const landingText = htmlToText(indexHtml);
+const gettingStartedText = htmlToText(docsGettingStartedHtml);
+for (const [label, text] of [
+  ["Landing page", landingText],
+  ["Getting Started docs", gettingStartedText],
+]) {
+  assert.ok(
+    text.includes(`curl -fsSL ${PROD_URL}/install.sh | sh`),
+    `${label} missing curl install command`,
+  );
+  assert.ok(
+    text.includes("brew install spiritledsoftware/tap/aorta"),
+    `${label} missing Homebrew install command`,
+  );
+  assert.ok(
+    text.includes("npm install -g @spiritledsoftware/aorta"),
+    `${label} missing npm install command`,
+  );
+  assert.ok(
+    text.includes("npx @spiritledsoftware/aorta"),
+    `${label} missing npx command`,
+  );
+}
+
 for (const assetMatch of docsGettingStartedHtml.matchAll(/(?:href|src)="(\/_astro\/[^"]+)"/g)) {
   const assetPath = assetMatch[1].replace(/^\//, "");
   assert.ok(

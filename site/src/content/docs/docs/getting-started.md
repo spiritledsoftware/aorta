@@ -1,17 +1,87 @@
 ---
 title: Getting Started
-description: Prerequisites, building Aorta from source, running JS/TS/Wasm files, and running the unit and compliance test suites.
+description: Install Aorta via curl, Homebrew, or npm, run JavaScript, TypeScript, and WebAssembly, or build from source.
 ---
 
-Aorta builds directly from source into a single native binary (`target/aorta`). There are no prebuilt installers yet, so building locally is the supported path.
+Install Aorta as a single prebuilt 14 MB native binary for macOS (Apple Silicon `arm64`) or Linux (`x86_64`, `arm64`) with zero external runtime dependencies.
 
-## Prerequisites
+## Install
+
+### Shell script (macOS Apple Silicon & Linux)
+
+```sh
+curl -fsSL https://aorta.spiritledsoftware.com/install.sh | sh
+```
+
+The installer resolves the latest GitHub Release, verifies the archive's SHA-256 checksum against the release manifest, and installs the binary to `~/.local/bin/aorta`.
+
+Override the release version or install prefix with environment variables (`AORTA_VERSION`, `AORTA_PREFIX`) or CLI flags (`--version`, `--prefix`):
+
+```sh
+curl -fsSL https://aorta.spiritledsoftware.com/install.sh | AORTA_VERSION=v0.1.0 AORTA_PREFIX="$HOME/.local" sh
+```
+
+Prebuilt macOS binaries require Apple Silicon (`arm64`); Linux binaries ship for both `x86_64` and `arm64`.
+
+### Homebrew
+
+```sh
+brew install spiritledsoftware/tap/aorta
+```
+
+### npm / npx
+
+Install globally:
+
+```sh
+npm install -g @spiritledsoftware/aorta
+```
+
+Or run once without a global install:
+
+```sh
+npx @spiritledsoftware/aorta -e "console.log(2 + 2)"
+```
+
+## Verify your install
+
+Check the installed version:
+
+```sh
+aorta --version
+```
+
+Evaluate an inline expression:
+
+```sh
+aorta -e 'console.log("hello from aorta", 6 * 7)'
+```
+
+Evaluate and print the result:
+
+```sh
+aorta -p '2 ** 16'
+```
+
+Run a native TypeScript file with zero build step:
+
+```sh
+aorta smoke.ts
+```
+
+Run a `.wasm` file directly through the native Wasm ESM loader:
+
+```sh
+aorta module.wasm
+```
+
+## Build from source
+
+Contributors and anyone building locally from the repository need:
 
 - [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.23) `v0.0.23` on your `PATH`
 - `clang` and `lld` (for linking and compiling `csrc/jit_mem.c`)
-- macOS on Apple Silicon (`arm64`, required for native ARM64 JIT execution and benchmarks) or Linux (`x86_64`)
-
-## Build from source
+- macOS on Apple Silicon (`arm64`, required for native ARM64 JIT execution and benchmarks) or Linux (`x86_64` or `arm64`)
 
 Clone the repository and compile a release binary with thin LTO:
 
@@ -27,39 +97,14 @@ To type-check the Blood codebase without running a full release build:
 BLOOD_CC=clang BLOOD_CPU=generic blood check
 ```
 
-## Run JavaScript, TypeScript, and Wasm
-
-Evaluate an inline expression:
-
-```sh
-./target/aorta -e 'console.log("hello from aorta", 6 * 7)'
-```
-
-Evaluate and print the result:
-
-```sh
-./target/aorta -p '2 ** 16'
-```
-
-Run a native TypeScript file with zero build step (this runs all 8 production smoke checks including `Intl`, `WebAssembly`, `fs`/`zlib`/`crypto`, `worker_threads`, `http`, `WebSocket`, and live TLS 1.3):
+Run the repository smoke test (all 8 checks covering `Intl`, `WebAssembly`, `fs`/`zlib`/`crypto`, `worker_threads`, `http`, `WebSocket`, and live TLS 1.3) or a benchmark script against your local binary:
 
 ```sh
 ./target/aorta tools/prod_smoke.ts
-```
-
-Run a JavaScript or Node.js script:
-
-```sh
 ./target/aorta bench/node/10_http_loopback.js
 ```
 
-Run a `.wasm` file directly through the native Wasm ESM loader:
-
-```sh
-./target/aorta module.wasm
-```
-
-## Run unit and compliance tests
+### Run unit and compliance tests
 
 Run a single pure-Blood unit test file while iterating:
 
@@ -80,4 +125,4 @@ python3 tools/v8_runner.py --binary ./target/aorta --suite standard --jobs 6 --t
 python3 tools/node_runner.py --binary ./target/aorta --suite http --jobs 6 --timeout 20
 ```
 
-When reporting a bug on GitHub, include your commit SHA, OS and architecture, a minimal reproducer, and whether the issue still reproduces with `--no-jit`.
+When reporting a bug on GitHub, include your version or commit SHA, OS and architecture, a minimal reproducer, and whether the issue still reproduces with `--no-jit`.

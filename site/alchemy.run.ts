@@ -61,6 +61,13 @@ export default Alchemy.Stack(
           "pnpm-lock.yaml",
           "pnpm-workspace.yaml",
         ],
+        workspaces: [
+          {
+            cwd: "..",
+            include: ["install.sh"],
+            exclude: ["*/"],
+          },
+        ],
       },
     });
 

@@ -28,7 +28,7 @@ Aorta is `216,239` lines of pure Blood plus a 108-line `MAP_JIT` and W^X C tramp
 
 ## Where to go next
 
-- [Getting Started](/docs/getting-started/) to install prerequisites, build `target/aorta`, and run tests.
+- [Getting Started](/docs/getting-started/) to install Aorta via curl, Homebrew, or npm, run JS/TS/Wasm, or build from source.
 - [CLI Reference](/docs/cli-reference/) for supported flags, module loading, and `NODE_OPTIONS`.
 - [Node & Web APIs](/docs/node-and-web-apis/) for the 25 passing Node.js suites and built-in Web APIs.
 - [Benchmarks](/docs/benchmarks/) for complete Apple Silicon tables and reproduction scripts.
