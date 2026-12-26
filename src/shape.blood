@@ -72,10 +72,34 @@ pub struct ShapeTransKey {
     pub attrs: u8
 }
 
+/// 2-entry inline fast transition cache for a single immutable shape (O(1), zero hash/Map).
+@derive(Copy, Eq)
+pub struct FastTrans {
+    pub k0: u64
+    pub k1: u64
+    pub t0: u32
+    pub s0: u32
+    pub t1: u32
+    pub s1: u32
+    pub a0: u8
+    pub a1: u8
+}
+
+/// Direct-mapped fast transition cache slot for polymorphic transitions out of `SHAPE_EMPTY`.
+@derive(Copy, Eq)
+pub struct RootFastTrans {
+    pub key: u64
+    pub target: u32
+    pub slot: u32
+    pub attrs: u8
+}
+
 /// Arena of hidden classes and their property-addition transition graph.
 pub struct ShapeTable {
     pub shapes: Vec<Shape>
     pub transitions: Map<ShapeTransKey, u32>
+    pub fast_trans: Vec<FastTrans>
+    pub root_fast_trans: Vec<RootFastTrans>
 }
 
 /// Monomorphic inline cache entry for fast property lookup.
@@ -93,12 +117,37 @@ pub fn InlineCache.matches(ic: InlineCache, shape_id: u32) -> bool {
     ic.shape_id == shape_id
 }
 
+@inline
+priv fn fast_trans_empty() -> FastTrans {
+    FastTrans {
+        k0: NO_PROP_KEY
+        k1: NO_PROP_KEY
+        t0: NO_SHAPE
+        s0: 0
+        t1: NO_SHAPE
+        s1: 0
+        a0: 0
+        a1: 0
+    }
+}
+
+@inline
+priv fn root_fast_trans_empty() -> RootFastTrans {
+    RootFastTrans {
+        key: NO_PROP_KEY
+        target: NO_SHAPE
+        slot: 0
+        attrs: 0
+    }
+}
+
 priv fn build_index_map(entries: [PropEntry]) -> Map<u64, u32> {
-    let m: Map<u64, u32> = Map.new()
-    if entries.len() > INDEX_MAP_THRESHOLD {
-        for i in 0..entries.len() {
-            m.insert(entries[i].key, i.to_u32())
-        }
+    if entries.len() <= INDEX_MAP_THRESHOLD {
+        return Map.new()
+    }
+    let m: Map<u64, u32> = Map.with_capacity<u64, u32>(entries.len())
+    for i in 0..entries.len() {
+        m.insert(entries[i].key, i.to_u32())
     }
     m
 }
@@ -127,6 +176,36 @@ priv fn next_free_slot(entries: [PropEntry]) -> u32 {
     }
 }
 
+@overflow(wrap)
+priv fn shape_record_fast_trans(mut st: ShapeTable, shape_id: u32, key: u64, attrs: u8, target: u32, slot: u32) {
+    if shape_id == SHAPE_EMPTY {
+        let ridx: u64 = (key ^ (key >> 6) ^ (attrs.to_u64() * 31)) & 63
+        st.root_fast_trans[ridx] = RootFastTrans { key, target, slot, attrs }
+        return
+    }
+    let sidx: u64 = shape_id.to_u64()
+    if sidx >= st.shapes.len() || st.shapes[sidx].parent == NO_SHAPE {
+        return
+    }
+    while st.fast_trans.len() <= sidx {
+        st.fast_trans.push(fast_trans_empty())
+    }
+    let cur: FastTrans = st.fast_trans[sidx]
+    if cur.k0 == key && cur.a0 == attrs {
+        return
+    }
+    st.fast_trans[sidx] = FastTrans {
+        k0: key
+        k1: cur.k0
+        t0: target
+        s0: slot
+        t1: cur.t0
+        s1: cur.s0
+        a0: attrs
+        a1: cur.a0
+    }
+}
+
 /// Creates a new `ShapeTable` containing the root empty shape `SHAPE_EMPTY = 0`.
 pub fn ShapeTable.new() -> ShapeTable {
     let shapes: Vec<Shape> = Vec.with_capacity<Shape>(64)
@@ -137,25 +216,86 @@ pub fn ShapeTable.new() -> ShapeTable {
         entries: []
         index_map: Map.new()
     })
+    let fast_trans: Vec<FastTrans> = Vec.with_capacity<FastTrans>(64)
+    fast_trans.push(fast_trans_empty())
+    let root_fast_trans: Vec<RootFastTrans> = Vec.filled<RootFastTrans>(64, root_fast_trans_empty())
     ShapeTable {
         shapes: move shapes
         transitions: Map.new()
+        fast_trans: move fast_trans
+        root_fast_trans: move root_fast_trans
     }
 }
 
+/// O(1) inline fast-path lookup for adding `(key, attrs)` to an immutable `shape_id`.
+/// A `.Some((target_id, slot))` hit guarantees `key` was not already in `shape_id`,
+/// skipping both `ShapeTable.find` and `ShapeTable.transitions.lookup`.
+@inline
+@overflow(wrap)
+pub fn ShapeTable.try_fast_transition(st: ShapeTable, shape_id: u32, key: u64, attrs: u8) -> Option<(u32, u32)> {
+    if shape_id == SHAPE_EMPTY {
+        let ridx: u64 = (key ^ (key >> 6) ^ (attrs.to_u64() * 31)) & 63
+        if st.root_fast_trans[ridx].key == key && st.root_fast_trans[ridx].attrs == attrs {
+            return .Some((st.root_fast_trans[ridx].target, st.root_fast_trans[ridx].slot))
+        }
+        return .None
+    }
+    let sidx: u64 = shape_id.to_u64()
+    if sidx < st.fast_trans.len() {
+        if st.fast_trans[sidx].k0 == key && st.fast_trans[sidx].a0 == attrs {
+            return .Some((st.fast_trans[sidx].t0, st.fast_trans[sidx].s0))
+        }
+        if st.fast_trans[sidx].k1 == key && st.fast_trans[sidx].a1 == attrs {
+            return .Some((st.fast_trans[sidx].t1, st.fast_trans[sidx].s1))
+        }
+    }
+    .None
+}
+
+/// Allocates ONE immutable `Shape` for a complete property list in O(N) with zero intermediate
+/// shapes and at most one `index_map`.
+pub fn ShapeTable.create_bulk_shape(mut st: ShapeTable, move entries: Vec<PropEntry>) -> u32 {
+    let new_id: u32 = st.shapes.len().to_u32()
+    let prop_count: u32 = entries.len().to_u32()
+    let index_map: Map<u64, u32> = build_index_map(entries.view_of())
+    st.shapes.push(Shape {
+        id: new_id
+        parent: SHAPE_EMPTY
+        prop_count
+        entries: move entries
+        index_map: move index_map
+    })
+    if st.fast_trans.len() == new_id.to_u64() {
+        st.fast_trans.push(fast_trans_empty())
+    }
+    new_id
+}
+
 /// Looks up `key` in `shape_id`. Uses `index_map` when populated (`entries.len() > 8`).
+@overflow(wrap)
 pub fn ShapeTable.find(st: ShapeTable, shape_id: u32, key: u64) -> Option<PropEntry> {
-    let .Some(shape) = st.shapes.get_view(shape_id.to_u64()) else { return .None }
+    if shape_id == SHAPE_EMPTY {
+        return .None
+    }
+    let sidx: u64 = shape_id.to_u64()
+    if sidx >= st.shapes.len() {
+        return .None
+    }
+    let shape = st.shapes[sidx]
     if shape.index_map.len() > 0 {
         if shape.index_map.lookup(key) is .Some(idx) {
             return .Some(shape.entries[idx.to_u64()])
         }
         return .None
     }
-    for i in 0..shape.entries.len() {
-        if shape.entries[i].key == key {
-            return .Some(shape.entries[i])
+    let entries = shape.entries.view_of()
+    let n: u64 = entries.len()
+    let i: u64 = 0
+    while i < n {
+        if entries[i].key == key {
+            return .Some(entries[i])
         }
+        i += 1
     }
     .None
 }
@@ -165,19 +305,27 @@ pub fn ShapeTable.find(st: ShapeTable, shape_id: u32, key: u64) -> Option<PropEn
 ///
 /// If `key` already exists on `shape_id`, updates attributes if needed and returns its
 /// existing slot. Otherwise reuses an existing cached transition or creates a new shape.
+@overflow(wrap)
 pub fn ShapeTable.transition_add(mut st: ShapeTable, shape_id: u32, key: u64, attrs: u8) -> (u32, u32) {
-    if st.find(shape_id, key) is .Some(existing) {
-        if existing.attrs == attrs {
-            return (shape_id, existing.slot)
+    if st.try_fast_transition(shape_id, key, attrs) is .Some(hit) {
+        return hit
+    }
+
+    if shape_id != SHAPE_EMPTY {
+        if st.find(shape_id, key) is .Some(existing) {
+            if existing.attrs == attrs {
+                return (shape_id, existing.slot)
+            }
+            let updated_id: u32 = st.transition_attrs(shape_id, key, attrs)
+            return (updated_id, existing.slot)
         }
-        let updated_id: u32 = st.transition_attrs(shape_id, key, attrs)
-        return (updated_id, existing.slot)
     }
 
     let trans_key: ShapeTransKey = ShapeTransKey { parent: shape_id, key, attrs }
     if st.transitions.lookup(trans_key) is .Some(target_id) {
         let target = st.shapes[target_id.to_u64()]
         let slot: u32 = target.entries[target.entries.len() - 1].slot
+        shape_record_fast_trans(mut st, shape_id, key, attrs, target_id, slot)
         return (target_id, slot)
     }
 
@@ -200,7 +348,11 @@ pub fn ShapeTable.transition_add(mut st: ShapeTable, shape_id: u32, key: u64, at
         entries: move new_entries
         index_map: move index_map
     })
+    if st.fast_trans.len() == new_id.to_u64() {
+        st.fast_trans.push(fast_trans_empty())
+    }
     st.transitions.insert(trans_key, new_id)
+    shape_record_fast_trans(mut st, shape_id, key, attrs, new_id, slot)
     (new_id, slot)
 }
 
