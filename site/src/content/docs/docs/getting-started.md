@@ -1,9 +1,9 @@
 ---
 title: Getting Started
-description: Install Aorta via curl, Homebrew, or npm, run JavaScript, TypeScript, and WebAssembly, or build from source.
+description: Install Aorta via curl, PowerShell, Homebrew, or npm, run JavaScript, TypeScript, and WebAssembly, or build from source.
 ---
 
-Install Aorta as a single prebuilt 14 MB native binary for macOS (Apple Silicon `arm64`) or Linux (`x86_64`, `arm64`) with zero external runtime dependencies.
+Install Aorta as a single prebuilt 14 MB native binary for macOS (Apple Silicon `arm64`), Linux (`x86_64`, `arm64`), or Windows (`x86_64`) with zero external runtime dependencies.
 
 ## Install
 
@@ -22,6 +22,24 @@ curl -fsSL https://aorta.spiritledsoftware.com/install.sh | AORTA_VERSION=v0.1.0
 ```
 
 Prebuilt macOS binaries require Apple Silicon (`arm64`); Linux binaries ship for both `x86_64` and `arm64`.
+
+### PowerShell (Windows x86_64)
+
+```powershell
+irm https://aorta.spiritledsoftware.com/install.ps1 | iex
+```
+
+The PowerShell installer resolves the latest GitHub Release, verifies the `.zip` archive's SHA-256 checksum against the release manifest, and installs `aorta.exe` to `%LOCALAPPDATA%\Programs\aorta\aorta.exe`.
+
+Override the release version or target directory with `AORTA_VERSION` and `AORTA_INSTALL_DIR` (or `AORTA_PREFIX` to install under `<prefix>\bin\aorta.exe`):
+
+```powershell
+$env:AORTA_VERSION = "v0.1.0"
+$env:AORTA_INSTALL_DIR = "$env:LOCALAPPDATA\Programs\aorta"
+irm https://aorta.spiritledsoftware.com/install.ps1 | iex
+```
+
+Prebuilt Windows binaries target `x86_64` (`x86_64-pc-windows-msvc`).
 
 ### Homebrew
 

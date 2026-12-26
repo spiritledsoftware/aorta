@@ -19,6 +19,7 @@ for (const rel of [
   "llms.txt",
   "llms-full.txt",
   "install.sh",
+  "install.ps1",
   "robots.txt",
   "sitemap-index.xml",
   "sitemap-0.xml",
@@ -116,9 +117,10 @@ assert.ok(llmsTxt.includes(`${PROD_URL}/docs/cli-reference/`), "llms.txt missing
 assert.ok(llmsTxt.includes(`${PROD_URL}/docs/benchmarks/`), "llms.txt missing benchmarks");
 assert.ok(
   llmsTxt.includes(`curl -fsSL ${PROD_URL}/install.sh | sh`) &&
+    llmsTxt.includes(`irm ${PROD_URL}/install.ps1 | iex`) &&
     llmsTxt.includes("brew install spiritledsoftware/tap/aorta") &&
     llmsTxt.includes("npm install -g @spiritledsoftware/aorta"),
-  "llms.txt missing curl, Homebrew, or npm install commands",
+  "llms.txt missing curl, PowerShell, Homebrew, or npm install commands",
 );
 
 const llmsFull = readFileSync(resolve(distDir, "llms-full.txt"), "utf8");
@@ -126,9 +128,10 @@ assert.ok(llmsFull.length > 8_000, "llms-full.txt unexpectedly short");
 assert.ok(llmsFull.includes("BLOOD_CPU=native blood build"), "llms-full.txt missing build command");
 assert.ok(
   llmsFull.includes(`curl -fsSL ${PROD_URL}/install.sh | sh`) &&
+    llmsFull.includes(`irm ${PROD_URL}/install.ps1 | iex`) &&
     llmsFull.includes("brew install spiritledsoftware/tap/aorta") &&
     llmsFull.includes("npm install -g @spiritledsoftware/aorta"),
-  "llms-full.txt missing curl, Homebrew, or npm install commands",
+  "llms-full.txt missing curl, PowerShell, Homebrew, or npm install commands",
 );
 
 const rootInstallSh = readFileSync(resolve(siteDir, "..", "install.sh"), "utf8");
@@ -140,6 +143,14 @@ assert.ok(
 );
 assert.equal(distInstallSh, rootInstallSh, "dist/install.sh must match root install.sh byte-for-byte");
 
+const rootInstallPs1 = readFileSync(resolve(siteDir, "..", "install.ps1"), "utf8");
+const distInstallPs1 = readFileSync(resolve(distDir, "install.ps1"), "utf8");
+assert.ok(
+  distInstallPs1.includes("spiritledsoftware/aorta"),
+  "dist/install.ps1 must reference spiritledsoftware/aorta",
+);
+assert.equal(distInstallPs1, rootInstallPs1, "dist/install.ps1 must match root install.ps1 byte-for-byte");
+
 const distRedirects = readFileSync(resolve(distDir, "_redirects"), "utf8");
 assert.ok(
   /^\/install\s+\/install\.sh\s+301\b/m.test(distRedirects),
@@ -148,8 +159,10 @@ assert.ok(
 
 const distHeaders = readFileSync(resolve(distDir, "_headers"), "utf8");
 assert.ok(
-  distHeaders.includes("/install.sh") && distHeaders.includes("Content-Type: text/plain; charset=utf-8"),
-  "dist/_headers must configure text/plain headers for /install.sh",
+  distHeaders.includes("/install.sh") &&
+    distHeaders.includes("/install.ps1") &&
+    distHeaders.includes("Content-Type: text/plain; charset=utf-8"),
+  "dist/_headers must configure text/plain headers for /install.sh and /install.ps1",
 );
 
 const robotsTxt = readFileSync(resolve(distDir, "robots.txt"), "utf8");
@@ -205,6 +218,10 @@ for (const [label, text] of [
   assert.ok(
     text.includes(`curl -fsSL ${PROD_URL}/install.sh | sh`),
     `${label} missing curl install command`,
+  );
+  assert.ok(
+    text.includes(`irm ${PROD_URL}/install.ps1 | iex`),
+    `${label} missing PowerShell install command`,
   );
   assert.ok(
     text.includes("brew install spiritledsoftware/tap/aorta"),
