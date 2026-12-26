@@ -545,9 +545,11 @@ pub fn nnc_cp_run_sync_core(
             let err_eof = m2 != 0
 
             loop {
+                let r_out_ns: u64 = if exit_opt.is_some() { 50_000u64 } else { 500_000u64 }
+                let r_err_ns: u64 = if exit_opt.is_some() { 50_000u64 } else { 200_000u64 }
                 if !out_eof {
                     tmp.clear()
-                    match try std.sys.IoChild.read_stdout_within(mut child, mut tmp, 5_000_000u64) {
+                    match try std.sys.IoChild.read_stdout_within(mut child, mut tmp, r_out_ns) {
                         .Ok(n) => {
                             if n > 0 {
                                 out_bytes.push_bytes(tmp.view_of())
@@ -567,7 +569,7 @@ pub fn nnc_cp_run_sync_core(
                 }
                 if !err_eof {
                     tmp.clear()
-                    match try std.sys.IoChild.read_stderr_within(mut child, mut tmp, 1_000_000u64) {
+                    match try std.sys.IoChild.read_stderr_within(mut child, mut tmp, r_err_ns) {
                         .Ok(n) => {
                             if n > 0 {
                                 err_bytes.push_bytes(tmp.view_of())
@@ -589,7 +591,7 @@ pub fn nnc_cp_run_sync_core(
                     if (try std.sys.IoChild.try_wait(mut child)) is .Ok(.Some(ex)) {
                         exit_opt = .Some(ex)
                     } else if out_eof && err_eof {
-                        if (try std.sys.IoChild.wait_within(mut child, 5_000_000u64)) is .Ok(.Some(ex2)) {
+                        if (try std.sys.IoChild.wait_within(mut child, 500_000u64)) is .Ok(.Some(ex2)) {
                             exit_opt = .Some(ex2)
                         }
                     }
@@ -687,8 +689,57 @@ struct NncCpDaemonChild {
     pub err_eof: bool,
     pub exit_opt: Option<std.sys.Exit>,
     pub exit_sent: bool,
+    pub done_queued: bool,
     pub detached: bool,
     pub rx_acc: Vec<u8>,
+    pub tx_acc: Vec<u8>,
+    pub tx_off: u64,
+    pub tx_err: bool,
+}
+
+priv fn nnc_cp_daemon_flush_tx(mut dc: NncCpDaemonChild) -> bool needs { std.sys.Host } {
+    if dc.tx_err || dc.tx_off >= dc.tx_acc.len() { return false }
+    let did = false
+    for _ in 0..16 {
+        if dc.tx_off >= dc.tx_acc.len() { break }
+        match nnc_raw_send_slice(dc.wfd, dc.tx_acc.view_of()[dc.tx_off..dc.tx_acc.len()]) {
+            .Ok(n) => {
+                if n == 0 { dc.tx_err = true; break }
+                dc.tx_off += n
+                did = true
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock || (e.kind is .Other { code: 4 }) { break }
+                dc.tx_err = true
+                break
+            }
+        }
+    }
+    if dc.tx_off >= dc.tx_acc.len() {
+        dc.tx_acc = []
+        dc.tx_off = 0
+    } else if dc.tx_off >= 65536 {
+        let rem_t: Vec<u8> = []
+        rem_t.push_bytes(dc.tx_acc.view_of()[dc.tx_off..dc.tx_acc.len()])
+        dc.tx_acc = move rem_t
+        dc.tx_off = 0
+    }
+    did
+}
+
+priv fn nnc_cp_daemon_queue_frame(mut dc: NncCpDaemonChild, ftype: u8, payload: [u8]) needs { std.sys.Host } {
+    if dc.tx_err { return }
+    let plen = payload.len()
+    let hdr: [u8; 5] = [
+        ftype,
+        (plen & 0xFF).to_u8(),
+        ((plen >> 8) & 0xFF).to_u8(),
+        ((plen >> 16) & 0xFF).to_u8(),
+        ((plen >> 24) & 0xFF).to_u8(),
+    ]
+    dc.tx_acc.push_bytes(hdr)
+    if plen > 0 { dc.tx_acc.push_bytes(payload) }
+    let _ = nnc_cp_daemon_flush_tx(mut dc)
 }
 
 priv fn nnc_cp_connect_localhost(port: u16) -> Result<i32, str> needs { std.sys.Host } {
@@ -702,20 +753,31 @@ priv fn nnc_cp_connect_localhost(port: u16) -> Result<i32, str> needs { std.sys.
             let _ = try std.sys.Net.set_nonblocking(fd, true)
             let raw = std.os.into_raw(move fd)
             let ok = false
-            for _ in 0..20000 {
-                let f2 = std.os.from_raw(raw)
-                let cr = try std.sys.Net.connect_finish(f2)
-                let _ = std.os.into_raw(move f2)
-                match cr {
-                    .Ok(()) => { ok = true; break }
-                    .Err(e) => {
-                        if e.kind is .WouldBlock {
-                            std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
-                            continue
+            // On macOS XNU, calling connect_finish/SO_ERROR before Poll reports Writable
+            // returns SO_ERROR=0 while the handshake is still in progress, causing ENOTCONN!
+            match try std.sys.Poll.open() {
+                .Ok(poller) => {
+                    if (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))) is .Ok(()) {
+                        let start_ns = std.sys.Clock.now()
+                        while std.sys.Clock.now() - start_ns < 2_000_000_000u64 {
+                            let evs: Vec<std.sys.PollEvent> = []
+                            match try std.sys.Poll.wait(mut poller, mut evs, .Some(50_000_000u64)) {
+                                .Ok(_) => {
+                                    if evs.len() > 0 {
+                                        let f2 = std.os.from_raw(raw)
+                                        let cr = try std.sys.Net.connect_finish(f2)
+                                        let _ = std.os.into_raw(move f2)
+                                        if cr is .Ok(()) { ok = true }
+                                        break
+                                    }
+                                }
+                                .Err(_) => {}
+                            }
                         }
-                        break
                     }
+                    let _ = try std.sys.Poll.close(mut poller)
                 }
+                .Err(_) => {}
             }
             if ok { .Ok(raw) } else { nnc_raw_close(raw); .Err("connect failed") }
         }
@@ -740,7 +802,7 @@ priv fn nnc_cp_recv_exact(fd: i32, need: u64, max_ms: u64) -> Option<Vec<u8>> ne
                 spins = 0
             }
             .Err(e) => {
-                if e.kind is .WouldBlock {
+                if e.kind is .WouldBlock || (e.kind is .Other { code: 4 }) {
                     spins += 1
                     if std.sys.Clock.now() - start_ns >= limit_ns { return .None }
                     if spins > 4 { std.sys.Clock.sleep(std.time.Duration { ns: 100_000 }) }
@@ -780,7 +842,6 @@ priv fn nnc_cp_daemon_dispose_child(move dc: NncCpDaemonChild, mode: i32) needs 
     let NncCpDaemonChild { child: dch, wfd: dwfd, detached: ddet, .. } = move dc
     if mode == 1 {
         let _ = try std.sys.IoChild.close_exit(move dch)
-        nnc_cp_send_frame(dwfd, 8u8, b"")
     } else if mode == 2 || ddet {
         match std.sys.IoChild.detach(move dch) {
             .Ok(_) => {}
@@ -865,44 +926,51 @@ priv fn nnc_cp_daemon_handle_spawn_req(pl: [u8], mut children: Vec<NncCpDaemonCh
                 err_eof: m2 != 0,
                 exit_opt: .None,
                 exit_sent: false,
+                done_queued: false,
                 detached,
                 rx_acc: [],
+                tx_acc: [],
+                tx_off: 0u64,
+                tx_err: false,
             })
         }
     }
 }
 
 priv fn nnc_cp_daemon_drain_stdio(mut dc: NncCpDaemonChild, mut tmp: std.bytes.Bytes, out_wait_ns: u64, err_wait_ns: u64) -> bool needs { std.sys.Host } {
-    let did = false
-    let cwfd = dc.wfd
+    let did = nnc_cp_daemon_flush_tx(mut dc)
+    if dc.tx_err { return true }
+    if dc.tx_acc.len() - dc.tx_off >= 262144 { return did }
     if !dc.out_eof {
         for k in 0..8 {
+            if dc.tx_err || dc.tx_acc.len() - dc.tx_off >= 262144 { break }
             tmp.clear()
             let wns = if k == 0 { out_wait_ns } else { 10_000u64 }
             match try std.sys.IoChild.read_stdout_within(mut dc.child, mut tmp, wns) {
                 .Ok(n) => {
-                    if n > 0 { nnc_cp_send_frame(cwfd, 2u8, tmp.view_of()); did = true }
-                    else { dc.out_eof = true; nnc_cp_send_frame(cwfd, 6u8, b""); did = true; break }
+                    if n > 0 { nnc_cp_daemon_queue_frame(mut dc, 2u8, tmp.view_of()); did = true }
+                    else { dc.out_eof = true; nnc_cp_daemon_queue_frame(mut dc, 6u8, b""); did = true; break }
                 }
                 .Err(e) => {
-                    if !(e.kind is .TimedOut) { dc.out_eof = true; nnc_cp_send_frame(cwfd, 6u8, b""); did = true }
+                    if !(e.kind is .TimedOut) { dc.out_eof = true; nnc_cp_daemon_queue_frame(mut dc, 6u8, b""); did = true }
                     break
                 }
             }
         }
     }
-    if !dc.err_eof {
+    if !dc.err_eof && !dc.tx_err && dc.tx_acc.len() - dc.tx_off < 262144 {
         let ew0 = if did { 10_000u64 } else { err_wait_ns }
         for k in 0..4 {
+            if dc.tx_err || dc.tx_acc.len() - dc.tx_off >= 262144 { break }
             tmp.clear()
             let wns = if k == 0 { ew0 } else { 10_000u64 }
             match try std.sys.IoChild.read_stderr_within(mut dc.child, mut tmp, wns) {
                 .Ok(n) => {
-                    if n > 0 { nnc_cp_send_frame(cwfd, 3u8, tmp.view_of()); did = true }
-                    else { dc.err_eof = true; nnc_cp_send_frame(cwfd, 7u8, b""); did = true; break }
+                    if n > 0 { nnc_cp_daemon_queue_frame(mut dc, 3u8, tmp.view_of()); did = true }
+                    else { dc.err_eof = true; nnc_cp_daemon_queue_frame(mut dc, 7u8, b""); did = true; break }
                 }
                 .Err(e) => {
-                    if !(e.kind is .TimedOut) { dc.err_eof = true; nnc_cp_send_frame(cwfd, 7u8, b""); did = true }
+                    if !(e.kind is .TimedOut) { dc.err_eof = true; nnc_cp_daemon_queue_frame(mut dc, 7u8, b""); did = true }
                     break
                 }
             }
@@ -913,23 +981,25 @@ priv fn nnc_cp_daemon_drain_stdio(mut dc: NncCpDaemonChild, mut tmp: std.bytes.B
 
 // Returns (did_work, action): 0=keep, 1=done, 2=detach, 3=abort
 priv fn nnc_cp_daemon_step_child(mut dc: NncCpDaemonChild, mut tmp: std.bytes.Bytes, out_wait_ns: u64, err_wait_ns: u64) -> (bool, i32) needs { std.sys.Host } {
-    let did = false
+    let did = nnc_cp_daemon_flush_tx(mut dc)
     let should_detach = false
-    let parent_gone = false
+    let parent_gone = dc.tx_err
     let cwfd = dc.wfd
     let cpid = dc.pid
 
-    for _ in 0..4 {
-        tmp.clear()
-        match nnc_raw_recv_upto(cwfd, mut tmp, 32768) {
-            .Ok(rn) => {
-                if rn == 0 { parent_gone = true; break }
-                dc.rx_acc.push_bytes(tmp.view_of())
-                did = true
-            }
-            .Err(e) => {
-                if !(e.kind is .WouldBlock) { parent_gone = true }
-                break
+    if !parent_gone {
+        for _ in 0..4 {
+            tmp.clear()
+            match nnc_raw_recv_upto(cwfd, mut tmp, 32768) {
+                .Ok(rn) => {
+                    if rn == 0 { parent_gone = true; break }
+                    dc.rx_acc.push_bytes(tmp.view_of())
+                    did = true
+                }
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock || (e.kind is .Other { code: 4 })) { parent_gone = true }
+                    break
+                }
             }
         }
     }
@@ -965,6 +1035,7 @@ priv fn nnc_cp_daemon_step_child(mut dc: NncCpDaemonChild, mut tmp: std.bytes.By
     if parent_gone { return (true, 3) }
 
     if nnc_cp_daemon_drain_stdio(mut dc, mut tmp, out_wait_ns, err_wait_ns) { did = true }
+    if dc.tx_err { return (true, 3) }
 
     if dc.exit_opt.is_none() {
         if (try std.sys.IoChild.try_wait(mut dc.child)) is .Ok(.Some(ex)) {
@@ -975,6 +1046,7 @@ priv fn nnc_cp_daemon_step_child(mut dc: NncCpDaemonChild, mut tmp: std.bytes.By
     if !dc.exit_sent {
         if dc.exit_opt is .Some(ex) {
             for _ in 0..4 {
+                if dc.tx_err || dc.tx_acc.len() - dc.tx_off >= 262144 { break }
                 if !nnc_cp_daemon_drain_stdio(mut dc, mut tmp, 50_000u64, 50_000u64) { break }
             }
             let (kind_b, val_i): (u8, i32) = match ex {
@@ -989,12 +1061,20 @@ priv fn nnc_cp_daemon_step_child(mut dc: NncCpDaemonChild, mut tmp: std.bytes.By
                 ((val_i >> 16) & 0xFF).to_u8(),
                 ((val_i >> 24) & 0xFF).to_u8(),
             ]
-            nnc_cp_send_frame(cwfd, 4u8, xbuf)
+            nnc_cp_daemon_queue_frame(mut dc, 4u8, xbuf)
             dc.exit_sent = true
             did = true
         }
     }
-    if dc.exit_sent && dc.out_eof && dc.err_eof { return (true, 1) }
+    if dc.exit_sent && dc.out_eof && dc.err_eof {
+        if !dc.done_queued {
+            nnc_cp_daemon_queue_frame(mut dc, 8u8, b"")
+            dc.done_queued = true
+            did = true
+        }
+        if nnc_cp_daemon_flush_tx(mut dc) { did = true }
+        if dc.tx_err || dc.tx_off >= dc.tx_acc.len() { return (true, 1) }
+    }
     (did, 0)
 }
 
@@ -1020,7 +1100,7 @@ priv fn nnc_cp_run_spawn_daemon(ctrl_port: u16, parent_pid: u64) needs { std.sys
                     did_work = true
                 }
                 .Err(e) => {
-                    if !(e.kind is .WouldBlock) { ctrl_eof = true }
+                    if !(e.kind is .WouldBlock || (e.kind is .Other { code: 4 })) { ctrl_eof = true }
                     break
                 }
             }
@@ -1076,6 +1156,8 @@ priv fn nnc_cp_run_spawn_daemon(ctrl_port: u16, parent_pid: u64) needs { std.sys
             } else {
                 idle_ticks = 0
             }
+        } else if !did_work {
+            std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
         }
     }
 
@@ -1117,7 +1199,7 @@ priv fn nnc_cp_accept_within(lfd_raw: i32, max_ms: u64) -> i32 needs { std.sys.H
                 break
             }
             .Err(e) => {
-                if e.kind is .WouldBlock {
+                if e.kind is .WouldBlock || (e.kind is .Other { code: 4 }) {
                     std.sys.Clock.sleep(std.time.Duration { ns: 150_000 })
                     continue
                 }
@@ -1268,7 +1350,7 @@ fn nnc_cp_send_all(fd: i32, data: [u8]) needs { std.sys.Host } {
                 spins = 0
             }
             .Err(e) => {
-                if e.kind is .WouldBlock {
+                if e.kind is .WouldBlock || (e.kind is .Other { code: 4 }) {
                     spins += 1
                     if spins > 8 {
                         std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
@@ -1833,7 +1915,7 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
     return f;
   }
 
-  const PRELOAD_PATH = '/tmp/aorta_ipc_preload_v10.cjs';
+  const PRELOAD_PATH = '/tmp/aorta_ipc_preload_v11.cjs';
   const PRELOAD_SRC = [
     \"'use strict';\",
     'const portStr = process.env.__AORTA_IPC_PORT__;',
@@ -1849,7 +1931,7 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
     'if (customArgv0 !== undefined) {',
     '  try { Object.defineProperty(process, \"argv0\", { value: customArgv0, writable: true, configurable: true, enumerable: true }); } catch { process.argv0 = customArgv0; }',
     '}',
-    'if (stdinPortStr && (!process.stdin || typeof process.stdin.pipe !== \"function\")) {',
+    'if (stdinPortStr) {',
     '  const netM = require(\"node:net\");',
     '  const { Readable } = require(\"node:stream\");',
     '  const inSock = netM.connect(Number(stdinPortStr), \"127.0.0.1\");',
@@ -1859,6 +1941,9 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
     '  const stdinR = new Readable({ read() { if (!inEnded && !inActive) { inActive = true; inSock.ref(); } } });',
     '  stdinR.fd = 0;',
     '  stdinR.isTTY = false;',
+    '  stdinR._refed = false;',
+    '  stdinR.ref = function() { if (!inEnded) inSock.ref(); return stdinR; };',
+    '  stdinR.unref = function() { inSock.unref(); return stdinR; };',
     '  const origOn = stdinR.on;',
     '  stdinR.on = function(ev, fn) {',
     '    if ((ev === \"data\" || ev === \"readable\") && !inEnded) { inActive = true; inSock.ref(); }',
@@ -1885,9 +1970,7 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
     '  inSock.on(\"close\", () => { if (!inEnded) { inEnded = true; inSock.unref(); stdinR.push(null); } });',
     '  inSock.on(\"error\", () => { if (!inEnded) { inEnded = true; inSock.unref(); stdinR.push(null); } });',
     '  Object.defineProperty(process, \"stdin\", { value: stdinR, writable: true, configurable: true, enumerable: true });',
-    '  if (typeof process.openStdin !== \"function\") {',
-    '    process.openStdin = function() { process.stdin.resume(); return process.stdin; };',
-    '  }',
+    '  process.openStdin = function() { process.stdin.resume(); return process.stdin; };',
     '}',
     'const extraFdPorts = new Map();',
     'for (const k of Object.keys(process.env)) {',
@@ -3363,6 +3446,25 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
       return str;
     }
 
+    function invokeExecCb() {
+      if (!cb || cbCalled) return;
+      if (maxBufErr) {
+        finishWithCb(maxBufErr);
+      } else if (aborted) {
+        // already called
+      } else if (cp.exitCode === 0 && !timedOut) {
+        finishWithCb(null);
+      } else {
+        const e = new Error('Command failed: ' + prog);
+        e.code = timedOut ? null : cp.exitCode;
+        e.killed = Boolean(cp.killed || timedOut);
+        e.timedOut = timedOut;
+        e.signal = cp.signalCode;
+        e.cmd = prog;
+        finishWithCb(e);
+      }
+    }
+
     function maybeClose() {
       if (cp._closed || !cp._exited) return;
       if (!cp._stdoutEnded || !cp._stderrEnded || cp._ipcWaitClose) return;
@@ -3377,16 +3479,19 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
       if (cp._ipcServer) { try { cp._ipcServer.close(); } catch {} }
       if (cp._ipcSock) { try { cp._ipcSock.destroy(); } catch {} }
       for (let i = 0; i < cp._extraSrvs.length; i++) { try { cp._extraSrvs[i].close(); } catch {} }
-      try { bridgeSock.destroy(); } catch {}
+      try { if (bridgeSock) bridgeSock.destroy(); } catch {}
+      invokeExecCb();
       cp.emit('close', cp.exitCode, cp.signalCode);
     }
     cp._maybeClose = maybeClose;
 
     if (stdoutStream) {
       stdoutStream.on('end', () => { cp._stdoutEnded = true; maybeClose(); });
+      stdoutStream.on('close', () => { cp._stdoutEnded = true; maybeClose(); });
     }
     if (stderrStream) {
       stderrStream.on('end', () => { cp._stderrEnded = true; maybeClose(); });
+      stderrStream.on('close', () => { cp._stderrEnded = true; maybeClose(); });
     }
 
     function finishWithCb(errArg) {
@@ -3454,29 +3559,29 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
         } else if (ft === 2) {
           // stdout chunk
           const copy = Buffer.from(pl);
-          if (isExec) {
+          if (isExec && !maxBufErr) {
             outChunks.push(copy);
             outLen += copy.length;
-            if (outLen > maxBuffer && !maxBufErr) {
+            if (outLen > maxBuffer) {
               maxBufErr = makeErr(RangeError, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', 'stdout maxBuffer length exceeded');
               cp.kill(killSigNum);
             }
           }
           if (extOut) extOut.write(copy);
-          else if (stdoutStream) stdoutStream.push(copy);
+          else if (stdoutStream && !stdoutStream.destroyed) stdoutStream.push(copy);
         } else if (ft === 3) {
           // stderr chunk
           const copy = Buffer.from(pl);
-          if (isExec) {
+          if (isExec && !maxBufErr) {
             errChunks.push(copy);
             errLen += copy.length;
-            if (errLen > maxBuffer && !maxBufErr) {
+            if (errLen > maxBuffer) {
               maxBufErr = makeErr(RangeError, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', 'stderr maxBuffer length exceeded');
               cp.kill(killSigNum);
             }
           }
           if (extErr) extErr.write(copy);
-          else if (stderrStream) stderrStream.push(copy);
+          else if (stderrStream && !stderrStream.destroyed) stderrStream.push(copy);
         } else if (ft === 4 && fl >= 5) {
           // Exited! (May arrive BEFORE stdout/stderr EOF when grandchildren keep stdio open!)
           cleanupTimers();
@@ -3504,28 +3609,14 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
           }
           cp.emit('exit', cp.exitCode, cp.signalCode);
           if (cp._stdoutEnded && cp._stderrEnded) {
-            if (cb) {
-              if (maxBufErr) {
-                finishWithCb(maxBufErr);
-              } else if (aborted) {
-                // already called
-              } else if (cp.exitCode === 0 && !timedOut) {
-                finishWithCb(null);
-              } else {
-                const e = new Error('Command failed: ' + prog);
-                e.code = timedOut ? null : cp.exitCode;
-                e.killed = Boolean(cp.killed || timedOut);
-                e.timedOut = timedOut;
-                e.signal = cp.signalCode;
-                e.cmd = prog;
-                finishWithCb(e);
-              }
-            }
+            invokeExecCb();
             maybeClose();
           }
         } else if (ft === 6) {
           // stdout EOF!
-          if (stdoutStream && !cp._stdoutPushedNull) {
+          if (stdoutStream && stdoutStream.destroyed) {
+            cp._stdoutEnded = true;
+          } else if (stdoutStream && !cp._stdoutPushedNull) {
             cp._stdoutPushedNull = true;
             stdoutStream.push(null);
             const hasR = stdoutStream.listenerCount('readable') > 0;
@@ -3539,7 +3630,9 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
           maybeClose();
         } else if (ft === 7) {
           // stderr EOF!
-          if (stderrStream && !cp._stderrPushedNull) {
+          if (stderrStream && stderrStream.destroyed) {
+            cp._stderrEnded = true;
+          } else if (stderrStream && !cp._stderrPushedNull) {
             cp._stderrPushedNull = true;
             stderrStream.push(null);
             const hasR = stderrStream.listenerCount('readable') > 0;
@@ -3555,7 +3648,9 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
           // Bridge done (exited + stdout EOF + stderr EOF)!
           cleanupTimers();
           try { bridgeSock.destroy(); } catch {}
-          if (stdoutStream && !cp._stdoutPushedNull) {
+          if (stdoutStream && stdoutStream.destroyed) {
+            cp._stdoutEnded = true;
+          } else if (stdoutStream && !cp._stdoutPushedNull) {
             cp._stdoutPushedNull = true;
             stdoutStream.push(null);
             const hasR = stdoutStream.listenerCount('readable') > 0;
@@ -3564,7 +3659,9 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
               if (stdoutStream.listenerCount('end') === 0 || stdoutStream.readableLength > 0) cp._stdoutEnded = true;
             }
           }
-          if (stderrStream && !cp._stderrPushedNull) {
+          if (stderrStream && stderrStream.destroyed) {
+            cp._stderrEnded = true;
+          } else if (stderrStream && !cp._stderrPushedNull) {
             cp._stderrPushedNull = true;
             stderrStream.push(null);
             const hasR = stderrStream.listenerCount('readable') > 0;
@@ -3573,23 +3670,7 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
               if (stderrStream.listenerCount('end') === 0 || stderrStream.readableLength > 0) cp._stderrEnded = true;
             }
           }
-          if (cb) {
-            if (maxBufErr) {
-              finishWithCb(maxBufErr);
-            } else if (aborted) {
-              // already called
-            } else if (cp.exitCode === 0 && !timedOut) {
-              finishWithCb(null);
-            } else {
-              const e = new Error('Command failed: ' + prog);
-              e.code = timedOut ? null : cp.exitCode;
-              e.killed = Boolean(cp.killed || timedOut);
-              e.timedOut = timedOut;
-              e.signal = cp.signalCode;
-              e.cmd = prog;
-              finishWithCb(e);
-            }
-          }
+          invokeExecCb();
           maybeClose();
         } else if (ft === 5 && fl >= 1) {
           // Spawn failed!
@@ -3619,6 +3700,13 @@ pub fn nnc_build_child_process_module(mut vm: Vm) -> Val needs { std.sys.Host } 
       brRx = pos < brRx.length ? brRx.subarray(pos) : Buffer.alloc(0);
     });
     if (bridgeSock) bridgeSock.on('error', () => {});
+    if (bridgeSock) bridgeSock.on('close', () => {
+      if (!cp._closed && cp._exited) {
+        cp._stdoutEnded = true;
+        cp._stderrEnded = true;
+        maybeClose();
+      }
+    });
 
     // Fast synchronous detached path when no stdio pipes: returns REAL OS PID immediately (IPC still works over TCP!)
     if (cp._detached && modes[0] !== 0 && modes[1] !== 0 && modes[2] !== 0) {
