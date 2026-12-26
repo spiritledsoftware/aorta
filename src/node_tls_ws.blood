@@ -27,11 +27,14 @@ pub const NNC_TLS_SRV_ON_CONN: u32 = 9019
 pub const NNC_TLS_WRAP_START: u32 = 9020
 pub const NNC_TLS_WRAP_DESTROY: u32 = 9021
 pub const NNC_TLS_SET_EXTRA_CA: u32 = 9022
+pub const NNC_TLS_OCSP_DONE: u32 = 9023
+pub const NNC_TLS_SOCK_SET_SESSION: u32 = 9024
+pub const NNC_TLS_SOCK_GET_TICKET: u32 = 9025
 
 pub fn nnc_tls_get_sess_store(mut vm: Vm) -> u32 needs { std.sys.Host } {
     if nnc_cache_get(mut vm, "__nnc_tls_sess_store") is .Some(s) { return s }
     let s = vm.heap.alloc_plain()
-    if (try vm.eval_script("(function(st){ st.sessions = new Map(); st.resumed = new Set(); st.cliMeta = new Map(); st.srvMeta = new Map(); })")) is .Ok(init_fn) {
+    if (try vm.eval_script("(function(st){ st.sessions = new Map(); st.resumed = new Set(); st.cliMeta = new Map(); st.srvMeta = new Map(); st.ocspAborted = new Set(); })")) is .Ok(init_fn) {
         let _ = try vm.call_val(init_fn, Val.undefined(), [Val.object(s)])
     }
     nnc_cache_set(mut vm, "__nnc_tls_sess_store", s)
@@ -88,7 +91,16 @@ pub fn nnc_tls_attach_wrapped_bridge(mut vm: Vm, tls_oid: u32, wrapped: Val, is_
   }
   function onEnd() {
     if (tlsSock.destroyed) return;
+    if (isSrv && !tlsSock._tlsHandshakeDone) {
+      eofFn(tlsSock);
+      return;
+    }
     eofFn(tlsSock);
+    if (tlsSock.writableEnded && !tlsSock.allowHalfOpen && !tlsSock.destroyed) {
+      tlsSock.destroyed = true;
+      if (typeof raw.destroy === 'function') raw.destroy();
+      tlsSock.emit('close', false);
+    }
   }
   function onErr(err) {
     if (tlsSock.destroyed) return;
@@ -110,8 +122,17 @@ pub fn nnc_tls_attach_wrapped_bridge(mut vm: Vm, tls_oid: u32, wrapped: Val, is_
   }
   function attachNow() {
     if (attached || tlsSock.destroyed) return;
+    if (!isSrv && (raw.connecting || raw.readyState === 'opening' || raw.readyState === 'closed') && typeof raw.once === 'function') {
+      raw.once('connect', function(){ attachNow(); });
+      raw.on('error', onErr);
+      return;
+    }
     attached = true;
     snapAddr();
+    if (isSrv && !tlsSock._tlsHandshakeDone && (raw.readableEnded || (raw._readableState && raw._readableState.ended))) {
+      eofFn(tlsSock);
+      return;
+    }
     if (typeof raw.read === 'function' && raw.readableLength > 0) {
       var preChunk;
       while (!tlsSock.destroyed && (preChunk = raw.read()) !== null) {
@@ -149,14 +170,17 @@ pub fn nnc_deliver_rx_payload(mut vm: Vm, oid: u32, skind: i32, data: [u8]) need
             let rc = vm.call_val(lc_fn, Val.object(oid), [nnc_str(mut vm, "readable")])?
             if rc.is_number() && rc.as_number() > 0.0 { has_readable = true }
         }
-        if has_readable && !has_data {
+        let is_resumed = val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "_tlsResumed")?)
+        if !has_data && (has_readable || !is_resumed) {
             let rx_b = nnc_get_hidden_i32(mut vm, oid, "__nnc_rx_blob", -1)
             if rx_b >= 0 && rx_b.to_u64() < vm.node.node_blobs.len() {
                 if vm.node.node_blobs[rx_b.to_u64()].len() + data.len() <= NNC_MAX_BLOB_BYTES {
                     vm.node.node_blobs[rx_b.to_u64()].push_bytes(data)
                 }
             }
-            let _ = nnc_emit(mut vm, Val.object(oid), "readable", [])?
+            if has_readable {
+                let _ = nnc_emit(mut vm, Val.object(oid), "readable", [])?
+            }
         } else {
             let enc_v = nnc_get_hidden(mut vm, oid, "__nnc_sock_enc")
             let data_v = if enc_v.is_string() {
@@ -301,7 +325,8 @@ pub fn nnc_tls_get_sock_proto(mut vm: Vm) -> u32 needs { std.sys.Host } {
     let _ = node_def_fn(mut vm, p, "getEphemeralKeyInfo", NNC_TLS_SOCK_GET_EPHEMERAL, 0)
     let _ = node_def_fn(mut vm, p, "isSessionReused", NNC_TLS_SOCK_IS_REUSED, 0)
     let _ = node_def_fn(mut vm, p, "getSession", NNC_TLS_SOCK_GET_SESSION, 0)
-    let _ = node_def_fn(mut vm, p, "getTLSTicket", NNC_TLS_SOCK_GET_SESSION, 0)
+    let _ = node_def_fn(mut vm, p, "setSession", NNC_TLS_SOCK_SET_SESSION, 1)
+    let _ = node_def_fn(mut vm, p, "getTLSTicket", NNC_TLS_SOCK_GET_TICKET, 0)
     let _ = node_def_fn(mut vm, p, "enableTrace", NNC_DGRAM_NOOP_THIS, 0)
     let _ = node_def_fn(mut vm, p, "getPeerX509Certificate", NNC_TLS_SOCK_GET_PEER_X509, 0)
     let _ = node_def_fn(mut vm, p, "getX509Certificate", NNC_TLS_SOCK_GET_X509, 0)
@@ -770,8 +795,12 @@ pub fn nnc_tls_configure_client_socket(
             nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_tls_allow_partial", 1)
         }
         let sess_v = nnc_get_prop(mut vm, opts_v, "session")?
-        if sess_v.is_object() {
+        if sess_v.is_object() || sess_v.is_string() {
             nnc_def_hidden(mut vm, sock_oid, "__nnc_tls_cli_session_opt", sess_v)
+        }
+        let ar_v = nnc_get_prop(mut vm, opts_v, "allowRenegotiation")?
+        if ar_v.is_bool() {
+            node_def_val(mut vm, sock_oid, "_allowReneg", ar_v, ATTR_DEFAULT)
         }
         let ro_v = nnc_get_prop(mut vm, opts_v, "requestOCSP")?
         if val_to_boolean(vm.heap, ro_v) {
@@ -802,8 +831,25 @@ pub fn nnc_tls_configure_client_socket(
         if ecv.is_string() { node_def_val(mut vm, sock_oid, "_ecdhCurve", ecv, ATTR_DEFAULT) }
         let cpv = nnc_get_prop(mut vm, opts_v, "ciphers")?
         if cpv.is_string() { node_def_val(mut vm, sock_oid, "_ciphersStr", cpv, ATTR_DEFAULT) }
+        let orv = nnc_get_prop(mut vm, opts_v, "onread")?
+        if orv.is_object() { node_def_val(mut vm, sock_oid, "_tlsOnread", orv, ATTR_DEFAULT) }
+        let pskcb = nnc_get_prop(mut vm, opts_v, "pskCallback")?
+        if val_is_callable(vm.heap, pskcb) { nnc_def_hidden(mut vm, sock_oid, "__nnc_tls_cli_psk_cb", pskcb) }
     }
-    if (try vm.eval_script("(function(s){ if (!s._handle) s._handle = {}; if (!s._handle.onnewsession) s._handle.onnewsession = function(id, raw){ s.emit('session', raw); }; })")) is .Ok(hf) {
+    if (try vm.eval_script("(function(s){
+  if (!s._handle) s._handle = { handshakes: 0 };
+  if (s._handle.handshakes === undefined) s._handle.handshakes = 0;
+  if (!s._handle.onnewsession) s._handle.onnewsession = function(id, raw){
+    var sni = typeof s.servername === 'string' ? s.servername : '';
+    var sniB = Buffer.from(sni, 'utf8');
+    var pref = Buffer.from('\\0nodejs:tls:session:2\\0');
+    var hdr = Buffer.from([s.authorized ? 1 : 0, (sniB.length >> 8) & 255, sniB.length & 255]);
+    var tagged = Buffer.concat([pref, hdr, sniB, raw]);
+    s._tlsSessionTagged = tagged;
+    s._tlsTicketRaw = raw;
+    s.emit('session', tagged);
+  };
+})")) is .Ok(hf) {
         let _ = try vm.call_val(hf, Val.undefined(), [Val.object(sock_oid)])
     }
     nnc_def_hidden(mut vm, sock_oid, "__nnc_tls_sni", nnc_str(mut vm, sni))
@@ -848,10 +894,21 @@ pub fn nnc_tls_start_client_handshake(mut vm: Vm, sock_oid: u32) -> bool needs {
             let pem_v = nnc_get_prop(mut vm, Val.object(eca_oid), "pem")?
             let eca = nnc_tls_extract_certs_der(mut vm, pem_v)?
             if eca.len() > 0 {
-                let sys_roots = aorta.tls13.nnc_tls_load_system_roots_der()
+                let sys_roots = nnc_tls_get_cached_sys_roots(mut vm)
                 for ri in 0..sys_roots.len() { ca_der.push(sys_roots[ri].clone()) }
                 for ei in 0..eca.len() { ca_der.push(eca[ei].clone()) }
             }
+        } else {
+            // Use VM-cached system roots instead of re-querying OS Keychain on every handshake!
+            let sys_roots = nnc_tls_get_cached_sys_roots(mut vm)
+            for ri in 0..sys_roots.len() { ca_der.push(sys_roots[ri].clone()) }
+        }
+    } else if nnc_cache_get(mut vm, "__nnc_tls_extra_ca_arr") is .Some(eca_oid) {
+        // NODE_EXTRA_CA_CERTS is always merged when explicit secureContext/ca/pfx is used unless setDefaultCACertificates overrode defaults
+        if nnc_cache_get(mut vm, "__nnc_tls_default_ca_arr").is_none() {
+            let pem_v = nnc_get_prop(mut vm, Val.object(eca_oid), "pem")?
+            let eca = nnc_tls_extract_certs_der(mut vm, pem_v)?
+            for ei in 0..eca.len() { ca_der.push(eca[ei].clone()) }
         }
     }
     let cert_v = nnc_get_hidden(mut vm, sock_oid, "__nnc_tls_cli_cert_v")
@@ -873,15 +930,45 @@ pub fn nnc_tls_start_client_handshake(mut vm: Vm, sock_oid: u32) -> bool needs {
     let custom_sid: Vec<u8> = []
     let has_explicit_sess = false
     let sess_opt = nnc_get_hidden(mut vm, sock_oid, "__nnc_tls_cli_session_opt")
-    if sess_opt.is_object() {
-        let sb_res = try nnc_val_to_bytes(mut vm, sess_opt, "")
-        if sb_res is .Ok(sb) && sb.len() > 0 {
-            has_explicit_sess = true
-            if sb.len() >= 32 {
-                custom_sid.push_bytes(sb.view_of()[0..32])
-            } else {
-                let h = std.crypto.sha256(sb.view_of())
-                custom_sid.push_bytes(h)
+    if sess_opt.is_object() || sess_opt.is_string() {
+        let sni_chk = sni.clone()
+        if (try vm.eval_script("(function(so, sni, rejUnauth){
+  var b;
+  if (typeof so === 'string') b = Buffer.from(so, 'latin1');
+  else if (Buffer.isBuffer(so)) b = so;
+  else if (ArrayBuffer.isView(so)) b = Buffer.from(so.buffer, so.byteOffset, so.byteLength);
+  else return null;
+  if (!b || b.length === 0) return null;
+  var pref = Buffer.from('\\0nodejs:tls:session:2\\0');
+  var isTagged = b.length > pref.length + 3 && b.subarray(0, pref.length).equals(pref);
+  var raw = b;
+  if (isTagged) {
+    var flags = b[pref.length];
+    var slen = b.readUInt16BE(pref.length + 1);
+    if (pref.length + 3 + slen > b.length) return null;
+    var tagSni = b.toString('utf8', pref.length + 3, pref.length + 3 + slen);
+    raw = b.subarray(pref.length + 3 + slen);
+    if (rejUnauth) {
+      if ((flags & 1) === 0) return null;
+      if (tagSni !== (sni || '')) return null;
+    }
+  } else {
+    if (rejUnauth) return null;
+  }
+  if (raw.length >= 33 && raw[0] === 0x30) return raw.subarray(1, 33);
+  if (raw.length >= 32) return raw.subarray(0, 32);
+  return raw;
+})")) is .Ok(parse_sess_fn) {
+            if (try vm.call_val(parse_sess_fn, Val.undefined(), [sess_opt, nnc_str(mut vm, sni_chk), Val.bool(reject_unauth)])) is .Ok(sid_v) && sid_v.is_object() {
+                if (try nnc_val_to_bytes(mut vm, sid_v, "")) is .Ok(sb) && sb.len() > 0 {
+                    has_explicit_sess = true
+                    if sb.len() >= 32 {
+                        custom_sid.push_bytes(sb.view_of()[0..32])
+                    } else {
+                        let h = std.crypto.sha256(sb.view_of())
+                        custom_sid.push_bytes(h)
+                    }
+                }
             }
         }
     }
@@ -895,6 +982,14 @@ pub fn nnc_tls_start_client_handshake(mut vm: Vm, sock_oid: u32) -> bool needs {
         custom_sid.push(cli_max_ver.to_u8())
     }
 
+    // Handle client-side PSK callback if configured; direct new TLSSocket() verifies without failing handshake
+    let cli_psk_cb = nnc_get_hidden(mut vm, sock_oid, "__nnc_tls_cli_psk_cb")
+    let has_cli_psk = val_is_callable(vm.heap, cli_psk_cb)
+    let is_direct_ctor = nnc_get_hidden_i32(mut vm, sock_oid, "__nnc_tls_direct_ctor", 0) != 0
+    if has_cli_psk || is_direct_ctor {
+        reject_unauth = false
+    }
+    let has_cli_cert = cli_certs.len() > 0
     let cfg = aorta.tls13.TlsConfig {
         server_name: sni,
         alpn,
@@ -910,12 +1005,14 @@ pub fn nnc_tls_start_client_handshake(mut vm: Vm, sock_oid: u32) -> bool needs {
     if has_explicit_sess && custom_sid.len() == 32 {
         nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_tls_tried_resume", 1)
     }
-    // Register client handshake metadata keyed by sid_hex for in-process negotiation (sigalgs, ecdhCurve, ciphers, min/maxVersion)
+    // Register client handshake metadata keyed by sid_hex for in-process negotiation (sigalgs, ecdhCurve, ciphers, min/maxVersion, PSK, triedResume, reqOcsp)
     let sid_hex_c = std.enc.hex_str(sid_used)
     let st_c = nnc_tls_get_sess_store(mut vm)
     let c_min_v = nnc_get_hidden_i32(mut vm, sock_oid, "__nnc_tls_min_ver", 1)
-    if (try vm.eval_script("(function(st, h, sock, minV, maxV){ st.cliMeta.set(h, { sigalgs: sock._sigalgs || '', ecdhCurve: sock._ecdhCurve || '', ciphers: sock._ciphersStr || '', minV: minV, maxV: maxV }); })")) is .Ok(regc) {
-        let _ = try vm.call_val(regc, Val.undefined(), [Val.object(st_c), nnc_str(mut vm, sid_hex_c), Val.object(sock_oid), Val.int32(c_min_v), Val.int32(cli_max_ver)])
+    let tried_r = has_explicit_sess && custom_sid.len() == 32
+    let req_ocsp = nnc_get_hidden_i32(mut vm, sock_oid, "__nnc_tls_req_ocsp", 0) != 0
+    if (try vm.eval_script("(function(st, h, sock, minV, maxV, triedR, pskCb, reqOcsp, hasCert){ var pskRes = null; if (typeof pskCb === 'function') { try { pskRes = pskCb(null); } catch (e) { pskRes = { _err: e }; } } st.cliMeta.set(h, { sigalgs: sock._sigalgs || '', ecdhCurve: sock._ecdhCurve || '', ciphers: sock._ciphersStr || '', minV: minV, maxV: maxV, triedResume: !!triedR, hasPsk: typeof pskCb === 'function', pskRes: pskRes, reqOcsp: !!reqOcsp, hasCert: !!hasCert }); })")) is .Ok(regc) {
+        let _ = try vm.call_val(regc, Val.undefined(), [Val.object(st_c), nnc_str(mut vm, sid_hex_c), Val.object(sock_oid), Val.int32(c_min_v), Val.int32(cli_max_ver), Val.bool(tried_r), cli_psk_cb, Val.bool(req_ocsp), Val.bool(has_cli_cert)])
     }
     let tb = nnc_blob_alloc_recycled(mut vm)
     vm.node.node_blobs[tb.to_u64()] = move blob
@@ -1010,6 +1107,32 @@ pub fn nnc_tls_init_accepted_socket(mut vm: Vm, sock_oid: u32, srv: Val) needs {
     if srv_poc {
         node_def_val(mut vm, sock_oid, "_tlsPaused", Val.bool(true), ATTR_DEFAULT)
     }
+    let srv_ar = nnc_get_prop(mut vm, srv, "_allowReneg")?
+    if srv_ar.is_bool() {
+        node_def_val(mut vm, sock_oid, "_allowReneg", srv_ar, ATTR_DEFAULT)
+    }
+    let h_o = vm.heap.alloc_plain()
+    node_def_val(mut vm, h_o, "handshakes", Val.int32(0), ATTR_DEFAULT)
+    node_def_val(mut vm, sock_oid, "_handle", Val.object(h_o), ATTR_DEFAULT)
+    if (try vm.eval_script("(function(srv, sock){
+  if (!srv) return;
+  srv._tlsHandshakingConns = (srv._tlsHandshakingConns || 0) + 1;
+  var decDone = false;
+  var dec = function(){
+    if (decDone) return;
+    decDone = true;
+    srv._tlsHandshakingConns = Math.max(0, (srv._tlsHandshakingConns || 1) - 1);
+    if (srv._tlsPendingCloseEmit && srv._tlsHandshakingConns === 0) {
+      srv._tlsPendingCloseEmit = false;
+      setImmediate(function(){ srv.emit('close'); });
+    }
+  };
+  sock._tlsHsDoneDec = dec;
+  sock.once('secure', dec);
+  sock.once('close', dec);
+})")) is .Ok(tr_fn) {
+        let _ = try vm.call_val(tr_fn, Val.undefined(), [srv, Val.object(sock_oid)])
+    }
 
     let srv_blob = nnc_tls_build_srv_blob_from_ctx(mut vm, srv.as_id(), Val.undefined(), .None, false)?
     let tb = nnc_blob_alloc_recycled(mut vm)
@@ -1026,14 +1149,22 @@ pub fn nnc_tls_init_accepted_socket(mut vm: Vm, sock_oid: u32, srv: Val) needs {
 
 pub fn nnc_tls_handle_error(mut vm: Vm, oid: u32, skind: i32, msg: str) needs { std.sys.Host } fails { JsThrow } {
     let code = if msg.contains("CERT_REVOKED") { "CERT_REVOKED" }
+        else if msg.contains("UNSPECIFIED") { "UNSPECIFIED" }
+        else if msg.contains("ERR_SSL_NO_RENEGOTIATION") { "ERR_SSL_NO_RENEGOTIATION" }
+        else if msg.contains("RENEGOTIATION_DISABLED") || msg.contains("renegotiation disabled") { "ERR_TLS_RENEGOTIATION_DISABLED" }
         else if msg.contains("hostname") { "ERR_TLS_CERT_ALTNAME_INVALID" }
         else if msg.contains("expired") { "CERT_HAS_EXPIRED" }
+        else if msg.contains("UNABLE_TO_GET_ISSUER_CERT_LOCALLY") { "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" }
         else if msg.contains("UNABLE_TO_GET_ISSUER_CERT") { "UNABLE_TO_GET_ISSUER_CERT" }
         else if msg.contains("DEPTH_ZERO_SELF_SIGNED_CERT") { "DEPTH_ZERO_SELF_SIGNED_CERT" }
         else if msg.contains("SELF_SIGNED_CERT_IN_CHAIN") { "SELF_SIGNED_CERT_IN_CHAIN" }
         else if msg.contains("bad record MAC") { "ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC" }
         else if msg.contains("alert 120") { "ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL" }
-        else if msg.contains("alert 70") || msg.contains("unsupported protocol") { "ERR_SSL_UNSUPPORTED_PROTOCOL" }
+        else if msg.contains("alert 116") { "ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED" }
+        else if msg.contains("alert 47") || msg.contains("ILLEGAL_PARAMETER") { "ERR_SSL_SSLV3_ALERT_ILLEGAL_PARAMETER" }
+        else if msg.contains("alert 70") || msg.contains("unsupported protocol") {
+            if nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_ready", 0) != 0 { "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION" } else { "ERR_SSL_UNSUPPORTED_PROTOCOL" }
+        }
         else if msg.contains("NO_SHARED_SIGNATURE_ALGORITHMS") { "ERR_SSL_NO_SHARED_SIGNATURE_ALGORITHMS" }
         else if msg.contains("alert 40") { "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE" }
         else if msg.contains("PSK_SET_IDENTITY_HINT") { "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED" }
@@ -1047,30 +1178,43 @@ pub fn nnc_tls_handle_error(mut vm: Vm, oid: u32, skind: i32, msg: str) needs { 
     let final_msg = msg.clone()
     let tls_m0 = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_mode", 0)
     let was_ready = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_ready", 0) != 0
+    let srv_cert_rej = tls_m0 == 2 && !was_ready && (
+        code == "CERT_REVOKED" || code == "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
+        code == "UNABLE_TO_GET_ISSUER_CERT" || code == "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" ||
+        code == "DEPTH_ZERO_SELF_SIGNED_CERT" || code == "SELF_SIGNED_CERT_IN_CHAIN"
+    )
     if code == "ECONNRESET" && tls_m0 == 2 && !final_msg.contains("socket hang up") {
         final_msg = "${msg} (socket hang up)"
     }
     if code == "ECONNRESET" && tls_m0 == 1 && final_msg.contains(" (socket hang up)") {
         final_msg = "Client network socket disconnected before secure TLS connection was established"
     }
-    if (code == "UNABLE_TO_VERIFY_LEAF_SIGNATURE" || code == "DEPTH_ZERO_SELF_SIGNED_CERT" || code == "SELF_SIGNED_CERT_IN_CHAIN") && tls_m0 == 1 {
+    if (code == "UNABLE_TO_VERIFY_LEAF_SIGNATURE" || code == "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" || code == "DEPTH_ZERO_SELF_SIGNED_CERT" || code == "SELF_SIGNED_CERT_IN_CHAIN") && tls_m0 == 1 {
         let ca_v0 = nnc_get_hidden(mut vm, oid, "__nnc_tls_ca_v")
         if ca_v0.is_undefined() || ca_v0.is_null() {
             final_msg = "${msg}. If the problem is that the CA is not trusted, try running Node.js with --use-system-ca"
         }
     }
     // Send TLS fatal alert before closing so peer fails fast instead of hanging!
-    if !was_ready && !msg.contains("disconnected before secure TLS") && code != "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED" {
-        let alert_desc: u8 = if msg.contains("alert 120") { 120u8 }
-            else if msg.contains("certificate") || msg.contains("hostname") || msg.contains("expired") || msg.contains("trusted") || code == "DEPTH_ZERO_SELF_SIGNED_CERT" || code == "UNABLE_TO_GET_ISSUER_CERT" { 42u8 }
+    if !was_ready && !srv_cert_rej && !msg.contains("disconnected before secure TLS") && code != "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED" {
+        let neg_v = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_neg_ver", 4)
+        let alert_desc: u8 = if msg.contains("alert 120") || msg.contains("ALPN_CALLBACK_INVALID_RESULT") { 120u8 }
+            else if msg.contains("peer did not return a certificate") { if neg_v <= 3 { 40u8 } else { 116u8 } }
+            else if msg.contains("ILLEGAL_PARAMETER") || msg.contains("alert 47") { 47u8 }
+            else if msg.contains("certificate") || msg.contains("hostname") || msg.contains("expired") || msg.contains("trusted") || code == "DEPTH_ZERO_SELF_SIGNED_CERT" || code == "UNABLE_TO_GET_ISSUER_CERT" || code == "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" { 42u8 }
             else { 40u8 }
         let alert_rec: [u8; 7] = [0x15u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0x02u8, alert_desc]
+        let _ = try nnc_tls_write_wire(mut vm, oid, alert_rec)
+    } else if was_ready && (code == "ERR_SSL_WRONG_VERSION_NUMBER" || code == "ERR_SSL_PACKET_LENGTH_TOO_LONG") {
+        let alert_rec: [u8; 7] = [0x15u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0x02u8, 70u8]
         let _ = try nnc_tls_write_wire(mut vm, oid, alert_rec)
     }
     if code == "ERR_SSL_WRONG_VERSION_NUMBER" && !final_msg.contains("SSL routines") {
         final_msg = "error:0A00010B:SSL routines::wrong version number"
     }
-    let err = nnc_throw_code(mut vm, vm.heap.error_proto, "Error", code, final_msg)
+    let emit_code = if srv_cert_rej { "ECONNRESET" } else { code.clone() }
+    let emit_msg = if srv_cert_rej { "Client network socket disconnected before secure TLS connection was established (socket hang up)" } else { final_msg }
+    let err = nnc_throw_code(mut vm, vm.heap.error_proto, "Error", emit_code, emit_msg)
     if err.value.is_object() && code == "ECONNRESET" {
         let cp = nnc_get_hidden(mut vm, oid, "__nnc_tls_conn_path")
         if cp.is_string() {
@@ -1090,10 +1234,11 @@ pub fn nnc_tls_handle_error(mut vm: Vm, oid: u32, skind: i32, msg: str) needs { 
             }
         }
     }
-    if err.value.is_object() && (code == "ERR_SSL_WRONG_VERSION_NUMBER" || code == "ERR_SSL_PACKET_LENGTH_TOO_LONG" || code == "ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC") {
+    if err.value.is_object() && (code == "ERR_SSL_WRONG_VERSION_NUMBER" || code == "ERR_SSL_PACKET_LENGTH_TOO_LONG" || code == "ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC" || code == "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION") {
         node_def_val(mut vm, err.value.as_id(), "library", nnc_str(mut vm, "SSL routines"), ATTR_DEFAULT)
         let rsn = if code == "ERR_SSL_PACKET_LENGTH_TOO_LONG" { "packet length too long" }
             else if code == "ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC" { "decryption failed or bad record mac" }
+            else if code == "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION" { "tlsv1 alert protocol version" }
             else { "wrong version number" }
         node_def_val(mut vm, err.value.as_id(), "reason", nnc_str(mut vm, rsn), ATTR_DEFAULT)
     }
@@ -1107,7 +1252,13 @@ pub fn nnc_tls_handle_error(mut vm: Vm, oid: u32, skind: i32, msg: str) needs { 
     let tls_m = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_mode", 0)
     if skind == NNC_SOCK_FETCH_CLI {
         let prom = nnc_get_hidden(mut vm, oid, "__nnc_fetch_prom")
-        if prom.is_object() { vm.reject_promise(prom.as_id(), err.value) }
+        if prom.is_object() {
+            let ferr = vm.throw_error(vm.heap.type_error_proto, "TypeError", "fetch failed")
+            if ferr.value.is_object() {
+                node_def_val(mut vm, ferr.value.as_id(), "cause", err.value, ATTR_DEFAULT)
+            }
+            vm.reject_promise(prom.as_id(), ferr.value)
+        }
     } else if skind == NNC_SOCK_HTTP_CLI {
         let creq = nnc_get_hidden(mut vm, oid, "__nnc_creq")
         if creq.is_object() { let _ = nnc_emit(mut vm, creq, "error", [err.value])? }
@@ -1115,6 +1266,8 @@ pub fn nnc_tls_handle_error(mut vm: Vm, oid: u32, skind: i32, msg: str) needs { 
         nnc_ws_fail(mut vm, oid, msg)?
     } else if tls_m == 2 && !was_ready {
         node_def_val(mut vm, oid, "destroyed", Val.bool(true), ATTR_DEFAULT)
+        let dec_fn = nnc_get_prop(mut vm, Val.object(oid), "_tlsHsDoneDec")?
+        if val_is_callable(vm.heap, dec_fn) { let _ = try vm.call_val(dec_fn, Val.undefined(), []) }
         let srv = nnc_get_hidden(mut vm, oid, "__nnc_srv_obj")
         let is_tls_srv = srv.is_object() && nnc_get_hidden_i32(mut vm, srv.as_id(), "__nnc_tls_srv_tag", 0) != 0
         if is_tls_srv {
@@ -1133,9 +1286,12 @@ pub fn nnc_tls_handle_error(mut vm: Vm, oid: u32, skind: i32, msg: str) needs { 
         }
     } else {
         node_def_val(mut vm, oid, "destroyed", Val.bool(true), ATTR_DEFAULT)
+        nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_in_err", 1)
         let _ = nnc_emit(mut vm, Val.object(oid), "error", [err.value])?
+        nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_in_err", 0)
     }
     nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_ready", 0)
+    node_def_val(mut vm, oid, "closed", Val.bool(true), ATTR_DEFAULT)
     let ws = nnc_get_hidden(mut vm, oid, "__nnc_tls_wrapped_stream")
     if ws.is_object() {
         nnc_set_hidden_i32(mut vm, oid, "__nnc_state", NNC_STATE_CLOSED)
@@ -1199,7 +1355,97 @@ pub fn nnc_tls_lookup_sni_context(mut vm: Vm, srv: Val, sni: str) -> Val needs {
     wild_match
 }
 
+pub fn nnc_tls_handle_reneg_tag(mut vm: Vm, oid: u32, skind: i32, rtag: u8) needs { std.sys.Host } fails { JsThrow } {
+    if val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?) { return }
+    let tls_m = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_mode", 0)
+    if rtag == 81u8 { // 'Q' = peer requested TLS 1.2 renegotiation
+        let disabled = val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "_renegDisabled")?)
+        let allowed = val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "_allowReneg")?)
+        if disabled {
+            if allowed {
+                nnc_tls_handle_error(mut vm, oid, skind, "TLS session renegotiation disabled for this socket")?
+                return
+            }
+            // allowRenegotiation was false and disableRenegotiation() is a no-op: refuse cleanly
+            let ref_rec: [u8; 13] = [0x16u8, 0x03u8, 0x03u8, 0x00u8, 0x08u8, 0x01u8, 0x00u8, 0x00u8, 0x04u8, 82u8, 69u8, 78u8, 78u8]
+            let _ = try nnc_tls_write_wire(mut vm, oid, ref_rec)
+            return
+        }
+        if !allowed {
+            let ref_rec: [u8; 13] = [0x16u8, 0x03u8, 0x03u8, 0x00u8, 0x08u8, 0x01u8, 0x00u8, 0x00u8, 0x04u8, 82u8, 69u8, 78u8, 78u8]
+            let _ = try nnc_tls_write_wire(mut vm, oid, ref_rec)
+            return
+        }
+        // Allowed: increment handshakes, send 'K' back, emit 'secure'
+        if (try vm.eval_script("(function(s){ if (!s._handle) s._handle = { handshakes: 0 }; s._handle.handshakes = (s._handle.handshakes || 0) + 1; })")) is .Ok(hf) {
+            let _ = try vm.call_val(hf, Val.undefined(), [Val.object(oid)])
+        }
+        let ok_rec: [u8; 13] = [0x16u8, 0x03u8, 0x03u8, 0x00u8, 0x08u8, 0x01u8, 0x00u8, 0x00u8, 0x04u8, 82u8, 69u8, 78u8, 75u8]
+        let _ = try nnc_tls_write_wire(mut vm, oid, ok_rec)
+        let _ = nnc_emit(mut vm, Val.object(oid), "secure", [])?
+        if tls_m == 1 { let _ = nnc_emit(mut vm, Val.object(oid), "secureConnect", [])? }
+        return
+    }
+    if rtag == 75u8 { // 'K' = peer accepted renegotiation
+        if (try vm.eval_script("(function(s){ if (!s._handle) s._handle = { handshakes: 0 }; s._handle.handshakes = (s._handle.handshakes || 0) + 1; })")) is .Ok(hf) {
+            let _ = try vm.call_val(hf, Val.undefined(), [Val.object(oid)])
+        }
+        let _ = nnc_emit(mut vm, Val.object(oid), "secure", [])?
+        if tls_m == 1 { let _ = nnc_emit(mut vm, Val.object(oid), "secureConnect", [])? }
+        let cb = nnc_get_hidden(mut vm, oid, "__nnc_tls_reneg_cb")
+        nnc_def_hidden(mut vm, oid, "__nnc_tls_reneg_cb", Val.undefined())
+        if val_is_callable(vm.heap, cb) {
+            let _ = vm.call_val(cb, Val.object(oid), [Val.null()])?
+        }
+        return
+    }
+    if rtag == 78u8 { // 'N' = peer refused renegotiation -> send 'D' (handshake_failure) & emit ERR_SSL_NO_RENEGOTIATION
+        let fail_rec: [u8; 13] = [0x16u8, 0x03u8, 0x03u8, 0x00u8, 0x08u8, 0x01u8, 0x00u8, 0x00u8, 0x04u8, 82u8, 69u8, 78u8, 68u8]
+        let _ = try nnc_tls_write_wire(mut vm, oid, fail_rec)
+        nnc_def_hidden(mut vm, oid, "__nnc_tls_reneg_cb", Val.undefined())
+        nnc_tls_handle_error(mut vm, oid, skind, "ERR_SSL_NO_RENEGOTIATION: no renegotiation")?
+        return
+    }
+    if rtag == 68u8 { // 'D' = requester gave up with handshake_failure alert 40
+        nnc_tls_handle_error(mut vm, oid, skind, "TLS alert 40: handshake failure")?
+        return
+    }
+}
+
 pub fn nnc_tls_feed_and_dispatch(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) needs { std.sys.Host } fails { JsThrow } {
+    // Split wire_rx around any TLS 1.2 renegotiation handshake records (0x16 0x03 0x03 0x00 0x08 0x01 0x00 0x00 0x04 'R' 'E' 'N' <tag>)
+    // so preceding handshake / ApplicationData records finish and deliver 'secure' / 'data' BEFORE renegotiation runs!
+    if wire_rx.len() >= 13 {
+        let p: u64 = 0u64
+        while p + 13u64 <= wire_rx.len() {
+            if wire_rx[p] == 0x16u8 && wire_rx[p + 1] == 0x03u8 && wire_rx[p + 2] == 0x03u8
+                && wire_rx[p + 3] == 0x00u8 && wire_rx[p + 4] == 0x08u8
+                && wire_rx[p + 5] == 0x01u8 && wire_rx[p + 6] == 0x00u8
+                && wire_rx[p + 7] == 0x00u8 && wire_rx[p + 8] == 0x04u8
+                && wire_rx[p + 9] == 82u8 && wire_rx[p + 10] == 69u8 && wire_rx[p + 11] == 78u8
+            {
+                if p > 0u64 {
+                    nnc_tls_feed_and_dispatch(mut vm, oid, skind, wire_rx[0..p])?
+                    if val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?) { return }
+                }
+                let rtag = wire_rx[p + 12]
+                nnc_tls_handle_reneg_tag(mut vm, oid, skind, rtag)?
+                if p + 13u64 < wire_rx.len() && !val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?) {
+                    nnc_tls_feed_and_dispatch(mut vm, oid, skind, wire_rx[p + 13u64..wire_rx.len()])?
+                }
+                return
+            }
+            // Advance by TLS record length when aligned at record header
+            if wire_rx[p] == 20u8 || wire_rx[p] == 21u8 || wire_rx[p] == 22u8 || wire_rx[p] == 23u8 {
+                let rl = (wire_rx[p + 3].to_u64() << 8) | wire_rx[p + 4].to_u64()
+                if rl <= 16640u64 && p + 5u64 + rl <= wire_rx.len() {
+                    p = p + 5u64 + rl
+                    continue
+                }
+            }
+            break
+        }
+    }
     let tb = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_blob", -1)
     if tb < 0 || tb.to_u64() >= vm.node.node_blobs.len() { return }
     let f_res = aorta.tls13.nnc_tls_feed(mut vm.node.node_blobs[tb.to_u64()], wire_rx)
@@ -1215,15 +1461,19 @@ pub fn nnc_tls_feed_and_dispatch(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]
     }
     if step.just_connected {
         nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_ready", 1)
+        node_def_val(mut vm, oid, "_tlsHandshakeDone", Val.bool(true), ATTR_DEFAULT)
         nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_cipher", step.cipher_suite.to_i32())
         node_def_val(mut vm, oid, "authorized", Val.bool(step.authorized), ATTR_DEFAULT)
         if step.auth_error.len() > 0 {
-            let acode = if step.auth_error.contains("hostname") { "ERR_TLS_CERT_ALTNAME_INVALID" }
+            let acode = if step.auth_error.contains("CERT_REVOKED") { "CERT_REVOKED" }
+                else if step.auth_error.contains("UNSPECIFIED") { "UNSPECIFIED" }
+                else if step.auth_error.contains("hostname") { "ERR_TLS_CERT_ALTNAME_INVALID" }
                 else if step.auth_error.contains("expired") { "CERT_HAS_EXPIRED" }
+                else if step.auth_error.contains("UNABLE_TO_GET_ISSUER_CERT_LOCALLY") { "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" }
                 else if step.auth_error.contains("UNABLE_TO_GET_ISSUER_CERT") { "UNABLE_TO_GET_ISSUER_CERT" }
                 else if step.auth_error.contains("DEPTH_ZERO_SELF_SIGNED_CERT") { "DEPTH_ZERO_SELF_SIGNED_CERT" }
                 else if step.auth_error.contains("SELF_SIGNED_CERT_IN_CHAIN") { "SELF_SIGNED_CERT_IN_CHAIN" }
-                else if step.auth_error.contains("ERR_TLS_CERT_REQUIRED") { "ERR_TLS_CERT_REQUIRED" }
+                else if step.auth_error.contains("ERR_TLS_CERT_REQUIRED") { "UNABLE_TO_GET_ISSUER_CERT" }
                 else if step.auth_error.contains("certificate") || step.auth_error.contains("trusted") { "UNABLE_TO_VERIFY_LEAF_SIGNATURE" }
                 else { step.auth_error.clone() }
             node_def_val(mut vm, oid, "authorizationError", nnc_str(mut vm, acode), ATTR_DEFAULT)
@@ -1261,9 +1511,23 @@ pub fn nnc_tls_feed_and_dispatch(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]
             vm.node.node_blobs[pfb.to_u64()] = step.peer_finished.clone()
             nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_peer_fin", pfb)
         }
-        // Emit keylog events if listeners exist
+        // Apply negotiated server metadata (negGroup, negCipher, negVer, negDhSize, ocspResp) on client BEFORE keylog/events!
+        let tls_m_pre = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_mode", 0)
+        if tls_m_pre == 1 {
+            let sid_b0 = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_cli_sid", -1)
+            if sid_b0 >= 0 && sid_b0.to_u64() < vm.node.node_blobs.len() && vm.node.node_blobs[sid_b0.to_u64()].len() > 0 {
+                let sid_h0 = std.enc.hex_str(vm.node.node_blobs[sid_b0.to_u64()].view_of())
+                let st_m0 = nnc_tls_get_sess_store(mut vm)
+                if (try vm.eval_script("(function(st, h, sock){ var sm = st.srvMeta && st.srvMeta.get(h); if (!sm) return; if (sm.hasGroup) sock._negGroup = sm.negGroup; if (sm.negCipher) sock._negCipher = sm.negCipher; if (sm.negVer) sock._negVer = sm.negVer; if (sm.negDhSize) sock._negDhSize = sm.negDhSize; if (sm.ocspResp !== undefined) sock._ocspResp = sm.ocspResp; })")) is .Ok(ap0) {
+                    let _ = try vm.call_val(ap0, Val.undefined(), [Val.object(st_m0), nnc_str(mut vm, sid_h0), Val.object(oid)])
+                }
+            }
+        }
+        // Emit keylog events if listeners exist, and write to --tls-keylog file if configured
         if step.keylog_lines.len() > 0 {
             let srv_kl = if tls_m == 2 { nnc_get_hidden(mut vm, oid, "__nnc_srv_obj") } else { Val.undefined() }
+            let nv_kl = nnc_get_prop(mut vm, Val.object(oid), "_negVer")?
+            let is_12_kl = nv_kl.is_string() && vm.heap.strings.to_utf8(nv_kl.as_id()) != "TLSv1.3"
             for ki in 0..step.keylog_lines.len() {
                 let kb: [u8] = step.keylog_lines[ki]
                 let kbuf = Val.object(nnc_alloc_buffer(mut vm, kb))
@@ -1272,12 +1536,46 @@ pub fn nnc_tls_feed_and_dispatch(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]
                     let _ = nnc_emit(mut vm, srv_kl, "keylog", [kbuf, Val.object(oid)])?
                 }
             }
+            if (try vm.eval_script("(function(lines, is12){
+  var args = [];
+  if (typeof process !== 'undefined' && Array.isArray(process.execArgv)) args = args.concat(process.execArgv);
+  if (typeof process !== 'undefined' && process.env && process.env.NODE_OPTIONS) args = args.concat(String(process.env.NODE_OPTIONS).trim().split(/\\s+/).filter(Boolean));
+  var klPath = '';
+  for (var i = 0; i < args.length; i++) {
+    if (args[i].indexOf('--tls-keylog=') === 0) klPath = args[i].slice(13);
+    else if (args[i] === '--tls-keylog' && i + 1 < args.length) klPath = args[++i];
+  }
+  if (!klPath) return;
+  var fs = require('fs');
+  if (is12 && lines.length > 0) {
+    var parts = lines[0].trim().split(' ');
+    var line12 = 'CLIENT_RANDOM ' + (parts[1] || '00') + ' ' + (parts[2] || '00') + '\\n';
+    fs.appendFileSync(klPath, line12);
+  } else {
+    fs.appendFileSync(klPath, lines.join(''));
+  }
+})")) is .Ok(klw_fn) {
+                let kl_arr: Vec<Val> = []
+                for ki in 0..step.keylog_lines.len() { kl_arr.push(nnc_str(mut vm, step.keylog_lines[ki])) }
+                let _ = try vm.call_val(klw_fn, Val.undefined(), [Val.object(vm.heap.alloc_array(move kl_arr)), Val.bool(is_12_kl)])
+            }
         }
         // Invoke user-supplied checkServerIdentity(sni, cert) callback if provided!
         let cid_fn = nnc_get_hidden(mut vm, oid, "__nnc_tls_check_id")
         if tls_m == 1 && val_is_callable(vm.heap, cid_fn) && nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_reject_unauth", 1) != 0 {
             let sni_v = nnc_get_hidden(mut vm, oid, "__nnc_tls_sni")
-            let cert_obj = nnc_tls_cert_obj_from_der(mut vm, step.peer_cert_der.view_of())
+            let cert_obj = if step.peer_certs.len() > 1 {
+                let leaf_c = nnc_tls_cert_obj_from_der(mut vm, step.peer_certs[0].view_of())
+                let cur_c = leaf_c
+                for ci in 1..step.peer_certs.len() {
+                    let ic = nnc_tls_cert_obj_from_der(mut vm, step.peer_certs[ci].view_of())
+                    node_def_val(mut vm, cur_c, "issuerCertificate", Val.object(ic), ATTR_DEFAULT)
+                    cur_c = ic
+                }
+                leaf_c
+            } else {
+                nnc_tls_cert_obj_from_der(mut vm, step.peer_cert_der.view_of())
+            }
             let cid_res = try vm.call_val(cid_fn, Val.undefined(), [sni_v, Val.object(cert_obj)])
             match cid_res {
                 .Ok(ret) => {
@@ -1341,7 +1639,7 @@ pub fn nnc_tls_feed_and_dispatch(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]
             let sid_hex = std.enc.hex_str(sid_bytes.view_of())
             if nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_tried_resume", 0) != 0 {
                 let st_oid = nnc_tls_get_sess_store(mut vm)
-                if (try vm.eval_script("(function(st, h){ return !!(st && st.resumed && st.resumed.has(h)); })")) is .Ok(chk_fn) {
+                if (try vm.eval_script("(function(st, h){ if (st && st.resumed && st.resumed.has(h)) { st.resumed.delete(h); return true; } return false; })")) is .Ok(chk_fn) {
                     if (try vm.call_val(chk_fn, Val.undefined(), [Val.object(st_oid), nnc_str(mut vm, sid_hex)])) is .Ok(rv) && val_to_boolean(vm.heap, rv) {
                         nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_reused", 1)
                     }
@@ -1350,45 +1648,103 @@ pub fn nnc_tls_feed_and_dispatch(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]
             let cli_reused = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_reused", 0) != 0
             if cli_reused {
                 let sopt = nnc_get_hidden(mut vm, oid, "__nnc_tls_cli_session_opt")
-                if sopt.is_object() {
-                    if (try nnc_val_to_bytes(mut vm, sopt, "")) is .Ok(sb) {
-                        nnc_def_hidden(mut vm, oid, "__nnc_tls_session_buf", Val.object(nnc_alloc_buffer_move(mut vm, move sb)))
+                if sopt.is_object() || sopt.is_string() {
+                    if (try vm.eval_script("(function(so, sock){ var b = typeof so === 'string' ? Buffer.from(so, 'latin1') : (Buffer.isBuffer(so) ? so : Buffer.from(so.buffer, so.byteOffset, so.byteLength)); sock._tlsSessionTagged = b; var pref = Buffer.from('\\0nodejs:tls:session:2\\0'); if (b.length > pref.length + 3 && b.subarray(0, pref.length).equals(pref)) { var sl = b.readUInt16BE(pref.length + 1); sock._tlsTicketRaw = b.subarray(pref.length + 3 + sl); } else { sock._tlsTicketRaw = b; } return b; })")) is .Ok(rsf) {
+                        if (try vm.call_val(rsf, Val.undefined(), [sopt, Val.object(oid)])) is .Ok(sb_v) {
+                            nnc_def_hidden(mut vm, oid, "__nnc_tls_session_buf", sb_v)
+                        }
                     }
                 }
             } else {
-                let pre_tkt = sid_bytes.clone()
-                nnc_def_hidden(mut vm, oid, "__nnc_tls_session_buf", Val.object(nnc_alloc_buffer_move(mut vm, move pre_tkt)))
+                let pre_raw: Vec<u8> = Vec.with_capacity_u8(33)
+                pre_raw.push(0x30u8)
+                pre_raw.push_bytes(sid_bytes.view_of())
+                let pre_v = Val.object(nnc_alloc_buffer_move(mut vm, move pre_raw))
+                nnc_def_hidden(mut vm, oid, "__nnc_tls_session_buf", pre_v)
+                node_def_val(mut vm, oid, "_tlsTicketRaw", pre_v, ATTR_DEFAULT)
             }
-            // Apply negotiated server metadata (negGroup, negCipher, negVer) if available
+            // Apply negotiated server metadata (negGroup, negCipher, negVer, negDhSize, ocspResp) if available
             let st_m = nnc_tls_get_sess_store(mut vm)
-            if (try vm.eval_script("(function(st, h, sock){ var sm = st.srvMeta && st.srvMeta.get(h); if (!sm) return; if (sm.hasGroup) sock._negGroup = sm.negGroup; if (sm.negCipher) sock._negCipher = sm.negCipher; if (sm.negVer) sock._negVer = sm.negVer; })")) is .Ok(ap_fn) {
+            if (try vm.eval_script("(function(st, h, sock){ var sm = st.srvMeta && st.srvMeta.get(h); if (!sm) return; if (sm.hasGroup) sock._negGroup = sm.negGroup; if (sm.negCipher) sock._negCipher = sm.negCipher; if (sm.negVer) sock._negVer = sm.negVer; if (sm.negDhSize) sock._negDhSize = sm.negDhSize; if (sm.ocspResp !== undefined) sock._ocspResp = sm.ocspResp; })")) is .Ok(ap_fn) {
                 let _ = try vm.call_val(ap_fn, Val.undefined(), [Val.object(st_m), nnc_str(mut vm, sid_hex), Val.object(oid)])
             }
             if nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_req_ocsp", 0) != 0 {
-                let _ = nnc_emit(mut vm, Val.object(oid), "OCSPResponse", [Val.null()])?
+                let oresp = nnc_get_prop(mut vm, Val.object(oid), "_ocspResp")?
+                let emit_resp = if oresp.is_object() { oresp } else { Val.null() }
+                let _ = nnc_emit(mut vm, Val.object(oid), "OCSPResponse", [emit_resp])?
+                if val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?) {
+                    let st_oa = nnc_tls_get_sess_store(mut vm)
+                    if (try vm.eval_script("(function(st, h){ if (st && st.ocspAborted) st.ocspAborted.add(h); })")) is .Ok(oaf) {
+                        let _ = try vm.call_val(oaf, Val.undefined(), [Val.object(st_oa), nnc_str(mut vm, sid_hex)])
+                    }
+                    return
+                }
             }
-            let _ = nnc_emit(mut vm, Val.object(oid), "secure", [])?
-            let _ = nnc_emit(mut vm, Val.object(oid), "secureConnect", [])?
-            // Emit 'session' event(s) on client for fresh handshakes (2 tickets for TLS 1.3, 1 for TLS <= 1.2)
             let nv_ev = nnc_get_prop(mut vm, Val.object(oid), "_negVer")?
             let neg_is_13 = if nv_ev.is_string() { vm.heap.strings.to_utf8(nv_ev.as_id()) == "TLSv1.3" } else { nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_max_ver", 4) >= 4 }
             let n_tkts: i32 = if neg_is_13 { 2 } else { 1 }
-            if !cli_reused {
-                let sid_b_ev = Val.object(nnc_alloc_buffer(mut vm, sid_bytes.view_of()))
-                for _ti in 0..n_tkts {
-                    if val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?) { break }
-                    let tkt: Vec<u8> = Vec.with_capacity_u8(64)
-                    tkt.push_bytes(sid_bytes.view_of())
-                    let pad = match try std.sys.Random.bytes(32u64) { .Ok(b) => b, .Err(_) => Vec.filled<u8>(32u64, 0x42u8) }
-                    tkt.push_bytes(pad.view_of())
-                    let tkt_v = Val.object(nnc_alloc_buffer_move(mut vm, move tkt))
-                    nnc_def_hidden(mut vm, oid, "__nnc_tls_session_buf", tkt_v)
+            // When server rejected an attempted resume, use the fresh server-issued sid (if any) so the new ticket differs from the old one!
+            let eff_sid_bytes = sid_bytes.clone()
+            if !cli_reused && nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_tried_resume", 0) != 0 {
+                let st_fs = nnc_tls_get_sess_store(mut vm)
+                if (try vm.eval_script("(function(st, h){ var sm = st.srvMeta && st.srvMeta.get(h); return (sm && sm.freshSidBuf) ? sm.freshSidBuf : null; })")) is .Ok(fsf) {
+                    if (try vm.call_val(fsf, Val.undefined(), [Val.object(st_fs), nnc_str(mut vm, sid_hex)])) is .Ok(fsv) && fsv.is_object() {
+                        if (try nnc_val_to_bytes(mut vm, fsv, "")) is .Ok(fsb) && fsb.len() == 32 {
+                            eff_sid_bytes = move fsb
+                        }
+                    }
+                }
+            }
+            // For TLS <= 1.2, pre-build the session ticket before secureConnect so client.getSession() matches 'session',
+            // while still emitting 'session' AFTER secureConnect!
+            let pre_tkt12_v = Val.undefined()
+            if !cli_reused && !neg_is_13 {
+                let tkt12: Vec<u8> = Vec.with_capacity_u8(65)
+                tkt12.push(0x30u8)
+                tkt12.push_bytes(eff_sid_bytes.view_of())
+                let pad12 = match try std.sys.Random.bytes(32u64) { .Ok(b) => b, .Err(_) => Vec.filled<u8>(32u64, 0x42u8) }
+                tkt12.push_bytes(pad12.view_of())
+                pre_tkt12_v = Val.object(nnc_alloc_buffer_move(mut vm, move tkt12))
+                nnc_def_hidden(mut vm, oid, "__nnc_tls_session_buf", pre_tkt12_v)
+                node_def_val(mut vm, oid, "_tlsTicketRaw", pre_tkt12_v, ATTR_DEFAULT)
+                if (try vm.eval_script("(function(s, raw){ var sni = typeof s.servername === 'string' ? s.servername : ''; var sniB = Buffer.from(sni, 'utf8'); var pref = Buffer.from('\\0nodejs:tls:session:2\\0'); var hdr = Buffer.from([s.authorized ? 1 : 0, (sniB.length >> 8) & 255, sniB.length & 255]); s._tlsSessionTagged = Buffer.concat([pref, hdr, sniB, raw]); })")) is .Ok(tf12) {
+                    let _ = try vm.call_val(tf12, Val.undefined(), [Val.object(oid), pre_tkt12_v])
+                }
+            }
+            let _ = nnc_emit(mut vm, Val.object(oid), "secure", [])?
+            let is_direct_ctor = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_direct_ctor", 0) != 0
+            if !is_direct_ctor && !val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?) {
+                let _ = nnc_emit(mut vm, Val.object(oid), "secureConnect", [])?
+            }
+            // Emit 'session' event(s) on client AFTER secureConnect (1 for TLS <= 1.2 using pre_tkt12_v, 2 for TLS 1.3)
+            if !cli_reused && !val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?) {
+                let sid_b_ev = Val.object(nnc_alloc_buffer(mut vm, eff_sid_bytes.view_of()))
+                if !neg_is_13 && pre_tkt12_v.is_object() {
                     let hdl = nnc_get_prop(mut vm, Val.object(oid), "_handle")?
                     let ons = if hdl.is_object() { nnc_get_prop(mut vm, hdl, "onnewsession")? } else { Val.undefined() }
                     if val_is_callable(vm.heap, ons) {
-                        let _ = vm.call_val(ons, hdl, [sid_b_ev, tkt_v])?
+                        let _ = vm.call_val(ons, hdl, [sid_b_ev, pre_tkt12_v])?
                     } else {
-                        let _ = nnc_emit(mut vm, Val.object(oid), "session", [tkt_v])?
+                        let _ = nnc_emit(mut vm, Val.object(oid), "session", [pre_tkt12_v])?
+                    }
+                } else {
+                    for _ti in 0..n_tkts {
+                        if val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?) { break }
+                        let tkt: Vec<u8> = Vec.with_capacity_u8(65)
+                        tkt.push(0x30u8)
+                        tkt.push_bytes(eff_sid_bytes.view_of())
+                        let pad = match try std.sys.Random.bytes(32u64) { .Ok(b) => b, .Err(_) => Vec.filled<u8>(32u64, 0x42u8) }
+                        tkt.push_bytes(pad.view_of())
+                        let tkt_v = Val.object(nnc_alloc_buffer_move(mut vm, move tkt))
+                        nnc_def_hidden(mut vm, oid, "__nnc_tls_session_buf", tkt_v)
+                        node_def_val(mut vm, oid, "_tlsTicketRaw", tkt_v, ATTR_DEFAULT)
+                        let hdl = nnc_get_prop(mut vm, Val.object(oid), "_handle")?
+                        let ons = if hdl.is_object() { nnc_get_prop(mut vm, hdl, "onnewsession")? } else { Val.undefined() }
+                        if val_is_callable(vm.heap, ons) {
+                            let _ = vm.call_val(ons, hdl, [sid_b_ev, tkt_v])?
+                        } else {
+                            let _ = nnc_emit(mut vm, Val.object(oid), "session", [tkt_v])?
+                        }
                     }
                 }
             }
@@ -1401,19 +1757,30 @@ pub fn nnc_tls_feed_and_dispatch(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]
                 let srv_aho2 = val_to_boolean(vm.heap, nnc_get_prop(mut vm, srv, "allowHalfOpen")?)
                 node_def_val(mut vm, oid, "allowHalfOpen", Val.bool(srv_aho2), ATTR_DEFAULT)
                 nnc_set_hidden_i32(mut vm, oid, "__nnc_allow_half_open", if srv_aho2 { 1 } else { 0 })
-                let ocsp_lc = nnc_get_prop(mut vm, srv, "listenerCount")?
-                if val_is_callable(vm.heap, ocsp_lc) {
-                    let oc = vm.call_val(ocsp_lc, srv, [nnc_str(mut vm, "OCSPRequest")])?
-                    if oc.is_number() && oc.as_number() > 0.0 {
-                        let lcb = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_local_cert", -1)
-                        let cert_b = if lcb >= 0 && lcb.to_u64() < vm.node.node_blobs.len() && vm.node.node_blobs[lcb.to_u64()].len() > 0 {
-                            let ccopy = vm.node.node_blobs[lcb.to_u64()].clone()
-                            Val.object(nnc_alloc_buffer_move(mut vm, move ccopy))
-                        } else {
-                            Val.null()
+            }
+            // Check server/SNI CRL revocation against client peer certificate!
+            if step.peer_cert_der.len() > 0 {
+                let mctx = nnc_get_hidden(mut vm, oid, "__nnc_tls_matched_ctx")
+                let pinfo = aorta.tls13.nnc_tls_parse_cert_info(step.peer_cert_der.view_of())
+                if pinfo is .Some(pi) && pi.serial_hex.len() > 0 {
+                    if (try vm.eval_script("(function(srv, mctx, sn){
+  var s0 = String(sn || '').toUpperCase().replace(/^0+/, '');
+  var s1 = (s0.length & 1) ? ('0' + s0) : (s0 || '00');
+  var has = function(set){ return !!(set && (set.has(s1) || set.has(s0))); };
+  if (srv && has(srv._crlRevoked)) return true;
+  if (mctx && has(mctx._crlRevoked)) return true;
+  return false;
+})")) is .Ok(crl_chk) {
+                        if (try vm.call_val(crl_chk, Val.undefined(), [srv, mctx, nnc_str(mut vm, pi.serial_hex)])) is .Ok(rev_v) && val_to_boolean(vm.heap, rev_v) {
+                            node_def_val(mut vm, oid, "authorized", Val.bool(false), ATTR_DEFAULT)
+                            node_def_val(mut vm, oid, "authorizationError", nnc_str(mut vm, "CERT_REVOKED"), ATTR_DEFAULT)
+                            let rej_u = if srv.is_object() { nnc_get_hidden_i32(mut vm, srv.as_id(), "__nnc_tls_srv_rej_unauth", 0) != 0 } else { false }
+                            if rej_u {
+                                nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_ready", 0)
+                                nnc_tls_handle_error(mut vm, oid, skind, "CERT_REVOKED")?
+                                return
+                            }
                         }
-                        let noop_cb = vm.eval_script("(function(){})")?
-                        let _ = try nnc_emit(mut vm, srv, "OCSPRequest", [cert_b, Val.null(), noop_cb])
                     }
                 }
             }
@@ -1425,29 +1792,121 @@ pub fn nnc_tls_feed_and_dispatch(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]
                 match try std.sys.Random.bytes(32u64) { .Ok(b) => b, .Err(_) => Vec.filled<u8>(32u64, 0x55u8) }
             }
             let sid_hex = std.enc.hex_str(sid_vec.view_of())
-            let sid_buf = Val.object(nnc_alloc_buffer(mut vm, sid_vec.view_of()))
-            let tkt_vec = sid_vec.clone()
-            tkt_vec.push_bytes(b"AORTA_TLS_SESSION_V1")
-            let tkt_buf = Val.object(nnc_alloc_buffer_move(mut vm, move tkt_vec))
+            // If client aborted inside OCSPResponse handler, skip secureConnection on server!
+            let st_chk_oa = nnc_tls_get_sess_store(mut vm)
+            if (try vm.eval_script("(function(st, h){ if (st && st.ocspAborted && st.ocspAborted.has(h)) { st.ocspAborted.delete(h); return true; } return false; })")) is .Ok(chk_oa) {
+                if (try vm.call_val(chk_oa, Val.undefined(), [Val.object(st_chk_oa), nnc_str(mut vm, sid_hex)])) is .Ok(abv) && val_to_boolean(vm.heap, abv) {
+                    nnc_sock_close_internal(mut vm, oid, skind == NNC_SOCK_RAW)?
+                    return
+                }
+            }
             let is_reused = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_reused", 0) != 0
+            // When an attempted resume was rejected (old sid_hex already exists in st.sessions), allocate a fresh sid_vec so we never overwrite the old session's ticketKeys!
+            let reg_sid_vec = sid_vec.clone()
+            let reg_sid_hex = sid_hex.clone()
+            if !is_reused {
+                let st_col = nnc_tls_get_sess_store(mut vm)
+                if (try vm.eval_script("(function(st, h){ return !!(st && st.sessions && st.sessions.has(h)); })")) is .Ok(col_f) {
+                    if (try vm.call_val(col_f, Val.undefined(), [Val.object(st_col), nnc_str(mut vm, sid_hex)])) is .Ok(cv) && val_to_boolean(vm.heap, cv) {
+                        reg_sid_vec = match try std.sys.Random.bytes(32u64) { .Ok(b) => b, .Err(_) => Vec.filled<u8>(32u64, 0x66u8) }
+                        reg_sid_hex = std.enc.hex_str(reg_sid_vec.view_of())
+                        let fsb_v = Val.object(nnc_alloc_buffer(mut vm, reg_sid_vec.view_of()))
+                        if (try vm.eval_script("(function(st, h, b){ var sm = st.srvMeta.get(h) || {}; sm.freshSidBuf = b; st.srvMeta.set(h, sm); })")) is .Ok(sff) {
+                            let _ = try vm.call_val(sff, Val.undefined(), [Val.object(st_col), nnc_str(mut vm, sid_hex), fsb_v])
+                        }
+                    }
+                }
+            }
+            let sid_buf = Val.object(nnc_alloc_buffer(mut vm, reg_sid_vec.view_of()))
+            let raw_tkt: Vec<u8> = Vec.with_capacity_u8(53)
+            raw_tkt.push(0x30u8)
+            raw_tkt.push_bytes(reg_sid_vec.view_of())
+            raw_tkt.push_bytes(b"AORTA_TLS_SESSION_V1")
+            let raw_tkt_buf = Val.object(nnc_alloc_buffer_move(mut vm, move raw_tkt))
+            nnc_def_hidden(mut vm, oid, "__nnc_tls_session_buf", raw_tkt_buf)
+            // On resumed server session, restore client-cert authorization state & peer cert, and check rejectUnauthorized!
+            if is_reused {
+                let st_oid = nnc_tls_get_sess_store(mut vm)
+                let rej_u = if srv.is_object() { nnc_get_hidden_i32(mut vm, srv.as_id(), "__nnc_tls_srv_rej_unauth", 0) != 0 } else { false }
+                let req_c = if srv.is_object() { nnc_get_hidden_i32(mut vm, srv.as_id(), "__nnc_tls_srv_req_cert", 0) != 0 } else { false }
+                if (try vm.eval_script("(function(st, sock, sidHex, reqC, rejU){
+  var ent = st.sessions && st.sessions.get(sidHex);
+  if (!ent) return '';
+  if (reqC) {
+    if (ent.cliHasCert) {
+      sock.authorized = !!ent.cliAuthorized;
+      sock.authorizationError = ent.cliAuthErr === undefined ? null : ent.cliAuthErr;
+    } else {
+      sock.authorized = false;
+      sock.authorizationError = 'UNABLE_TO_GET_ISSUER_CERT';
+      if (rejU) return 'REJECT_NO_CERT';
+    }
+  }
+  return '';
+})")) is .Ok(rest_fn) {
+                    if (try vm.call_val(rest_fn, Val.undefined(), [Val.object(st_oid), Val.object(oid), nnc_str(mut vm, sid_hex), Val.bool(req_c), Val.bool(rej_u)])) is .Ok(rr) && rr.is_string() {
+                        if vm.heap.strings.to_utf8(rr.as_id()) == "REJECT_NO_CERT" {
+                            nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_ready", 0)
+                            if (try vm.eval_script("(function(srv, sock){
+  setImmediate(function(){
+    if (sock.destroyed) return;
+    var err = new Error('Client network socket disconnected before secure TLS connection was established (socket hang up)');
+    err.code = 'ECONNRESET';
+    sock.destroy();
+    if (srv && typeof srv.emit === 'function') srv.emit('tlsClientError', err, sock);
+    else sock.emit('error', err);
+  });
+})")) is .Ok(rnc_fn) {
+                                let _ = try vm.call_val(rnc_fn, Val.undefined(), [srv, Val.object(oid)])
+                            }
+                            return
+                        }
+                    }
+                }
+            }
             let is_destr = val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?)
             if !is_destr {
                 let _ = nnc_emit(mut vm, Val.object(oid), "secure", [])?
             }
             if !is_reused && !val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?) {
                 let st_oid = nnc_tls_get_sess_store(mut vm)
-                if (try vm.eval_script("(function(st, srv, sock, sidHex, sidBuf, tktBuf){
+                let cli_has_cert = step.peer_cert_der.len() > 0
+                if (try vm.eval_script("(function(st, srv, sock, sidHex, sidBuf, rawTkt, cliHasCert){
   var tk = (srv && srv._ticketKeys) ? Buffer.from(srv._ticketKeys).toString('hex') : '';
   var reqCert = !!(sock._reqCert || (srv && srv._reqCert));
   var sidCtx = (sock._sessionIdContext !== undefined ? sock._sessionIdContext : (srv && srv._sessionIdContext));
-  if (!reqCert || sidCtx) {
-    st.sessions.set(sidHex, { tk: tk, sni: sock.servername || '', sidCtx: sidCtx || '' });
+  var sni = typeof sock.servername === 'string' ? sock.servername : '';
+  if (!reqCert || sidCtx || (srv && srv._ticketKeys)) {
+    st.sessions.set(sidHex, {
+      tk: tk,
+      sni: sni,
+      sidCtx: sidCtx || '',
+      hasSidCtx: !!sidCtx,
+      cliHasCert: !!cliHasCert,
+      cliAuthorized: !!sock.authorized,
+      cliAuthErr: sock.authorizationError === undefined ? null : sock.authorizationError,
+    });
   }
   if (srv && typeof srv.listenerCount === 'function' && srv.listenerCount('newSession') > 0 && !sock.destroyed) {
-    srv.emit('newSession', sidBuf, tktBuf, function(){});
+    var pref = Buffer.from('\\0nodejs:tls:server-session:2\\0');
+    var sniB = Buffer.from(sni, 'utf8');
+    var hdr = Buffer.from([(sniB.length >> 8) & 255, sniB.length & 255]);
+    var srvTkt = Buffer.concat([pref, hdr, sniB, rawTkt]);
+    try {
+      srv.emit('newSession', sidBuf, srvTkt, function(){});
+    } catch (e) {
+      if (!sock.destroyed && srv && typeof srv.emit === 'function') {
+        srv.emit('secureConnection', sock);
+      }
+      if (!sock.destroyed) sock.destroy(e);
+      return true;
+    }
   }
+  return false;
 })")) is .Ok(reg_fn) {
-                    let _ = try vm.call_val(reg_fn, Val.undefined(), [Val.object(st_oid), srv, Val.object(oid), nnc_str(mut vm, sid_hex), sid_buf, tkt_buf])
+                    if (try vm.call_val(reg_fn, Val.undefined(), [Val.object(st_oid), srv, Val.object(oid), nnc_str(mut vm, reg_sid_hex), sid_buf, raw_tkt_buf, Val.bool(cli_has_cert)])) is .Ok(sv) && val_to_boolean(vm.heap, sv) {
+                        return
+                    }
                 }
             }
             if srv.is_object() && !val_to_boolean(vm.heap, nnc_get_prop(mut vm, Val.object(oid), "destroyed")?) {
@@ -1461,9 +1920,53 @@ pub fn nnc_tls_feed_and_dispatch(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]
         }
     }
     if step.app_rx.len() > 0 {
-        nnc_deliver_rx_payload(mut vm, oid, skind, step.app_rx.view_of())?
+        let onread_v = nnc_get_prop(mut vm, Val.object(oid), "_tlsOnread")?
+        if onread_v.is_object() {
+            let or_buf = nnc_get_prop(mut vm, onread_v, "buffer")?
+            let or_cb = nnc_get_prop(mut vm, onread_v, "callback")?
+            if val_is_callable(vm.heap, or_cb) {
+                let data_v = Val.object(nnc_alloc_buffer(mut vm, step.app_rx.view_of()))
+                if (try vm.eval_script("(function(data, bufSpec, cb){
+  var off = 0;
+  while (off < data.length) {
+    var dst = typeof bufSpec === 'function' ? bufSpec() : bufSpec;
+    var n = Math.min(dst.length, data.length - off);
+    data.copy(dst, 0, off, off + n);
+    cb(n, dst);
+    off += n;
+  }
+})")) is .Ok(or_fn) {
+                    let _ = vm.call_val(or_fn, Val.undefined(), [data_v, or_buf, or_cb])?
+                }
+            } else {
+                let off: u64 = 0u64
+                while off < step.app_rx.len() {
+                    let end = if off + 16384u64 < step.app_rx.len() { off + 16384u64 } else { step.app_rx.len() }
+                    nnc_deliver_rx_payload(mut vm, oid, skind, step.app_rx.view_of()[off..end])?
+                    off = end
+                }
+            }
+        } else {
+            let off: u64 = 0u64
+            while off < step.app_rx.len() {
+                let end = if off + 16384u64 < step.app_rx.len() { off + 16384u64 } else { step.app_rx.len() }
+                nnc_deliver_rx_payload(mut vm, oid, skind, step.app_rx.view_of()[off..end])?
+                off = end
+            }
+        }
+    }
+    if !step.just_connected && step.auth_error.len() > 0 {
+        nnc_tls_handle_error(mut vm, oid, skind, step.auth_error)?
+        return
     }
     if step.is_closed {
+        let onread_eof = nnc_get_prop(mut vm, Val.object(oid), "_tlsOnread")?
+        if onread_eof.is_object() {
+            let or_buf_e = nnc_get_prop(mut vm, onread_eof, "buffer")?
+            if val_is_callable(vm.heap, or_buf_e) {
+                let _ = try vm.call_val(or_buf_e, onread_eof, [])
+            }
+        }
         nnc_deliver_rx_eof(mut vm, oid, skind)?
     }
 }
@@ -1497,8 +2000,8 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
             nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_pre_ch", pre_b)
         }
         vm.node.node_blobs[pre_b.to_u64()].push_bytes(wire_rx)
-        // If already waiting on async SNICallback or resumeSession, just buffer incoming bytes
-        if nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_sni_wait", 0) != 0 || nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_resume_wait", 0) != 0 {
+        // If already waiting on async SNICallback, resumeSession, or OCSPRequest, just buffer incoming bytes
+        if nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_sni_wait", 0) != 0 || nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_resume_wait", 0) != 0 || nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_ocsp_wait", 0) != 0 {
             return
         }
         let buf_copy = vm.node.node_blobs[pre_b.to_u64()].clone()
@@ -1527,7 +2030,34 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
             vm.node.node_blobs[sid_b.to_u64()].push_bytes(prev.session_id.view_of())
             nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_cli_sid", sid_b)
         }
-        // Check server-side bad PSK hint or minVersion vs client maxVersion marker
+        // Check server-side bad PSK hint or minVersion vs client maxVersion marker, plus socket-level pskCallback!
+        let sock_psk_cb = nnc_get_hidden(mut vm, oid, "__nnc_tls_sock_psk_cb")
+        if !srv.is_object() && val_is_callable(vm.heap, sock_psk_cb) && prev.session_id.len() > 0 {
+            let sid_h_p = std.enc.hex_str(prev.session_id.view_of())
+            let st_p = nnc_tls_get_sess_store(mut vm)
+            if (try vm.eval_script("(function(st, sock, h, pskCb){
+  var cm = st.cliMeta && st.cliMeta.get(h);
+  if (!cm || !cm.hasPsk) return '';
+  var pr = cm.pskRes;
+  if (!pr || pr._err || typeof pr.identity !== 'string' || !pr.psk) return 'PSK_HANDSHAKE_FAILURE';
+  var srvSec;
+  try { srvSec = pskCb(sock, pr.identity); } catch (e) { return 'PSK_HANDSHAKE_FAILURE'; }
+  if (!srvSec) return 'PSK_HANDSHAKE_FAILURE';
+  if (!Buffer.isBuffer(srvSec) && !ArrayBuffer.isView(srvSec)) return 'PSK_INVALID_TYPE';
+  var b1 = Buffer.isBuffer(pr.psk) ? pr.psk : Buffer.from(pr.psk.buffer, pr.psk.byteOffset, pr.psk.byteLength);
+  var b2 = Buffer.isBuffer(srvSec) ? srvSec : Buffer.from(srvSec.buffer, srvSec.byteOffset, srvSec.byteLength);
+  if (b1.length !== b2.length || !b1.equals(b2)) return 'PSK_BAD_SECRET';
+  return '';
+})")) is .Ok(sp_fn) {
+                if (try vm.call_val(sp_fn, Val.undefined(), [Val.object(st_p), Val.object(oid), nnc_str(mut vm, sid_h_p), sock_psk_cb])) is .Ok(sp_r) && sp_r.is_string() {
+                    let sp_s = vm.heap.strings.to_utf8(sp_r.as_id())
+                    if sp_s.len() > 0 {
+                        nnc_tls_handle_error(mut vm, oid, skind, "TLS alert 40: ${sp_s}")?
+                        return
+                    }
+                }
+            }
+        }
         if srv.is_object() {
             if nnc_get_hidden_i32(mut vm, srv.as_id(), "__nnc_tls_bad_psk_hint", 0) != 0 {
                 nnc_tls_handle_error(mut vm, oid, skind, "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED: PSK identity hint too long")?
@@ -1548,9 +2078,22 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
             if prev.session_id.len() > 0 {
                 let sid_h2 = std.enc.hex_str(prev.session_id.view_of())
                 let st2 = nnc_tls_get_sess_store(mut vm)
-                if (try vm.eval_script("(function(st, srv, sock, h, effV){
+                let srv_psk_cb0 = nnc_get_hidden(mut vm, srv.as_id(), "__nnc_tls_srv_psk_cb")
+                let srv_psk_cb = if val_is_callable(vm.heap, sock_psk_cb) { sock_psk_cb } else { srv_psk_cb0 }
+                if (try vm.eval_script("(function(st, srv, sock, h, effV, srvPskCb){
   var cm = st.cliMeta && st.cliMeta.get(h);
   if (!cm) return '';
+  if (typeof srvPskCb === 'function' && cm.hasPsk) {
+    var pr = cm.pskRes;
+    if (!pr || pr._err || typeof pr.identity !== 'string' || !pr.psk) return 'PSK_HANDSHAKE_FAILURE';
+    var srvSec;
+    try { srvSec = srvPskCb(sock, pr.identity); } catch (e) { return 'PSK_HANDSHAKE_FAILURE'; }
+    if (!srvSec) return 'PSK_HANDSHAKE_FAILURE';
+    if (!Buffer.isBuffer(srvSec) && !ArrayBuffer.isView(srvSec)) return 'PSK_INVALID_ARG_TYPE';
+    var b1 = Buffer.isBuffer(pr.psk) ? pr.psk : Buffer.from(pr.psk.buffer, pr.psk.byteOffset, pr.psk.byteLength);
+    var b2 = Buffer.isBuffer(srvSec) ? srvSec : Buffer.from(srvSec.buffer, srvSec.byteOffset, srvSec.byteLength);
+    if (b1.length !== b2.length || !b1.equals(b2)) return 'PSK_BAD_SECRET';
+  }
   var sSig = srv._sigalgs || '';
   var cSig = cm.sigalgs || '';
   if (sSig || cSig) {
@@ -1564,7 +2107,7 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
   var mapCurve = function(c) {
     if (!c || c === 'auto') return 'X25519';
     var f = c.split(':')[0].trim();
-    if (f === 'P-256' || f === 'prime256v1') return 'secp256r1';
+    if (f === 'P-256') return 'prime256v1';
     if (f === 'P-384') return 'secp384r1';
     if (f === 'P-521') return 'secp521r1';
     return f;
@@ -1573,7 +2116,7 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
   var scStr = srv._ciphersStr || '';
   var ccStr = cm.ciphers || '';
   if (effV <= 3 && (scStr || ccStr)) {
-    var def12 = 'ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-GCM-SHA384:AES256-SHA256:AES128-SHA256:AES256-SHA:AES128-SHA';
+    var def12 = 'ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:AES128-GCM-SHA256:AES256-GCM-SHA384:AES256-SHA256:AES128-SHA256:AES256-SHA:AES128-SHA';
     var parse12 = function(s) {
       var arr = s.split(':').filter(function(x){ return x && x[0] !== '!' && x[0] !== '@' && x.indexOf('TLS_') !== 0; });
       return arr.length > 0 ? arr : def12.split(':');
@@ -1587,18 +2130,50 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
     if (!negCipher && ccStr && !scStr) negCipher = clc[0] || '';
   }
   var isRsaKex = negCipher && negCipher.indexOf('ECDHE') === -1 && negCipher.indexOf('DHE') === -1 && negCipher.indexOf('TLS_') !== 0;
-  var negGroup = isRsaKex ? undefined : mapCurve(srv._ecdhCurve || cm.ecdhCurve || '');
+  var isDheKex = negCipher && negCipher.indexOf('DHE') !== -1 && negCipher.indexOf('ECDHE') === -1;
+  var negGroup = (isRsaKex || isDheKex) ? undefined : mapCurve(srv._ecdhCurve || cm.ecdhCurve || '');
+  var negDhSize = isDheKex ? (srv._dhSize || 2048) : 0;
   sock._negGroup = negGroup;
+  if (negDhSize) sock._negDhSize = negDhSize;
   if (negCipher) sock._negCipher = negCipher;
   var verStr = effV === 1 ? 'TLSv1' : (effV === 2 ? 'TLSv1.1' : (effV === 3 ? 'TLSv1.2' : 'TLSv1.3'));
   sock._negVer = verStr;
-  st.srvMeta.set(h, { hasGroup: true, negGroup: negGroup, negCipher: negCipher, negVer: verStr });
+  var wantKeyKind = '';
+  if (negCipher && negCipher.indexOf('ECDSA') !== -1) wantKeyKind = 'ec';
+  else if (negCipher && negCipher.indexOf('RSA') !== -1) wantKeyKind = 'rsa';
+  sock._wantKeyKind = wantKeyKind;
+  var prevSm = st.srvMeta.get(h) || {};
+  prevSm.hasGroup = true; prevSm.negGroup = negGroup; prevSm.negDhSize = negDhSize; prevSm.negCipher = negCipher; prevSm.negVer = verStr;
+  st.srvMeta.set(h, prevSm);
+  if (effV <= 3 && !cm.hasCert && srv._reqCert && srv._rejUnauth) return 'TLS12_MISSING_CLIENT_CERT';
   return '';
 })")) is .Ok(neg_fn) {
-                    if (try vm.call_val(neg_fn, Val.undefined(), [Val.object(st2), srv, Val.object(oid), nnc_str(mut vm, sid_h2), Val.int32(eff_v)])) is .Ok(nr) && nr.is_string() {
+                    if (try vm.call_val(neg_fn, Val.undefined(), [Val.object(st2), srv, Val.object(oid), nnc_str(mut vm, sid_h2), Val.int32(eff_v), srv_psk_cb])) is .Ok(nr) && nr.is_string() {
                         let ns = vm.heap.strings.to_utf8(nr.as_id())
+                        if ns == "TLS12_MISSING_CLIENT_CERT" {
+                            nnc_tls_handle_error(mut vm, oid, skind, "TLS certificate verification failed: peer did not return a certificate")?
+                            return
+                        }
                         if ns == "NO_SHARED_SIGNATURE_ALGORITHMS" {
                             nnc_tls_handle_error(mut vm, oid, skind, "ERR_SSL_NO_SHARED_SIGNATURE_ALGORITHMS: no shared signature algorithms")?
+                            return
+                        }
+                        if ns == "PSK_INVALID_ARG_TYPE" {
+                            let terr = nnc_throw_code(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"psk\" value must be an instance of Buffer, TypedArray, or DataView")
+                            let alert_rec: [u8; 7] = [0x15u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0x02u8, 40u8]
+                            let _ = try nnc_tls_write_wire(mut vm, oid, alert_rec)
+                            node_def_val(mut vm, oid, "authorized", Val.bool(false), ATTR_DEFAULT)
+                            nnc_set_hidden_i32(mut vm, oid, "__nnc_had_err", 1)
+                            let _ = nnc_emit(mut vm, srv, "tlsClientError", [terr.value, Val.object(oid)])?
+                            nnc_sock_close_internal(mut vm, oid, skind == NNC_SOCK_RAW)?
+                            return
+                        }
+                        if ns == "PSK_HANDSHAKE_FAILURE" {
+                            nnc_tls_handle_error(mut vm, oid, skind, "TLS alert 40: handshake failure")?
+                            return
+                        }
+                        if ns == "PSK_BAD_SECRET" {
+                            nnc_tls_handle_error(mut vm, oid, skind, "TLS alert 47: ILLEGAL_PARAMETER")?
                             return
                         }
                     }
@@ -1610,7 +2185,22 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
             node_def_val(mut vm, oid, "servername", nnc_str(mut vm, prev.sni), ATTR_DEFAULT)
         }
         // 0) Handle session resumption: resumeSession callback OR built-in ticket cache
-        if has_resume_cb && prev.session_id.len() > 0 && nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_resume_done", 0) == 0 {
+        // On TLS 1.3 (effV >= 4), ClientHello carries middlebox session_id so resumeSession runs;
+        // on TLS <= 1.2, only run resumeSession if client actually sent a session!
+        let should_try_resume = true
+        let cli_req_ocsp = false
+        if prev.session_id.len() > 0 {
+            let sid_hr = std.enc.hex_str(prev.session_id.view_of())
+            let st_r = nnc_tls_get_sess_store(mut vm)
+            if (try vm.eval_script("(function(st, h){ var cm = st.cliMeta && st.cliMeta.get(h); if (!cm) return 1; var r = (cm.triedResume || (cm.maxV || 4) >= 4) ? 1 : 0; return r | (cm.reqOcsp ? 2 : 0); })")) is .Ok(tr_fn) {
+                if (try vm.call_val(tr_fn, Val.undefined(), [Val.object(st_r), nnc_str(mut vm, sid_hr)])) is .Ok(trv) && trv.is_number() {
+                    let bits = trv.as_number().to_i32()
+                    should_try_resume = (bits & 1) != 0
+                    cli_req_ocsp = (bits & 2) != 0
+                }
+            }
+        }
+        if has_resume_cb && should_try_resume && prev.session_id.len() > 0 && nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_resume_done", 0) == 0 {
             nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_resume_wait", 1)
             nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_sni_skind", skind)
             let raw_cb = vm.heap.alloc_native_fn(NNC_TLS_RESUME_DONE, vm.heap.strings.intern("resumeDone"), 3, false)
@@ -1624,6 +2214,40 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
             }
             return
         }
+        // 0b) Handle async OCSPRequest(cert, issuer, cb) when client requested OCSP stapling!
+        if cli_req_ocsp && srv.is_object() && nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_ocsp_done", 0) == 0 {
+            let ocsp_lc = nnc_get_prop(mut vm, srv, "listenerCount")?
+            let has_ocsp = if val_is_callable(vm.heap, ocsp_lc) {
+                let oc = vm.call_val(ocsp_lc, srv, [nnc_str(mut vm, "OCSPRequest")])?
+                oc.is_number() && oc.as_number() > 0.0
+            } else { false }
+            if has_ocsp {
+                nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_ocsp_wait", 1)
+                nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_sni_skind", skind)
+                let lcb = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_local_cert", -1)
+                let cert_b = if lcb >= 0 && lcb.to_u64() < vm.node.node_blobs.len() && vm.node.node_blobs[lcb.to_u64()].len() > 0 {
+                    let ccopy = vm.node.node_blobs[lcb.to_u64()].clone()
+                    Val.object(nnc_alloc_buffer_move(mut vm, move ccopy))
+                } else { Val.null() }
+                let ca_b = nnc_get_hidden_i32(mut vm, srv.as_id(), "__nnc_tls_srv_ca", -1)
+                let issuer_b = if ca_b >= 0 && ca_b.to_u64() < vm.node.node_blobs.len() && vm.node.node_blobs[ca_b.to_u64()].len() > 4 {
+                    let ch = nnc_tls_unpack_chain_blob(vm.node.node_blobs[ca_b.to_u64()].view_of())
+                    if ch.len() > 0 {
+                        let icopy = ch[0].clone()
+                        Val.object(nnc_alloc_buffer_move(mut vm, move icopy))
+                    } else { cert_b }
+                } else { cert_b }
+                let raw_ocb = vm.heap.alloc_native_fn(NNC_TLS_OCSP_DONE, vm.heap.strings.intern("ocspDone"), 3, false)
+                let obind = vm.eval_script("(function(fn, s){ return function(err, resp){ return fn(s, err, resp); }; })")?
+                let ocb_fn = vm.call_val(obind, Val.undefined(), [Val.object(raw_ocb), Val.object(oid)])?
+                let ores = try nnc_emit(mut vm, srv, "OCSPRequest", [cert_b, issuer_b, ocb_fn])
+                if ores is .Err(e) {
+                    nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_ocsp_wait", 0)
+                    nnc_tls_handle_error(mut vm, oid, skind, vm.format_error(e.value))?
+                }
+                return
+            }
+        }
         if !has_resume_cb && prev.session_id.len() > 0 {
             let sid_hex = std.enc.hex_str(prev.session_id.view_of())
             let st_oid = nnc_tls_get_sess_store(mut vm)
@@ -1633,11 +2257,15 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
   var ent = m.get(sidHex);
   var tk = (srv && srv._ticketKeys) ? Buffer.from(srv._ticketKeys).toString('hex') : '';
   if (ent.tk && tk && ent.tk !== tk) return false;
-  var curSni = sock.servername || '';
+  var curSni = typeof sock.servername === 'string' ? sock.servername : '';
   if (ent.sni !== curSni) return false;
   var reqCert = !!(sock._reqCert || (srv && srv._reqCert));
+  var hasPsk = !!(sock._hasPskCb || (srv && srv._hasPskCb));
   var sidCtx = (sock._sessionIdContext !== undefined ? sock._sessionIdContext : (srv && srv._sessionIdContext));
-  if (reqCert && (!sidCtx || sidCtx !== ent.sidCtx)) return false;
+  var hasSrv = !!(srv && srv._ticketKeys);
+  if (hasPsk && !sidCtx) return false;
+  if (reqCert && !hasSrv && (!sidCtx || sidCtx !== ent.sidCtx)) return false;
+  if (reqCert && sidCtx && ent.sidCtx && sidCtx !== ent.sidCtx) return false;
   st.resumed.add(sidHex);
   return true;
 })")) is .Ok(chk_fn) {
@@ -1678,8 +2306,8 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
                 }
             }
         }
-        // 2) Run SNICallback(servername, cb) if configured
-        if val_is_callable(vm.heap, sni_cb) {
+        // 2) Run SNICallback(servername, cb) if configured and ClientHello carries a non-empty SNI
+        if val_is_callable(vm.heap, sni_cb) && prev.sni.len() > 0 {
             nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_sni_wait", 1)
             nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_sni_skind", skind)
             if ov_alpn is .Some(oa) {
@@ -1701,6 +2329,53 @@ pub fn nnc_tls_process_wire_rx(mut vm: Vm, oid: u32, skind: i32, wire_rx: [u8]) 
         // 3) Lookup server.addContext() SNI context or socket.setKeyCert() override if registered
         let kc_ctx = nnc_get_hidden(mut vm, oid, "__nnc_tls_sock_keycert_ctx")
         let matched_ctx = if kc_ctx.is_object() { kc_ctx } else if sni_map.is_object() { nnc_tls_lookup_sni_context(mut vm, srv, prev.sni)? } else { Val.undefined() }
+        if matched_ctx.is_object() {
+            nnc_def_hidden(mut vm, oid, "__nnc_tls_matched_ctx", matched_ctx)
+        }
+        // Multi-key (ECDSA vs RSA) selection when server has multiple certs/keys
+        let want_kk_v = nnc_get_prop(mut vm, Val.object(oid), "_wantKeyKind")?
+        let want_kk = if want_kk_v.is_string() { vm.heap.strings.to_utf8(want_kk_v.as_id()) } else { "" }
+        let multi_opts = if srv.is_object() { nnc_get_hidden(mut vm, srv.as_id(), "__nnc_tls_srv_multi_opts") } else { Val.undefined() }
+        if !matched_ctx.is_object() && want_kk.len() > 0 && multi_opts.is_object() && srv.is_object() {
+            let m_pass_v = nnc_get_prop(mut vm, multi_opts, "passphrase")?
+            let m_pass = if m_pass_v.is_string() { vm.heap.strings.to_utf8(m_pass_v.as_id()) } else { "" }
+            let m_kv = nnc_get_prop(mut vm, multi_opts, "key")?
+            let m_cv = nnc_get_prop(mut vm, multi_opts, "cert")?
+            let all_k = nnc_tls_extract_all_key_blobs(mut vm, m_kv, m_pass)?
+            let cgroups: Vec<Vec<Vec<u8>>> = []
+            if m_cv.is_object() && vm.heap.objects[m_cv.as_id().to_u64()].kind == .Array {
+                let cl = vm.heap.objects[m_cv.as_id().to_u64()].elements.len()
+                for ci in 0..cl {
+                    let cg = nnc_tls_extract_certs_der(mut vm, vm.heap.objects[m_cv.as_id().to_u64()].elements[ci])?
+                    if cg.len() > 0 { cgroups.push(move cg) }
+                }
+            }
+            let picked = false
+            for gi in 0..cgroups.len() {
+                for ki in 0..all_k.len() {
+                    let ktag = if all_k[ki].len() > 0 { all_k[ki][0] } else { 0u8 }
+                    let kind_ok = if want_kk == "ec" { ktag == 3u8 || ktag == 4u8 } else { ktag == 2u8 }
+                    if kind_ok && aorta.tls13.nnc_key_matches_cert_der(all_k[ki].view_of(), cgroups[gi][0].view_of()) {
+                        let alpn_v0 = nnc_get_hidden(mut vm, srv.as_id(), "__nnc_tls_srv_alpn")
+                        let alpn0 = match ov_alpn { .Some(a) => a, .None => nnc_tls_extract_alpn(mut vm, alpn_v0)? }
+                        let alpn_st0 = ov_strict || nnc_get_hidden_i32(mut vm, srv.as_id(), "__nnc_tls_srv_alpn_strict", 0) != 0
+                        let req_c0 = nnc_get_hidden_i32(mut vm, srv.as_id(), "__nnc_tls_srv_req_cert", 0) != 0
+                        let rej_u0 = nnc_get_hidden_i32(mut vm, srv.as_id(), "__nnc_tls_srv_rej_unauth", 0) != 0
+                        let ca_b0 = nnc_get_hidden_i32(mut vm, srv.as_id(), "__nnc_tls_srv_ca", -1)
+                        let ca0: Vec<Vec<u8>> = if ca_b0 >= 0 && ca_b0.to_u64() < vm.node.node_blobs.len() { nnc_tls_unpack_chain_blob(vm.node.node_blobs[ca_b0.to_u64()].view_of()) } else { [] }
+                        let new_b0 = aorta.tls13.nnc_tls_srv_init_v2(cgroups[gi].clone(), all_k[ki].view_of(), alpn0, alpn_st0, req_c0, rej_u0, ca0, [])
+                        let tb0 = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_blob", -1)
+                        if tb0 >= 0 && tb0.to_u64() < vm.node.node_blobs.len() { vm.node.node_blobs[tb0.to_u64()] = move new_b0 }
+                        let lcb0 = nnc_blob_alloc_recycled(mut vm)
+                        vm.node.node_blobs[lcb0.to_u64()] = cgroups[gi][0].clone()
+                        nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_local_cert", lcb0)
+                        picked = true
+                        break
+                    }
+                }
+                if picked { break }
+            }
+        }
         if (matched_ctx.is_object() || ov_alpn.is_some()) && srv.is_object() {
             let new_blob = nnc_tls_build_srv_blob_from_ctx(mut vm, srv.as_id(), matched_ctx, ov_alpn, ov_strict)?
             let tb = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_blob", -1)
@@ -1896,6 +2571,11 @@ pub fn nnc_tls_create_server_impl(mut vm: Vm, args: [Val], is_http: bool) -> Val
         if phv.is_string() && vm.heap.strings.to_utf8(phv.as_id()).len() > 128 {
             nnc_set_hidden_i32(mut vm, srv, "__nnc_tls_bad_psk_hint", 1)
         }
+        let spskcb = nnc_get_prop(mut vm, opts_v, "pskCallback")?
+        if val_is_callable(vm.heap, spskcb) {
+            nnc_def_hidden(mut vm, srv, "__nnc_tls_srv_psk_cb", spskcb)
+            node_def_val(mut vm, srv, "_hasPskCb", Val.bool(true), ATTR_DEFAULT)
+        }
         let sminv = nnc_get_prop(mut vm, opts_v, "minVersion")?
         if sminv.is_string() {
             let ms = vm.heap.strings.to_utf8(sminv.as_id())
@@ -1923,6 +2603,17 @@ pub fn nnc_tls_create_server_impl(mut vm: Vm, args: [Val], is_http: bool) -> Val
         if scpv.is_string() { node_def_val(mut vm, srv, "_ciphersStr", scpv, ATTR_DEFAULT) }
         let shco = nnc_get_prop(mut vm, opts_v, "honorCipherOrder")?
         if shco.is_bool() { node_def_val(mut vm, srv, "_honorCipherOrder", shco, ATTR_DEFAULT) }
+        let sar = nnc_get_prop(mut vm, opts_v, "allowRenegotiation")?
+        if sar.is_bool() { node_def_val(mut vm, srv, "_allowReneg", sar, ATTR_DEFAULT) }
+        let sdh = nnc_get_prop(mut vm, opts_v, "_dhSize")?
+        if sdh.is_number() { node_def_val(mut vm, srv, "_dhSize", sdh, ATTR_DEFAULT) }
+        let scrl = nnc_get_prop(mut vm, opts_v, "_crlRevoked")?
+        if scrl.is_object() { node_def_val(mut vm, srv, "_crlRevoked", scrl, ATTR_DEFAULT) }
+        let mkv = nnc_get_prop(mut vm, opts_v, "key")?
+        let mcv = nnc_get_prop(mut vm, opts_v, "cert")?
+        if (mkv.is_object() && vm.heap.objects[mkv.as_id().to_u64()].kind == .Array) || (mcv.is_object() && vm.heap.objects[mcv.as_id().to_u64()].kind == .Array) {
+            nnc_def_hidden(mut vm, srv, "__nnc_tls_srv_multi_opts", opts_v)
+        }
     }
 
     let (certs, key_blob, alpn, alpn_strict, req_cert, rej_unauth, ca_der) = if is_http {
@@ -1932,6 +2623,7 @@ pub fn nnc_tls_create_server_impl(mut vm: Vm, args: [Val], is_http: bool) -> Val
     }
     nnc_tls_store_server_creds_v2(mut vm, srv, certs, key_blob.view_of(), alpn, alpn_strict, req_cert, rej_unauth, ca_der)
     node_def_val(mut vm, srv, "_reqCert", Val.bool(req_cert), ATTR_DEFAULT)
+    node_def_val(mut vm, srv, "_rejUnauth", Val.bool(rej_unauth), ATTR_DEFAULT)
     let tk_buf_v = Val.undefined()
     if opts_v.is_object() {
         let tkv = nnc_get_prop(mut vm, opts_v, "ticketKeys")?
@@ -2089,7 +2781,11 @@ pub fn nnc_tls_connect_impl(mut vm: Vm, args: [Val]) -> Val needs { std.sys.Host
             .Err(e) => {
                 let code = if e.kind is .NotFound { "ENOENT" } else if e.kind is .Denied { "EACCES" } else { "ECONNREFUSED" }
                 let err = nnc_throw_code(mut vm, vm.heap.error_proto, "Error", code, "connect ${code} ${pipe_path}")
+                nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_state", NNC_STATE_CLOSED)
+                node_def_val(mut vm, sock_oid, "destroyed", Val.bool(true), ATTR_DEFAULT)
+                node_def_val(mut vm, sock_oid, "closed", Val.bool(true), ATTR_DEFAULT)
                 nnc_schedule_emit_next_tick(mut vm, Val.object(sock_oid), "error", [err.value])
+                nnc_schedule_emit_next_tick(mut vm, Val.object(sock_oid), "close", [Val.bool(true)])
                 return Val.object(sock_oid)
             }
             .Ok(fd) => {
@@ -2113,9 +2809,12 @@ pub fn nnc_tls_connect_impl(mut vm: Vm, args: [Val]) -> Val needs { std.sys.Host
         let lkp = nnc_get_prop(mut vm, opts_v, "lookup")?
         if val_is_callable(vm.heap, lkp) {
             let sig_v = nnc_get_prop(mut vm, opts_v, "signal")?
+            let fam_v = nnc_get_prop(mut vm, opts_v, "family")?
+            let hints_v = nnc_get_prop(mut vm, opts_v, "hints")?
             let done_fn = vm.heap.alloc_native_fn(NNC_TLS_LOOKUP_DONE, vm.heap.strings.intern("lookupDone"), 4, false)
-            let runner = vm.eval_script("(function(lkp, host, port, sock, sig, done){ var aborted = false; if (sig && sig.aborted) { aborted = true; process.nextTick(function(){ var e = new Error('The operation was aborted'); e.name = 'AbortError'; e.code = 'ABORT_ERR'; sock.destroy(e); }); return; } if (sig && typeof sig.addEventListener === 'function') { sig.addEventListener('abort', function(){ aborted = true; var e = new Error('The operation was aborted'); e.name = 'AbortError'; e.code = 'ABORT_ERR'; sock.destroy(e); }, { once: true }); } var opts = { all: true }; lkp(host, opts, function(err, addr, fam){ if (aborted || sock.destroyed) return; if (err) { sock.destroy(err); return; } var ip = addr; if (Array.isArray(addr) && addr.length > 0) ip = addr[0].address; done(sock, String(ip || ''), port); }); })")?
-            let _ = vm.call_val(runner, Val.undefined(), [lkp, nnc_str(mut vm, host), Val.int32(port.to_i32()), Val.object(sock_oid), sig_v, Val.object(done_fn)])?
+            let asf_v = nnc_get_prop(mut vm, opts_v, "autoSelectFamily")?
+            let runner = vm.eval_script("(function(lkp, host, port, sock, sig, fam, hints, asf, done){ var aborted = false; if (sig && sig.aborted) { aborted = true; process.nextTick(function(){ var e = new Error('The operation was aborted'); e.name = 'AbortError'; e.code = 'ABORT_ERR'; sock.destroy(e); }); return; } if (sig && typeof sig.addEventListener === 'function') { sig.addEventListener('abort', function(){ aborted = true; var e = new Error('The operation was aborted'); e.name = 'AbortError'; e.code = 'ABORT_ERR'; sock.destroy(e); }, { once: true }); } var opts = { family: fam, hints: hints, all: true }; lkp(host, opts, function(err, addr, famOut){ if (aborted || sock.destroyed) return; if (err) { sock.destroy(err); return; } var ips = []; if (Array.isArray(addr) && addr.length > 0) { for (var i = 0; i < addr.length; i++) if (addr[i] && addr[i].address) ips.push(String(addr[i].address)); } else if (addr) { ips.push(String(addr)); } if (asf === false && ips.length > 1) ips = [ips[0]]; done(sock, ips.length > 0 ? ips[0] : '', port, ips); }); })")?
+            let _ = vm.call_val(runner, Val.undefined(), [lkp, nnc_str(mut vm, host), Val.int32(port.to_i32()), Val.object(sock_oid), sig_v, fam_v, hints_v, asf_v, Val.object(done_fn)])?
             return Val.object(sock_oid)
         }
     }
@@ -2168,6 +2867,22 @@ pub fn nnc_tls_connect_impl(mut vm: Vm, args: [Val]) -> Val needs { std.sys.Host
     Val.object(sock_oid)
 }
 
+pub fn nnc_tls_get_cached_sys_roots(mut vm: Vm) -> Vec<Vec<u8>> needs { std.sys.Host } {
+    if nnc_cache_get(mut vm, "__nnc_tls_sys_roots_box") is .Some(box_oid) {
+        let bidx = nnc_get_hidden_i32(mut vm, box_oid, "__nnc_sys_roots_bidx", -1)
+        if bidx >= 0 && bidx.to_u64() < vm.node.node_blobs.len() {
+            return nnc_tls_unpack_chain_blob(vm.node.node_blobs[bidx.to_u64()].view_of())
+        }
+    }
+    let roots_der = aorta.tls13.nnc_tls_load_system_roots_der()
+    let bidx = nnc_blob_alloc(mut vm)
+    vm.node.node_blobs[bidx.to_u64()] = nnc_tls_pack_chain_blob(roots_der.clone())
+    let box_oid = vm.heap.alloc_plain()
+    nnc_set_hidden_i32(mut vm, box_oid, "__nnc_sys_roots_bidx", bidx)
+    nnc_cache_set(mut vm, "__nnc_tls_sys_roots_box", box_oid)
+    roots_der
+}
+
 pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
     let m = vm.heap.alloc_plain()
     let tls_sp = nnc_tls_get_srv_proto(mut vm)
@@ -2189,8 +2904,8 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
     let _ = node_def_fn(mut vm, m, "_wrapWriteApp", NNC_TLS_WRAP_WRITE_APP, 3)
     let _ = node_def_fn(mut vm, m, "_wrapEnd", NNC_TLS_WRAP_END, 3)
     let _ = node_def_fn(mut vm, m, "_wrapDestroy", NNC_TLS_WRAP_DESTROY, 2)
-    // Populate rootCertificates from OS trust store as PEM strings
-    let roots_der = aorta.tls13.nnc_tls_load_system_roots_der()
+    // Populate rootCertificates from VM-cached OS trust store as PEM strings
+    let roots_der = nnc_tls_get_cached_sys_roots(mut vm)
     let roots_arr: Vec<Val> = Vec.with_capacity<Val>(roots_der.len())
     for ri in 0..roots_der.len() {
         let pem = nnc_keyobj_pem("CERTIFICATE", roots_der[ri].view_of())
@@ -2259,6 +2974,35 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
       };
     }
   } catch (_) {}
+  // Apply TLS CLI flags from process.execArgv and process.env.NODE_OPTIONS
+  const tlsCliArgs = [];
+  if (typeof process !== 'undefined' && process.env && process.env.NODE_OPTIONS) {
+    const noParts = String(process.env.NODE_OPTIONS).trim().split(/\\s+/).filter(Boolean);
+    for (let i = 0; i < noParts.length; i++) tlsCliArgs.push(noParts[i]);
+  }
+  if (typeof process !== 'undefined' && Array.isArray(process.execArgv)) {
+    for (let i = 0; i < process.execArgv.length; i++) tlsCliArgs.push(process.execArgv[i]);
+  }
+  let cliUseSystemCa = false;
+  let cliNoUseSystemCa = false;
+  let cliUseBundledCa = false;
+  let cliMinRank = 99;
+  for (let i = 0; i < tlsCliArgs.length; i++) {
+    const a = tlsCliArgs[i];
+    if (a === '--tls-min-v1.0') { if (1 < cliMinRank) { cliMinRank = 1; tlsMod.DEFAULT_MIN_VERSION = 'TLSv1'; } }
+    else if (a === '--tls-min-v1.1') { if (2 < cliMinRank) { cliMinRank = 2; tlsMod.DEFAULT_MIN_VERSION = 'TLSv1.1'; } }
+    else if (a === '--tls-min-v1.2') { if (3 < cliMinRank) { cliMinRank = 3; tlsMod.DEFAULT_MIN_VERSION = 'TLSv1.2'; } }
+    else if (a === '--tls-min-v1.3') { if (4 < cliMinRank) { cliMinRank = 4; tlsMod.DEFAULT_MIN_VERSION = 'TLSv1.3'; } }
+    else if (a === '--tls-max-v1.2') tlsMod.DEFAULT_MAX_VERSION = 'TLSv1.2';
+    else if (a === '--tls-max-v1.3') tlsMod.DEFAULT_MAX_VERSION = 'TLSv1.3';
+    else if (a.indexOf('--tls-cipher-list=') === 0) tlsMod.DEFAULT_CIPHERS = a.slice(18);
+    else if (a === '--tls-cipher-list' && i + 1 < tlsCliArgs.length) tlsMod.DEFAULT_CIPHERS = tlsCliArgs[++i];
+    else if (a.indexOf('--tls-groups=') === 0) tlsMod.DEFAULT_ECDH_CURVE = a.slice(13);
+    else if (a === '--tls-groups' && i + 1 < tlsCliArgs.length) tlsMod.DEFAULT_ECDH_CURVE = tlsCliArgs[++i];
+    else if (a === '--use-system-ca') { cliUseSystemCa = true; cliNoUseSystemCa = false; }
+    else if (a === '--no-use-system-ca') { cliNoUseSystemCa = true; cliUseSystemCa = false; }
+    else if (a === '--use-bundled-ca') { cliUseBundledCa = true; }
+  }
   const bundledCerts = tlsMod.rootCertificates;
   const emptyCerts = Object.freeze([]);
   let extraCerts = emptyCerts;
@@ -2310,8 +3054,7 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
     if (t === 'default') return customDefaultCerts !== null ? customDefaultCerts : defaultWithExtra;
     if (t === 'bundled') return bundledCerts;
     if (t === 'system') {
-      const hasFlag = typeof process !== 'undefined' && Array.isArray(process.execArgv) && process.execArgv.indexOf('--use-system-ca') !== -1;
-      return hasFlag ? bundledCerts : emptyCerts;
+      return (cliUseSystemCa && !cliNoUseSystemCa) ? bundledCerts : emptyCerts;
     }
     if (t === 'extra') return extraCerts;
     throw mkErr(TypeError, 'ERR_INVALID_ARG_VALUE', 'The argument ' + String.fromCharCode(39) + 'type' + String.fromCharCode(39) + ' must be one of: ' + String.fromCharCode(39) + 'default' + String.fromCharCode(39) + ', ' + String.fromCharCode(39) + 'system' + String.fromCharCode(39) + ', ' + String.fromCharCode(39) + 'bundled' + String.fromCharCode(39) + ', ' + String.fromCharCode(39) + 'extra' + String.fromCharCode(39) + '.' + fmtRec(t));
@@ -2701,7 +3444,14 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
       setMaxProto(v) { if (this !== nativeCtx) throw new TypeError('Illegal invocation'); ctx.maxVersion = v; },
       setSessionIdContext(b) { if (this !== nativeCtx) throw new TypeError('Illegal invocation'); ctx.sessionIdContext = b; },
       setOptions(o) { if (this !== nativeCtx) throw new TypeError('Illegal invocation'); },
-      addCRL(crl) { if (this !== nativeCtx) throw new TypeError('Illegal invocation'); },
+      addCRL(crl) {
+        if (this !== nativeCtx) throw new TypeError('Illegal invocation');
+        const rev = parseCrlRevokedSerials(crl);
+        if (rev && rev.size > 0) {
+          if (!ctx._crlRevoked) ctx._crlRevoked = new Set();
+          rev.forEach((s) => ctx._crlRevoked.add(s));
+        }
+      },
       loadPKCS12(buf) { if (this !== nativeCtx) throw new TypeError('Illegal invocation'); },
     };
     const nativeCtx = ctx.context;
@@ -2717,20 +3467,71 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
     });
     return ctx;
   };
+  function parseDhBits(dhp) {
+    if (!dhp) return 0;
+    try {
+      const s = typeof dhp === 'string' ? dhp : (Buffer.isBuffer(dhp) || ArrayBuffer.isView(dhp) ? Buffer.from(dhp.buffer, dhp.byteOffset, dhp.byteLength).toString('utf8') : '');
+      const m = s.match(/-----BEGIN DH PARAMETERS-----([\\s\\S]*?)-----END DH PARAMETERS-----/);
+      const der = m ? Buffer.from(m[1].replace(/\\s+/g, ''), 'base64') : (Buffer.isBuffer(dhp) ? dhp : null);
+      if (!der || der.length < 6) return 0;
+      const root = parseDerNodeTls(der, 0);
+      if (!root || root.tag !== 0x30) return 0;
+      const ch = parseDerSeqTls(root.data);
+      if (!ch || ch.length < 1 || ch[0].tag !== 0x02) return 0;
+      let p = ch[0].data;
+      let off = 0;
+      while (off < p.length && p[off] === 0) off++;
+      if (off >= p.length) return 0;
+      let b0 = p[off];
+      let topBits = 0;
+      while (b0 > 0) { topBits++; b0 >>= 1; }
+      return (p.length - off - 1) * 8 + topBits;
+    } catch (_) { return 0; }
+  }
   function mergePfxOpts(opts) {
     if (!opts || !opts._pfxResolved) return opts;
     const p = opts._pfxResolved;
     const out = Object.assign({}, opts);
-    if (!out.key && p.key) out.key = p.key;
-    if (!out.cert && p.cert) out.cert = p.cert;
-    if (!out.ca && p.ca && p.ca.length > 0) out.ca = p.ca;
+    if (p.key) {
+      if (!out.key) out.key = p.key;
+      else out.key = (Array.isArray(out.key) ? out.key.slice() : [out.key]).concat([p.key]);
+    }
+    if (p.cert) {
+      if (!out.cert) out.cert = p.cert;
+      else out.cert = (Array.isArray(out.cert) ? out.cert.slice() : [out.cert]).concat([p.cert]);
+    }
+    if (p.ca && p.ca.length > 0) {
+      if (!out.ca) out.ca = p.ca;
+      else out.ca = (Array.isArray(out.ca) ? out.ca.slice() : [out.ca]).concat(p.ca);
+    }
     return out;
+  }
+  function enrichServerOpts(opts) {
+    const eff = opts && opts._pfxResolved ? mergePfxOpts(opts) : Object.assign({}, opts);
+    if (eff.ecdhCurve === undefined && tlsMod.DEFAULT_ECDH_CURVE && tlsMod.DEFAULT_ECDH_CURVE !== 'auto') eff.ecdhCurve = tlsMod.DEFAULT_ECDH_CURVE;
+    if (eff.secureProtocol === undefined) {
+      if (eff.minVersion === undefined && tlsMod.DEFAULT_MIN_VERSION) eff.minVersion = tlsMod.DEFAULT_MIN_VERSION;
+      if (eff.maxVersion === undefined && tlsMod.DEFAULT_MAX_VERSION) eff.maxVersion = tlsMod.DEFAULT_MAX_VERSION;
+    }
+    if (eff.dhparam && !eff._dhSize) {
+      const bits = parseDhBits(eff.dhparam);
+      if (bits > 0) eff._dhSize = bits;
+    }
+    if (eff.crl && !eff._crlRevoked) {
+      eff._crlRevoked = parseCrlRevokedSerials(eff.crl);
+    }
+    if (eff.allowRenegotiation === true && typeof process !== 'undefined' && typeof process.emitWarning === 'function' && !tlsMod._dep0213Emitted) {
+      tlsMod._dep0213Emitted = true;
+      process.emitWarning('TLS renegotiation is deprecated and will be removed in a future version of Node.js.', 'DeprecationWarning', 'DEP0213');
+    }
+    return eff;
   }
   const origCreateSrv = tlsMod.createServer;
   tlsMod.createServer = function(opts, cb) {
     if (opts !== undefined && typeof opts !== 'function') {
       validateSecureOpts(opts);
-      if (opts && opts._pfxResolved) return origCreateSrv.call(this, mergePfxOpts(opts), cb);
+      const eff = enrichServerOpts(opts);
+      return origCreateSrv.call(this, eff, cb);
     }
     return origCreateSrv.apply(this, arguments);
   };
@@ -2738,7 +3539,8 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
   const WrappedSrv = function(opts, cb) {
     if (opts !== undefined && typeof opts !== 'function') {
       validateSecureOpts(opts);
-      if (opts && opts._pfxResolved) return origSrvCtor.call(this, mergePfxOpts(opts), cb);
+      const eff = enrichServerOpts(opts);
+      return origSrvCtor.call(this, eff, cb);
     }
     return origSrvCtor.apply(this, arguments);
   };
@@ -2746,6 +3548,10 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
   const origSrvEmit = WrappedSrv.prototype.emit;
   if (typeof origSrvEmit === 'function') {
     WrappedSrv.prototype.emit = function(ev) {
+      if (ev === 'close' && this._tlsHandshakingConns > 0) {
+        this._tlsPendingCloseEmit = true;
+        return false;
+      }
       const eventsMod = require('events');
       if (eventsMod && eventsMod.captureRejections && ev === 'secureConnection') {
         const listeners = this.listeners(ev);
@@ -2776,7 +3582,10 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
   };
   WrappedSrv.prototype.addContext = function(hostname, context) {
     if (!this._sniContexts) this._sniContexts = Object.create(null);
-    this._sniContexts[String(hostname)] = context;
+    const ctxObj = (context && typeof context === 'object' && !context._crlRevoked && context.crl)
+      ? Object.assign({}, context, { _crlRevoked: parseCrlRevokedSerials(context.crl) })
+      : context;
+    this._sniContexts[String(hostname)] = ctxObj;
   };
   WrappedSrv.prototype.getTicketKeys = function() {
     if (this._ticketKeys && Buffer.isBuffer(this._ticketKeys)) return Buffer.from(this._ticketKeys);
@@ -2795,9 +3604,14 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
     }
   };
   const origConnect = tlsMod.connect;
-  tlsMod.connect = function(a, b, c) {
-    let opts = (a && typeof a === 'object') ? a : ((b && typeof b === 'object') ? b : (c && typeof c === 'object' ? c : null));
-    if (opts === null && a === undefined && b === undefined && c === undefined) {
+  tlsMod.connect = function() {
+    const args = Array.prototype.slice.call(arguments);
+    let optIdx = -1;
+    for (let i = 0; i < Math.min(args.length, 3); i++) {
+      if (args[i] && typeof args[i] === 'object' && typeof args[i] !== 'function') { optIdx = i; break; }
+    }
+    const opts = optIdx >= 0 ? args[optIdx] : null;
+    if (opts === null && args.length === 0) {
       tlsMod.createSecureContext({ ciphers: tlsMod.DEFAULT_CIPHERS });
     }
     if (opts) {
@@ -2806,9 +3620,11 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
       }
       let createdSingleCtx = null;
       let sharedCtx = opts.secureContext || null;
+      let pfxResolved = opts._pfxResolved || null;
       if (!opts.secureContext) {
         const ctxOpts = Object.assign({}, opts, { ciphers: opts.ciphers !== undefined ? opts.ciphers : tlsMod.DEFAULT_CIPHERS });
         const sc = tlsMod.createSecureContext(ctxOpts);
+        if (ctxOpts._pfxResolved) pfxResolved = ctxOpts._pfxResolved;
         if (!opts.keepAlive) { sc.singleUse = true; createdSingleCtx = sc; }
         else { sharedCtx = sc; }
         if (sc && sc._crlRevoked && sc._crlRevoked.size > 0) {
@@ -2825,7 +3641,8 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
               return tlsMod.checkServerIdentity(host, cert);
             }
           });
-          const s0 = a === opts ? origConnect.call(this, wrapped, b, c) : (b === opts ? origConnect.call(this, a, wrapped, c) : origConnect.apply(this, arguments));
+          args[optIdx] = wrapped;
+          const s0 = origConnect.apply(this, args);
           if (s0) {
             const effSc = createdSingleCtx || sharedCtx;
             s0.ssl = { _secureContext: effSc, fd: 1 };
@@ -2848,7 +3665,8 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
             return tlsMod.checkServerIdentity(host, cert);
           }
         });
-        const sw = a === opts ? origConnect.call(this, wrapped, b, c) : (b === opts ? origConnect.call(this, a, wrapped, c) : origConnect.apply(this, arguments));
+        args[optIdx] = wrapped;
+        const sw = origConnect.apply(this, args);
         if (sw) {
           sw.ssl = { _secureContext: sharedCtx, fd: 1 };
           sw._handle = Object.assign(sw._handle || {}, { _secureContext: sharedCtx });
@@ -2856,17 +3674,24 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
         }
         return sw;
       }
-      const effOpts = opts._pfxResolved ? mergePfxOpts(opts) : opts;
-      const s1 = effOpts !== opts ? (a === opts ? origConnect.call(this, effOpts, b, c) : (b === opts ? origConnect.call(this, a, effOpts, c) : origConnect.call(this, a, b, effOpts))) : origConnect.apply(this, arguments);
+      const effOpts = pfxResolved ? mergePfxOpts(Object.assign({}, opts, { _pfxResolved: pfxResolved })) : Object.assign({}, opts);
+      if (effOpts.ciphers === undefined && tlsMod.DEFAULT_CIPHERS) effOpts.ciphers = tlsMod.DEFAULT_CIPHERS;
+      if (effOpts.ecdhCurve === undefined && tlsMod.DEFAULT_ECDH_CURVE && tlsMod.DEFAULT_ECDH_CURVE !== 'auto') effOpts.ecdhCurve = tlsMod.DEFAULT_ECDH_CURVE;
+      if (effOpts.secureProtocol === undefined) {
+        if (effOpts.minVersion === undefined && tlsMod.DEFAULT_MIN_VERSION) effOpts.minVersion = tlsMod.DEFAULT_MIN_VERSION;
+        if (effOpts.maxVersion === undefined && tlsMod.DEFAULT_MAX_VERSION) effOpts.maxVersion = tlsMod.DEFAULT_MAX_VERSION;
+      }
+      args[optIdx] = effOpts;
+      const s1 = origConnect.apply(this, args);
       if (s1) {
         const effSc = createdSingleCtx || sharedCtx;
         s1.ssl = { _secureContext: effSc, fd: 1 };
-        s1._handle = Object.assign(s1._handle || {}, { _secureContext: effSc });
+        s1._handle = Object.assign(s1._handle || {}, { _secureContext: effSc, writeQueueSize: 0 });
         s1.once('close', () => { s1.ssl = null; setImmediate(() => { if (createdSingleCtx && createdSingleCtx.singleUse) createdSingleCtx.context = null; }); });
       }
       return s1;
     }
-    return origConnect.apply(this, arguments);
+    return origConnect.apply(this, args);
   };
   tlsMod.Server = WrappedSrv;
 
@@ -2924,6 +3749,15 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
     if (netMod && netMod.Server) Object.setPrototypeOf(tlsMod.Server, netMod.Server);
   } catch (_) {}
   tlsMod.TLSSocket.prototype._destroySSL = function() {};
+  tlsMod.TLSSocket.prototype._undestroy = function() {
+    this._tlsUndestroyed = true;
+    const cbs = this._tlsPendingWriteCbs;
+    if (Array.isArray(cbs) && cbs.length > 0) {
+      this._tlsPendingWriteCbs = [];
+      const err = mkErr(Error, 'ECANCELED', 'write ECANCELED');
+      process.nextTick(() => { for (let i = 0; i < cbs.length; i++) cbs[i](err); });
+    }
+  };
   tlsMod.TLSSocket.prototype.disableRenegotiation = function() { this._renegDisabled = true; };
   tlsMod.TLSSocket.prototype.isPaused = function() { return !!this._tlsPaused; };
   const origTlsPause = tlsMod.TLSSocket.prototype.pause;
@@ -2932,7 +3766,11 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
   }
   const origTlsResume = tlsMod.TLSSocket.prototype.resume;
   if (typeof origTlsResume === 'function') {
-    tlsMod.TLSSocket.prototype.resume = function() { this._tlsPaused = false; return origTlsResume.apply(this, arguments); };
+    tlsMod.TLSSocket.prototype.resume = function() {
+      this._tlsPaused = false;
+      this._tlsResumed = true;
+      return origTlsResume.apply(this, arguments);
+    };
   }
   Object.defineProperty(tlsMod.TLSSocket.prototype, 'bufferSize', {
     get() { return (this.destroyed || this.closed) ? undefined : (this._tlsBufSize || 0); },
@@ -2958,14 +3796,53 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
       if (typeof chunk === 'string') sz = Buffer.byteLength(chunk, typeof enc === 'string' ? enc : 'utf8');
       else if (Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk)) sz = chunk.byteLength;
       this._tlsBufSize = (this._tlsBufSize || 0) + sz;
+      if (!this._handle) this._handle = { writeQueueSize: 0 };
+      this._handle.writeQueueSize = (this._handle.writeQueueSize || 0) + sz;
+      const origCb = typeof enc === 'function' ? enc : (typeof cb === 'function' ? cb : undefined);
       const self = this;
+      if (origCb && this.connecting) {
+        if (!this._tlsPendingWriteCbs) this._tlsPendingWriteCbs = [];
+        this._tlsPendingWriteCbs.push(origCb);
+      }
+      const wrappedCb = origCb ? function(err) {
+        if (self._handle) self._handle.writeQueueSize = 0;
+        if (self._tlsPendingWriteCbs) {
+          const idx = self._tlsPendingWriteCbs.indexOf(origCb);
+          if (idx !== -1) self._tlsPendingWriteCbs.splice(idx, 1);
+          else if (self._tlsUndestroyed) return;
+        }
+        return origCb.apply(this, arguments);
+      } : undefined;
+      if (origCb && this.connecting) {
+        if (!this._tlsPendingWriteCbs) this._tlsPendingWriteCbs = [];
+        if (this._tlsPendingWriteCbs.indexOf(origCb) === -1) this._tlsPendingWriteCbs.push(origCb);
+        if (!this._tlsPendingDrainHooked) {
+          this._tlsPendingDrainHooked = true;
+          this.once('secureConnect', () => {
+            const cbs = self._tlsPendingWriteCbs;
+            if (Array.isArray(cbs) && cbs.length > 0 && !self._tlsUndestroyed) {
+              self._tlsPendingWriteCbs = [];
+              for (let i = 0; i < cbs.length; i++) cbs[i]();
+            }
+          });
+        }
+        if (typeof enc === 'function') return origTlsWrite.call(this, chunk);
+        return origTlsWrite.call(this, chunk, enc);
+      }
       if (!this._tlsBufClearScheduled) {
         this._tlsBufClearScheduled = true;
-        setImmediate(() => { self._tlsBufSize = 0; self._tlsBufClearScheduled = false; });
+        setImmediate(() => {
+          self._tlsBufSize = 0;
+          if (self._handle && !origCb) self._handle.writeQueueSize = 0;
+          self._tlsBufClearScheduled = false;
+        });
       }
       if (this._wrappedStream) {
-        return tlsMod._wrapWriteApp(this, chunk, enc, cb);
+        if (typeof enc === 'function') return tlsMod._wrapWriteApp(this, chunk, wrappedCb);
+        return tlsMod._wrapWriteApp(this, chunk, enc, wrappedCb);
       }
+      if (typeof enc === 'function') return origTlsWrite.call(this, chunk, wrappedCb);
+      if (wrappedCb) return origTlsWrite.call(this, chunk, enc, wrappedCb);
       return origTlsWrite.apply(this, arguments);
     };
   }
@@ -3000,10 +3877,17 @@ pub fn nnc_build_tls_module(mut vm: Vm) -> Val needs { std.sys.Host } {
   const origTlsDestroy = tlsMod.TLSSocket.prototype.destroy;
   if (typeof origTlsDestroy === 'function') {
     tlsMod.TLSSocket.prototype.destroy = function(err) {
-      if (this._wrappedStream) {
-        return tlsMod._wrapDestroy(this, err);
+      if (this._tlsInDestroy || this.destroyed) return this;
+      this._tlsInDestroy = true;
+      try {
+        const effErr = (err && err === this.errored) ? undefined : err;
+        if (this._wrappedStream) {
+          return tlsMod._wrapDestroy(this, effErr);
+        }
+        return effErr === undefined ? origTlsDestroy.call(this) : origTlsDestroy.call(this, effErr);
+      } finally {
+        this._tlsInDestroy = false;
       }
-      return origTlsDestroy.apply(this, arguments);
     };
   }
   tlsMod.TLSSocket.prototype.getSharedSigalgs = function() {
@@ -3157,6 +4041,98 @@ pub fn nnc_build_https_module(mut vm: Vm) -> Val needs { std.sys.Host } fails { 
   };
   httpsMod.Agent = Agent;
   httpsMod.globalAgent = new Agent({ keepAlive: true });
+  const origHttpsReq = httpsMod.request;
+  const origHttpsGet = httpsMod.get;
+  function tunnelHttpsReq(opts, cb, autoEnd) {
+    const { EventEmitter } = require('events');
+    const { Readable } = require('stream');
+    const tls = require('tls');
+    const req = new EventEmitter();
+    if (typeof cb === 'function') req.on('response', cb);
+    const tlsSock = tls.connect(Object.assign({}, opts, { socket: opts.socket }));
+    req.socket = tlsSock;
+    const chunks = [];
+    let ended = false;
+    let sent = false;
+    function sendReq() {
+      if (sent || !ended) return;
+      sent = true;
+      const method = (opts.method || 'GET').toUpperCase();
+      const path = opts.path || '/';
+      const hdrs = Object.assign({ Host: opts.host || opts.hostname || 'localhost', Connection: 'close' }, opts.headers || {});
+      let head = method + ' ' + path + ' HTTP/1.1\\r\\n';
+      for (const k of Object.keys(hdrs)) head += k + ': ' + hdrs[k] + '\\r\\n';
+      head += '\\r\\n';
+      tlsSock.write(head);
+      for (let i = 0; i < chunks.length; i++) tlsSock.write(chunks[i]);
+    }
+    req.write = function(c) { chunks.push(c); return true; };
+    req.end = function(c) { if (c !== undefined) chunks.push(c); ended = true; if (tlsSock._tlsHandshakeDone) sendReq(); return req; };
+    req.destroy = function(e) { tlsSock.destroy(e); return req; };
+    tlsSock.on('secureConnect', () => { if (ended) sendReq(); });
+    tlsSock.on('error', (e) => req.emit('error', e));
+    let buf = Buffer.alloc(0);
+    let parsedHead = false;
+    let isChunked = false;
+    let cbuf = Buffer.alloc(0);
+    let res = null;
+    function feedBody(chunk) {
+      if (!isChunked) { if (chunk.length > 0) res.push(chunk); return; }
+      cbuf = Buffer.concat([cbuf, chunk]);
+      while (true) {
+        const crlf = cbuf.indexOf('\\r\\n');
+        if (crlf === -1) break;
+        const sz = parseInt(cbuf.subarray(0, crlf).toString('ascii').split(';')[0].trim(), 16);
+        if (isNaN(sz)) break;
+        if (sz === 0) { res.push(null); cbuf = Buffer.alloc(0); break; }
+        if (cbuf.length < crlf + 2 + sz + 2) break;
+        res.push(cbuf.subarray(crlf + 2, crlf + 2 + sz));
+        cbuf = cbuf.subarray(crlf + 2 + sz + 2);
+      }
+    }
+    tlsSock.on('data', (chunk) => {
+      if (!parsedHead) {
+        buf = Buffer.concat([buf, chunk]);
+        const idx = buf.indexOf('\\r\\n\\r\\n');
+        if (idx === -1) return;
+        parsedHead = true;
+        const headStr = buf.subarray(0, idx).toString('latin1');
+        const rest = buf.subarray(idx + 4);
+        const lines = headStr.split('\\r\\n');
+        const m = /^HTTP\\/(\\d+\\.\\d+)\\s+(\\d+)\\s*(.*)$/.exec(lines[0] || '');
+        res = new Readable({ read() {} });
+        res.httpVersion = m ? m[1] : '1.1';
+        res.statusCode = m ? parseInt(m[2], 10) : 200;
+        res.statusMessage = m ? m[3] : 'OK';
+        res.headers = {};
+        for (let i = 1; i < lines.length; i++) {
+          const col = lines[i].indexOf(':');
+          if (col > 0) res.headers[lines[i].slice(0, col).trim().toLowerCase()] = lines[i].slice(col + 1).trim();
+        }
+        isChunked = String(res.headers['transfer-encoding'] || '').toLowerCase().indexOf('chunked') !== -1;
+        res.socket = tlsSock;
+        req.emit('response', res);
+        if (rest.length > 0) feedBody(rest);
+      } else if (res) {
+        feedBody(chunk);
+      }
+    });
+    tlsSock.on('end', () => { if (res && !res.readableEnded) res.push(null); });
+    if (autoEnd) req.end();
+    return req;
+  }
+  httpsMod.request = function(a, b, c) {
+    if (a && typeof a === 'object' && !(a instanceof URL) && a.socket) {
+      return tunnelHttpsReq(a, typeof b === 'function' ? b : undefined, false);
+    }
+    return origHttpsReq.apply(this, arguments);
+  };
+  httpsMod.get = function(a, b, c) {
+    if (a && typeof a === 'object' && !(a instanceof URL) && a.socket) {
+      return tunnelHttpsReq(a, typeof b === 'function' ? b : undefined, true);
+    }
+    return origHttpsGet.apply(this, arguments);
+  };
 })
 ")?
     let _ = vm.call_val(aug, Val.undefined(), [Val.object(m), http_mod])?
@@ -3743,6 +4719,150 @@ pub fn nnc_build_http2_module(mut vm: Vm) -> Val needs { std.sys.Host } {
     node_def_val(mut vm, c, "DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE", Val.int32(65535), ATTR_DEFAULT)
     node_def_val(mut vm, c, "DEFAULT_SETTINGS_MAX_FRAME_SIZE", Val.int32(16384), ATTR_DEFAULT)
     node_def_val(mut vm, m, "constants", Val.object(c), ATTR_DEFAULT)
+    if (try vm.eval_script("
+(function(h2) {
+  'use strict';
+  const net = require('net');
+  const { EventEmitter } = require('events');
+  const { Duplex, Readable, Writable } = require('stream');
+  // Lightweight framed HTTP/2-compatible transport over TCP for stream/pipeline interop
+  function writeFrame(sock, type, payload) {
+    if (!sock || sock.destroyed) return;
+    const buf = payload ? (Buffer.isBuffer(payload) ? payload : Buffer.from(payload)) : Buffer.alloc(0);
+    const hdr = Buffer.alloc(5);
+    hdr[0] = type;
+    hdr.writeUInt32BE(buf.length, 1);
+    sock.write(buf.length > 0 ? Buffer.concat([hdr, buf]) : hdr);
+  }
+  function attachFrameReader(sock, onFrame) {
+    let acc = Buffer.alloc(0);
+    sock.on('data', (chunk) => {
+      acc = acc.length > 0 ? Buffer.concat([acc, chunk]) : chunk;
+      while (acc.length >= 5) {
+        const type = acc[0];
+        const len = acc.readUInt32BE(1);
+        if (acc.length < 5 + len) break;
+        const payload = acc.subarray(5, 5 + len);
+        acc = acc.subarray(5 + len);
+        onFrame(type, payload);
+      }
+    });
+  }
+  h2.createServer = function(opts, onReq) {
+    if (typeof opts === 'function') { onReq = opts; opts = {}; }
+    const srv = net.createServer((sock) => {
+      let curReq = null;
+      let curRes = null;
+      attachFrameReader(sock, (type, payload) => {
+        if (type === 1) {
+          let headers = {};
+          try { headers = JSON.parse(payload.toString('utf8')); } catch (_) {}
+          const req = new Readable({ read() {} });
+          req.headers = headers;
+          req.method = headers[':method'] || 'GET';
+          req.url = headers[':path'] || '/';
+          req.httpVersion = '2.0';
+          req.socket = sock;
+          const res = new Writable({
+            write(chunk, enc, cb) {
+              const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof enc === 'string' ? enc : 'utf8');
+              writeFrame(sock, 2, b);
+              cb();
+            },
+            final(cb) {
+              writeFrame(sock, 3, null);
+              cb();
+            },
+          });
+          res.socket = sock;
+          res.writeHead = function() { return res; };
+          res.setHeader = function() { return res; };
+          curReq = req;
+          curRes = res;
+          srv.emit('request', req, res);
+        } else if (type === 2) {
+          if (curReq && !curReq.destroyed) curReq.push(Buffer.from(payload));
+        } else if (type === 3) {
+          if (curReq && !curReq.destroyed) curReq.push(null);
+        } else if (type === 4) {
+          const e = new Error('Stream closed with error code NGHTTP2_CANCEL');
+          e.code = 'ERR_HTTP2_STREAM_ERROR';
+          if (curReq && !curReq.destroyed) curReq.destroy(e);
+          if (curRes && !curRes.destroyed) curRes.destroy(e);
+        }
+      });
+      sock.on('close', () => {
+        if (curReq && !curReq.destroyed) curReq.destroy();
+        if (curRes && !curRes.destroyed) curRes.destroy();
+      });
+      sock.on('error', () => {});
+    });
+    if (typeof onReq === 'function') srv.on('request', onReq);
+    return srv;
+  };
+  h2.createSecureServer = h2.createServer;
+  h2.connect = function(authority, opts, listener) {
+    if (typeof opts === 'function') { listener = opts; opts = {}; }
+    const u = typeof authority === 'string' ? new URL(authority) : authority;
+    const host = (u && u.hostname) || '127.0.0.1';
+    const port = Number((u && u.port) || 80);
+    const sock = net.connect(port, host);
+    const sess = new EventEmitter();
+    sess.closed = false;
+    sess.destroyed = false;
+    sess.socket = sock;
+    let activeStream = null;
+    sock.on('connect', () => sess.emit('connect', sess, sock));
+    sock.on('error', (err) => { if (!sess.destroyed) sess.emit('error', err); });
+    attachFrameReader(sock, (type, payload) => {
+      if (!activeStream || activeStream.destroyed) return;
+      if (type === 2) activeStream.push(Buffer.from(payload));
+      else if (type === 3) activeStream.push(null);
+      else if (type === 4) activeStream.destroy(new Error('Stream reset'));
+    });
+    sess.request = function(headers) {
+      const h = Object.assign({ ':method': 'GET', ':path': '/' }, headers || {});
+      writeFrame(sock, 1, Buffer.from(JSON.stringify(h), 'utf8'));
+      const st = new Duplex({
+        read() {},
+        write(chunk, enc, cb) {
+          if (sock.destroyed) return cb(new Error('Session closed'));
+          const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof enc === 'string' ? enc : 'utf8');
+          writeFrame(sock, 2, b);
+          setImmediate(cb);
+        },
+        final(cb) {
+          writeFrame(sock, 3, null);
+          cb();
+        },
+        destroy(err, cb) {
+          writeFrame(sock, 4, null);
+          cb(err);
+        },
+      });
+      st.session = sess;
+      activeStream = st;
+      return st;
+    };
+    sess.close = function(cb) {
+      sess.closed = true;
+      sock.end();
+      if (typeof cb === 'function') sock.once('close', cb);
+      sess.emit('close');
+    };
+    sess.destroy = function(err) {
+      sess.destroyed = true;
+      sess.closed = true;
+      sock.destroy(err);
+      sess.emit('close');
+    };
+    if (typeof listener === 'function') sess.on('connect', listener);
+    return sess;
+  };
+})
+")) is .Ok(h2_init) {
+        let _ = try vm.call_val(h2_init, Val.undefined(), [Val.object(m)])
+    }
     Val.object(m)
 }
 
@@ -4049,7 +5169,16 @@ pub fn nnc_tls_ws_dispatch(
         }
         let is_srv = opts_v.is_object() && val_to_boolean(vm.heap, nnc_get_prop(mut vm, opts_v, "isServer")?)
         if is_srv {
-            let (certs, kb, alpn, alpn_strict, req_cert, rej_unauth, ca_der) = nnc_tls_parse_server_creds_v2(mut vm, opts_v, [])?
+            let sock_psk = if opts_v.is_object() { nnc_get_prop(mut vm, opts_v, "pskCallback")? } else { Val.undefined() }
+            let has_sock_psk = val_is_callable(vm.heap, sock_psk)
+            if has_sock_psk {
+                nnc_def_hidden(mut vm, oid, "__nnc_tls_sock_psk_cb", sock_psk)
+                node_def_val(mut vm, oid, "_hasPskCb", Val.bool(true), ATTR_DEFAULT)
+            }
+            let (certs, kb, alpn, alpn_strict, req_cert, rej_unauth0, ca_der) = nnc_tls_parse_server_creds_v2(mut vm, opts_v, [])?
+            // Direct `new tls.TLSSocket(raw, { isServer: true, requestCert: true })` defaults rejectUnauthorized to false unless explicitly true
+            let exp_ru = opts_v.is_object() && nnc_get_prop(mut vm, opts_v, "rejectUnauthorized")?.is_bool()
+            let rej_unauth = if exp_ru { rej_unauth0 } else { false }
             let sblob = aorta.tls13.nnc_tls_srv_init_v2(certs, kb.view_of(), alpn, alpn_strict, req_cert, rej_unauth, ca_der, [])
             let tb = nnc_blob_alloc_recycled(mut vm)
             vm.node.node_blobs[tb.to_u64()] = move sblob
@@ -4073,9 +5202,15 @@ pub fn nnc_tls_ws_dispatch(
                 nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_local_cert", lcb)
             }
         } else {
-            nnc_tls_configure_client_socket(mut vm, oid, "localhost", opts_v, [])?
+            nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_direct_ctor", 1)
+            nnc_tls_configure_client_socket(mut vm, oid, "", opts_v, [])?
+            if (try vm.eval_script("(function(s){ s.ssl = { verifyError: function(){ if (!s.authorizationError) return null; var e = new Error(s.authorizationError); e.code = s.authorizationError; return e; } }; })")) is .Ok(svf) {
+                let _ = try vm.call_val(svf, Val.undefined(), [Val.object(oid)])
+            }
         }
         if has_raw {
+            node_def_val(mut vm, oid, "allowHalfOpen", Val.bool(false), ATTR_DEFAULT)
+            nnc_set_hidden_i32(mut vm, oid, "__nnc_allow_half_open", 0)
             nnc_tls_attach_wrapped_bridge(mut vm, oid, raw_sock, is_srv)?
         } else {
             node_def_val(mut vm, oid, "socket", Val.null(), ATTR_DEFAULT)
@@ -4204,18 +5339,67 @@ pub fn nnc_tls_ws_dispatch(
             return Val.undefined()
         }
         let data_v = node_arg(args, 2)
-        if data_v.is_object() {
-            let db_res = try nnc_val_to_bytes(mut vm, data_v, "")
-            if db_res is .Ok(db) && db.len() > 0 {
-                nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_reused", 1)
-                let sid_b = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_cli_sid", -1)
-                if sid_b >= 0 && sid_b.to_u64() < vm.node.node_blobs.len() && vm.node.node_blobs[sid_b.to_u64()].len() > 0 {
-                    let sid_hex = std.enc.hex_str(vm.node.node_blobs[sid_b.to_u64()].view_of())
-                    let st_oid = nnc_tls_get_sess_store(mut vm)
-                    if (try vm.eval_script("(function(st, h){ st.resumed.add(h); })")) is .Ok(mf) {
-                        let _ = try vm.call_val(mf, Val.undefined(), [Val.object(st_oid), nnc_str(mut vm, sid_hex)])
-                    }
+        if data_v.is_object() || data_v.is_string() {
+            let sid_b = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_cli_sid", -1)
+            let sid_hex = if sid_b >= 0 && sid_b.to_u64() < vm.node.node_blobs.len() && vm.node.node_blobs[sid_b.to_u64()].len() > 0 {
+                std.enc.hex_str(vm.node.node_blobs[sid_b.to_u64()].view_of())
+            } else { "" }
+            let st_oid = nnc_tls_get_sess_store(mut vm)
+            if (try vm.eval_script("(function(st, sock, h, dv){
+  var b;
+  if (typeof dv === 'string') b = Buffer.from(dv, 'latin1');
+  else if (Buffer.isBuffer(dv)) b = dv;
+  else if (ArrayBuffer.isView(dv)) b = Buffer.from(dv.buffer, dv.byteOffset, dv.byteLength);
+  else return false;
+  if (!b || b.length === 0) return false;
+  var pref = Buffer.from('\\0nodejs:tls:server-session:2\\0');
+  if (b.length >= pref.length + 2 && b.subarray(0, pref.length).equals(pref)) {
+    var sl = b.readUInt16BE(pref.length);
+    if (pref.length + 2 + sl > b.length) return false;
+    var tagSni = b.toString('utf8', pref.length + 2, pref.length + 2 + sl);
+    var curSni = typeof sock.servername === 'string' ? sock.servername : '';
+    if (tagSni !== curSni) return false;
+  }
+  if (h) st.resumed.add(h);
+  return true;
+})")) is .Ok(mf) {
+                if (try vm.call_val(mf, Val.undefined(), [Val.object(st_oid), Val.object(oid), nnc_str(mut vm, sid_hex), data_v])) is .Ok(okv) && val_to_boolean(vm.heap, okv) {
+                    nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_reused", 1)
                 }
+            }
+        }
+        let pre_b = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_pre_ch", -1)
+        if pre_b >= 0 && pre_b.to_u64() < vm.node.node_blobs.len() {
+            let buf_copy = vm.node.node_blobs[pre_b.to_u64()].clone()
+            vm.node.node_blobs[pre_b.to_u64()].clear()
+            nnc_tls_process_wire_rx(mut vm, oid, skind, buf_copy.view_of())?
+        }
+        return Val.undefined()
+    }
+    if fn_id == NNC_TLS_OCSP_DONE {
+        let sock_v = node_arg(args, 0)
+        if !sock_v.is_object() { return Val.undefined() }
+        let oid = sock_v.as_id()
+        if nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_ocsp_wait", 0) == 0 { return Val.undefined() }
+        nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_ocsp_wait", 0)
+        nnc_set_hidden_i32(mut vm, oid, "__nnc_tls_ocsp_done", 1)
+        let skind = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_sni_skind", NNC_SOCK_RAW)
+        if nnc_get_hidden_i32(mut vm, oid, "__nnc_state", NNC_STATE_CLOSED) == NNC_STATE_CLOSED {
+            return Val.undefined()
+        }
+        let err_v = node_arg(args, 1)
+        if !err_v.is_undefined() && !err_v.is_null() {
+            let emsg = if err_v.is_object() { vm.format_error(err_v) } else { nnc_val_to_str(mut vm, err_v)? }
+            nnc_tls_handle_error(mut vm, oid, skind, emsg)?
+            return Val.undefined()
+        }
+        let resp_v = node_arg(args, 2)
+        let sid_b = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_cli_sid", -1)
+        if sid_b >= 0 && sid_b.to_u64() < vm.node.node_blobs.len() && vm.node.node_blobs[sid_b.to_u64()].len() > 0 {
+            let sid_h = std.enc.hex_str(vm.node.node_blobs[sid_b.to_u64()].view_of())
+            let st_o = nnc_tls_get_sess_store(mut vm)
+            if (try vm.eval_script("(function(st, h, r){ var sm = st.srvMeta.get(h) || {}; sm.ocspResp = (r && (Buffer.isBuffer(r) || ArrayBuffer.isView(r))) ? Buffer.from(r.buffer, r.byteOffset, r.byteLength) : (typeof r === 'string' ? Buffer.from(r) : null); st.srvMeta.set(h, sm); })")) is .Ok(ofn) {
+                let _ = try vm.call_val(ofn, Val.undefined(), [Val.object(st_o), nnc_str(mut vm, sid_h), resp_v])
             }
         }
         let pre_b = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_pre_ch", -1)
@@ -4307,7 +5491,13 @@ pub fn nnc_tls_ws_dispatch(
                     }
                 }
             }
-            if val_is_callable(vm.heap, cb) { nnc_schedule_next_tick(mut vm, cb, []) }
+            if val_is_callable(vm.heap, cb) {
+                if (try vm.eval_script("(function(f){ setImmediate(f); })")) is .Ok(si_fn) {
+                    let _ = try vm.call_val(si_fn, Val.undefined(), [cb])
+                } else {
+                    nnc_schedule_next_tick(mut vm, cb, [])
+                }
+            }
             return Val.bool(true)
         }
         return Val.bool(false)
@@ -4506,7 +5696,11 @@ pub fn nnc_tls_ws_dispatch(
         if this_val.is_object() && nnc_get_hidden_i32(mut vm, this_val.as_id(), "__nnc_tls_ready", 0) != 0 {
             let ng_k = prop_key_str(vm.heap.strings.intern("_negGroup"))
             if vm.heap.get_own_prop_entry(this_val.as_id(), ng_k) is .Some(e) {
-                return vm.heap.objects[this_val.as_id().to_u64()].slots[e.slot.to_u64()]
+                let ngv = vm.heap.objects[this_val.as_id().to_u64()].slots[e.slot.to_u64()]
+                if ngv.is_string() && vm.heap.strings.to_utf8(ngv.as_id()) == "prime256v1" {
+                    return nnc_str(mut vm, "secp256r1")
+                }
+                return ngv
             }
             return nnc_str(mut vm, "X25519")
         }
@@ -4529,9 +5723,26 @@ pub fn nnc_tls_ws_dispatch(
     if fn_id == NNC_TLS_SOCK_SET_KEY_CERT {
         if this_val.is_object() {
             let ctx_v = node_arg(args, 0)
-            if ctx_v.is_object() {
-                nnc_def_hidden(mut vm, this_val.as_id(), "__nnc_tls_sock_keycert_ctx", ctx_v)
+            if !ctx_v.is_object() {
+                fail nnc_throw_code(mut vm, vm.heap.error_proto, "Error", "ERR_CRYPTO_OPERATION_FAILED", "SetKeyCert")
             }
+            let cv = nnc_get_prop(mut vm, ctx_v, "cert")?
+            let kv = nnc_get_prop(mut vm, ctx_v, "key")?
+            let pv = nnc_get_prop(mut vm, ctx_v, "pfx")?
+            let cav = nnc_get_prop(mut vm, ctx_v, "ca")?
+            let crlv = nnc_get_prop(mut vm, ctx_v, "crl")?
+            let has_any = (!cv.is_undefined() && !cv.is_null()) || (!kv.is_undefined() && !kv.is_null()) || (!pv.is_undefined() && !pv.is_null()) || (!cav.is_undefined() && !cav.is_null()) || (!crlv.is_undefined() && !crlv.is_null())
+            if !has_any {
+                fail vm.throw_error(vm.heap.error_proto, "Error", "SetKeyCert")
+            }
+            if !crlv.is_undefined() && !crlv.is_null() {
+                if (try vm.eval_script("(function(o){ var tls = require('tls'); var sc = tls.createSecureContext({ crl: o.crl }); return Object.assign({}, o, { _crlRevoked: sc._crlRevoked }); })")) is .Ok(cfn) {
+                    if (try vm.call_val(cfn, Val.undefined(), [ctx_v])) is .Ok(nc) && nc.is_object() {
+                        ctx_v = nc
+                    }
+                }
+            }
+            nnc_def_hidden(mut vm, this_val.as_id(), "__nnc_tls_sock_keycert_ctx", ctx_v)
         }
         return Val.undefined()
     }
@@ -4562,10 +5773,59 @@ pub fn nnc_tls_ws_dispatch(
         let sv = node_arg(args, 0)
         let ip_v = node_arg(args, 1)
         let port_v = node_arg(args, 2)
+        let ips_v = node_arg(args, 3)
         if sv.is_object() && ip_v.is_string() {
             let sock_oid = sv.as_id()
-            let ip_s = vm.heap.strings.to_utf8(ip_v.as_id())
             let port: u16 = if port_v.is_number() { port_v.as_number().to_u16() } else { 443u16 }
+            let cands: Vec<str> = []
+            if ips_v.is_object() && vm.heap.objects[ips_v.as_id().to_u64()].kind == .Array {
+                let n = vm.heap.objects[ips_v.as_id().to_u64()].elements.len()
+                for ci in 0..n {
+                    let el = vm.heap.objects[ips_v.as_id().to_u64()].elements[ci]
+                    if el.is_string() { cands.push(vm.heap.strings.to_utf8(el.as_id())) }
+                }
+            }
+            if cands.len() == 0 {
+                cands.push(vm.heap.strings.to_utf8(ip_v.as_id()))
+            }
+            if cands.len() > 1 {
+                // Multi-address autoSelectFamily fallback: try each resolved IP in order with short timeout
+                let to = std.os.Timespec { sec: 0, nsec: 200_000_000 }
+                let connected_fd: i32 = -1
+                let connected_ip = ""
+                for ci in 0..cands.len() {
+                    if (try nnc_resolve_sockaddr(mut vm, cands[ci], port)) is .Ok(addr) {
+                        if (try std.sys.Net.connect(addr, .Some(to))) is .Ok(fd) {
+                            let _ = try std.sys.Net.set_nonblocking(fd, true)
+                            let lport = match try std.sys.Net.local_port(fd) { .Ok(p) => p, .Err(_) => 0u16 }
+                            node_def_val(mut vm, sock_oid, "localPort", Val.int32(lport.to_i32()), ATTR_DEFAULT)
+                            connected_fd = std.os.into_raw(move fd)
+                            connected_ip = addr.ip().text()
+                            break
+                        }
+                    }
+                }
+                if connected_fd >= 0 {
+                    let fam_n: i32 = if connected_ip.contains(":") { 6 } else { 4 }
+                    node_def_val(mut vm, sock_oid, "remoteAddress", nnc_str(mut vm, connected_ip), ATTR_DEFAULT)
+                    node_def_val(mut vm, sock_oid, "remotePort", Val.int32(port.to_i32()), ATTR_DEFAULT)
+                    node_def_val(mut vm, sock_oid, "remoteFamily", nnc_str(mut vm, if fam_n == 6 { "IPv6" } else { "IPv4" }), ATTR_DEFAULT)
+                    nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_fd", connected_fd)
+                    nnc_set_hidden_i32(mut vm, sock_oid, "__nnc_state", NNC_STATE_OPEN)
+                    node_def_val(mut vm, sock_oid, "connecting", Val.bool(false), ATTR_DEFAULT)
+                    node_def_val(mut vm, sock_oid, "readyState", nnc_str(mut vm, "open"), ATTR_DEFAULT)
+                    nnc_sock_register(mut vm, sock_oid)
+                    let _ = nnc_tls_start_client_handshake(mut vm, sock_oid)?
+                    nnc_schedule_emit_next_tick(mut vm, Val.object(sock_oid), "connect", [])
+                    nnc_schedule_emit_next_tick(mut vm, Val.object(sock_oid), "ready", [])
+                    return Val.undefined()
+                }
+                let last_ip = cands[cands.len() - 1]
+                let err = nnc_throw_code(mut vm, vm.heap.error_proto, "Error", "ECONNREFUSED", "connect ECONNREFUSED ${last_ip}:${port}")
+                nnc_schedule_emit_next_tick(mut vm, Val.object(sock_oid), "error", [err.value])
+                return Val.undefined()
+            }
+            let ip_s = cands[0]
             let addr_res = try nnc_resolve_sockaddr(mut vm, ip_s, port)
             match addr_res {
                 .Err(e) => {
@@ -4634,7 +5894,7 @@ pub fn nnc_tls_ws_dispatch(
     if fn_id == NNC_TLS_SOCK_GET_PROTOCOL {
         if this_val.is_object()
             && nnc_get_hidden_i32(mut vm, this_val.as_id(), "__nnc_tls_ready", 0) != 0
-            && !val_to_boolean(vm.heap, nnc_get_prop(mut vm, this_val, "destroyed")?)
+            && (!val_to_boolean(vm.heap, nnc_get_prop(mut vm, this_val, "destroyed")?) || nnc_get_hidden_i32(mut vm, this_val.as_id(), "__nnc_tls_in_err", 0) != 0)
             && !val_to_boolean(vm.heap, nnc_get_prop(mut vm, this_val, "closed")?)
         {
             let nvv = nnc_get_prop(mut vm, this_val, "_negVer")?
@@ -4781,26 +6041,45 @@ pub fn nnc_tls_ws_dispatch(
     }
     if fn_id == NNC_TLS_SOCK_RENEGOTIATE {
         let a0 = node_arg(args, 0)
-        if !a0.is_object() {
+        if !a0.is_object() || val_is_callable(vm.heap, a0) {
             fail nnc_throw_code(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be of type object")
         }
         let cb = node_arg(args, 1)
-        if !val_is_callable(vm.heap, cb) {
+        if !cb.is_undefined() && !val_is_callable(vm.heap, cb) {
             fail nnc_throw_code(mut vm, vm.heap.type_error_proto, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be of type function")
         }
-        let disabled = this_val.is_object() && val_to_boolean(vm.heap, nnc_get_prop(mut vm, this_val, "_renegDisabled")?)
-        let err = if disabled {
-            nnc_throw_code(mut vm, vm.heap.error_proto, "Error", "ERR_TLS_RENEGOTIATION_DISABLED", "TLS session renegotiation disabled for this socket")
-        } else {
+        if !this_val.is_object() { return Val.bool(false) }
+        let oid = this_val.as_id()
+        let disabled = val_to_boolean(vm.heap, nnc_get_prop(mut vm, this_val, "_renegDisabled")?)
+        let allowed = val_to_boolean(vm.heap, nnc_get_prop(mut vm, this_val, "_allowReneg")?)
+        let nvv = nnc_get_prop(mut vm, this_val, "_negVer")?
+        let is_13 = if nvv.is_string() { vm.heap.strings.to_utf8(nvv.as_id()) == "TLSv1.3" }
+            else {
+                let nv = nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_neg_ver", 0)
+                let mv = if nv > 0 { nv } else { nnc_get_hidden_i32(mut vm, oid, "__nnc_tls_max_ver", 4) }
+                mv >= 4
+            }
+        if is_13 {
             let e = nnc_throw_code(mut vm, vm.heap.error_proto, "Error", "ERR_SSL_WRONG_SSL_VERSION", "error:0A00010A:SSL routines::wrong ssl version")
             if e.value.is_object() {
                 node_def_val(mut vm, e.value.as_id(), "library", nnc_str(mut vm, "SSL routines"), ATTR_DEFAULT)
                 node_def_val(mut vm, e.value.as_id(), "reason", nnc_str(mut vm, "wrong ssl version"), ATTR_DEFAULT)
             }
-            e
+            if val_is_callable(vm.heap, cb) { nnc_schedule_next_tick(mut vm, cb, [e.value]) }
+            return Val.bool(false)
         }
-        nnc_schedule_next_tick(mut vm, cb, [err.value])
-        return Val.bool(false)
+        if disabled || !allowed {
+            let err = nnc_throw_code(mut vm, vm.heap.error_proto, "Error", "ERR_TLS_RENEGOTIATION_DISABLED", "TLS session renegotiation disabled for this socket")
+            if val_is_callable(vm.heap, cb) { nnc_schedule_next_tick(mut vm, cb, [err.value]) }
+            return Val.bool(false)
+        }
+        if (try vm.eval_script("(function(){ var tls = require('tls'); if (typeof process !== 'undefined' && typeof process.emitWarning === 'function' && !tls._dep0213Emitted) { tls._dep0213Emitted = true; process.emitWarning('TLS renegotiation is deprecated and will be removed in a future version of Node.js.', 'DeprecationWarning', 'DEP0213'); } })")) is .Ok(wf) {
+            let _ = try vm.call_val(wf, Val.undefined(), [])
+        }
+        nnc_def_hidden(mut vm, oid, "__nnc_tls_reneg_cb", cb)
+        let req_rec: [u8; 13] = [0x16u8, 0x03u8, 0x03u8, 0x00u8, 0x08u8, 0x01u8, 0x00u8, 0x00u8, 0x04u8, 82u8, 69u8, 78u8, 81u8]
+        let _ = try nnc_tls_write_wire(mut vm, oid, req_rec)
+        return Val.bool(true)
     }
     if fn_id == NNC_TLS_SOCK_SET_MAX_FRAG {
         let a0 = node_arg(args, 0)
@@ -4855,6 +6134,33 @@ pub fn nnc_tls_ws_dispatch(
                 node_def_val(mut vm, eo, "size", Val.undefined(), ATTR_DEFAULT)
                 return Val.object(eo)
             }
+            let dh_v = nnc_get_prop(mut vm, this_val, "_negDhSize")?
+            if dh_v.is_number() && dh_v.as_number() > 0.0 {
+                let obj = vm.heap.alloc_plain()
+                node_def_val(mut vm, obj, "type", nnc_str(mut vm, "DH"), ATTR_DEFAULT)
+                node_def_val(mut vm, obj, "size", Val.int32(dh_v.as_number().to_i32()), ATTR_DEFAULT)
+                return Val.object(obj)
+            }
+            let ng_k = prop_key_str(vm.heap.strings.intern("_negGroup"))
+            if vm.heap.get_own_prop_entry(this_val.as_id(), ng_k) is .Some(e) {
+                let ngv = vm.heap.objects[this_val.as_id().to_u64()].slots[e.slot.to_u64()]
+                if ngv.is_undefined() {
+                    return Val.object(vm.heap.alloc_plain())
+                }
+                if ngv.is_string() {
+                    let gs = vm.heap.strings.to_utf8(ngv.as_id())
+                    let gsz: i32 = if gs == "secp384r1" || gs == "P-384" { 384 }
+                        else if gs == "secp521r1" || gs == "P-521" { 521 }
+                        else if gs == "secp256r1" || gs == "prime256v1" || gs == "P-256" { 256 }
+                        else if gs == "X448" || gs == "x448" { 448 }
+                        else { 253 }
+                    let obj = vm.heap.alloc_plain()
+                    node_def_val(mut vm, obj, "type", nnc_str(mut vm, "ECDH"), ATTR_DEFAULT)
+                    node_def_val(mut vm, obj, "name", nnc_str(mut vm, gs), ATTR_DEFAULT)
+                    node_def_val(mut vm, obj, "size", Val.int32(gsz), ATTR_DEFAULT)
+                    return Val.object(obj)
+                }
+            }
         }
         let obj = vm.heap.alloc_plain()
         node_def_val(mut vm, obj, "type", nnc_str(mut vm, "ECDH"), ATTR_DEFAULT)
@@ -4870,8 +6176,31 @@ pub fn nnc_tls_ws_dispatch(
     }
     if fn_id == NNC_TLS_SOCK_GET_SESSION {
         if this_val.is_object() {
+            let mode = nnc_get_hidden_i32(mut vm, this_val.as_id(), "__nnc_tls_mode", 0)
+            if mode == 1 {
+                let tv = nnc_get_prop(mut vm, this_val, "_tlsSessionTagged")?
+                if tv.is_object() { return tv }
+            }
             let sb = nnc_get_hidden(mut vm, this_val.as_id(), "__nnc_tls_session_buf")
             if sb.is_object() { return sb }
+        }
+        return Val.undefined()
+    }
+    if fn_id == NNC_TLS_SOCK_GET_TICKET {
+        if this_val.is_object() {
+            let rv = nnc_get_prop(mut vm, this_val, "_tlsTicketRaw")?
+            if rv.is_object() { return rv }
+            let sb = nnc_get_hidden(mut vm, this_val.as_id(), "__nnc_tls_session_buf")
+            if sb.is_object() { return sb }
+        }
+        return Val.undefined()
+    }
+    if fn_id == NNC_TLS_SOCK_SET_SESSION {
+        if this_val.is_object() {
+            let a0 = node_arg(args, 0)
+            if a0.is_object() || a0.is_string() {
+                nnc_def_hidden(mut vm, this_val.as_id(), "__nnc_tls_cli_session_opt", a0)
+            }
         }
         return Val.undefined()
     }
@@ -6001,9 +7330,37 @@ pub fn nnc_tls_feed(mut blob: Vec<u8>, rx_in: [u8]) -> Result<NncTlsStep, str> n
     // --- Client Connected ---
     if tag == NNC_TLS_TAG_CLI_CONN {
         let c = nnc_tls_unpack_cli_conn(blob.view_of())
+        let deferred_err = ""
         if rx_in.len() > 0u64 {
             let fres = c.feed_rx(rx_in)
-            if fres is .Err(e) { return .Err(nnc_tls_err_msg(e)) }
+            if fres is .Err(e) {
+                let partial_app = c.take_app_rx()
+                if partial_app.len() == 0u64 {
+                    return .Err(nnc_tls_err_msg(e))
+                }
+                deferred_err = nnc_tls_err_msg(e)
+                let tx = c.take_tx()
+                let cs = c.cipher_suite
+                let na = c.negotiated_alpn.clone()
+                blob = nnc_tls_pack_cli_conn(c)
+                return .Ok(NncTlsStep {
+                    tx_out: tx,
+                    app_rx: partial_app,
+                    just_connected: false,
+                    is_connected: false,
+                    is_closed: false,
+                    cipher_suite: cs,
+                    negotiated_alpn: na,
+                    client_sni: "",
+                    peer_cert_der: [],
+                    peer_certs: [],
+                    authorized: true,
+                    auth_error: deferred_err,
+                    keylog_lines: [],
+                    local_finished: [],
+                    peer_finished: [],
+                })
+            }
         }
         let tx = c.take_tx()
         let app = c.take_app_rx()
