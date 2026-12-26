@@ -68,7 +68,7 @@ def parse_test_meta(test_file: str) -> tuple[list[str], bool]:
             for tok in shlex.split(m.group(1)):
                 if tok == "--expose-internals":
                     is_internal = True
-                elif tok.startswith("-"):
+                else:
                     flags.append(tok)
         except ValueError:
             pass
