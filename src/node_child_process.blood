@@ -510,9 +510,16 @@ priv fn nnc_cp_alloc_buf_pooled(mut vm: Vm, data: [u8]) -> u32 needs { std.sys.H
 
 priv fn nnc_cp_oproto_clean(mut vm: Vm) -> bool {
     let op_shape = vm.heap.objects[vm.heap.object_proto.to_u64()].shape_id
+    let is_dict = op_shape != SHAPE_EMPTY && vm.heap.shapes.shapes[op_shape.to_u64()].parent == NO_SHAPE
     let ck = vm.heap.strings.intern("__nnc_cp_clean_op_shape__")
+    let ek = vm.heap.strings.intern("__nnc_cp_clean_op_epoch__")
     if vm.node.builtin_cache.lookup(ck) is .Some(v) && v.is_int32() && v.as_int32().to_u32() == op_shape {
-        return true
+        if !is_dict {
+            return true
+        }
+        if vm.node.builtin_cache.lookup(ek) is .Some(ev) && ev.is_int32() && ev.as_int32().to_u32() == vm.heap.dict_epoch {
+            return true
+        }
     }
     let names: [str; 15] = [
         "uid", "gid", "shell", "argv0", "cwd", "timeout", "killSignal",
@@ -526,6 +533,9 @@ priv fn nnc_cp_oproto_clean(mut vm: Vm) -> bool {
         }
     }
     vm.node.builtin_cache.insert(ck, Val.int32(op_shape.to_i32()))
+    if is_dict {
+        vm.node.builtin_cache.insert(ek, Val.int32(vm.heap.dict_epoch.to_i32()))
+    }
     true
 }
 
@@ -584,7 +594,7 @@ pub fn nnc_cp_format_output(mut vm: Vm, text: str, enc: str) -> Val needs { std.
     nnc_encode_bytes(mut vm, std.bytes.of_str(text).view_of(), nnc_str(mut vm, le))?
 }
 
-fn nnc_cp_format_bytes_move(mut vm: Vm, move data: Vec<u8>, enc: str) -> Val needs { std.sys.Host } fails { JsThrow } {
+priv fn nnc_cp_format_bytes_move(mut vm: Vm, move data: Vec<u8>, enc: str) -> Val needs { std.sys.Host } fails { JsThrow } {
     if enc.len() == 0 || enc == "buffer" {
         if data.len() < 4096 {
             return Val.object(nnc_cp_alloc_buf_pooled(mut vm, data.view_of()))
@@ -808,84 +818,110 @@ pub fn nnc_cp_run_sync_core(
             if timeout_ms == 0 && max_buf >= 1024 * 1024 {
                 let is_raw_buf_enc = enc.len() == 0 || enc == "buffer"
                 let scratch_vec = std.mem.take(mut vm.node.io_read_scratch)
-                let tmp = std.bytes.Bytes.from_vec(move scratch_vec)
-                tmp.clear()
-                if tmp.cap() < 512 { tmp.reserve(512) }
-                if is_raw_buf_enc {
-                    if !out_eof {
-                        loop {
-                            match try std.sys.IoChild.read_stdout_some(mut child, mut tmp) {
-                                .Ok(n) => {
-                                    if n == 0 { out_eof = true; break }
-                                    if tmp.len() > max_buf {
+                let out_buf = std.bytes.Bytes.from_vec(move scratch_vec)
+                out_buf.clear()
+                if out_buf.cap() < 512 { out_buf.reserve(512) }
+                let err_buf = std.bytes.Bytes.new()
+
+                if !out_eof && !err_eof {
+                    // Interleaved dual-pipe drain so >64 KB on stderr (or stdout) never deadlocks
+                    // while keeping zero extra allocations when stderr stays empty.
+                    let out_wait_ns: u64 = 500_000u64
+                    let err_wait_ns: u64 = 200_000u64
+                    while !out_eof && !err_eof && !maxbuf_exceeded {
+                        let got_out = false
+                        let got_err = false
+                        match try std.sys.IoChild.read_stdout_within(mut child, mut out_buf, out_wait_ns) {
+                            .Ok(n) => {
+                                if n == 0 {
+                                    out_eof = true
+                                } else {
+                                    got_out = true
+                                    if out_buf.len() > max_buf {
                                         maxbuf_exceeded = true
                                         let _ = try std.sys.Process.kill(real_pid.to_u64(), kill_sig)
                                         break
                                     }
                                 }
-                                .Err(_) => { out_eof = true; break }
+                            }
+                            .Err(e) => {
+                                if !(e.kind is .TimedOut) { out_eof = true }
                             }
                         }
-                        fast_so_v = Val.object(nnc_cp_alloc_buf_pooled(mut vm, tmp.view_of()))
-                    }
-                    tmp.clear()
-                    if !maxbuf_exceeded && !err_eof {
-                        loop {
-                            match try std.sys.IoChild.read_stderr_some(mut child, mut tmp) {
+                        if !err_eof && !maxbuf_exceeded {
+                            let ew: u64 = if got_out { 1_000u64 } else { err_wait_ns }
+                            match try std.sys.IoChild.read_stderr_within(mut child, mut err_buf, ew) {
                                 .Ok(n) => {
-                                    if n == 0 { err_eof = true; break }
-                                    if tmp.len() > max_buf {
-                                        maxbuf_exceeded = true
-                                        let _ = try std.sys.Process.kill(real_pid.to_u64(), kill_sig)
-                                        break
+                                    if n == 0 {
+                                        err_eof = true
+                                    } else {
+                                        got_err = true
+                                        if err_buf.len() > max_buf {
+                                            maxbuf_exceeded = true
+                                            let _ = try std.sys.Process.kill(real_pid.to_u64(), kill_sig)
+                                            break
+                                        }
                                     }
                                 }
-                                .Err(_) => { err_eof = true; break }
+                                .Err(e) => {
+                                    if !(e.kind is .TimedOut) { err_eof = true }
+                                }
                             }
                         }
-                        fast_se_v = Val.object(nnc_cp_alloc_buf_pooled(mut vm, tmp.view_of()))
-                    } else if m2 == 0 {
-                        fast_se_v = Val.object(nnc_cp_alloc_buf_pooled(mut vm, []))
+                        out_wait_ns = if got_err { 1_000u64 } else if got_out { 50_000u64 } else { 500_000u64 }
+                        err_wait_ns = if got_out { 1_000u64 } else if got_err { 50_000u64 } else { 200_000u64 }
                     }
-                    fast_buf_out_ready = true
-                } else {
-                    if !out_eof {
-                        loop {
-                            tmp.clear()
-                            match try std.sys.IoChild.read_stdout_some(mut child, mut tmp) {
-                                .Ok(n) => {
-                                    if n == 0 { out_eof = true; break }
-                                    out_bytes.push_bytes(tmp.view_of())
-                                    if out_bytes.len() > max_buf {
-                                        maxbuf_exceeded = true
-                                        let _ = try std.sys.Process.kill(real_pid.to_u64(), kill_sig)
-                                        break
-                                    }
+                }
+                if !maxbuf_exceeded && !out_eof {
+                    loop {
+                        match try std.sys.IoChild.read_stdout_some(mut child, mut out_buf) {
+                            .Ok(n) => {
+                                if n == 0 { out_eof = true; break }
+                                if out_buf.len() > max_buf {
+                                    maxbuf_exceeded = true
+                                    let _ = try std.sys.Process.kill(real_pid.to_u64(), kill_sig)
+                                    break
                                 }
-                                .Err(_) => { out_eof = true; break }
                             }
-                        }
-                    }
-                    if !maxbuf_exceeded && !err_eof {
-                        loop {
-                            tmp.clear()
-                            match try std.sys.IoChild.read_stderr_some(mut child, mut tmp) {
-                                .Ok(n) => {
-                                    if n == 0 { err_eof = true; break }
-                                    err_bytes.push_bytes(tmp.view_of())
-                                    if err_bytes.len() > max_buf {
-                                        maxbuf_exceeded = true
-                                        let _ = try std.sys.Process.kill(real_pid.to_u64(), kill_sig)
-                                        break
-                                    }
-                                }
-                                .Err(_) => { err_eof = true; break }
-                            }
+                            .Err(_) => { out_eof = true; break }
                         }
                     }
                 }
-                if tmp.cap() <= 65536 {
-                    vm.node.io_read_scratch = tmp.into_vec()
+                if !maxbuf_exceeded && !err_eof {
+                    loop {
+                        match try std.sys.IoChild.read_stderr_some(mut child, mut err_buf) {
+                            .Ok(n) => {
+                                if n == 0 { err_eof = true; break }
+                                if err_buf.len() > max_buf {
+                                    maxbuf_exceeded = true
+                                    let _ = try std.sys.Process.kill(real_pid.to_u64(), kill_sig)
+                                    break
+                                }
+                            }
+                            .Err(_) => { err_eof = true; break }
+                        }
+                    }
+                }
+                if is_raw_buf_enc {
+                    if m1 == 0 {
+                        fast_so_v = Val.object(nnc_cp_alloc_buf_pooled(mut vm, out_buf.view_of()))
+                    }
+                    if m2 == 0 {
+                        fast_se_v = Val.object(nnc_cp_alloc_buf_pooled(mut vm, err_buf.view_of()))
+                    }
+                    fast_buf_out_ready = true
+                    if out_buf.cap() <= 65536 {
+                        vm.node.io_read_scratch = out_buf.into_vec()
+                    }
+                } else {
+                    if out_buf.len() > 0 {
+                        out_bytes = out_buf.into_vec()
+                    } else if out_buf.cap() <= 65536 {
+                        vm.node.io_read_scratch = out_buf.into_vec()
+                    }
+                    if err_buf.len() > 0 {
+                        err_bytes = err_buf.into_vec()
+                    }
                 }
             } else {
                 let tmp = std.bytes.Bytes.with_capacity(16384)
