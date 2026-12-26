@@ -1,0 +1,1005 @@
+namespace aorta
+
+// Comprehensive unit tests for `src/pm_store.blood`:
+// - CAS streaming ingestion via parallel HTTP workers + SRI verification + SRI failure rejection
+// - CAS deduplication & zip-slip / symlink-escape rejection
+// - GVS binary `index.bin` encode/decode/lookup/upsert/corrupt fallback
+// - Pre-linked GVS linker (`--node-linker gvs`) with scoped `@scope/pkg` depth, warm index.bin hit,
+//   workspace links, and `--shamefully-hoist`
+// - Classic isolated `.pnpm/` linker (`--node-linker isolated`)
+// - Flat hoisted linker (`--node-linker hoisted`) with version conflict nesting
+// - Hardened `.bin/` shims (`command -p`, executable 0o755 on both shim & target)
+// - Sub-millisecond `.aorta-state` freshness check & invalidation triggers
+// - Default-deny lifecycle script execution via `pm_run_lifecycle_scripts`
+// - `pm_verify_installed` passing on clean tree and failing on tampered/missing file
+// - `pm_store_status`, `pm_store_prune`, `pm_cache_list`, `pm_cache_clean`
+
+priv fn pm_stt_tmp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let ns = std.sys.Clock.now()
+    let dir = "/tmp/aorta_pm_store_${tag}_${ns}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn pm_stt_make_cfg(root: str) -> PmConfig {
+    PmConfig {
+        project_dir: root.clone(),
+        workspace_root: root.clone(),
+        is_workspace: false,
+        registry: "http://127.0.0.1:1",
+        scoped_registries: [],
+        auth_entries: [],
+        store_dir: "${root}/store/v1",
+        gvs_dir: "${root}/gvs/v1",
+        cache_dir: "${root}/cache",
+        dlx_dir: "${root}/dlx",
+        node_linker: NodeLinker.Gvs,
+        import_method: ImportMethod.Auto,
+        shamefully_hoist: false,
+        auto_install_peers: true,
+        frozen_lockfile: false,
+        frozen_lockfile_explicit: false,
+        prefer_frozen_lockfile: true,
+        lockfile_only: false,
+        offline: false,
+        prefer_offline: false,
+        ignore_scripts: false,
+        allow_all_scripts: false,
+        allow_build_pkgs: [],
+        deny_build_pkgs: [],
+        min_release_age_sec: 0u64,
+        min_release_age_excludes: [],
+        concurrency: 4u64,
+        silent: true,
+        is_ci: false,
+        lockfile_format: .None,
+        workspace: WorkspaceConfig {
+            root_dir: root.clone(),
+            config_path: .None,
+            package_globs: [],
+            catalog: [],
+            catalogs: [],
+            overrides: [],
+            only_built_deps: [],
+            ignored_built_deps: [],
+            enable_gvs: .None,
+            node_linker: .None,
+            shamefully_hoist: .None,
+            auto_install_peers: .None,
+            min_release_age_sec: .None,
+            min_release_age_excludes: [],
+        },
+    }
+}
+
+priv fn pm_stt_empty_lock() -> Lockfile {
+    Lockfile {
+        format: LockfileFormat.PnpmV9,
+        lockfile_version: "9.0",
+        settings: LockfileSettings {
+            auto_install_peers: true,
+            exclude_links_from_lockfile: false,
+        },
+        catalogs: [],
+        overrides: [],
+        importers: [],
+        packages: [],
+        snapshots: [],
+    }
+}
+
+priv fn pm_stt_str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if haystack.len() < needle.len() { return false }
+    let lim = haystack.len() - needle.len() + 1u64
+    for i in 0..lim {
+        let ok = true
+        for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn pm_stt_make_tgz_and_sri(files: [TarPackFile]) -> (Vec<u8>, str) {
+    let tgz = match pm_tar_create_gzip(files) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+    let digest = std.crypto.sha512(tgz.view_of())
+    let sri = pm_sri_format_sha512(digest)
+    (tgz, sri)
+}
+
+priv fn pm_stt_commit_pkg(
+    store_dir: str,
+    pkg_key: str,
+    files: [TarPackFile],
+) -> (str, CasPackageIndex) needs { std.sys.Fs } {
+    let (tgz, sri) = pm_stt_make_tgz_and_sri(files)
+    let entries = match pm_tar_extract_gzip_bytes(tgz.view_of(), TarExtractLimits.default()) {
+        .Ok(es) => es,
+        .Err(_) => [],
+    }
+    let cidx = match pm_cas_commit_entries(store_dir, pkg_key, sri, entries.view_of()) {
+        .Ok(c) => c,
+        .Err(_) => CasPackageIndex {
+            pkg_key: "",
+            integrity: "",
+            bins: [],
+            has_install_script: false,
+            files: [],
+        },
+    }
+    (sri, cidx)
+}
+
+// --- Tiny Loopback HTTP Server for Streaming Parallel Tarball Ingest Tests ---
+
+priv struct PmSttHttpRoute {
+    path: str,
+    body: Vec<u8>,
+}
+
+priv struct PmSttHttpArg {
+    listener_raw: i32,
+    routes: Vec<PmSttHttpRoute>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn pm_stt_http_server(move arg: PmSttHttpArg) needs { std.sys.Clock, std.sys.Net } {
+    while std.sync.Shared.with(arg.stop_flag, |a| std.sync.Atomic.load(a, std.sync.Ordering.Acquire)) == 0u64 {
+        let lfd = std.os.from_raw(arg.listener_raw)
+        let acc_opt: Option<std.os.Fd> = try std.sys.Net.accept(lfd)
+        let _ = std.os.into_raw(move lfd)
+        let .Some(cfd) = acc_opt else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            continue
+        }
+        let _ = try std.sys.Net.set_nonblocking(cfd, false)
+        // Serve multiple keep-alive requests on this connection until EOF or stop
+        let req_buf = std.bytes.Bytes.with_capacity(4096u64)
+        while true {
+            let chunk = std.bytes.Bytes.with_capacity(2048u64)
+            let nr_opt: Option<u64> = try std.sys.Net.recv_upto(cfd, mut chunk, 2048u64)
+            let .Some(nr) = nr_opt else { break }
+            if nr == 0u64 { break }
+            req_buf.push_bytes(chunk.view_of())
+            if nnc_find_crlfcrlf(req_buf.view_of()) is .Some(hdr_end) {
+                let bs = req_buf.view_of()
+                let sp1: u64 = 0u64
+                while sp1 < hdr_end && bs[sp1] != ' ' { sp1 += 1u64 }
+                while sp1 < hdr_end && bs[sp1] == ' ' { sp1 += 1u64 }
+                let sp2 = sp1
+                while sp2 < hdr_end && bs[sp2] != ' ' && bs[sp2] != 13u8 { sp2 += 1u64 }
+                let pbuf = std.bytes.Bytes.with_capacity(sp2 - sp1)
+                for k in sp1..sp2 { pbuf.push_byte(bs[k]) }
+                let req_path = pbuf.into_str_lossy()
+
+                let resp = std.bytes.Bytes.with_capacity(256u64)
+                let matched = false
+                for ri in 0..arg.routes.len() {
+                    if arg.routes[ri].path == req_path {
+                        let body = arg.routes[ri].body
+                        resp.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")
+                        resp.push_bytes(body.view_of())
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    resp.push_str("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                }
+                let _ = try std.sys.Net.send(cfd, resp.view_of())
+                break
+            }
+        }
+        std.sys.Net.close_quiet(move cfd)
+    }
+    let lfd_end = std.os.from_raw(arg.listener_raw)
+    std.sys.Net.close_quiet(move lfd_end)
+    std.sync.Shared.release_atomic(move arg.stop_flag)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "pm_store_cas_dedup_and_security_rejection" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let root = pm_stt_tmp_dir("cas")
+    let cfg = pm_stt_make_cfg(root)
+    assert(pm_store_ensure_dirs(cfg) is .Ok(()))
+
+    // Commit two packages sharing an identical file -> CAS blob deduplication
+    let shared_js = std.bytes.of_str("module.exports = 'shared-blob';\n")
+    let f1: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"pkg-a\",\"version\":\"1.0.0\",\"bin\":{\"a-cli\":\"./bin/cli.js\"}}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: shared_js.clone() },
+        TarPackFile { rel_path: "package/bin/cli.js", mode: 0o755u32, data: std.bytes.of_str("#!/usr/bin/env node\nconsole.log('a')\n") },
+    ]
+    let f2: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"pkg-b\",\"version\":\"1.0.0\",\"scripts\":{\"postinstall\":\"echo hi\"}}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: shared_js.clone() },
+    ]
+
+    let (sri1, idx1) = pm_stt_commit_pkg(cfg.store_dir, "pkg-a@1.0.0", f1.view_of())
+    let (sri2, idx2) = pm_stt_commit_pkg(cfg.store_dir, "pkg-b@1.0.0", f2.view_of())
+
+    assert(pm_cas_has_package(cfg.store_dir, sri1))
+    assert(pm_cas_has_package(cfg.store_dir, sri2))
+    assert(idx1.files.len() == 3u64)
+    assert(idx1.bins.len() == 1u64)
+    assert(idx1.bins[0].name == "a-cli")
+    assert(idx1.bins[0].rel_path == "bin/cli.js")
+    assert(!idx1.has_install_script)
+    assert(idx2.has_install_script)
+
+    // Read back from disk and verify shared blob hash matches
+    let .Ok(rd1) = pm_cas_read_pkg_index(cfg.store_dir, sri1) else { assert(false); return }
+    let .Ok(rd2) = pm_cas_read_pkg_index(cfg.store_dir, sri2) else { assert(false); return }
+    assert(rd1.files.len() == 3u64)
+    assert(rd1.files[1].sha512_hex == rd2.files[1].sha512_hex)
+    assert(std.sys.Fs.exists(pm_cas_blob_path(cfg.store_dir, rd1.files[1].sha512_hex)) ?? false)
+
+    // Zip-slip rejection in pm_cas_commit_entries
+    let bad_entries: Vec<TarEntry> = [
+        TarEntry {
+            path: "../evil.js",
+            kind: TarEntryKind.File,
+            mode: 0o644u32,
+            size: 3u64,
+            link_target: "",
+            data: std.bytes.of_str("bad"),
+        },
+    ]
+    let bad_sri = pm_sri_format_sha512(std.crypto.sha512(b"bad-zip-slip-tarball"))
+    let bad_res = pm_cas_commit_entries(cfg.store_dir, "evil@1.0.0", bad_sri, bad_entries.view_of())
+    assert(bad_res is .Err(_))
+    assert(!pm_cas_has_package(cfg.store_dir, bad_sri))
+
+    // Symlink escape rejection in pm_cas_commit_entries
+    let esc_entries: Vec<TarEntry> = [
+        TarEntry {
+            path: "sub/link.js",
+            kind: TarEntryKind.Symlink,
+            mode: 0o777u32,
+            size: 0u64,
+            link_target: "../../../etc/passwd",
+            data: [],
+        },
+    ]
+    let esc_res = pm_cas_commit_entries(cfg.store_dir, "esc@1.0.0", bad_sri, esc_entries.view_of())
+    assert(esc_res is .Err(_))
+    assert(!pm_cas_has_package(cfg.store_dir, bad_sri))
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "pm_store_parallel_streaming_ingest_and_sri_reject" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let root = pm_stt_tmp_dir("par_ingest")
+    let cfg = pm_stt_make_cfg(root)
+
+    let p1_files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"alpha\",\"version\":\"1.0.0\"}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: std.bytes.of_str("module.exports = 1;\n") },
+    ]
+    let p2_files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"beta\",\"version\":\"2.0.0\"}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: std.bytes.of_str("module.exports = 2;\n") },
+    ]
+    let (tgz1, sri1) = pm_stt_make_tgz_and_sri(p1_files.view_of())
+    let (tgz2, sri2) = pm_stt_make_tgz_and_sri(p2_files.view_of())
+
+    let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 }) else {
+        assert(false)
+        return
+    }
+    let .Ok(port) = try std.sys.Net.local_port(listener) else {
+        std.sys.Net.close_quiet(move listener)
+        assert(false)
+        return
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let raw_l = std.os.into_raw(move listener)
+    let stop = std.sync.Shared.new_atomic(0u64)
+    let srv_stop = std.sync.Shared.share(stop)
+    let routes: Vec<PmSttHttpRoute> = [
+        PmSttHttpRoute { path: "/alpha-1.0.0.tgz", body: tgz1 },
+        PmSttHttpRoute { path: "/beta-2.0.0.tgz", body: tgz2 },
+    ]
+    let sp_res = std.sys.Thread.spawn(
+        PmSttHttpArg { listener_raw: raw_l, routes: routes, stop_flag: move srv_stop },
+        std.sys.Thread.Options {},
+        pm_stt_http_server,
+    )
+    let srv_thr = match move sp_res {
+        .Ok(t) => move t,
+        .Err(sp_err) => {
+            let lfd_err = std.os.from_raw(sp_err.arg.listener_raw)
+            std.sys.Net.close_quiet(move lfd_err)
+            std.sync.Shared.release_atomic(move sp_err.arg.stop_flag)
+            std.sync.Shared.release_atomic(move stop)
+            assert(false)
+            return
+        },
+    }
+
+    let roots = TlsRootCache { roots_der: [], denied_der: [] }
+    let wrong_sri = pm_sri_format_sha512(std.crypto.sha512(b"definitely-wrong-tarball-bytes"))
+    let specs: Vec<TarballDownloadSpec> = [
+        TarballDownloadSpec {
+            pkg_key: "alpha@1.0.0",
+            name: "alpha",
+            version: "1.0.0",
+            url: "http://127.0.0.1:${port}/alpha-1.0.0.tgz",
+            integrity: sri1.clone(),
+            auth_header: .None,
+        },
+        TarballDownloadSpec {
+            pkg_key: "beta@2.0.0",
+            name: "beta",
+            version: "2.0.0",
+            url: "http://127.0.0.1:${port}/beta-2.0.0.tgz",
+            integrity: sri2.clone(),
+            auth_header: .None,
+        },
+        TarballDownloadSpec {
+            pkg_key: "tampered@2.0.0",
+            name: "tampered",
+            version: "2.0.0",
+            url: "http://127.0.0.1:${port}/beta-2.0.0.tgz",
+            integrity: wrong_sri.clone(),
+            auth_header: .None,
+        },
+    ]
+
+    let res = pm_store_fetch_and_ingest_parallel(cfg, roots, specs.view_of())
+    std.sync.Shared.with(stop, |a| { std.sync.Atomic.store(a, 1u64, std.sync.Ordering.Release) })
+    std.sys.Thread.join(move srv_thr)
+    std.sync.Shared.release_atomic(move stop)
+
+    let .Ok(outcomes) = res else { assert(false); return }
+    assert(outcomes.len() == 3u64)
+    assert(outcomes[0].error is .None)
+    assert(outcomes[0].file_count == 2u64)
+    assert(outcomes[1].error is .None)
+    assert(outcomes[1].file_count == 2u64)
+    // Tampered SRI must fail closed and commit NOTHING to CAS
+    match outcomes[2].error {
+        .Some(err) => assert(err.kind == PmErrorKind.IntegrityMismatch),
+        .None => assert(false),
+    }
+    assert(pm_cas_has_package(cfg.store_dir, sri1))
+    assert(pm_cas_has_package(cfg.store_dir, sri2))
+    assert(!pm_cas_has_package(cfg.store_dir, wrong_sri))
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "pm_store_gvs_index_binary_roundtrip_and_lookup" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let root = pm_stt_tmp_dir("gvs_idx")
+    let gvs_dir = "${root}/gvs/v1"
+
+    let idx = GvsIndex { entries: [], dirty: false }
+    pm_gvs_index_upsert(mut idx, GvsIndexEntry {
+        gvs_hash64: 300u64,
+        sri_hash64: 3000u64,
+        dir_name: "zeta@1.0.0-000000000000012c",
+        bins: [BinEntry { name: "zeta", rel_path: "bin/z.js" }],
+        flags: 2u32,
+    })
+    pm_gvs_index_upsert(mut idx, GvsIndexEntry {
+        gvs_hash64: 100u64,
+        sri_hash64: 1000u64,
+        dir_name: "alpha@1.0.0-0000000000000064",
+        bins: [],
+        flags: 3u32,
+    })
+    pm_gvs_index_upsert(mut idx, GvsIndexEntry {
+        gvs_hash64: 200u64,
+        sri_hash64: 2000u64,
+        dir_name: "beta@1.0.0-00000000000000c8",
+        bins: [],
+        flags: 2u32,
+    })
+    // Update existing key 200
+    pm_gvs_index_upsert(mut idx, GvsIndexEntry {
+        gvs_hash64: 200u64,
+        sri_hash64: 2222u64,
+        dir_name: "beta@2.0.0-00000000000000c8",
+        bins: [BinEntry { name: "b", rel_path: "cli.js" }],
+        flags: 2u32,
+    })
+
+    assert(idx.entries.len() == 3u64)
+    assert(idx.entries[0].gvs_hash64 == 100u64)
+    assert(idx.entries[1].gvs_hash64 == 200u64)
+    assert(idx.entries[2].gvs_hash64 == 300u64)
+    assert(pm_gvs_index_save(gvs_dir, idx) is .Ok(()))
+
+    let loaded = pm_gvs_index_load(gvs_dir)
+    assert(loaded.entries.len() == 3u64)
+    assert(pm_gvs_index_lookup(loaded, 100u64) == .Some(0u64))
+    assert(pm_gvs_index_lookup(loaded, 200u64) == .Some(1u64))
+    assert(pm_gvs_index_lookup(loaded, 300u64) == .Some(2u64))
+    assert(pm_gvs_index_lookup(loaded, 999u64) is .None)
+    assert(loaded.entries[1].dir_name == "beta@2.0.0-00000000000000c8")
+    assert(loaded.entries[1].bins.len() == 1u64)
+    assert(loaded.entries[1].bins[0].name == "b")
+
+    // Corrupt index.bin degrades cleanly to empty index
+    let _ = try std.sys.Fs.write_atomic(pm_gvs_index_path(gvs_dir), b"CORRUPT_DATA")
+    let empty = pm_gvs_index_load(gvs_dir)
+    assert(empty.entries.len() == 0u64)
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "pm_store_gvs_prelink_scoped_warm_hit_workspace_and_hoist" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let root = pm_stt_tmp_dir("gvs_link")
+    let cfg = pm_stt_make_cfg(root)
+    assert(pm_store_ensure_dirs(cfg) is .Ok(()))
+
+    // Create a local workspace package `packages/core`
+    let _ = try std.sys.Fs.make_dir_all("${root}/packages/core")
+    let _ = try std.sys.Fs.write_atomic("${root}/packages/core/package.json", b"{\"name\":\"@ws/core\",\"version\":\"1.0.0\"}\n")
+
+    // Commit two CAS packages: `@scope/top` depends on `@scope/leaf` and `plain-leaf`
+    let leaf_files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"@scope/leaf\",\"version\":\"1.0.0\"}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: std.bytes.of_str("module.exports = 'scoped-leaf';\n") },
+    ]
+    let plain_files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"plain-leaf\",\"version\":\"2.0.0\"}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: std.bytes.of_str("module.exports = 'plain-leaf';\n") },
+    ]
+    let top_files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"@scope/top\",\"version\":\"1.2.3\",\"bin\":{\"top-cli\":\"./cli.js\"}}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: std.bytes.of_str("module.exports = require('@scope/leaf') + require('plain-leaf');\n") },
+        TarPackFile { rel_path: "package/cli.js", mode: 0o644u32, data: std.bytes.of_str("#!/usr/bin/env node\nconsole.log('top')\n") },
+    ]
+
+    let (sri_leaf, _) = pm_stt_commit_pkg(cfg.store_dir, "@scope/leaf@1.0.0", leaf_files.view_of())
+    let (sri_plain, _) = pm_stt_commit_pkg(cfg.store_dir, "plain-leaf@2.0.0", plain_files.view_of())
+    let (sri_top, _) = pm_stt_commit_pkg(cfg.store_dir, "@scope/top@1.2.3", top_files.view_of())
+
+    let graph = ResolvedGraph {
+        importers: [
+            ResolvedImporter {
+                rel_dir: ".",
+                abs_dir: root.clone(),
+                name: "root",
+                edges: [
+                    ResolvedDepEdge { alias_name: "@scope/top", target_node_idx: 2u64, workspace_rel: .None, kind: DepKind.Prod },
+                    ResolvedDepEdge { alias_name: "@ws/core", target_node_idx: std.u64.MAX, workspace_rel: .Some("packages/core"), kind: DepKind.Prod },
+                ],
+            },
+        ],
+        nodes: [
+            ResolvedNode {
+                snapshot_key: "@scope/leaf@1.0.0",
+                pkg_key: "@scope/leaf@1.0.0",
+                name: "@scope/leaf",
+                version: "1.0.0",
+                integrity: sri_leaf,
+                tarball_url: "",
+                has_bin: false,
+                bins: [],
+                optional: false,
+                edges: [],
+                gvs_hash64: 0u64,
+                gvs_dir_name: "",
+            },
+            ResolvedNode {
+                snapshot_key: "plain-leaf@2.0.0",
+                pkg_key: "plain-leaf@2.0.0",
+                name: "plain-leaf",
+                version: "2.0.0",
+                integrity: sri_plain,
+                tarball_url: "",
+                has_bin: false,
+                bins: [],
+                optional: false,
+                edges: [],
+                gvs_hash64: 0u64,
+                gvs_dir_name: "",
+            },
+            ResolvedNode {
+                snapshot_key: "@scope/top@1.2.3",
+                pkg_key: "@scope/top@1.2.3",
+                name: "@scope/top",
+                version: "1.2.3",
+                integrity: sri_top,
+                tarball_url: "",
+                has_bin: true,
+                bins: [BinEntry { name: "top-cli", rel_path: "cli.js" }],
+                optional: false,
+                edges: [
+                    ResolvedDepEdge { alias_name: "@scope/leaf", target_node_idx: 0u64, workspace_rel: .None, kind: DepKind.Prod },
+                    ResolvedDepEdge { alias_name: "plain-leaf", target_node_idx: 1u64, workspace_rel: .None, kind: DepKind.Prod },
+                ],
+                gvs_hash64: 0u64,
+                gvs_dir_name: "",
+            },
+        ],
+        graph_hash: 0u64,
+    }
+    pm_compute_gvs_keys(mut graph)
+    graph.graph_hash = pm_compute_graph_hash(graph)
+
+    // Cold GVS materialization: builds all 3 GVS dirs and populates index.bin
+    let gvs_idx = pm_gvs_index_load(cfg.gvs_dir)
+    let .Ok(st1) = pm_materialize_project(cfg, graph, mut gvs_idx, pm_stt_empty_lock()) else {
+        assert(false)
+        return
+    }
+    assert(st1.gvs_built == 3u64)
+    assert(st1.gvs_hits == 0u64)
+    assert(st1.direct_links == 2u64)
+    assert(st1.bin_shims == 1u64)
+
+    // Verify O(direct_deps): direct deps linked, transitive NOT at top-level
+    assert(std.sys.Fs.exists("${root}/node_modules/@scope/top/index.js") ?? false)
+    assert(std.sys.Fs.exists("${root}/node_modules/@ws/core/package.json") ?? false)
+    assert(!(std.sys.Fs.exists("${root}/node_modules/plain-leaf") ?? false))
+    assert(!(std.sys.Fs.exists("${root}/node_modules/@scope/leaf") ?? false))
+
+    // Verify scoped vs unscoped sibling symlink depth inside top's GVS dir!
+    let top_gvs_nm = "${cfg.gvs_dir}/${graph.nodes[2].gvs_dir_name}/node_modules"
+    let .Ok(scoped_link) = try std.sys.Fs.read_link("${top_gvs_nm}/@scope/leaf") else { assert(false); return }
+    let .Ok(plain_link) = try std.sys.Fs.read_link("${top_gvs_nm}/plain-leaf") else { assert(false); return }
+    assert(pm_stt_str_contains(scoped_link, "../../../"))
+    assert(pm_stt_str_contains(plain_link, "../../") && !pm_stt_str_contains(plain_link, "../../../"))
+    // Both symlinks must actually resolve to their target index.js files!
+    assert(std.sys.Fs.exists("${top_gvs_nm}/@scope/leaf/index.js") ?? false)
+    assert(std.sys.Fs.exists("${top_gvs_nm}/plain-leaf/index.js") ?? false)
+
+    // Verify `.bin/top-cli` shim has `command -p` and mode 0o755 AND target cli.js has executable bit!
+    let shim_path = "${root}/node_modules/.bin/top-cli"
+    let shim_txt_opt: Option<str> = try std.sys.Fs.read_text(shim_path)
+    let .Some(shim_txt) = shim_txt_opt else { assert(false); return }
+    assert(pm_stt_str_contains(shim_txt, "command -p dirname"))
+    assert(pm_stt_str_contains(shim_txt, "\"$$basedir\""))
+    let .Ok(shim_stat) = try std.sys.Fs.lstat(shim_path) else { assert(false); return }
+    assert((shim_stat.mode & 0o111u16) != 0u16)
+    let .Ok(cli_stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("${root}/node_modules/@scope/top/cli.js")) else { assert(false); return }
+    assert((cli_stat.mode & 0o111u16) != 0u16)
+
+    // Warm GVS install on clean node_modules: loads index.bin -> 3 hits, 0 built!
+    let _ = try std.sys.Fs.remove_tree("${root}/node_modules")
+    let warm_idx = pm_gvs_index_load(cfg.gvs_dir)
+    assert(warm_idx.entries.len() == 3u64)
+    let .Ok(st2) = pm_materialize_project(cfg, graph, mut warm_idx, pm_stt_empty_lock()) else {
+        assert(false)
+        return
+    }
+    assert(st2.gvs_hits == 3u64)
+    assert(st2.gvs_built == 0u64)
+    assert(std.sys.Fs.exists("${root}/node_modules/@scope/top/index.js") ?? false)
+
+    // With `--shamefully-hoist`, transitive deps appear in root `node_modules/`
+    cfg.shamefully_hoist = true
+    let .Ok(_) = pm_materialize_project(cfg, graph, mut warm_idx, pm_stt_empty_lock()) else {
+        assert(false)
+        return
+    }
+    assert(std.sys.Fs.exists("${root}/node_modules/plain-leaf/index.js") ?? false)
+    assert(std.sys.Fs.exists("${root}/node_modules/@scope/leaf/index.js") ?? false)
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "pm_store_isolated_pnpm_linker" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let root = pm_stt_tmp_dir("isolated")
+    let cfg = pm_stt_make_cfg(root)
+    cfg.node_linker = NodeLinker.Isolated
+    assert(pm_store_ensure_dirs(cfg) is .Ok(()))
+
+    let b_files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"dep-b\",\"version\":\"1.0.0\"}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: std.bytes.of_str("module.exports = 'b';\n") },
+    ]
+    let a_files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"@org/pkg-a\",\"version\":\"2.0.0\"}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: std.bytes.of_str("module.exports = require('dep-b');\n") },
+    ]
+    let (sri_b, _) = pm_stt_commit_pkg(cfg.store_dir, "dep-b@1.0.0", b_files.view_of())
+    let (sri_a, _) = pm_stt_commit_pkg(cfg.store_dir, "@org/pkg-a@2.0.0", a_files.view_of())
+
+    let graph = ResolvedGraph {
+        importers: [
+            ResolvedImporter {
+                rel_dir: ".",
+                abs_dir: root.clone(),
+                name: "root",
+                edges: [
+                    ResolvedDepEdge { alias_name: "@org/pkg-a", target_node_idx: 1u64, workspace_rel: .None, kind: DepKind.Prod },
+                ],
+            },
+        ],
+        nodes: [
+            ResolvedNode {
+                snapshot_key: "dep-b@1.0.0",
+                pkg_key: "dep-b@1.0.0",
+                name: "dep-b",
+                version: "1.0.0",
+                integrity: sri_b,
+                tarball_url: "",
+                has_bin: false,
+                bins: [],
+                optional: false,
+                edges: [],
+                gvs_hash64: 0u64,
+                gvs_dir_name: "",
+            },
+            ResolvedNode {
+                snapshot_key: "@org/pkg-a@2.0.0",
+                pkg_key: "@org/pkg-a@2.0.0",
+                name: "@org/pkg-a",
+                version: "2.0.0",
+                integrity: sri_a,
+                tarball_url: "",
+                has_bin: false,
+                bins: [],
+                optional: false,
+                edges: [
+                    ResolvedDepEdge { alias_name: "dep-b", target_node_idx: 0u64, workspace_rel: .None, kind: DepKind.Prod },
+                ],
+                gvs_hash64: 0u64,
+                gvs_dir_name: "",
+            },
+        ],
+        graph_hash: 0u64,
+    }
+
+    let gvs_idx = GvsIndex { entries: [], dirty: false }
+    let .Ok(st) = pm_materialize_project(cfg, graph, mut gvs_idx, pm_stt_empty_lock()) else {
+        assert(false)
+        return
+    }
+    assert(st.direct_links == 1u64)
+
+    // Verify `.pnpm/` layout, sibling dep symlink, hidden `.pnpm/node_modules`, and direct symlink
+    assert(std.sys.Fs.exists("${root}/node_modules/.pnpm/@org+pkg-a@2.0.0/node_modules/@org/pkg-a/index.js") ?? false)
+    assert(std.sys.Fs.exists("${root}/node_modules/.pnpm/@org+pkg-a@2.0.0/node_modules/dep-b/index.js") ?? false)
+    assert(std.sys.Fs.exists("${root}/node_modules/.pnpm/node_modules/dep-b/index.js") ?? false)
+    assert(std.sys.Fs.exists("${root}/node_modules/@org/pkg-a/index.js") ?? false)
+    assert(!(std.sys.Fs.exists("${root}/node_modules/dep-b") ?? false))
+    let mods_opt: Option<str> = try std.sys.Fs.read_text("${root}/node_modules/.modules.yaml")
+    let .Some(mods) = mods_opt else { assert(false); return }
+    assert(pm_stt_str_contains(mods, "nodeLinker: isolated"))
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "pm_store_hoisted_linker_with_conflict_nesting" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let root = pm_stt_tmp_dir("hoisted")
+    let cfg = pm_stt_make_cfg(root)
+    cfg.node_linker = NodeLinker.Hoisted
+    assert(pm_store_ensure_dirs(cfg) is .Ok(()))
+
+    let s1_files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"shared\",\"version\":\"1.0.0\"}\n") },
+        TarPackFile { rel_path: "package/ver.txt", mode: 0o644u32, data: std.bytes.of_str("v1") },
+    ]
+    let s2_files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"shared\",\"version\":\"2.0.0\"}\n") },
+        TarPackFile { rel_path: "package/ver.txt", mode: 0o644u32, data: std.bytes.of_str("v2") },
+    ]
+    let leg_files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"legacy\",\"version\":\"1.0.0\"}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: std.bytes.of_str("module.exports = require('shared');\n") },
+    ]
+    let (sri_s1, _) = pm_stt_commit_pkg(cfg.store_dir, "shared@1.0.0", s1_files.view_of())
+    let (sri_s2, _) = pm_stt_commit_pkg(cfg.store_dir, "shared@2.0.0", s2_files.view_of())
+    let (sri_leg, _) = pm_stt_commit_pkg(cfg.store_dir, "legacy@1.0.0", leg_files.view_of())
+
+    // Root depends directly on `shared@2.0.0` AND `legacy@1.0.0` (which depends on `shared@1.0.0`)
+    let graph = ResolvedGraph {
+        importers: [
+            ResolvedImporter {
+                rel_dir: ".",
+                abs_dir: root.clone(),
+                name: "root",
+                edges: [
+                    ResolvedDepEdge { alias_name: "shared", target_node_idx: 1u64, workspace_rel: .None, kind: DepKind.Prod },
+                    ResolvedDepEdge { alias_name: "legacy", target_node_idx: 2u64, workspace_rel: .None, kind: DepKind.Prod },
+                ],
+            },
+        ],
+        nodes: [
+            ResolvedNode {
+                snapshot_key: "shared@1.0.0", pkg_key: "shared@1.0.0", name: "shared", version: "1.0.0",
+                integrity: sri_s1, tarball_url: "", has_bin: false, bins: [], optional: false,
+                edges: [], gvs_hash64: 0u64, gvs_dir_name: "",
+            },
+            ResolvedNode {
+                snapshot_key: "shared@2.0.0", pkg_key: "shared@2.0.0", name: "shared", version: "2.0.0",
+                integrity: sri_s2, tarball_url: "", has_bin: false, bins: [], optional: false,
+                edges: [], gvs_hash64: 0u64, gvs_dir_name: "",
+            },
+            ResolvedNode {
+                snapshot_key: "legacy@1.0.0", pkg_key: "legacy@1.0.0", name: "legacy", version: "1.0.0",
+                integrity: sri_leg, tarball_url: "", has_bin: false, bins: [], optional: false,
+                edges: [
+                    ResolvedDepEdge { alias_name: "shared", target_node_idx: 0u64, workspace_rel: .None, kind: DepKind.Prod },
+                ],
+                gvs_hash64: 0u64, gvs_dir_name: "",
+            },
+        ],
+        graph_hash: 0u64,
+    }
+
+    let gvs_idx = GvsIndex { entries: [], dirty: false }
+    let .Ok(_) = pm_materialize_project(cfg, graph, mut gvs_idx, pm_stt_empty_lock()) else {
+        assert(false)
+        return
+    }
+
+    // Top-level hoisted `shared` must be v2; nested under `legacy/node_modules/shared` must be v1
+    let top_ver_opt: Option<str> = try std.sys.Fs.read_text("${root}/node_modules/shared/ver.txt")
+    let .Some(top_ver) = top_ver_opt else { assert(false); return }
+    let nested_ver_opt: Option<str> = try std.sys.Fs.read_text("${root}/node_modules/legacy/node_modules/shared/ver.txt")
+    let .Some(nested_ver) = nested_ver_opt else { assert(false); return }
+    assert(top_ver == "v2")
+    assert(nested_ver == "v1")
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "pm_store_aorta_state_freshness_and_invalidation" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let root = pm_stt_tmp_dir("state")
+    let cfg = pm_stt_make_cfg(root)
+    assert(pm_store_ensure_dirs(cfg) is .Ok(()))
+
+    let pkg_path = "${root}/package.json"
+    let lock_path = "${root}/pnpm-lock.yaml"
+    let _ = try std.sys.Fs.write_atomic(pkg_path, b"{\"name\":\"app\",\"dependencies\":{\"a\":\"1.0.0\"}}\n")
+    let _ = try std.sys.Fs.write_atomic(lock_path, b"lockfileVersion: '9.0'\n")
+    assert(pm_gvs_index_save(cfg.gvs_dir, GvsIndex { entries: [], dirty: false }) is .Ok(()))
+    assert(pm_write_modules_yaml("${root}/node_modules", cfg.gvs_dir, NodeLinker.Gvs) is .Ok(()))
+
+    let inputs: Vec<str> = [pkg_path.clone(), lock_path.clone()]
+    let graph = ResolvedGraph {
+        importers: [ResolvedImporter { rel_dir: ".", abs_dir: root.clone(), name: "app", edges: [] }],
+        nodes: [],
+        graph_hash: 0x12345678u64,
+    }
+
+    // Initially missing state -> not fresh
+    assert(!pm_state_is_fresh(cfg, inputs.view_of(), true, true, true))
+
+    // Write state -> fresh!
+    assert(pm_state_write(cfg, graph, inputs.view_of(), true, true, true) is .Ok(()))
+    assert(pm_state_is_fresh(cfg, inputs.view_of(), true, true, true))
+
+    // Flipping dev/hoist/linker invalidates immediately
+    assert(!pm_state_is_fresh(cfg, inputs.view_of(), true, false, true))
+    cfg.shamefully_hoist = true
+    assert(!pm_state_is_fresh(cfg, inputs.view_of(), true, true, true))
+    cfg.shamefully_hoist = false
+    cfg.node_linker = NodeLinker.Isolated
+    assert(!pm_state_is_fresh(cfg, inputs.view_of(), true, true, true))
+    cfg.node_linker = NodeLinker.Gvs
+    assert(pm_state_is_fresh(cfg, inputs.view_of(), true, true, true))
+
+    // Editing package.json (even same byte length!) invalidates immediately
+    let _ = try std.sys.Fs.write_atomic(pkg_path, b"{\"name\":\"app\",\"dependencies\":{\"b\":\"1.0.0\"}}\n")
+    assert(!pm_state_is_fresh(cfg, inputs.view_of(), true, true, true))
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "pm_store_lifecycle_scripts_default_deny_and_allow" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let root = pm_stt_tmp_dir("scripts")
+    let cfg = pm_stt_make_cfg(root)
+    let pkg_dir = "${root}/pkg-native"
+    let bin_dir = "${root}/node_modules/.bin"
+    let _ = try std.sys.Fs.make_dir_all(pkg_dir)
+    let _ = try std.sys.Fs.make_dir_all(bin_dir)
+
+    // Put a helper executable in `node_modules/.bin` to prove PATH prepending works
+    let helper_bin = "${bin_dir}/aorta-test-helper"
+    let _ = try std.sys.Fs.write_atomic(helper_bin, b"#!/bin/sh\necho ran-from-bin > ran.marker\n")
+    let .Ok(hfd) = try std.sys.Fs.open(helper_bin, std.sys.OpenHow.Read) else { assert(false); return }
+    let _ = try std.sys.set_file_mode(hfd, 0o755u32)
+    std.sys.Fs.close_quiet(move hfd)
+
+    let _ = try std.sys.Fs.write_atomic(
+        "${pkg_dir}/package.json",
+        b"{\"name\":\"pkg-native\",\"version\":\"1.0.0\",\"scripts\":{\"postinstall\":\"aorta-test-helper\"}}\n",
+    )
+
+    let root_m = match pm_manifest_parse("{\"name\":\"root\",\"version\":\"1.0.0\"}\n", root, ".") {
+        .Ok(m) => m,
+        .Err(_) => { assert(false); return },
+    }
+    let targets: Vec<(str, str)> = [("pkg-native", pkg_dir.clone())]
+
+    // 1. Default-deny: blocked and marker file NOT created
+    let .Ok((ran1, blocked1)) = pm_run_lifecycle_scripts(cfg, root_m, targets.view_of(), bin_dir) else {
+        assert(false)
+        return
+    }
+    assert(ran1.len() == 0u64)
+    assert(blocked1.len() == 1u64 && blocked1[0] == "pkg-native")
+    assert(!(std.sys.Fs.exists("${pkg_dir}/ran.marker") ?? false))
+
+    // 2. Permitted via `allow_build_pkgs`, BUT `--ignore-scripts` still blocks!
+    cfg.allow_build_pkgs.push("pkg-native")
+    cfg.ignore_scripts = true
+    let .Ok((ran2, blocked2)) = pm_run_lifecycle_scripts(cfg, root_m, targets.view_of(), bin_dir) else {
+        assert(false)
+        return
+    }
+    assert(ran2.len() == 0u64)
+    assert(blocked2.len() == 1u64)
+    assert(!(std.sys.Fs.exists("${pkg_dir}/ran.marker") ?? false))
+
+    // 3. Permitted via `allow_build_pkgs` with `ignore_scripts = false` -> executes cleanly with `.bin` on PATH!
+    cfg.ignore_scripts = false
+    let .Ok((ran3, blocked3)) = pm_run_lifecycle_scripts(cfg, root_m, targets.view_of(), bin_dir) else {
+        assert(false)
+        return
+    }
+    assert(ran3.len() == 1u64 && ran3[0] == "pkg-native")
+    assert(blocked3.len() == 0u64)
+    assert(std.sys.Fs.exists("${pkg_dir}/ran.marker") ?? false)
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "pm_store_verify_installed_clean_and_tampered" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let root = pm_stt_tmp_dir("verify")
+    let cfg = pm_stt_make_cfg(root)
+    cfg.node_linker = NodeLinker.Hoisted
+    cfg.import_method = ImportMethod.Copy // copy so tampering node_modules tests installed verification independently of CAS
+    assert(pm_store_ensure_dirs(cfg) is .Ok(()))
+
+    let files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"clean-pkg\",\"version\":\"1.0.0\"}\n") },
+        TarPackFile { rel_path: "package/index.js", mode: 0o644u32, data: std.bytes.of_str("module.exports = 42;\n") },
+    ]
+    let (sri, _) = pm_stt_commit_pkg(cfg.store_dir, "clean-pkg@1.0.0", files.view_of())
+
+    let graph = ResolvedGraph {
+        importers: [
+            ResolvedImporter {
+                rel_dir: ".",
+                abs_dir: root.clone(),
+                name: "root",
+                edges: [
+                    ResolvedDepEdge { alias_name: "clean-pkg", target_node_idx: 0u64, workspace_rel: .None, kind: DepKind.Prod },
+                ],
+            },
+        ],
+        nodes: [
+            ResolvedNode {
+                snapshot_key: "clean-pkg@1.0.0", pkg_key: "clean-pkg@1.0.0", name: "clean-pkg", version: "1.0.0",
+                integrity: sri.clone(), tarball_url: "", has_bin: false, bins: [], optional: false,
+                edges: [], gvs_hash64: 0u64, gvs_dir_name: "",
+            },
+        ],
+        graph_hash: 0u64,
+    }
+    let lock = Lockfile {
+        format: LockfileFormat.PnpmV9,
+        lockfile_version: "9.0",
+        settings: LockfileSettings { auto_install_peers: true, exclude_links_from_lockfile: false },
+        catalogs: [],
+        overrides: [],
+        importers: [
+            LockImporter {
+                rel_dir: ".",
+                deps: [LockDepEntry { name: "clean-pkg", specifier: "^1.0.0", version: "1.0.0", kind: DepKind.Prod }],
+            },
+        ],
+        packages: [
+            LockPackage {
+                key: "clean-pkg@1.0.0", name: "clean-pkg", version: "1.0.0", integrity: sri,
+                tarball_url: "", engines_node: "", os_list: [], cpu_list: [], has_bin: false,
+                deprecated: "", peer_deps: [], peer_deps_optional: [], optional: false,
+            },
+        ],
+        snapshots: [],
+    }
+
+    let gvs_idx = GvsIndex { entries: [], dirty: false }
+    assert(pm_materialize_project(cfg, graph, mut gvs_idx, lock) is .Ok(_))
+
+    // Clean install verifies OK
+    let .Ok(rep_clean) = pm_verify_installed(cfg, lock) else { assert(false); return }
+    assert(rep_clean.ok)
+    assert(rep_clean.checked_files >= 2u64)
+
+    // Tamper installed `index.js` -> pm_verify_installed must detect IntegrityMismatch!
+    let _ = try std.sys.Fs.write_atomic("${root}/node_modules/clean-pkg/index.js", b"module.exports = 666;\n")
+    let .Ok(rep_tampered) = pm_verify_installed(cfg, lock) else { assert(false); return }
+    assert(!rep_tampered.ok)
+    let saw_mismatch = false
+    for i in 0..rep_tampered.items.len() {
+        if rep_tampered.items[i].status == VerifyStatus.IntegrityMismatch {
+            saw_mismatch = true
+            break
+        }
+    }
+    assert(saw_mismatch)
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "pm_store_status_prune_and_cache_maintenance" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let root = pm_stt_tmp_dir("maint")
+    let cfg = pm_stt_make_cfg(root)
+    assert(pm_store_ensure_dirs(cfg) is .Ok(()))
+
+    // Commit one valid package
+    let files: Vec<TarPackFile> = [
+        TarPackFile { rel_path: "package/package.json", mode: 0o644u32, data: std.bytes.of_str("{\"name\":\"kept\",\"version\":\"1.0.0\"}\n") },
+    ]
+    let (_, _) = pm_stt_commit_pkg(cfg.store_dir, "kept@1.0.0", files.view_of())
+
+    // Inject an orphan CAS blob, a corrupt `.apkg`, an unindexed GVS dir, and cache files
+    let orphan_blob = pm_cas_blob_path(cfg.store_dir, "deadbeef00000000000000000000000000000000000000000000000000000000")
+    let _ = try std.sys.Fs.make_dir_all("${cfg.store_dir}/files/de")
+    let _ = try std.sys.Fs.write_atomic(orphan_blob, b"orphan-blob-data")
+    let _ = try std.sys.Fs.make_dir_all("${cfg.store_dir}/index/ba")
+    let _ = try std.sys.Fs.write_atomic("${cfg.store_dir}/index/ba/bad.apkg", b"{corrupt json")
+    let _ = try std.sys.Fs.make_dir_all("${cfg.gvs_dir}/.tmp-stale-dir")
+    let _ = try std.sys.Fs.write_atomic("${cfg.gvs_dir}/.tmp-stale-dir/x", b"12345")
+    let _ = try std.sys.Fs.make_dir_all("${cfg.cache_dir}/meta")
+    let _ = try std.sys.Fs.write_atomic("${cfg.cache_dir}/meta/a.meta", b"cached-meta")
+
+    let .Ok(st_before) = pm_store_status(cfg) else { assert(false); return }
+    assert(st_before.cas_packages == 2u64)
+    assert(st_before.cas_blobs == 2u64)
+    assert(st_before.corrupt_entries == 1u64)
+
+    let .Ok(pruned) = pm_store_prune(cfg) else { assert(false); return }
+    assert(pruned.removed_cas_indexes == 1u64)
+    assert(pruned.removed_blobs == 1u64)
+    assert(pruned.removed_gvs == 1u64)
+    assert(pruned.freed_bytes > 0u64)
+    assert(!(std.sys.Fs.exists(orphan_blob) ?? false))
+
+    let .Ok(st_after) = pm_store_status(cfg) else { assert(false); return }
+    assert(st_after.cas_packages == 1u64)
+    assert(st_after.cas_blobs == 1u64)
+    assert(st_after.corrupt_entries == 0u64)
+
+    let .Ok(clist) = pm_cache_list(cfg.cache_dir) else { assert(false); return }
+    assert(clist.len() == 1u64)
+    assert(clist[0].0 == "meta/a.meta")
+
+    let .Ok(cleaned_bytes) = pm_cache_clean(cfg.cache_dir) else { assert(false); return }
+    assert(cleaned_bytes == 11u64)
+    let .Ok(clist2) = pm_cache_list(cfg.cache_dir) else { assert(false); return }
+    assert(clist2.len() == 0u64)
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
