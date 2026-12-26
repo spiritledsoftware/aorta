@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.1.0 (2026-12-26)
+
+
+### Features
+
+* add landing page and docs site with Alchemy deploy ([#4](https://github.com/spiritledsoftware/aorta/issues/4)) ([1ae027a](https://github.com/spiritledsoftware/aorta/commit/1ae027aec202061979d0fb48454939ebcde50a46))
+* add release-please, release workflow, curl installer, Homebrew tap, and npm package ([#7](https://github.com/spiritledsoftware/aorta/issues/7)) ([b1ceaed](https://github.com/spiritledsoftware/aorta/commit/b1ceaedfe1787ce763b5c32a6fede7d134a7c918))
+* add Windows x64 build and runtime support ([#8](https://github.com/spiritledsoftware/aorta/issues/8)) ([e68c276](https://github.com/spiritledsoftware/aorta/commit/e68c276a629b991bb61de3f8fe87c87ac60a08f5))
+
+
+### Performance
+
+* beat Bun across all 36 benchmarks on speed, RAM, and CPU (Waves 20-22) ([#9](https://github.com/spiritledsoftware/aorta/issues/9)) ([db101c6](https://github.com/spiritledsoftware/aorta/commit/db101c69d39e8352ae9d8cff81e785b42cde1f05))
+
+
+### Documentation
+
+* rewrite README for public launch ([#5](https://github.com/spiritledsoftware/aorta/issues/5)) ([ee96d1f](https://github.com/spiritledsoftware/aorta/commit/ee96d1f5b3da6468740794244936419d9c5a3682))
