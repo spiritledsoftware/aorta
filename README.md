@@ -40,7 +40,7 @@ Measured with the direct native Mach-O binary (`@spiritledsoftware/aorta-darwin-
 | `zlib` 1 MB multi-chunk stream | **12.0 ms / 13.2 MB** | 26.8 ms / 27.1 MB | 47.4 ms / 61.7 MB | **2.2x faster**, 9.7x JIT win | **4.0x faster**, 4.7x less RSS |
 | `crypto` AES-256-CBC + HMAC (2 MB) | **23.7 ms / 20.3 MB** | 21.0 ms / 24.0 MB | 41.1 ms / 65.2 MB | 0.89x (1.2x less RSS) | **1.7x faster**, 3.2x less RSS |
 | `15_crypto_aes_hmac` (micro) | **11.1 ms / 19.0 MB** | 19.9 ms / 21.2 MB | 44.3 ms / 61.6 MB | **1.8x faster** | **4.0x faster**, 3.2x less RSS |
-| `aorta install --frozen-lockfile` (`site/`) | **11.3 ms / 7.0 MB** | n/a | n/a | Warm PM (`aorta.lock`) | Warm PM (`aorta.lock`) |
+| `aorta install --frozen-lockfile` (`site/`) | **11.3 ms / 7.0 MB** | n/a | n/a | Built-in | Built-in |
 
 - **v0.2.1 to v0.4.0 gains.** `marked` (287 KB Markdown) dropped **13.7x in RSS** (`696.2 MB` to `50.9 MB`) and ran **2.7x faster** (`884.4 ms` to `328.2 ms`), `ts.transpileModule` moved from a `>60s` timeout to `3.93 s` (`3934.9 ms`), and `tsc --noEmit` ran **28% faster** (`36.3 s` to `26.2 s`).
 - **Known gaps tracked for Round 2 JIT.** Multi-second polymorphic compiler workloads (`tsc`, `prettier`, `ts.transpileModule`) remain faster on V8 and JSC today, and `rw09_ajv_validate` hits a tracked JIT stack-overflow bug (passing with `--no-jit` in `327.9 ms / 31.5 MB`). Full 14-project (`rw01` to `rw14`) and 16 micro-probe tables live in [Benchmarks](https://aorta.spiritledsoftware.com/docs/benchmarks/).

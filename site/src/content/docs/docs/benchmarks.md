@@ -25,7 +25,7 @@ Invoking Aorta through `npm` or `mise` (`node_modules/.bin/aorta`) adds roughly 
 | Workload | Aorta 0.4.0 (native) | Bun 1.5.0 | Node v26.15.1 | vs Bun | vs Node |
 | :--- | ---: | ---: | ---: | :--- | :--- |
 | Cold startup (`-e '1+1'`, median of 5) | **5.67 ms / 5.53 MB** | 13.03 ms / 9.14 MB | 36.27 ms / 48.91 MB | **2.3x faster**, **1.7x less RSS** | **6.4x faster**, **8.8x less RSS** |
-| `site/` `aorta install --frozen-lockfile` (warm, `aorta.lock`, median of 3) | **11.3 ms / 7.0 MB** | n/a | n/a | Native PM (`aorta.lock`) | Native PM (`aorta.lock`) |
+| `site/` `aorta install --frozen-lockfile` (warm, `aorta.lock`, median of 3) | **11.3 ms / 7.0 MB** | n/a | n/a | Built-in | Built-in |
 
 ### 14 real-world JS and TS project probes (`rw01` to `rw14`, direct-native `0.4.0`, median of 3)
 
@@ -69,7 +69,7 @@ Invoking Aorta through `npm` or `mise` (`node_modules/.bin/aorta`) adds roughly 
 
 ### Where Round 2 JIT work is focused
 
-Aorta `0.4.0` beats both Bun and Node on cold startup, short-lived TypeScript CLIs, streaming `zlib`, `crypto`, CJS module graphs, and peak RSS across most real-world scripts. Multi-second polymorphic compiler and AST workloads (`tsc`, `prettier`, `ts.transpileModule`, and polymorphic class/shape dispatch in `06_poly_shapes_class`) still spend most of their time in the interpreter or megamorphic property paths. `rw09_ajv_validate` hits a tracked JIT recursion stack-overflow bug and passes with `--no-jit` in `327.9 ms / 31.5 MB`. Round 2 JIT work targets polymorphic inline caches, deeper call-site inlining, and JIT stack-frame budgeting for those paths.
+Aorta `0.4.0` beats both Bun and Node on cold startup, short-lived TypeScript CLIs, streaming `zlib`, crypto micro-probes, CJS module graphs, and peak RSS across most real-world scripts. Multi-second polymorphic compiler and AST workloads (`tsc`, `prettier`, `ts.transpileModule`, and polymorphic class/shape dispatch in `06_poly_shapes_class`) still spend most of their time in the interpreter or megamorphic property paths. `rw09_ajv_validate` hits a tracked JIT recursion stack-overflow bug and passes with `--no-jit` in `327.9 ms / 31.5 MB`. Round 2 JIT work targets polymorphic inline caches, deeper call-site inlining, and JIT stack-frame budgeting for those paths.
 
 ---
 
