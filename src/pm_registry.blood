@@ -6,6 +6,10 @@ namespace aorta
 pub struct TlsRootCache {
     pub roots_der: Vec<Vec<u8>>,
     pub denied_der: Vec<Vec<u8>>,
+    pub trust_sha256: Option<[u8; 32]> = .None,
+    pub pre_dns_host: str = "",
+    pub pre_dns_port: u16 = 0u16,
+    pub pre_dns_addrs: Vec<std.sys.SocketAddr> = [],
 }
 
 pub struct KeepAliveConn {
@@ -171,19 +175,34 @@ priv fn pm_reg_unscoped_name(name: str) -> str {
 pub fn pm_tls_roots_load() -> Result<TlsRootCache, PmError> needs { std.sys.TlsRoots } {
     let res = try aorta.tls13.tls_load_system_roots_cached()
     match res {
-        .Ok((roots_der, denied_der)) => .Ok(TlsRootCache {
-            roots_der: roots_der,
-            denied_der: denied_der,
-        }),
+        .Ok((roots_der, denied_der)) => {
+            let th = aorta.tls13.tls_compute_trust_policy_hash(roots_der, denied_der, false)
+            .Ok(TlsRootCache {
+                roots_der: roots_der,
+                denied_der: denied_der,
+                trust_sha256: .Some(th),
+            })
+        },
         .Err(e) => .Err(PmError.new(.Tls, "ERR_PM_TLS_ROOTS", "failed to load system TLS roots: ${e}")),
     }
 }
 
-// Always load OS system trust roots AND OS-distrusted certificates (`denied_der`) via
-// `std.sys.TlsRoots.system_roots()` (never bypass macOS Keychain `denied_der`!).
-// Loaded once per process and shared across worker threads via `Shared<Mutex<PmSharedNetState>>`.
-pub fn pm_tls_roots_load_fast() -> Result<TlsRootCache, PmError> needs { std.sys.Fs, std.sys.TlsRoots } {
-    pm_tls_roots_load()
+// Safe fast root loader: on stock macOS with zero Trust Settings `.plist` overrides and no
+// CA env vars, loads `/etc/ssl/cert.pem` (~1-2 ms, ~1 MiB RSS); in ALL other cases falls back
+// to `std.sys.TlsRoots.system_roots()` so OS `denied_der` and custom CAs are 100% enforced.
+pub fn pm_tls_roots_load_fast() -> Result<TlsRootCache, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.TlsRoots } {
+    let res = try aorta.tls13.tls_load_system_roots_fast()
+    match res {
+        .Ok((roots_der, denied_der)) => {
+            let th = aorta.tls13.tls_compute_trust_policy_hash(roots_der, denied_der, false)
+            .Ok(TlsRootCache {
+                roots_der: roots_der,
+                denied_der: denied_der,
+                trust_sha256: .Some(th),
+            })
+        },
+        .Err(e) => .Err(PmError.new(.Tls, "ERR_PM_TLS_ROOTS", "failed to load system TLS roots: ${e}")),
+    }
 }
 
 pub fn pm_cfg_needs_tls(cfg: PmConfig) -> bool {
@@ -577,6 +596,99 @@ priv fn pm_reg_resolve_addrs(host: str, port: u16) -> Result<Vec<std.sys.SocketA
     }
 }
 
+pub struct PmDnsPending {
+    pub host: str,
+    pub port: u16,
+    pub raw_fd: i32,
+    pub ns: std.sys.SocketAddr,
+    pub txid: u16,
+}
+
+// Starts a non-blocking UDP DNS A-record query so callers can overlap DNS RTT with
+// TLS root loading on cold HTTPS installs (zero extra threads!).
+pub fn pm_reg_dns_prefetch_start(host: str, port: u16) -> Option<PmDnsPending>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    if host.len() == 0u64 || pm_reg_ascii_eq_ci(host, "localhost") || pm_reg_ends_with_ci(host, ".local") {
+        return .None
+    }
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(_) {
+        return .None
+    }
+    let has_dot = false
+    for i in 0..host.len() {
+        if host.byte(i) == '.' { has_dot = true; break }
+    }
+    if !has_dot { return .None }
+    if pm_reg_lookup_etc_hosts(host, port).len() > 0u64 {
+        return .None
+    }
+    let nameservers = pm_reg_read_resolv_nameservers()
+    if nameservers.len() == 0u64 { return .None }
+
+    let txid: u16 = match (try std.sys.Random.bytes(2u64)) {
+        .Ok(rb) => if rb.len() >= 2u64 {
+            ((rb[0].to_u16() << 8u16) | rb[1].to_u16())
+        } else {
+            ((std.sys.Clock.now() ^ 0xA057u64) & 0xFFFFu64).to_u16()
+        },
+        .Err(_) => ((std.sys.Clock.now() ^ 0xA057u64) & 0xFFFFu64).to_u16(),
+    }
+    let .Some(qbuf) = pm_reg_dns_build_query(host, txid, 1u16) else { return .None }
+    let ns = nameservers[0]
+    let sock_r = try std.sys.Net.socket(ns.family(), std.sys.SockKind.Datagram)
+    let .Ok(fd) = move sock_r else { return .None }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    if (try std.sys.Net.send_to(fd, ns, qbuf.view_of())) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(PmDnsPending {
+        host: host.clone(),
+        port: port,
+        raw_fd: std.os.into_raw(move fd),
+        ns: ns,
+        txid: txid,
+    })
+}
+
+pub fn pm_reg_dns_prefetch_finish(move pending: PmDnsPending) -> Option<Vec<std.sys.SocketAddr>>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let PmDnsPending { host: _, port, raw_fd, ns, txid } = move pending
+    // Fast non-blocking check first in case reply already arrived while TLS roots parsed!
+    let rbuf = std.bytes.Bytes.with_capacity(512u64)
+    let fd0 = std.os.from_raw(raw_fd)
+    let rr0 = try std.sys.Net.recv_from(fd0, mut rbuf, 512u64)
+    let _ = std.os.into_raw(move fd0)
+    if rr0 is .Ok(info) && info.len >= 12u64 && info.addr == ns {
+        if pm_reg_dns_parse_a_addrs(rbuf.view_of(), txid, port) is .Some(addrs) {
+            let fdc = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move fdc)
+            return .Some(addrs)
+        }
+    }
+    let result: Option<Vec<std.sys.SocketAddr>> = .None
+    if (try std.sys.Poll.open()) is .Ok(poller) {
+        if (try std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))) is .Ok(_) {
+            let evs: Vec<std.sys.PollEvent> = []
+            if (try std.sys.Poll.wait(mut poller, mut evs, .Some(1_500_000_000u64))) is .Ok(cnt) && cnt > 0u64 {
+                rbuf.clear()
+                let fd2 = std.os.from_raw(raw_fd)
+                let rr = try std.sys.Net.recv_from(fd2, mut rbuf, 512u64)
+                let _ = std.os.into_raw(move fd2)
+                if rr is .Ok(info) && info.len >= 12u64 && info.addr == ns {
+                    result = pm_reg_dns_parse_a_addrs(rbuf.view_of(), txid, port)
+                }
+            }
+        }
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let fd_close = std.os.from_raw(raw_fd)
+    std.sys.Net.close_quiet(move fd_close)
+    result
+}
+
 pub fn pm_reg_resolve_addrs_pub(host: str, port: u16) -> Result<Vec<std.sys.SocketAddr>, PmError>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
 {
@@ -634,14 +746,16 @@ priv fn pm_reg_conn_ensure_send(
     }
 
     if scheme == "https" {
+        let has_vc = pm_reg_has_verified_for_host(conn.verified_chains.view_of(), host) && roots.trust_sha256 is .Some(_)
         let tls_cfg = aorta.tls13.TlsConfig {
             server_name: host.clone(),
             alpn: ["http/1.1"],
             verify_cert: true,
-            ca_der: roots.roots_der.clone(),
-            denied_der: roots.denied_der.clone(),
+            ca_der: if has_vc { [] } else { roots.roots_der.clone() },
+            denied_der: if has_vc { [] } else { roots.denied_der.clone() },
             cert_der: [],
             key_ed25519: [],
+            precomputed_trust_sha256: roots.trust_sha256,
         }
         let conn_r = try aorta.tls13.tls_connect_tcp_addrs_cached_send(
             conn.cached_addrs.view_of(),
@@ -982,7 +1096,8 @@ priv fn pm_reg_send_and_read_head(
         match pm_reg_read_http_head(mut conn) {
             .Ok((head, _)) => return .Ok(head),
             .Err(re) => {
-                let can_retry = reused && attempt == 0u64 && pm_reg_rx_avail(conn) == 0u64
+                let transient_reset = re.code == "ERR_PM_HTTP_EOF" || re.code == "ERR_PM_TLS_READ" || re.code == "ERR_PM_TCP_READ"
+                let can_retry = attempt == 0u64 && pm_reg_rx_avail(conn) == 0u64 && (reused || transient_reset)
                 pm_keepalive_close(mut conn)
                 if can_retry {
                     continue
@@ -1368,10 +1483,14 @@ priv fn pm_reg_meta_cache_write(cache_dir: str, path: str, etag: str, json_bytes
         dir_ready = true
     }
     // Zero-copy atomic write: write header + `json_bytes` to a PID+nonce unique sibling temp file, then rename!
-    let hdr = std.bytes.Bytes.with_capacity(6u64 + etag.len())
+    let hdr = std.bytes.Bytes.with_capacity(6u64 + etag.len() + if json_bytes.len <= 32_768u64 { json_bytes.len } else { 0u64 })
     hdr.push_str("etag:")
     hdr.push_str(etag)
     hdr.push_byte('\n')
+    let single_write = json_bytes.len <= 32_768u64
+    if single_write {
+        hdr.push_bytes(json_bytes)
+    }
     let (pid, nonce) = std.sys.Fs.temp_seed("meta")
     let tmp_path = "${path}.tmp-${pid}-${pm_reg_u64_to_hex16(nonce)}"
     let tmp_os = std.path.OsPath.from_str(tmp_path)
@@ -1379,7 +1498,9 @@ priv fn pm_reg_meta_cache_write(cache_dir: str, path: str, etag: str, json_bytes
         let fd = std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.ReadWriteCreateTrunc, 0o644u32)?
         let r2: Result<(), bool> = try {
             std.sys.Fs.write_all(fd, hdr.view_of())?
-            std.sys.Fs.write_all(fd, json_bytes)?
+            if !single_write {
+                std.sys.Fs.write_all(fd, json_bytes)?
+            }
             .Ok(())
         } catch {
             _ => .Err(false)
@@ -1790,14 +1911,25 @@ priv fn pm_reg_parse_packument(
 
 // --- Single & Pooled Packument Fetching ---
 
-pub fn pm_registry_fetch_packument_with_conn_hint(
+pub struct PmDeferredMetaWrite {
+    pub cache_dir: str,
+    pub cache_path: str,
+    pub etag: str,
+    pub body: Vec<u8>,
+}
+
+pub fn pm_reg_flush_meta_write(dw: PmDeferredMetaWrite, mut dir_ready: bool) needs { std.sys.Fs } {
+    pm_reg_meta_cache_write(dw.cache_dir, dw.cache_path, dw.etag, dw.body.view_of(), mut dir_ready)
+}
+
+pub fn pm_registry_fetch_packument_deferred_meta(
     mut conn: KeepAliveConn,
     cfg: PmConfig,
     roots: TlsRootCache,
     pkg_name: str,
     need_time_map: bool,
     hint_spec: str,
-) -> Result<PackumentSummary, PmError>
+) -> (Result<PackumentSummary, PmError>, Option<PmDeferredMetaWrite>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
 {
     let full_mode = need_time_map || cfg.min_release_age_sec > 0u64
@@ -1824,17 +1956,17 @@ pub fn pm_registry_fetch_packument_with_conn_hint(
 
     if cfg.offline {
         match cached {
-            .Some((et, bytes)) => return pm_reg_parse_packument(pkg_name, et, bytes.view_of(), full_mode, hint_spec),
-            .None => return .Err(PmError.new(
+            .Some((et, bytes)) => return (pm_reg_parse_packument(pkg_name, et, bytes.view_of(), full_mode, hint_spec), .None),
+            .None => return (.Err(PmError.new(
                 .Network,
                 "ERR_PM_OFFLINE",
                 "package '${pkg_name}' is not in offline cache (${cache_path})",
-            )),
+            )), .None),
         }
     }
     if cfg.prefer_offline {
         if cached is .Some((et, bytes)) {
-            return pm_reg_parse_packument(pkg_name, et, bytes.view_of(), full_mode, hint_spec)
+            return (pm_reg_parse_packument(pkg_name, et, bytes.view_of(), full_mode, hint_spec), .None)
         }
     }
 
@@ -1859,36 +1991,60 @@ pub fn pm_registry_fetch_packument_with_conn_hint(
         PM_REG_MAX_PACKUMENT_BYTES,
     ) {
         .Ok(r) => r,
-        .Err(e) => return .Err(e),
+        .Err(e) => return (.Err(e), .None),
     }
 
     if head.status == 304u16 {
         match cached {
             .Some((et, bytes)) => {
                 let eff_etag = if head.etag.len() > 0 { head.etag } else { et }
-                return pm_reg_parse_packument(pkg_name, eff_etag, bytes.view_of(), full_mode, hint_spec)
+                return (pm_reg_parse_packument(pkg_name, eff_etag, bytes.view_of(), full_mode, hint_spec), .None)
             },
             .None => {
-                return .Err(PmError.new(.Registry, "ERR_PM_HTTP_304", "received 304 Not Modified without cached body for '${pkg_name}'"))
+                return (.Err(PmError.new(.Registry, "ERR_PM_HTTP_304", "received 304 Not Modified without cached body for '${pkg_name}'")), .None)
             },
         }
     }
 
     if head.status == 404u16 {
-        return .Err(PmError.new(.NotFound, "ERR_PM_404", "package '${pkg_name}' not found at ${url}"))
+        return (.Err(PmError.new(.NotFound, "ERR_PM_404", "package '${pkg_name}' not found at ${url}")), .None)
     }
     if head.status < 200u16 || head.status >= 300u16 {
-        return .Err(PmError.new(.Registry, "ERR_PM_HTTP_${head.status}", "registry returned HTTP ${head.status} for '${pkg_name}'"))
+        return (.Err(PmError.new(.Registry, "ERR_PM_HTTP_${head.status}", "registry returned HTTP ${head.status} for '${pkg_name}'")), .None)
     }
 
     let summary = match pm_reg_parse_packument(pkg_name, head.etag, body.view_of(), full_mode, hint_spec) {
         .Ok(s) => s,
-        .Err(e) => return .Err(e),
+        .Err(e) => return (.Err(e), .None),
     }
-    if cache_path.len() > 0 && !conn.skip_meta_disk_write {
-        pm_reg_meta_cache_write(cfg.cache_dir, cache_path, head.etag, body.view_of(), mut conn.meta_dir_ready)
+    let pending_write: Option<PmDeferredMetaWrite> = if cache_path.len() > 0 && !conn.skip_meta_disk_write {
+        .Some(PmDeferredMetaWrite {
+            cache_dir: cfg.cache_dir.clone(),
+            cache_path: cache_path,
+            etag: head.etag,
+            body: body,
+        })
+    } else {
+        .None
     }
-    .Ok(summary)
+    (.Ok(summary), pending_write)
+}
+
+pub fn pm_registry_fetch_packument_with_conn_hint(
+    mut conn: KeepAliveConn,
+    cfg: PmConfig,
+    roots: TlsRootCache,
+    pkg_name: str,
+    need_time_map: bool,
+    hint_spec: str,
+) -> Result<PackumentSummary, PmError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
+{
+    let (res, pending_write) = pm_registry_fetch_packument_deferred_meta(mut conn, cfg, roots, pkg_name, need_time_map, hint_spec)
+    if pending_write is .Some(dw) {
+        pm_reg_flush_meta_write(dw, mut conn.meta_dir_ready)
+    }
+    res
 }
 
 pub fn pm_registry_fetch_packument_with_conn(

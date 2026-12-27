@@ -110,6 +110,7 @@ pub struct TlsConfig {
     pub denied_der: Vec<Vec<u8>> = [],
     pub cert_der: Vec<Vec<u8>>,
     pub key_ed25519: Vec<u8>,
+    pub precomputed_trust_sha256: Option<[u8; 32]> = .None,
 }
 
 pub fn TlsConfig.default(server_name: str) -> TlsConfig {
@@ -4293,6 +4294,44 @@ pub fn tls_parse_pem_certs(pem: [u8]) -> Vec<Vec<u8>> {
     parse_pem_certs(pem)
 }
 
+priv fn tls_str_ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        let ca = s.byte(off + i)
+        let cb = suffix.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn tls_trust_dir_has_no_plists(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.len() == 0u64 {
+        return false
+    }
+    match (try std.sys.Fs.list(dir)) {
+        .Ok(entries) => {
+            for i in 0u64..entries.len() {
+                if tls_str_ends_with_ci(entries[i].name, ".plist") {
+                    return false
+                }
+            }
+            true
+        }
+        .Err(ioe) => ioe.kind == std.sys.IoKind.NotFound,
+    }
+}
+
+/// Checks BOTH macOS Trust Settings directories (`/Library/Security/Trust Settings` and
+/// `$HOME/Library/Security/Trust Settings`). Returns `true` ONLY when neither directory
+/// contains any `.plist` override file (missing `NotFound` dir counts as 0 overrides;
+/// any non-`NotFound` error or empty path fails closed by returning `false`).
+pub fn tls_mac_trust_settings_empty(system_dir: str, user_dir: str) -> bool needs { std.sys.Fs } {
+    tls_trust_dir_has_no_plists(system_dir) && tls_trust_dir_has_no_plists(user_dir)
+}
+
 /// Loads OS system trust roots once as `(roots_der, denied_der)` so callers can
 /// cache and pass them into `TlsConfig.{ca_der, denied_der}` across worker threads.
 pub fn tls_load_system_roots_cached() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) needs { std.sys.TlsRoots } fails { TlsErr } {
@@ -4305,6 +4344,36 @@ pub fn tls_load_system_roots_cached() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) needs { st
         std.sys.RootSource.Pem { bytes } => (parse_pem_certs(bytes.view_of()), []),
         std.sys.RootSource.Der { certs, denied, .. } => (certs, denied),
     }
+}
+
+/// Zero-compromise fast system root loader:
+/// On stock macOS ONLY when BOTH `/Library/Security/Trust Settings` and
+/// `$HOME/Library/Security/Trust Settings` contain ZERO `.plist` files AND NONE of
+/// `SSL_CERT_FILE`, `SSL_CERT_DIR`, or `NODE_EXTRA_CA_CERTS` is set AND `/etc/ssl/cert.pem`
+/// parses to non-empty roots, loads Apple's sealed System Volume bundle directly (~1-2 ms,
+/// ~1 MiB RSS, `denied_der = []`). In EVERY other case (any `.plist` override, any CA env
+/// var, missing `HOME` or `/etc/ssl/cert.pem`, or non-macOS), falls back to
+/// `std.sys.TlsRoots.system_roots()` so OS `denied_der` and custom CAs are 100% enforced.
+pub fn tls_load_system_roots_fast() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Env, std.sys.TlsRoots } fails { TlsErr } {
+    if std.os.macos() {
+        let no_env_override = std.sys.Env.var_non_empty("SSL_CERT_FILE") is .None
+            && std.sys.Env.var_non_empty("SSL_CERT_DIR") is .None
+            && std.sys.Env.var_non_empty("NODE_EXTRA_CA_CERTS") is .None
+        if no_env_override {
+            if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+                let user_dir = "${home}/Library/Security/Trust Settings"
+                if tls_mac_trust_settings_empty("/Library/Security/Trust Settings", user_dir) {
+                    if (try std.sys.Fs.read("/etc/ssl/cert.pem")) is .Ok(pem_bytes) {
+                        let roots = parse_pem_certs(pem_bytes.view_of())
+                        if roots.len() > 0u64 {
+                            return (roots, [])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tls_load_system_roots_cached()?
 }
 
 priv fn load_trust_roots(ca_der: Vec<Vec<u8>>, denied_der: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) needs { std.sys.TlsRoots } fails { TlsErr } {
@@ -4442,6 +4511,36 @@ priv fn verify_cert_chain_v3(
 
         while depth < 8u64 && !trusted {
             let cur = parsed_chain[cur_idx]
+            // Fast path for normal HTTPS leaf certs: try matching presented intermediate CAs
+            // before scanning ~145 root certificates (no public CA signs leaves directly from a root).
+            if !allow_partial && cur_idx == 0u64 && parsed_chain.len() > 1u64 {
+                let fast_next = false
+                for next_i in 1u64..parsed_chain.len() {
+                    let cand = parsed_chain[next_i]
+                    if !cand.is_ca && !slices_equal(cand.subject_raw.view_of(), cand.issuer_raw.view_of()) { continue }
+                    if slices_equal(cand.subject_raw.view_of(), cur.issuer_raw.view_of()) {
+                        if now_unix > 0 && (now_unix < cand.not_before_unix || now_unix > cand.not_after_unix) {
+                            continue
+                        }
+                        if verify_x509_sig(
+                            cand.pub_key,
+                            cur.sig_alg_oid.view_of(),
+                            cur.sig_alg_params.view_of(),
+                            cur.tbs_der.view_of(),
+                            cur.sig_bytes.view_of(),
+                        ) {
+                            issuer_cas.push(cand.clone())
+                            cur_idx = next_i
+                            fast_next = true
+                            break
+                        }
+                    }
+                }
+                if fast_next {
+                    depth += 1u64
+                    continue
+                }
+            }
             // 1) Check if any trusted root directly signed `cur` (fast byte prefilter skips non-matching roots!)
             let matched_partial: Option<ParsedCert> = .None
             for r in 0u64..roots_der.len {
@@ -5133,6 +5232,14 @@ priv fn tls_hash_der_list(mut h: std.crypto.Sha256, ders: Vec<Vec<u8>>) {
     }
 }
 
+pub fn tls_compute_trust_policy_hash(
+    ca_der: Vec<Vec<u8>>,
+    denied_der: Vec<Vec<u8>>,
+    allow_partial: bool,
+) -> [u8; 32] {
+    tls_hash_trust_policy(ca_der, denied_der, allow_partial)
+}
+
 priv fn tls_hash_trust_policy(
     ca_der: Vec<Vec<u8>>,
     denied_der: Vec<Vec<u8>>,
@@ -5524,7 +5631,10 @@ priv fn TlsClient.process_handshake_msg(mut c: TlsClient, msg_type: u8, full_msg
 
             let leaf_pub_key = if c.cfg.verify_cert {
                 let ch_hash = tls_hash_cert_chain(c.peer_certs)
-                let trust_hash = tls_hash_trust_policy(c.cfg.ca_der, c.cfg.denied_der, c.allow_partial_chain)
+                let trust_hash = match c.cfg.precomputed_trust_sha256 {
+                    .Some(th_pre) => if !c.allow_partial_chain { th_pre } else { tls_hash_trust_policy(c.cfg.ca_der, c.cfg.denied_der, c.allow_partial_chain) },
+                    .None => tls_hash_trust_policy(c.cfg.ca_der, c.cfg.denied_der, c.allow_partial_chain),
+                }
                 let now_unix = std.sys.Clock.wall().ns / 1_000_000_000
                 let hit_pk: Option<PublicKey> = .None
                 for vi in 0u64..c.verified_cache.len() {

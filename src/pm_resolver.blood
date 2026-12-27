@@ -1270,7 +1270,7 @@ priv fn pm_res_queues_new() -> PmPriorityQueues {
         gvs_jobs: [],
         gvs_head: 0u64,
         active_gvs: 0u64,
-        max_gvs: 8u64,
+        max_gvs: if std.os.macos() { 4u64 } else { 8u64 },
     }
 }
 
@@ -1379,8 +1379,13 @@ priv fn pm_res_sync_conn_from_shared(
         if conn.verified_chains.len() < sn.verified_chains.len() {
             conn.verified_chains = sn.verified_chains.clone()
         }
-        if needs_tls && worker_roots.roots_der.len() == 0u64 && sn.roots.roots_der.len() > 0u64 {
-            worker_roots = sn.roots.clone()
+        if needs_tls {
+            if worker_roots.trust_sha256 is .None && sn.roots.trust_sha256 is .Some(th) {
+                worker_roots.trust_sha256 = .Some(th)
+            }
+            if conn.verified_chains.len() == 0u64 && worker_roots.roots_der.len() == 0u64 && sn.roots.roots_der.len() > 0u64 {
+                worker_roots = sn.roots.clone()
+            }
         }
     })
 }
@@ -1417,7 +1422,7 @@ priv fn pm_res_publish_conn_to_shared(
 }
 
 priv fn pm_res_net_worker(move arg: PmNetWorkerArg)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
 {
     let PmNetWorkerArg { cfg, limits, stage_root, meta_cache_empty, store_was_empty, queues, shared_net, wake_rx, wake_tx, res_tx } = move arg
     let conn = pm_keepalive_new()
@@ -1425,25 +1430,43 @@ priv fn pm_res_net_worker(move arg: PmNetWorkerArg)
     let sc = pm_shard_cache_new()
     let needs_tls = pm_cfg_needs_tls(cfg)
     let worker_roots = TlsRootCache { roots_der: [], denied_der: [] }
+    let deferred_metas: Vec<PmDeferredMetaWrite> = []
     while true {
-        let w_res = try std.sync.Receiver.recv(wake_rx)
         let job_opt = pm_res_pop_priority_job(queues)
-        let .Some(job) = job_opt else {
-            if w_res is .Err(_) { break }
-            continue
+        if job_opt is .None {
+            // Queue is momentarily idle: flush buffered meta-cache writes while waiting for network!
+            while deferred_metas.len() > 0u64 {
+                if (try deferred_metas.pop()) is .Ok(dw) {
+                    pm_reg_flush_meta_write(dw, mut conn.meta_dir_ready)
+                }
+            }
+            let w_res = try std.sync.Receiver.recv(wake_rx)
+            job_opt = pm_res_pop_priority_job(queues)
+            if job_opt is .None {
+                if w_res is .Err(_) { break }
+                continue
+            }
         }
+        let .Some(job) = job_opt else { continue }
         match job {
             .FetchPackument { pkg_name, need_time, optional, hint_spec } => {
                 pm_res_sync_conn_from_shared(mut conn, mut worker_roots, needs_tls, shared_net)
                 let prev_vc = conn.verified_chains.len()
                 let prev_dns = conn.cached_addrs.len()
-                let r = pm_registry_fetch_packument_with_conn_hint(mut conn, cfg, worker_roots, pkg_name, need_time, hint_spec)
+                let (r, pending_meta) = pm_registry_fetch_packument_deferred_meta(mut conn, cfg, worker_roots, pkg_name, need_time, hint_spec)
                 pm_res_publish_conn_to_shared(conn, prev_vc, prev_dns, shared_net)
                 let _ = std.sync.Sink.send(res_tx, PmNetResult.Packument {
                     pkg_name: pkg_name,
                     optional: optional,
                     outcome: r,
                 })
+                if pending_meta is .Some(dw) {
+                    if needs_tls && deferred_metas.len() < 2u64 {
+                        deferred_metas.push(dw)
+                    } else {
+                        pm_reg_flush_meta_write(dw, mut conn.meta_dir_ready)
+                    }
+                }
             },
             .FetchTarball { spec } => {
                 pm_res_sync_conn_from_shared(mut conn, mut worker_roots, needs_tls, shared_net)
@@ -1475,13 +1498,16 @@ priv fn pm_res_net_worker(move arg: PmNetWorkerArg)
                             pm_res_sync_conn_from_shared(mut conn, mut worker_roots, needs_tls, shared_net)
                             let prev_vc = conn.verified_chains.len()
                             let prev_dns = conn.cached_addrs.len()
-                            let r = pm_registry_fetch_packument_with_conn_hint(mut conn, cfg, worker_roots, pkg_name, need_time, hint_spec)
+                            let (r, pending_meta) = pm_registry_fetch_packument_deferred_meta(mut conn, cfg, worker_roots, pkg_name, need_time, hint_spec)
                             pm_res_publish_conn_to_shared(conn, prev_vc, prev_dns, shared_net)
                             let _ = std.sync.Sink.send(res_tx, PmNetResult.Packument {
                                 pkg_name: pkg_name,
                                 optional: optional,
                                 outcome: r,
                             })
+                            if pending_meta is .Some(dw) {
+                                pm_reg_flush_meta_write(dw, mut conn.meta_dir_ready)
+                            }
                             break
                         },
                         .Some(.FetchTarball { spec: tspec }) => {
@@ -1505,6 +1531,11 @@ priv fn pm_res_net_worker(move arg: PmNetWorkerArg)
             },
         }
     }
+    while deferred_metas.len() > 0u64 {
+        if (try deferred_metas.pop()) is .Ok(dw) {
+            pm_reg_flush_meta_write(dw, mut conn.meta_dir_ready)
+        }
+    }
     pm_keepalive_close(mut conn)
     std.sync.Shared.release_mutex(move queues)
     std.sync.Shared.release_mutex(move shared_net)
@@ -1518,12 +1549,14 @@ priv fn pm_res_pool_max_workers(cfg: PmConfig) -> u64 {
         1u64
     } else if cfg.concurrency == 8u64 {
         if pm_cfg_needs_tls(cfg) {
-            20u64
+            28u64
+        } else if std.os.macos() {
+            5u64
         } else {
             8u64
         }
-    } else if cfg.concurrency > 24u64 {
-        24u64
+    } else if cfg.concurrency > 32u64 {
+        32u64
     } else {
         cfg.concurrency
     }
@@ -1542,52 +1575,52 @@ priv fn pm_res_pool_scale_to(
     mut threads: Vec<std.sys.Thread<()>>,
     mut started: bool,
     want_workers: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads } {
+) needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads } {
     let _ = roots.roots_der.len()
-    if !started {
-        started = true
+    let need_init_dirs = !started
+    started = true
+    let max_w = pm_res_pool_max_workers(cfg)
+    if max_w > 1u64 {
+        let target = if want_workers == 0u64 || want_workers > max_w { max_w } else { want_workers }
+        if target > threads.len() {
+            let to_spawn = target - threads.len()
+            let limits = TarExtractLimits.default()
+            for _ in 0..to_spawn {
+                let q_h = std.sync.Shared.share(shared_q)
+                let n_h = std.sync.Shared.share(shared_net)
+                let rx_h = std.sync.Channel.with_receiver(wake_ch, |r| { std.sync.Receiver.share(r) })
+                let wtx_h = std.sync.Channel.sink(wake_ch)
+                let tx_h = std.sync.Channel.sink(res_ch)
+                let warg = PmNetWorkerArg {
+                    cfg: cfg.clone(),
+                    limits: limits.clone(),
+                    stage_root: stage_root.clone(),
+                    meta_cache_empty: meta_cache_empty,
+                    store_was_empty: store_was_empty,
+                    queues: move q_h,
+                    shared_net: move n_h,
+                    wake_rx: move rx_h,
+                    wake_tx: move wtx_h,
+                    res_tx: move tx_h,
+                }
+                match std.sys.Thread.spawn(move warg, std.sys.Thread.Options { name: .None, stack_bytes: .Some(262_144u64) }, pm_res_net_worker) {
+                    .Ok(thr) => threads.push(move thr),
+                    .Err(sp_err) => {
+                        std.sync.Shared.release_mutex(move sp_err.arg.queues)
+                        std.sync.Shared.release_mutex(move sp_err.arg.shared_net)
+                        std.sync.Receiver.release(move sp_err.arg.wake_rx)
+                        std.sync.Sink.release(move sp_err.arg.wake_tx)
+                        std.sync.Sink.release(move sp_err.arg.res_tx)
+                    },
+                }
+            }
+        }
+    }
+    // Create store/stage dirs AFTER spawning workers so TCP SYN packets hit the wire immediately!
+    if need_init_dirs {
         let _ = pm_store_ensure_dirs(cfg)
         if stage_root.len() > 0u64 {
             let _ = try std.sys.Fs.make_dir_all(stage_root)
-        }
-    }
-    let max_w = pm_res_pool_max_workers(cfg)
-    if max_w <= 1u64 {
-        return
-    }
-    let target = if want_workers == 0u64 || want_workers > max_w { max_w } else { want_workers }
-    if target <= threads.len() {
-        return
-    }
-    let to_spawn = target - threads.len()
-    let limits = TarExtractLimits.default()
-    for _ in 0..to_spawn {
-        let q_h = std.sync.Shared.share(shared_q)
-        let n_h = std.sync.Shared.share(shared_net)
-        let rx_h = std.sync.Channel.with_receiver(wake_ch, |r| { std.sync.Receiver.share(r) })
-        let wtx_h = std.sync.Channel.sink(wake_ch)
-        let tx_h = std.sync.Channel.sink(res_ch)
-        let warg = PmNetWorkerArg {
-            cfg: cfg.clone(),
-            limits: limits.clone(),
-            stage_root: stage_root.clone(),
-            meta_cache_empty: meta_cache_empty,
-            store_was_empty: store_was_empty,
-            queues: move q_h,
-            shared_net: move n_h,
-            wake_rx: move rx_h,
-            wake_tx: move wtx_h,
-            res_tx: move tx_h,
-        }
-        match std.sys.Thread.spawn(move warg, std.sys.Thread.Options { name: .None, stack_bytes: .Some(262_144u64) }, pm_res_net_worker) {
-            .Ok(thr) => threads.push(move thr),
-            .Err(sp_err) => {
-                std.sync.Shared.release_mutex(move sp_err.arg.queues)
-                std.sync.Shared.release_mutex(move sp_err.arg.shared_net)
-                std.sync.Receiver.release(move sp_err.arg.wake_rx)
-                std.sync.Sink.release(move sp_err.arg.wake_tx)
-                std.sync.Sink.release(move sp_err.arg.res_tx)
-            },
         }
     }
 }
@@ -1605,7 +1638,7 @@ priv fn pm_res_pool_ensure_started(
     mut threads: Vec<std.sys.Thread<()>>,
     mut started: bool,
     want_workers: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads } {
+) needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads } {
     pm_res_pool_scale_to(cfg, roots, stage_root, meta_cache_empty, store_was_empty, shared_q, shared_net, wake_ch, res_ch, mut threads, mut started, want_workers)
 }
 
@@ -1655,7 +1688,7 @@ priv fn pm_res_event_driven_prefetch(
     mut cas_cache: Map<str, CasPackageIndex>,
     mut tarball_err: Option<PmError>,
 ) -> Result<(), PmError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
 {
     let need_time = cfg.min_release_age_sec > 0u64
     let has_overrides = pm_res_has_overrides(ws, root_manifest)
@@ -1710,8 +1743,8 @@ priv fn pm_res_event_driven_prefetch(
     if to_send_init.len() > 0u64 {
         let max_w = pm_res_pool_max_workers(cfg)
         if max_w > 1u64 {
-            let init_w = if pm_cfg_needs_tls(cfg) && to_send_init.len() > 5u64 {
-                5u64
+            let init_w = if pm_cfg_needs_tls(cfg) && to_send_init.len() > 12u64 {
+                12u64
             } else {
                 to_send_init.len()
             }
@@ -2048,7 +2081,7 @@ priv fn pm_res_pool_prefetch(
     mut cas_cache: Map<str, CasPackageIndex>,
     mut tarball_err: Option<PmError>,
 ) -> Result<(), PmError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
 {
     let missing_req: Vec<str> = []
     let missing_opt: Vec<str> = []
@@ -2273,7 +2306,7 @@ priv fn pm_res_enqueue_node_tarball(
     mut pool_started: bool,
     mut tarball_enqueued: Map<str, bool>,
     mut in_flight_tarballs: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads } {
+) needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads } {
     if !prefetch_tarballs || cfg.lockfile_only || cfg.offline {
         return
     }
@@ -2668,7 +2701,7 @@ priv fn pm_res_materialize_node(
     mut cas_cache: Map<str, CasPackageIndex>,
     mut tarball_err: Option<PmError>,
 ) -> Result<Option<u64>, PmError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
 {
     let pack_idx = match pm_res_cache_find(cache, real_name) {
         .Some(pi) => pi,
@@ -3230,7 +3263,7 @@ pub fn pm_resolve_and_ingest_cold(
     mut gvs_index: GvsIndex,
     build_gvs_inline: bool,
 ) -> Result<(ResolvedGraph, Lockfile, Map<str, CasPackageIndex>), PmError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
 {
     let ws = pm_res_merge_workspace_config(cfg, manifests)
     let host_os = pm_res_host_os()
@@ -3319,10 +3352,11 @@ pub fn pm_resolve_and_ingest_cold(
 
     let shared_q = std.sync.Shared.new_mutex(pm_res_queues_new())
     // Pre-resolve primary registry DNS ONCE on the coordinator so all workers skip redundant getaddrinfo calls!
-    let pre_dns_host = ""
-    let pre_dns_port: u16 = 0u16
-    let pre_dns_addrs: Vec<std.sys.SocketAddr> = []
-    if !cfg.offline && cfg.registry.len() > 0u64 {
+    // Reuse addresses already resolved in parallel with TLS root loading when present.
+    let pre_dns_host = roots.pre_dns_host.clone()
+    let pre_dns_port: u16 = roots.pre_dns_port
+    let pre_dns_addrs: Vec<std.sys.SocketAddr> = roots.pre_dns_addrs.clone()
+    if pre_dns_addrs.len() == 0u64 && !cfg.offline && cfg.registry.len() > 0u64 {
         let (_, rhost, rport, _) = nnc_parse_http_url(cfg.registry)
         if rhost.len() > 0u64 {
             if pm_reg_resolve_addrs_pub(rhost, rport) is .Ok(addrs) {
@@ -3841,6 +3875,7 @@ pub fn pm_resolve_and_ingest_cold(
     )
 
     // Drain remaining in-flight tarballs + inline GVS builds!
+    let claimed_dirs: Map<str, str> = Map.new()
     while in_flight_tarballs > 0u64 || in_flight_gvs > 0u64 {
         let r_res = try std.sync.Channel.recv(res_ch)
         let .Ok(msg) = r_res else { break }
@@ -3880,11 +3915,7 @@ pub fn pm_resolve_and_ingest_cold(
                 } else if outcome.entry is .Some(ent) {
                     pm_gvs_index_upsert(mut gvs_index, ent)
                     if outcome.claimed_staged && outcome.final_pkg_dir.len() > 0u64 && outcome.integrity.len() > 0u64 {
-                        if (try cas_cache.get(outcome.integrity)) is .Ok(cidx) {
-                            let updated = cidx.clone()
-                            updated.source_dir = outcome.final_pkg_dir.clone()
-                            cas_cache.insert(outcome.integrity.clone(), updated)
-                        }
+                        claimed_dirs.insert(outcome.integrity.clone(), outcome.final_pkg_dir.clone())
                     }
                 }
             },
@@ -3903,15 +3934,23 @@ pub fn pm_resolve_and_ingest_cold(
         pm_res_cleanup_stage_dir(is_temp_stage, stage_root)
         return .Err(ge)
     }
-    // Promote any unclaimed staged packages (e.g., peer-split packages shared by >1 GVS node)
-    // from per-process `.stage-<pid>-<nonce>/` into canonical immutable `<store_dir>/pkgs/<hex24>`
-    // BEFORE removing the temporary staging directory and persisting `cas_index.bin`!
+    // Apply claimed GVS package directories once & promote any unclaimed staged packages
+    // (e.g., peer-split packages shared by >1 GVS node) from `.stage-<pid>-<nonce>/` into
+    // canonical immutable `<store_dir>/pkgs/<hex24>` BEFORE removing the staging dir!
     if is_temp_stage && stage_root.len() > 0u64 && cas_cache.len() > 0u64 {
         let pkgs_root = pm_res_path_join(cfg.store_dir, "pkgs")
-        let _ = try std.sys.Fs.make_dir_all(pkgs_root)
+        let pkgs_root_ready = false
         let updates: Vec<(str, CasPackageIndex)> = []
         cas_cache.for_each { k, cidx =>
-            if pm_res_starts_with(cidx.source_dir, stage_root) {
+            if (try claimed_dirs.get(k)) is .Ok(cdir) {
+                let updated = cidx.clone()
+                updated.source_dir = cdir.clone()
+                updates.push((k.clone(), updated))
+            } else if pm_res_starts_with(cidx.source_dir, stage_root) {
+                if !pkgs_root_ready {
+                    let _ = try std.sys.Fs.make_dir_all(pkgs_root)
+                    pkgs_root_ready = true
+                }
                 let leaf = pm_res_basename(cidx.source_dir)
                 let canon_dir = pm_res_path_join(pkgs_root, leaf)
                 let mv_r: Result<(), bool> = try {
@@ -3958,7 +3997,7 @@ pub fn pm_resolve_graph(
     existing_lock: Option<Lockfile>,
     opts: ResolveOptions,
 ) -> Result<(ResolvedGraph, Lockfile), PmError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
 {
     let empty_pre: Vec<PackumentSummary> = []
     let empty_gvs = GvsIndex { entries: [], dirty: false }
@@ -4050,7 +4089,7 @@ pub fn pm_resolve_outdated(
     lock: Option<Lockfile>,
     filter_pkgs: [str],
 ) -> Result<Vec<OutdatedEntry>, PmError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
 {
     let ws = pm_res_merge_workspace_config(cfg, manifests)
     let root_manifest: Option<Manifest> = .None
