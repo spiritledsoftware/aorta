@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/spiritledsoftware/aorta/compare/v0.2.0...v0.2.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **pm:** resolve site dogfood gaps (resolver, pnpm v12 lockfile, isolated store, allowBuilds) ([#18](https://github.com/spiritledsoftware/aorta/issues/18)) ([8d1d6d2](https://github.com/spiritledsoftware/aorta/commit/8d1d6d28ea41d12eb01eadec7bf44bc2c6dec285))
+
 ## [0.2.0](https://github.com/spiritledsoftware/aorta/compare/v0.1.0...v0.2.0) (2026-12-27)
 
 
