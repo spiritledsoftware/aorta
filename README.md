@@ -24,7 +24,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
-Aorta (`aorta`) runs JavaScript, TypeScript, WebAssembly, and Node.js apps from a single 16 MB native binary written in pure [Blood](https://blood-lang.org). It boots in 4.9ms, uses a fraction of the RAM of Node and Bun, and compiles hot JS and WebAssembly straight to ARM64 machine code.
+Aorta (`aorta`) runs JavaScript, TypeScript, WebAssembly, and Node.js apps from a single 16 MB native binary written in pure [Blood](https://blood-lang.org). It boots in 4.9ms, uses a fraction of the RAM of Node and Bun, and compiles hot JS straight to native ARM64 and x86_64 machine code (plus an ARM64 WebAssembly JIT).
 
 ## Verified numbers
 
@@ -57,7 +57,7 @@ Full benchmark methodology, per-suite memory and retired-instruction tables, and
 - **Built-in TLS 1.3 and X.509.** Pure-Blood TLS 1.3 client and server (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305`, X25519) with OS root CA verification, so `node:tls`, `node:https`, and `fetch('https://...')` work without OpenSSL.
 - **WebAssembly 1.0 MVP, SIMD, and ARM64 JIT.** Full `WebAssembly` support with bidirectional JS host imports, JS-String Builtins, `SharedArrayBuffer` shared memory, and a pure-Blood ARM64 Wasm JIT (`2.46x` faster than Bun on Wasm exec).
 - **Built-in pure-Blood package manager.** Drop-in `pnpm` replacement built right into the binary (`aorta install`, `add`, `remove`, `run`, `exec`, `dlx`, `verify`, plus `pnpm` and `pnpx` symlink dispatch) with zero C/FFI additions and a global virtual store. See [docs/pm-architecture.md](docs/pm-architecture.md).
-- **Native ARM64 JavaScript JIT.** Compiles hot functions and loops straight to Apple Silicon machine code and falls back cleanly to the register VM whenever types change.
+- **Native ARM64 & x86_64 JavaScript JIT.** Compiles hot functions and loops straight to native ARM64 (macOS/Linux) and x86_64 (Linux/macOS SysV & Windows x64) machine code and falls back cleanly to the register VM whenever types change.
 
 See [Architecture](https://aorta.spiritledsoftware.com/docs/architecture/) for engine internals, memory management, and module structure.
 

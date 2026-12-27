@@ -19,7 +19,7 @@
 //   2 = x86_64 System V AMD64 ABI (Linux / macOS x86_64)
 //   3 = x86_64 Windows x64 ABI (Win64)
 uint32_t aorta_jit_arch(void) {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) && !defined(_WIN32)
     return 1;
 #elif defined(__x86_64__) || defined(_M_X64)
 #if defined(_WIN32)
