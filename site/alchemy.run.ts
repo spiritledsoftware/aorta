@@ -58,7 +58,7 @@ export default Alchemy.Stack(
           "public/**",
           "astro.config.mjs",
           "package.json",
-          "pnpm-lock.yaml",
+          "aorta.lock",
           "pnpm-workspace.yaml",
         ],
         workspaces: [
