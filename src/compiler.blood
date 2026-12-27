@@ -153,6 +153,9 @@ priv struct FuncCompiler {
     pub upval_descs: Vec<UpvalDesc>
     pub upval_map: Map<u32, u16>
     pub handlers: Vec<TryHandler>
+    pub switch_tables: Vec<IntSwitchTable>
+    pub esm_bindings: Vec<EsmBindingDesc>
+    pub obj_templates: Vec<ObjLitTemplate>
 
     pub next_reg: u16
     pub max_reg: u16
@@ -693,6 +696,9 @@ priv fn make_empty_bc_func() -> BytecodeFunc {
         ic_keys: [],
         upval_descs: [],
         handlers: [],
+        switch_tables: [],
+        esm_bindings: [],
+        obj_templates: [],
         call_count: 0,
         backedge_count: 0,
         jit_entry: 0,
@@ -748,6 +754,9 @@ priv fn push_func_compiler(
         upval_descs: [],
         upval_map: Map.new(),
         handlers: [],
+        switch_tables: [],
+        esm_bindings: [],
+        obj_templates: [],
         next_reg: param_count,
         max_reg: param_count,
         locals: [],
@@ -837,6 +846,9 @@ priv fn pop_and_finish_func(mut c: Compiler) -> u32 {
         ic_keys: compact_u32_vec(move fc.ic_keys),
         upval_descs: move fc.upval_descs,
         handlers: move fc.handlers,
+        switch_tables: move fc.switch_tables,
+        esm_bindings: move fc.esm_bindings,
+        obj_templates: move fc.obj_templates,
         call_count: 0,
         backedge_count: 0,
         jit_entry: 0,
@@ -883,6 +895,8 @@ priv fn op_needs_pc_offset(op: u8) -> bool {
         && op != OP_GET_UPVAL
         && op != OP_SET_UPVAL
         && op != OP_LT_JMP_FALSE
+        && op != OP_SWITCH_IMM
+        && op != OP_NEW_OBJECT_LIT
 }
 
 priv fn record_pc_offset(mut c: Compiler, top: u64, pc: u32, op: u8) {
@@ -4366,6 +4380,9 @@ priv fn compile_func_data_named_ex(
                     ic_keys: [],
                     upval_descs: [],
                     handlers: [],
+                    switch_tables: [],
+                    esm_bindings: [],
+                    obj_templates: [],
                     call_count: 0,
                     backedge_count: 0,
                     jit_entry: 0,
@@ -6380,6 +6397,37 @@ priv fn stmt_span_start(arena: AstArena, stmt_id: StmtId) -> u32 {
     }
 }
 
+/// Extracts a pure compile-time 32-bit signed integer literal for `OP_SWITCH_IMM`.
+/// Accepts `Expr.Num` and unary `-`/`+` applied to `Expr.Num` when exact i32 (`-0` -> `0`).
+priv fn extract_pure_i32_lit(arena: AstArena, eid: ExprId) -> Option<i32> {
+    match arena.expr(eid) {
+        .Num { value, .. } => {
+            if std.f64.is_finite(value) && value >= -2147483648.0 && value <= 2147483647.0 {
+                let iv = value.to_i32()
+                if iv.to_f64() == value {
+                    return .Some(iv)
+                }
+            }
+            .None
+        }
+        .Unary { op, arg, .. } => {
+            if op == UnaryOp.Minus || op == UnaryOp.Plus {
+                if arena.expr(arg) is .Num { value, .. } {
+                    let v = if op == UnaryOp.Minus { -value } else { value }
+                    if std.f64.is_finite(v) && v >= -2147483648.0 && v <= 2147483647.0 {
+                        let iv = v.to_i32()
+                        if iv.to_f64() == v {
+                            return .Some(iv)
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
 priv fn compile_stmt(
     mut c: Compiler,
     arena: AstArena,
@@ -7148,60 +7196,217 @@ priv fn compile_stmt_inner(
 
             push_loop_ctx(mut c, move labels, false, true)
 
-            // Emit case test dispatch table.
-            let case_jmps: Vec<u32> = Vec.with_capacity<u32>(cases.len())
-            let default_idx: Option<u64> = .None
-            for i in 0..cases.len() {
-                if ExprId.is_some(cases[i].cond) {
-                    let s2 = save_reg(c)
-                    let r_test = alloc_reg(mut c, cases[i].span.line)?
-                    let r_eq = alloc_reg(mut c, cases[i].span.line)?
-                    compile_expr(mut c, arena, cases[i].cond, r_test, mut pool)?
-                    emit(mut c, Instr.abc(OP_STRICT_EQ, r_eq, r_disc, r_test))
-                    let jmp_case = emit_pc(mut c, Instr.abx(OP_JMP_TRUE, r_eq, 0))
-                    case_jmps.push(jmp_case)
-                    restore_reg(mut c, s2)
-                } else {
-                    default_idx = .Some(i)
-                    case_jmps.push(NO_PC)
-                }
-            }
-            let default_jmp = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
-
-            // Emit case bodies in source order (fallthrough preserved).
-            // Reset lexical TDZ `initialized` flags at each case entry since control can jump directly here.
-            let sw_depth = current_scope_depth(c)
-            let default_pc: u32 = NO_PC
-            for i in 0..cases.len() {
-                let top_sw = top_idx(c)
-                for li in 0..c.stack[top_sw].locals.len() {
-                    if c.stack[top_sw].locals[li].scope_depth == sw_depth
-                        && c.stack[top_sw].locals[li].is_lexical
-                        && !c.stack[top_sw].locals[li].is_hoisted_func
-                    {
-                        c.stack[top_sw].locals[li].initialized = false
+            // Check if this switch qualifies for a dense integer jump table (`OP_SWITCH_IMM`),
+            // either covering all cases (Mode 1) or a dense 0..=255 ASCII/Latin1 core with
+            // an outlier linear fallback (Mode 2, e.g. lexers like TS `scan()` with Unicode cases).
+            let use_int_switch = false
+            let use_core_outliers = false
+            let sw_case_vals: Vec<i32> = []
+            let sw_min: i64 = 0
+            let sw_max: i64 = 0
+            let sw_non_def: u64 = 0
+            let core_min: i64 = 0
+            let core_max: i64 = 0
+            if cases.len() >= 6 {
+                let all_int = true
+                let has_any = false
+                let core_cnt: u64 = 0
+                let has_core = false
+                for i in 0..cases.len() {
+                    if ExprId.is_some(cases[i].cond) {
+                        let lit_opt = extract_pure_i32_lit(arena, cases[i].cond)
+                        let .Some(iv) = lit_opt else {
+                            all_int = false
+                            break
+                        }
+                        sw_case_vals.push(iv)
+                        let iv64 = iv.to_i64()
+                        if !has_any {
+                            sw_min = iv64
+                            sw_max = iv64
+                            has_any = true
+                        } else {
+                            if iv64 < sw_min { sw_min = iv64 }
+                            if iv64 > sw_max { sw_max = iv64 }
+                        }
+                        if iv64 >= 0 && iv64 <= 255 {
+                            if !has_core {
+                                core_min = iv64
+                                core_max = iv64
+                                has_core = true
+                            } else {
+                                if iv64 < core_min { core_min = iv64 }
+                                if iv64 > core_max { core_max = iv64 }
+                            }
+                            core_cnt += 1
+                        }
+                        sw_non_def += 1
+                    } else {
+                        sw_case_vals.push(0)
                     }
                 }
-                let body_pc = current_pc(c)
-                if case_jmps[i] != NO_PC {
-                    patch_abx(mut c, case_jmps[i], body_pc)
-                } else {
-                    default_pc = body_pc
-                }
-                let cs = cases[i].consequent
-                for j in 0..cs.len() {
-                    compile_stmt(mut c, arena, cs[j], mut pool)?
+                if all_int && sw_non_def >= 6 {
+                    let span_i64 = sw_max - sw_min + 1
+                    let max_span_a: i64 = (sw_non_def * 8 + 16).to_i64()
+                    let max_span: i64 = if max_span_a > 512 { max_span_a } else { 512 }
+                    if span_i64 > 0 && span_i64 <= max_span && span_i64 <= 16384 {
+                        use_int_switch = true
+                    } else if core_cnt >= 6 {
+                        use_int_switch = true
+                        use_core_outliers = true
+                    }
                 }
             }
 
-            let end_pc = current_pc(c)
-            if default_idx is .Some(_) && default_pc != NO_PC {
-                patch_abx(mut c, default_jmp, default_pc)
+            if use_int_switch {
+                let tbl_min: i64 = if use_core_outliers { core_min } else { sw_min }
+                let tbl_max: i64 = if use_core_outliers { core_max } else { sw_max }
+                let top_sw0 = top_idx(c)
+                let table_idx = c.stack[top_sw0].switch_tables.len().to_u32()
+                let span_u = (tbl_max - tbl_min + 1).to_u64()
+                c.stack[top_sw0].switch_tables.push(IntSwitchTable {
+                    min_val: tbl_min.to_i32()
+                    max_val: tbl_max.to_i32()
+                    default_pc: NO_PC
+                    targets: Vec.filled<u32>(span_u, NO_PC)
+                })
+                emit(mut c, Instr.abx(OP_SWITCH_IMM, r_disc, table_idx.to_i32()))
+
+                // In Mode 2 (dense core + outliers), emit compact linear checks for outlier cases only.
+                let outlier_pc: u32 = NO_PC
+                let outlier_jmps: Vec<u32> = []
+                let outlier_def_jmp: u32 = NO_PC
+                if use_core_outliers {
+                    outlier_pc = current_pc(c)
+                    outlier_jmps = Vec.with_capacity<u32>(cases.len())
+                    for i in 0..cases.len() {
+                        if ExprId.is_some(cases[i].cond) {
+                            let iv64 = sw_case_vals[i].to_i64()
+                            if iv64 < tbl_min || iv64 > tbl_max {
+                                let s2 = save_reg(c)
+                                let r_test = alloc_reg(mut c, cases[i].span.line)?
+                                let r_eq = alloc_reg(mut c, cases[i].span.line)?
+                                emit(mut c, Instr.abx(OP_LOAD_INT, r_test, sw_case_vals[i]))
+                                emit(mut c, Instr.abc(OP_STRICT_EQ, r_eq, r_disc, r_test))
+                                let jmp_case = emit_pc(mut c, Instr.abx(OP_JMP_TRUE, r_eq, 0))
+                                outlier_jmps.push(jmp_case)
+                                restore_reg(mut c, s2)
+                            } else {
+                                outlier_jmps.push(NO_PC)
+                            }
+                        } else {
+                            outlier_jmps.push(NO_PC)
+                        }
+                    }
+                    outlier_def_jmp = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+                }
+
+                // Emit case bodies in source order (fallthrough preserved, first duplicate wins).
+                let sw_depth = current_scope_depth(c)
+                let default_pc: u32 = NO_PC
+                let has_default = false
+                for i in 0..cases.len() {
+                    let top_sw = top_idx(c)
+                    for li in 0..c.stack[top_sw].locals.len() {
+                        if c.stack[top_sw].locals[li].scope_depth == sw_depth
+                            && c.stack[top_sw].locals[li].is_lexical
+                            && !c.stack[top_sw].locals[li].is_hoisted_func
+                        {
+                            c.stack[top_sw].locals[li].initialized = false
+                        }
+                    }
+                    let body_pc = current_pc(c)
+                    if ExprId.is_some(cases[i].cond) {
+                        let iv64 = sw_case_vals[i].to_i64()
+                        if iv64 >= tbl_min && iv64 <= tbl_max {
+                            let off = (iv64 - tbl_min).to_u64()
+                            if c.stack[top_sw].switch_tables[table_idx.to_u64()].targets[off] == NO_PC {
+                                c.stack[top_sw].switch_tables[table_idx.to_u64()].targets[off] = body_pc
+                            }
+                        } else if use_core_outliers && outlier_jmps[i] != NO_PC {
+                            patch_abx(mut c, outlier_jmps[i], body_pc)
+                        }
+                    } else {
+                        has_default = true
+                        default_pc = body_pc
+                    }
+                    let cs = cases[i].consequent
+                    for j in 0..cs.len() {
+                        compile_stmt(mut c, arena, cs[j], mut pool)?
+                    }
+                }
+
+                let end_pc = current_pc(c)
+                let eff_def = if has_default && default_pc != NO_PC { default_pc } else { end_pc }
+                if use_core_outliers {
+                    patch_abx(mut c, outlier_def_jmp, eff_def)
+                }
+                let top_sw1 = top_idx(c)
+                let tu = table_idx.to_u64()
+                c.stack[top_sw1].switch_tables[tu].default_pc = if use_core_outliers { outlier_pc } else { eff_def }
+                for ti in 0..span_u {
+                    if c.stack[top_sw1].switch_tables[tu].targets[ti] == NO_PC {
+                        c.stack[top_sw1].switch_tables[tu].targets[ti] = eff_def
+                    }
+                }
+                pop_and_patch_loop_ctx(mut c, end_pc, end_pc)
+                end_scope(mut c)
             } else {
-                patch_abx(mut c, default_jmp, end_pc)
+                // Emit case test dispatch table.
+                let case_jmps: Vec<u32> = Vec.with_capacity<u32>(cases.len())
+                let default_idx: Option<u64> = .None
+                for i in 0..cases.len() {
+                    if ExprId.is_some(cases[i].cond) {
+                        let s2 = save_reg(c)
+                        let r_test = alloc_reg(mut c, cases[i].span.line)?
+                        let r_eq = alloc_reg(mut c, cases[i].span.line)?
+                        compile_expr(mut c, arena, cases[i].cond, r_test, mut pool)?
+                        emit(mut c, Instr.abc(OP_STRICT_EQ, r_eq, r_disc, r_test))
+                        let jmp_case = emit_pc(mut c, Instr.abx(OP_JMP_TRUE, r_eq, 0))
+                        case_jmps.push(jmp_case)
+                        restore_reg(mut c, s2)
+                    } else {
+                        default_idx = .Some(i)
+                        case_jmps.push(NO_PC)
+                    }
+                }
+                let default_jmp = emit_pc(mut c, Instr.abx(OP_JMP, 0, 0))
+
+                // Emit case bodies in source order (fallthrough preserved).
+                // Reset lexical TDZ `initialized` flags at each case entry since control can jump directly here.
+                let sw_depth = current_scope_depth(c)
+                let default_pc: u32 = NO_PC
+                for i in 0..cases.len() {
+                    let top_sw = top_idx(c)
+                    for li in 0..c.stack[top_sw].locals.len() {
+                        if c.stack[top_sw].locals[li].scope_depth == sw_depth
+                            && c.stack[top_sw].locals[li].is_lexical
+                            && !c.stack[top_sw].locals[li].is_hoisted_func
+                        {
+                            c.stack[top_sw].locals[li].initialized = false
+                        }
+                    }
+                    let body_pc = current_pc(c)
+                    if case_jmps[i] != NO_PC {
+                        patch_abx(mut c, case_jmps[i], body_pc)
+                    } else {
+                        default_pc = body_pc
+                    }
+                    let cs = cases[i].consequent
+                    for j in 0..cs.len() {
+                        compile_stmt(mut c, arena, cs[j], mut pool)?
+                    }
+                }
+
+                let end_pc = current_pc(c)
+                if default_idx is .Some(_) && default_pc != NO_PC {
+                    patch_abx(mut c, default_jmp, default_pc)
+                } else {
+                    patch_abx(mut c, default_jmp, end_pc)
+                }
+                pop_and_patch_loop_ctx(mut c, end_pc, end_pc)
+                end_scope(mut c)
             }
-            pop_and_patch_loop_ctx(mut c, end_pc, end_pc)
-            end_scope(mut c)
         }
 
         .Try { block, has_catch, catch_param, catch_body, has_finally, finally_body, span } => {
@@ -9509,110 +9714,175 @@ priv fn compile_expr_inner(
         }
 
         .Object { props, span } => {
-            let r_obj = alloc_reg(mut c, span.line)?
-            emit(mut c, Instr.abc(OP_NEW_OBJECT, r_obj, 0, 0))
-            for i in 0..props.len() {
-                let p = props[i]
-                let s2 = save_reg(c)
-                if p.is_spread {
-                    let r_src = alloc_reg(mut c, p.span.line)?
-                    let r_undef = alloc_reg(mut c, p.span.line)?
-                    compile_expr(mut c, arena, p.value, r_src, mut pool)?
-                    emit(mut c, Instr.abc(OP_LOAD_UNDEF, r_undef, 0, 0))
-                    emit_rt_call_3(mut c, mut pool, "cdp", r_obj, r_src, r_undef, r_obj, p.span.line)?
-                } else {
-                    let is_proto_setter = false
-                    if p.kind == PropKind.Init && !p.shorthand {
-                        match p.key {
-                            .Ident { name } => {
-                                if name == "__proto__" { is_proto_setter = true }
-                            }
-                            .Str { value } => {
-                                if value == "__proto__" { is_proto_setter = true }
-                            }
-                            _ => {}
+            // Fast path: fixed-key object literal `{ a: e1, b: e2, ... }` with 1..=16 distinct
+            // static non-`__proto__`, non-index data properties -> single `OP_NEW_OBJECT_LIT`!
+            let can_bulk_lit = props.len() >= 1 && props.len() <= 16
+            let lit_keys: Vec<u32> = []
+            let lit_key_strs: Vec<str> = []
+            if can_bulk_lit {
+                lit_keys = Vec.with_capacity<u32>(props.len())
+                lit_key_strs = Vec.with_capacity<str>(props.len())
+                for i in 0..props.len() {
+                    let p = props[i]
+                    if p.is_spread || p.kind != PropKind.Init {
+                        can_bulk_lit = false
+                        break
+                    }
+                    let pk = prop_key_static_str(arena, p.key)
+                    let .Some(kstr) = pk else {
+                        can_bulk_lit = false
+                        break
+                    }
+                    if kstr == "__proto__"
+                        || kstr.starts_with("\u{0}\u{FFFE}aorta_w8:")
+                        || (kstr.len() > 0 && kstr.byte(0) >= '0' && kstr.byte(0) <= '9')
+                    {
+                        can_bulk_lit = false
+                        break
+                    }
+                    let ksid = pool.intern(kstr.clone())
+                    let dup = false
+                    for prev_i in 0..lit_keys.len() {
+                        if lit_keys[prev_i] == ksid {
+                            dup = true
+                            break
                         }
                     }
-                    if is_proto_setter {
-                        let r_proto = alloc_reg(mut c, p.span.line)?
-                        compile_expr(mut c, arena, p.value, r_proto, mut pool)?
-                        emit(mut c, Instr.abc(OP_SET_PROTO, r_obj, r_proto, 0))
-                    } else {
-                        let p_static_key = prop_key_static_str(arena, p.key)
-                        let use_init_prop = false
-                        let init_kstr = ""
-                        if p.kind == PropKind.Init {
-                            if p_static_key is .Some(kstr) {
-                                if !kstr.starts_with("\u{0}\u{FFFE}aorta_w8:")
-                                    && (kstr.len() == 0 || kstr.byte(0) < '0' || kstr.byte(0) > '9')
-                                {
-                                    use_init_prop = true
-                                    init_kstr = kstr.clone()
-                                }
-                            }
-                        }
-                        if use_init_prop {
-                            let r_val = alloc_reg(mut c, p.span.line)?
-                            compile_expr_named(mut c, arena, p.value, r_val, init_kstr.clone(), mut pool)?
-                            let ksid = pool.intern(init_kstr)
-                            let ic = alloc_ic(mut c, ksid, p.span.line)?
-                            emit(mut c, Instr.abc(OP_INIT_PROP, r_obj, r_val, ic))
-                        } else {
-                            let r_key = alloc_reg(mut c, p.span.line)?
-                            let r_val = alloc_reg(mut c, p.span.line)?
-                            compile_prop_key(mut c, arena, p.key, r_key, mut pool)?
-                            if p_static_key is .None {
-                                emit_to_prop_key(mut c, mut pool, r_key, p.span.line)?
-                            }
-                            let prop_inf_name = if p_static_key is .Some(kstr) {
-                                match p.kind {
-                                    .Get => "get $kstr"
-                                    .Set => "set $kstr"
-                                    _ => kstr
-                                }
-                            } else {
-                                ""
-                            }
-                            let is_obj_method_or_acc = p.kind == PropKind.Method || p.kind == PropKind.Get || p.kind == PropKind.Set
-                            if is_obj_method_or_acc && arena.expr(p.value) is .Func { id: fid, .. } {
-                                let mf = arena.func(fid)
-                                let m_idx = compile_func_data_named_ex(mut c, arena, mf, is_strict(c), false, prop_inf_name, false, true, mut pool)?
-                                emit_make_user_closure(mut c, mut pool, r_val, m_idx, mf.is_generator, mf.is_async, mf.span.line)?
-                                if !mf.is_generator && !mf.is_async {
-                                    emit_rt_call_1(mut c, mut pool, "initNonCtorFn", r_val, r_val, mf.span.line)?
-                                }
-                            } else {
-                                compile_expr_named(mut c, arena, p.value, r_val, prop_inf_name, mut pool)?
-                            }
-                            if p_static_key is .None {
-                                let is_anon_fn_or_cls = match arena.expr(p.value) {
-                                    .Func { id, .. } => arena.func(id).name == ""
-                                    .Class { data, .. } => data.name == ""
-                                    _ => false
-                                }
-                                if is_anon_fn_or_cls {
-                                    let prefix = match p.kind {
-                                        .Get => "get "
-                                        .Set => "set "
-                                        _ => ""
-                                    }
-                                    emit_set_computed_func_name(mut c, mut pool, r_val, r_key, prefix, p.span.line)?
-                                }
-                            }
-                            let def_flag: u8 = match p.kind {
-                                .Init => PROP_DEF_INIT
-                                .Get => PROP_DEF_GET
-                                .Set => PROP_DEF_SET
-                                .Method => if expr_uses_super(arena, p.value) { PROP_DEF_METHOD } else { PROP_DEF_INIT }
-                            }
-                            emit(mut c, Instr.abcf(OP_DEFINE_PROP, r_obj, r_key, r_val, def_flag))
-                        }
+                    if dup {
+                        can_bulk_lit = false
+                        break
+                    }
+                    lit_keys.push(ksid)
+                    lit_key_strs.push(kstr)
+                }
+            }
+            let top_tpl = top_idx(c)
+            if can_bulk_lit && c.stack[top_tpl].obj_templates.len() < 65535 {
+                let n = props.len()
+                let val_base = alloc_regs(mut c, n.to_u16(), span.line)?
+                for i in 0..n {
+                    let s_el = save_reg(c)
+                    compile_expr_named(mut c, arena, props[i].value, val_base + i.to_u16(), lit_key_strs[i].clone(), mut pool)?
+                    restore_reg(mut c, s_el)
+                }
+                let tpl_idx = c.stack[top_idx(c)].obj_templates.len().to_u16()
+                c.stack[top_idx(c)].obj_templates.push(ObjLitTemplate {
+                    keys: move lit_keys
+                    cached_shape_id: NO_SHAPE
+                })
+                emit(mut c, Instr.abc(OP_NEW_OBJECT_LIT, dst, val_base, tpl_idx))
+            } else {
+                let static_hint: u16 = 0
+                for i in 0..props.len() {
+                    if !props[i].is_spread && props[i].kind == PropKind.Init {
+                        if static_hint < 256 { static_hint += 1 }
                     }
                 }
-                restore_reg(mut c, s2)
-            }
-            if dst != r_obj {
-                emit(mut c, Instr.abc(OP_MOV, dst, r_obj, 0))
+                let r_obj = alloc_reg(mut c, span.line)?
+                emit(mut c, Instr.abc(OP_NEW_OBJECT, r_obj, static_hint, 0))
+                for i in 0..props.len() {
+                    let p = props[i]
+                    let s2 = save_reg(c)
+                    if p.is_spread {
+                        let r_src = alloc_reg(mut c, p.span.line)?
+                        let r_undef = alloc_reg(mut c, p.span.line)?
+                        compile_expr(mut c, arena, p.value, r_src, mut pool)?
+                        emit(mut c, Instr.abc(OP_LOAD_UNDEF, r_undef, 0, 0))
+                        emit_rt_call_3(mut c, mut pool, "cdp", r_obj, r_src, r_undef, r_obj, p.span.line)?
+                    } else {
+                        let is_proto_setter = false
+                        if p.kind == PropKind.Init && !p.shorthand {
+                            match p.key {
+                                .Ident { name } => {
+                                    if name == "__proto__" { is_proto_setter = true }
+                                }
+                                .Str { value } => {
+                                    if value == "__proto__" { is_proto_setter = true }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if is_proto_setter {
+                            let r_proto = alloc_reg(mut c, p.span.line)?
+                            compile_expr(mut c, arena, p.value, r_proto, mut pool)?
+                            emit(mut c, Instr.abc(OP_SET_PROTO, r_obj, r_proto, 0))
+                        } else {
+                            let p_static_key = prop_key_static_str(arena, p.key)
+                            let use_init_prop = false
+                            let init_kstr = ""
+                            if p.kind == PropKind.Init {
+                                if p_static_key is .Some(kstr) {
+                                    if !kstr.starts_with("\u{0}\u{FFFE}aorta_w8:")
+                                        && (kstr.len() == 0 || kstr.byte(0) < '0' || kstr.byte(0) > '9')
+                                    {
+                                        use_init_prop = true
+                                        init_kstr = kstr.clone()
+                                    }
+                                }
+                            }
+                            if use_init_prop {
+                                let r_val = alloc_reg(mut c, p.span.line)?
+                                compile_expr_named(mut c, arena, p.value, r_val, init_kstr.clone(), mut pool)?
+                                let ksid = pool.intern(init_kstr)
+                                let ic = alloc_ic(mut c, ksid, p.span.line)?
+                                emit(mut c, Instr.abc(OP_INIT_PROP, r_obj, r_val, ic))
+                            } else {
+                                let r_key = alloc_reg(mut c, p.span.line)?
+                                let r_val = alloc_reg(mut c, p.span.line)?
+                                compile_prop_key(mut c, arena, p.key, r_key, mut pool)?
+                                if p_static_key is .None {
+                                    emit_to_prop_key(mut c, mut pool, r_key, p.span.line)?
+                                }
+                                let prop_inf_name = if p_static_key is .Some(kstr) {
+                                    match p.kind {
+                                        .Get => "get $kstr"
+                                        .Set => "set $kstr"
+                                        _ => kstr
+                                    }
+                                } else {
+                                    ""
+                                }
+                                let is_obj_method_or_acc = p.kind == PropKind.Method || p.kind == PropKind.Get || p.kind == PropKind.Set
+                                if is_obj_method_or_acc && arena.expr(p.value) is .Func { id: fid, .. } {
+                                    let mf = arena.func(fid)
+                                    let m_idx = compile_func_data_named_ex(mut c, arena, mf, is_strict(c), false, prop_inf_name, false, true, mut pool)?
+                                    emit_make_user_closure(mut c, mut pool, r_val, m_idx, mf.is_generator, mf.is_async, mf.span.line)?
+                                    if !mf.is_generator && !mf.is_async {
+                                        emit_rt_call_1(mut c, mut pool, "initNonCtorFn", r_val, r_val, mf.span.line)?
+                                    }
+                                } else {
+                                    compile_expr_named(mut c, arena, p.value, r_val, prop_inf_name, mut pool)?
+                                }
+                                if p_static_key is .None {
+                                    let is_anon_fn_or_cls = match arena.expr(p.value) {
+                                        .Func { id, .. } => arena.func(id).name == ""
+                                        .Class { data, .. } => data.name == ""
+                                        _ => false
+                                    }
+                                    if is_anon_fn_or_cls {
+                                        let prefix = match p.kind {
+                                            .Get => "get "
+                                            .Set => "set "
+                                            _ => ""
+                                        }
+                                        emit_set_computed_func_name(mut c, mut pool, r_val, r_key, prefix, p.span.line)?
+                                    }
+                                }
+                                let def_flag: u8 = match p.kind {
+                                    .Init => PROP_DEF_INIT
+                                    .Get => PROP_DEF_GET
+                                    .Set => PROP_DEF_SET
+                                    .Method => if expr_uses_super(arena, p.value) { PROP_DEF_METHOD } else { PROP_DEF_INIT }
+                                }
+                                emit(mut c, Instr.abcf(OP_DEFINE_PROP, r_obj, r_key, r_val, def_flag))
+                            }
+                        }
+                    }
+                    restore_reg(mut c, s2)
+                }
+                if dst != r_obj {
+                    emit(mut c, Instr.abc(OP_MOV, dst, r_obj, 0))
+                }
             }
         }
 
@@ -10036,6 +10306,43 @@ priv fn compile_expr_inner(
         }
 
         .V8Intrinsic { name, args, span } => {
+            // Fast path: compile constant `__aorta_esm_get__(mod_slot, dep_idx, key)` directly to
+            // single-instruction inline-cached `OP_GET_ESM_BINDING` (zero Vec/str allocations!).
+            if name == "__aorta_esm_get__" && args.len() == 3 {
+                let ok_ms: Option<u32> = match arena.expr(args[0]) { .Num { value, .. } => .Some(value.to_u32()), _ => .None }
+                let ok_dp: Option<u32> = match arena.expr(args[1]) { .Num { value, .. } => .Some(value.to_u32()), _ => .None }
+                let ok_ky: Option<str> = match arena.expr(args[2]) { .Str { value, .. } => .Some(value.clone()), _ => .None }
+                if ok_ms is .Some(mod_slot) && ok_dp is .Some(dep_idx) && ok_ky is .Some(kstr) {
+                    let ksid = intern_ast_str(c, mut pool, kstr)
+                    let top_esm = top_idx(c)
+                    let found_idx: i32 = -1
+                    for ei in 0..c.stack[top_esm].esm_bindings.len() {
+                        let eb = c.stack[top_esm].esm_bindings[ei]
+                        if eb.mod_slot == mod_slot && eb.dep_idx == dep_idx && eb.key_sid == ksid {
+                            found_idx = ei.to_i32()
+                            break
+                        }
+                    }
+                    let desc_idx: i32 = if found_idx >= 0 {
+                        found_idx
+                    } else {
+                        let ni = c.stack[top_esm].esm_bindings.len().to_i32()
+                        c.stack[top_esm].esm_bindings.push(EsmBindingDesc {
+                            mod_slot
+                            dep_idx
+                            key_sid: ksid
+                            cached_ns: 0xFFFF_FFFFu32
+                            cached_shape: 0xFFFF_FFFFu32
+                            cached_slot: 0
+                            cached_dict_epoch: 0xFFFF_FFFFu32
+                        })
+                        ni
+                    }
+                    emit(mut c, Instr.abx(OP_GET_ESM_BINDING, dst, desc_idx))
+                    restore_reg(mut c, saved)
+                    return
+                }
+            }
             let (_, name_kidx) = add_str_const(mut c, mut pool, name)
             let argc = args.len().to_u16()
             if argc > 255 {

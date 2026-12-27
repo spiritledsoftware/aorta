@@ -299,6 +299,34 @@ pub struct VmProtoChain {
 pub const IC_PIC_NONE: u32 = 0xFFFF_FFFF
 pub const IC_PIC_MEGAMORPHIC: u32 = 0xFFFF_FFFE
 
+/// Sentinel `shape_id` in `VmPropIc` for primitive-string property/method loads (e.g. `s.charCodeAt`).
+pub const SHAPE_PRIM_STRING: u32 = 0xFFFF_FFFE
+
+/// Fixed 64 KB (4,096 × 16 B) global direct-mapped megamorphic property & transition cache.
+pub const MEGA_CACHE_SIZE: u64 = 4096
+pub const MEGA_TAG_GET_OWN: u32 = 0
+pub const MEGA_TAG_SET_OWN: u32 = 1
+pub const MEGA_TAG_SET_TRANS_NULL: u32 = 2
+pub const MEGA_TAG_SET_TRANS_OBJ_PROTO: u32 = 3
+pub const MEGA_TAG_SET_TRANS_PROTO0: u32 = 4
+
+@derive(Copy, Eq)
+pub struct MegaCacheEntry {
+    pub shape_id: u32
+    pub key_id: u32
+    pub aux_id: u32
+    pub epoch_and_slot: u32
+}
+
+pub fn MegaCacheEntry.empty() -> MegaCacheEntry {
+    MegaCacheEntry {
+        shape_id: NO_SHAPE
+        key_id: 0
+        aux_id: NO_SHAPE
+        epoch_and_slot: 0
+    }
+}
+
 /// 4-shape polymorphic inline cache entry (slot 0 inline in `Vm.ics`, overflow slots 1..3 in `Vm.pic_entries`).
 /// Supports own-property slots, 1..=6-hop prototype-holder data/native-getter/JS-getter/missing lookups,
 /// adding-property shape transitions, and global object / global lexical bindings.
@@ -398,6 +426,14 @@ pub struct Vm {
     pub ics: Vec<Vec<VmPropIc>>
     pub pic_entries: Vec<VmPropPic>
     pub proto_chains: Vec<VmProtoChain>
+    pub mega_cache: Vec<MegaCacheEntry>
+    pub mega_epoch: u32
+    pub mega_obj_proto_shape: u32
+    pub mega_last_accessor_epoch: u32
+    pub mega_last_dict_epoch: u32
+    pub mega_protos: [u32; 4]
+    pub mega_proto_shapes: [u32; 4]
+    pub mega_proto_next: u8
     pub regs: Vec<Val>
     pub frames: Vec<CallFrame>
     pub try_stack: Vec<TryEntry>
@@ -632,6 +668,14 @@ pub fn Vm.new() -> Vm {
         ics: Vec.with_capacity<Vec<VmPropIc>>(16)
         pic_entries: []
         proto_chains: Vec.with_capacity<VmProtoChain>(64)
+        mega_cache: Vec.filled<MegaCacheEntry>(MEGA_CACHE_SIZE, MegaCacheEntry.empty())
+        mega_epoch: 1
+        mega_obj_proto_shape: NO_SHAPE
+        mega_last_accessor_epoch: 0xFFFF_FFFF
+        mega_last_dict_epoch: 0xFFFF_FFFF
+        mega_protos: [NO_OBJ; 4]
+        mega_proto_shapes: [NO_SHAPE; 4]
+        mega_proto_next: 0
         regs: Vec.with_capacity<Val>(128)
         frames: Vec.with_capacity<CallFrame>(16)
         try_stack: Vec.with_capacity<TryEntry>(4)
@@ -1393,7 +1437,7 @@ priv fn vm_loop_has_f64_reg(
         {
             let b = ins.b().to_u64()
             if b < rc { ref_mask = ref_mask | (1u64 << b) }
-        } else if op == OP_INC || op == OP_DEC || op == OP_JMP_FALSE || op == OP_JMP_TRUE {
+        } else if op == OP_INC || op == OP_DEC || op == OP_JMP_FALSE || op == OP_JMP_TRUE || op == OP_SWITCH_IMM {
             let a = ins.a().to_u64()
             if a < rc { ref_mask = ref_mask | (1u64 << a) }
         } else if op == OP_LT_JMP_FALSE {
@@ -4864,6 +4908,9 @@ priv fn vm_make_empty_bc_func() -> BytecodeFunc {
         ic_keys: [],
         upval_descs: [],
         handlers: [],
+        switch_tables: [],
+        esm_bindings: [],
+        obj_templates: [],
         call_count: 0,
         backedge_count: 0,
         jit_entry: 0,
@@ -5275,6 +5322,635 @@ priv fn vm_ic_update(mut vm: Vm, func_idx: u64, ic_idx: u64, new_ic: VmPropIc) {
     let mega = VmPropIc.empty()
     mega.pic_id = IC_PIC_MEGAMORPHIC
     vm.ics[func_idx][ic_idx] = mega
+}
+
+@inline
+@overflow(wrap)
+priv fn vm_mega_hash(shape_id: u32, key_id: u32) -> u64 {
+    (((shape_id ^ key_id) * 0x9E37_79B1u32) >> 20).to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn vm_mega_pack(tag: u32, epoch: u32, slot: u32) -> u32 {
+    (epoch << 19) | (tag << 16) | (slot & 0xFFFFu32)
+}
+
+/// O(1) epoch invalidation for `Vm.mega_cache` whenever `Object.prototype`, `accessor_epoch`,
+/// `dict_epoch`, or any registered 1-hop class prototype changes shape.
+priv fn vm_mega_sync_epoch(mut vm: Vm) {
+    let op_idx = vm.heap.object_proto.to_u64()
+    let cur_op_shape = vm.heap.objects[op_idx].shape_id
+    let cur_acc = vm.heap.accessor_epoch
+    let cur_dict = vm.heap.dict_epoch
+    let dirty = cur_op_shape != vm.mega_obj_proto_shape
+        || cur_acc != vm.mega_last_accessor_epoch
+        || cur_dict != vm.mega_last_dict_epoch
+    if !dirty {
+        for i in 0..4 {
+            let p = vm.mega_protos[i]
+            if p != NO_OBJ {
+                let pu = p.to_u64()
+                if pu >= vm.heap.objects.len()
+                    || !vm.heap.objects[pu].alive
+                    || vm.heap.objects[pu].shape_id != vm.mega_proto_shapes[i]
+                    || vm.heap.objects[pu].proto != vm.heap.object_proto
+                {
+                    dirty = true
+                    break
+                }
+            }
+        }
+    }
+    if dirty {
+        vm.mega_epoch += 1
+        if vm.mega_epoch >= 8192 {
+            vm.mega_epoch = 1
+            let empty = MegaCacheEntry.empty()
+            for i in 0..MEGA_CACHE_SIZE {
+                vm.mega_cache[i] = empty
+            }
+        }
+        vm.mega_obj_proto_shape = cur_op_shape
+        vm.mega_last_accessor_epoch = cur_acc
+        vm.mega_last_dict_epoch = cur_dict
+        vm.mega_protos = [NO_OBJ; 4]
+        vm.mega_proto_shapes = [NO_SHAPE; 4]
+        vm.mega_proto_next = 0
+    }
+}
+
+/// Registers a clean 1-hop class prototype (whose `.proto == object_proto`) in `vm.mega_protos`
+/// and returns its tag (`4..=7`).
+priv fn vm_mega_register_proto(mut vm: Vm, proto_obj: u32, proto_shape: u32) -> u32 {
+    for i in 0..4 {
+        if vm.mega_protos[i] == proto_obj && vm.mega_proto_shapes[i] == proto_shape {
+            return MEGA_TAG_SET_TRANS_PROTO0 + i.to_u32()
+        }
+    }
+    let slot = (vm.mega_proto_next & 3).to_u64()
+    vm.mega_proto_next = (vm.mega_proto_next + 1) & 3
+    if vm.mega_protos[slot] != NO_OBJ {
+        // Evicting a registered prototype invalidates prior entries referencing that slot.
+        vm.mega_epoch += 1
+        if vm.mega_epoch >= 8192 {
+            vm.mega_epoch = 1
+            let empty = MegaCacheEntry.empty()
+            for i in 0..MEGA_CACHE_SIZE {
+                vm.mega_cache[i] = empty
+            }
+        }
+        vm.mega_protos = [NO_OBJ; 4]
+        vm.mega_proto_shapes = [NO_SHAPE; 4]
+        slot = 0
+        vm.mega_proto_next = 1
+    }
+    vm.mega_protos[slot] = proto_obj
+    vm.mega_proto_shapes[slot] = proto_shape
+    MEGA_TAG_SET_TRANS_PROTO0 + slot.to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn vm_mega_put(mut vm: Vm, shape_id: u32, key_id: u32, aux_id: u32, tag: u32, slot: u32) {
+    if slot > 0xFFFFu32 { return }
+    let idx = vm_mega_hash(shape_id, key_id)
+    vm.mega_cache[idx] = MegaCacheEntry {
+        shape_id
+        key_id
+        aux_id
+        epoch_and_slot: vm_mega_pack(tag, vm.mega_epoch, slot)
+    }
+}
+
+/// Evaluates `OP_SWITCH_IMM` with exact JS `===` semantics (`-0.0` -> `0`, exact f64 ints, non-int -> default).
+priv fn vm_exec_switch_imm(vm: Vm, func_idx: u64, disc: Val, tidx: u64) -> u32 {
+    if disc.is_int32() {
+        let iv = disc.as_int32()
+        let min_v = vm.funcs[func_idx].switch_tables[tidx].min_val
+        let max_v = vm.funcs[func_idx].switch_tables[tidx].max_val
+        if iv >= min_v && iv <= max_v {
+            let off = (iv.to_i64() - min_v.to_i64()).to_u64()
+            return vm.funcs[func_idx].switch_tables[tidx].targets[off]
+        }
+        return vm.funcs[func_idx].switch_tables[tidx].default_pc
+    }
+    if disc.is_f64() {
+        let fv = disc.as_f64()
+        if fv >= -2147483648.0 && fv <= 2147483647.0 {
+            let iv = fv.to_i32()
+            if iv.to_f64() == fv {
+                let min_v = vm.funcs[func_idx].switch_tables[tidx].min_val
+                let max_v = vm.funcs[func_idx].switch_tables[tidx].max_val
+                if iv >= min_v && iv <= max_v {
+                    let off = (iv.to_i64() - min_v.to_i64()).to_u64()
+                    return vm.funcs[func_idx].switch_tables[tidx].targets[off]
+                }
+            }
+        }
+    }
+    vm.funcs[func_idx].switch_tables[tidx].default_pc
+}
+
+/// Fast megamorphic `OP_GET_PROP` own-data probe against the 64 KB `Vm.mega_cache`.
+@overflow(wrap)
+priv fn vm_mega_get_own(vm: Vm, oidx: u64, obj_shape: u32, key_id: u32) -> Option<Val> {
+    let me = vm.mega_cache[vm_mega_hash(obj_shape, key_id)]
+    if me.shape_id == obj_shape && me.key_id == key_id {
+        let me_es = me.epoch_and_slot
+        let me_tag = (me_es >> 16) & 7u32
+        if (me_tag == MEGA_TAG_GET_OWN || me_tag == MEGA_TAG_SET_OWN)
+            && (me_es >> 19) == vm.mega_epoch
+        {
+            let me_slot = (me_es & 0xFFFFu32).to_u64()
+            if me_slot < vm.heap.objects[oidx].slots.len() {
+                let sv = vm.heap.objects[oidx].slots[me_slot]
+                if !sv.is_hole() {
+                    return .Some(sv)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Unconditionally invalidates `Vm.mega_cache` and clears `Vm.mega_protos` (e.g. after GC sweep
+/// so swept/recycled object IDs can never alias stale prototype entries).
+priv fn vm_mega_invalidate(mut vm: Vm) {
+    vm.mega_epoch += 1
+    if vm.mega_epoch >= 8192 {
+        vm.mega_epoch = 1
+        let empty = MegaCacheEntry.empty()
+        for i in 0..MEGA_CACHE_SIZE {
+            vm.mega_cache[i] = empty
+        }
+    }
+    let op_idx = vm.heap.object_proto.to_u64()
+    vm.mega_obj_proto_shape = vm.heap.objects[op_idx].shape_id
+    vm.mega_last_accessor_epoch = vm.heap.accessor_epoch
+    vm.mega_last_dict_epoch = vm.heap.dict_epoch
+    vm.mega_protos = [NO_OBJ; 4]
+    vm.mega_proto_shapes = [NO_SHAPE; 4]
+    vm.mega_proto_next = 0
+}
+
+/// Fast megamorphic `OP_SET_PROP` (existing writable slot + clean shape transition) probe.
+@overflow(wrap)
+priv fn vm_mega_set_prop(mut vm: Vm, oidx: u64, obj_shape: u32, key_id: u32, val: Val) -> bool {
+    let okind = vm.heap.objects[oidx].kind
+    if okind == .Proxy || okind == .BoxedStr || okind == .TypedArray {
+        return false
+    }
+    if vm.heap.accessor_epoch != vm.mega_last_accessor_epoch {
+        return false
+    }
+    let me = vm.mega_cache[vm_mega_hash(obj_shape, key_id)]
+    if me.shape_id != obj_shape || me.key_id != key_id {
+        return false
+    }
+    let me_es = me.epoch_and_slot
+    if (me_es >> 19) != vm.mega_epoch {
+        return false
+    }
+    let me_tag = (me_es >> 16) & 7u32
+    let me_slot = (me_es & 0xFFFFu32).to_u64()
+    if me_tag == MEGA_TAG_SET_OWN {
+        if me_slot < vm.heap.objects[oidx].slots.len() {
+            vm.heap.objects[oidx].slots[me_slot] = val
+            return true
+        }
+        return false
+    }
+    if me_tag >= MEGA_TAG_SET_TRANS_NULL
+        && oidx >= 64
+        && vm_ic_can_miss_or_set_trans(okind)
+        && !(okind == .Array && key_id == STR_LENGTH)
+        && !(key_id == STR_LENGTH
+            && (oidx.to_u32() == vm.heap.typed_array_proto || oidx.to_u32() == vm.uint8_array_proto
+                || oidx.to_u32() == vm.node.buffer_proto || oidx.to_u32() == vm.heap.object_proto))
+        && vm.heap.objects[oidx].extensible
+        && vm.heap.objects[oidx].slots.len() == me_slot
+    {
+        let obj_p = vm.heap.objects[oidx].proto
+        let op_u = vm.heap.object_proto.to_u64()
+        let p_ok = if me_tag == MEGA_TAG_SET_TRANS_NULL {
+            obj_p == NO_OBJ
+        } else if me_tag == MEGA_TAG_SET_TRANS_OBJ_PROTO {
+            obj_p == vm.heap.object_proto
+                && vm.heap.objects[op_u].shape_id == vm.mega_obj_proto_shape
+                && vm.heap.objects[op_u].proto == NO_OBJ
+        } else {
+            let pi = (me_tag - MEGA_TAG_SET_TRANS_PROTO0).to_u64()
+            let mp = vm.mega_protos[pi]
+            let mpu = mp.to_u64()
+            mp != NO_OBJ && obj_p == mp
+                && mpu < vm.heap.objects.len()
+                && vm.heap.objects[mpu].alive
+                && vm.heap.objects[mpu].kind != .Proxy
+                && vm.heap.objects[mpu].kind != .BoxedStr
+                && vm.heap.objects[mpu].kind != .TypedArray
+                && vm.heap.objects[mpu].shape_id == vm.mega_proto_shapes[pi]
+                && vm.heap.objects[mpu].proto == vm.heap.object_proto
+                && vm.heap.objects[op_u].shape_id == vm.mega_obj_proto_shape
+                && vm.heap.objects[op_u].proto == NO_OBJ
+        }
+        if p_ok {
+            vm.heap.objects[oidx].shape_id = me.aux_id
+            vm.heap.objects[oidx].slots.push(val)
+            return true
+        }
+    }
+    false
+}
+
+/// Fast primitive-string IC lookup on `String.prototype` (mono + 4-way PIC).
+priv fn vm_prim_str_ic_get(vm: Vm, func_idx: u64, ic_idx: u64) -> Option<Val> {
+    let sp = vm.heap.string_proto
+    let ic = vm.ics[func_idx][ic_idx]
+    let sp_hit = ic.shape_id == SHAPE_PRIM_STRING && ic.holder_obj == sp && ic.kind == IC_KIND_DATA
+    if !sp_hit && ic.pic_id < IC_PIC_MEGAMORPHIC {
+        if vm_pic_lookup_get(vm, ic.pic_id, SHAPE_PRIM_STRING, sp) is .Some(pe) {
+            if pe.holder_obj == sp && pe.kind == IC_KIND_DATA {
+                ic = pe
+                sp_hit = true
+            }
+        }
+    }
+    if sp_hit {
+        let spu = sp.to_u64()
+        if vm.heap.objects[spu].shape_id == ic.holder_shape_id
+            && (ic.mid_shape_id == NO_SHAPE || ic.mid_shape_id == vm.heap.dict_epoch)
+        {
+            let ic_slot = ic.slot.to_u64()
+            if ic_slot < vm.heap.objects[spu].slots.len() {
+                let sv = vm.heap.objects[spu].slots[ic_slot]
+                if !sv.is_hole() {
+                    return .Some(sv)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Outer-loop primitive-string IC population for `String.prototype` own data properties.
+priv fn vm_prim_str_ic_populate(mut vm: Vm, func_idx: u64, ic_idx: u64, str_id: u32) -> Option<Val> {
+    if vm.heap.strings.parse_array_index(str_id).is_some() {
+        return .None
+    }
+    if (vm.lazy_inited & LAZY_GRP_STR_ARR_OBJ) == 0 {
+        vm_ensure_group(mut vm, LAZY_GRP_STR_ARR_OBJ)
+    }
+    let sp = vm.heap.string_proto
+    let spu = sp.to_u64()
+    let sp_shape = vm.heap.objects[spu].shape_id
+    if vm.heap.shapes.find_mut(sp_shape, prop_key_str(str_id)) is .Some(pe) {
+        if (pe.attrs & ATTR_ACCESSOR) == 0 && pe.slot.to_u64() < vm.heap.objects[spu].slots.len() {
+            let pval = vm.heap.objects[spu].slots[pe.slot.to_u64()]
+            if !pval.is_hole() {
+                if ic_idx < vm.ics[func_idx].len() {
+                    let sp_cacheable = vm_shape_cacheable(vm.heap, sp_shape)
+                    if !sp_cacheable {
+                        vm.heap.objects[spu].dict_ic_watched = true
+                    }
+                    vm_ic_update(mut vm, func_idx, ic_idx, VmPropIc {
+                        shape_id: SHAPE_PRIM_STRING
+                        slot: pe.slot
+                        proto_obj: sp
+                        holder_obj: sp
+                        holder_shape_id: sp_shape
+                        mid_obj: NO_OBJ
+                        mid_shape_id: if sp_cacheable { NO_SHAPE } else { vm.heap.dict_epoch }
+                        kind: IC_KIND_DATA
+                        getter_fn_id: NO_OBJ
+                        accessor_epoch: 0
+                        pic_id: IC_PIC_NONE
+                    })
+                }
+                return .Some(pval)
+            }
+        }
+    }
+    .None
+}
+
+/// Fast inline `String.prototype.charCodeAt` (225) / `codePointAt` (226) for flat ASCII strings.
+priv fn vm_fast_str_char_code(vm: Vm, fn_id: u32, this_s: Val, has_arg: bool, arg0: Val) -> Option<Val> {
+    if !this_s.is_string() { return .None }
+    let idx_i32: i32 = if !has_arg || arg0.is_undefined() {
+        0
+    } else if arg0.is_int32() {
+        arg0.as_int32()
+    } else {
+        return .None
+    }
+    let su = this_s.as_id().to_u64()
+    let ulen = vm.heap.strings.items[su].utf16_len.to_u64()
+    if idx_i32 < 0 || idx_i32.to_u64() >= ulen {
+        return .Some(if fn_id == 225 { Val.nan() } else { Val.undefined() })
+    }
+    if vm.heap.strings.items[su].left == NO_STR && vm.heap.strings.items[su].is_ascii {
+        return .Some(Val.int32(vm.heap.strings.items[su].bytes[idx_i32.to_u64()].to_i32()))
+    }
+    .None
+}
+
+/// Fast inline `Date.prototype.toISOString()` into a fixed 27-byte stack ASCII buffer.
+priv fn vm_fast_date_to_iso(mut vm: Vm, this_val: Val) -> Option<Val> {
+    if !this_val.is_object() { return .None }
+    let tidx = this_val.as_id().to_u64()
+    if vm.heap.objects[tidx].kind != .Date { return .None }
+    let did = vm.heap.objects[tidx].extra_id.to_u64()
+    let iso_buf: [u8; 27] = [0u8; 27]
+    let iso_len = format_iso_bytes(vm.heap.dates[did], mut iso_buf[0..27])
+    if iso_len == 0 { return .None }
+    .Some(Val.string(vm.heap.strings.alloc_ephemeral_ascii(iso_buf[0..iso_len])))
+}
+
+/// Slow path for `OP_GET_ESM_BINDING` (populates inline cache on own data exports, handles accessors & TDZ).
+priv fn vm_exec_get_esm_slow(mut vm: Vm, func_idx: u64, didx_u: u64) -> Val needs { std.sys.Host } fails { JsThrow } {
+    let desc = vm.funcs[func_idx].esm_bindings[didx_u]
+    let mslot = desc.mod_slot.to_u64()
+    let dep_i = desc.dep_idx.to_u64()
+    let key_sid = desc.key_sid
+    if mslot >= vm.node.esm_dep_lists.len() || dep_i >= vm.node.esm_dep_lists[mslot].len() {
+        return Val.undefined()
+    }
+    let dep_ns = vm.node.esm_dep_lists[mslot][dep_i]
+    let key = prop_key_str(key_sid)
+    let .Some(ent) = vm.heap.get_own_prop_entry(dep_ns, key) else {
+        let kname = vm.heap.strings.to_utf8(key_sid)
+        fail vm.throw_error(vm.heap.syntax_error_proto, "SyntaxError", "The requested module does not provide an export named '${kname}'")
+    }
+    let nidx = dep_ns.to_u64()
+    if (ent.attrs & ATTR_ACCESSOR) == 0 && ent.slot.to_u64() < vm.heap.objects[nidx].slots.len() {
+        let sv = vm.heap.objects[nidx].slots[ent.slot.to_u64()]
+        if !sv.is_hole() {
+            let dep_sh = vm.heap.objects[nidx].shape_id
+            let dep_cacheable = vm_shape_cacheable(vm.heap, dep_sh)
+            if !dep_cacheable {
+                vm.heap.objects[nidx].dict_ic_watched = true
+            }
+            vm.funcs[func_idx].esm_bindings[didx_u] = EsmBindingDesc {
+                mod_slot: desc.mod_slot
+                dep_idx: desc.dep_idx
+                key_sid: desc.key_sid
+                cached_ns: dep_ns
+                cached_shape: dep_sh
+                cached_slot: ent.slot
+                cached_dict_epoch: if dep_cacheable { NO_SHAPE } else { vm.heap.dict_epoch }
+            }
+            return sv
+        }
+    }
+    vm_get_prop_on_obj(mut vm, dep_ns, Val.object(dep_ns), key)?
+}
+
+/// Fast inline `OP_GET_ESM_BINDING` check (zero allocations, inner-loop path).
+priv fn vm_fast_get_esm(vm: Vm, func_idx: u64, didx_u: u64) -> Option<Val> {
+    let desc = vm.funcs[func_idx].esm_bindings[didx_u]
+    if desc.cached_ns != NO_OBJ {
+        let nidx = desc.cached_ns.to_u64()
+        if vm.heap.objects[nidx].shape_id == desc.cached_shape
+            && (desc.cached_dict_epoch == NO_SHAPE || desc.cached_dict_epoch == vm.heap.dict_epoch)
+            && desc.cached_slot.to_u64() < vm.heap.objects[nidx].slots.len()
+        {
+            let sv = vm.heap.objects[nidx].slots[desc.cached_slot.to_u64()]
+            if !sv.is_hole() {
+                return .Some(sv)
+            }
+        }
+    }
+    .None
+}
+
+/// Fast inline `OP_NEW_OBJECT_LIT` allocation when template shape is already cached.
+priv fn vm_fast_new_obj_lit(mut vm: Vm, func_idx: u64, tpl_idx: u64, vstart: u64) -> Option<Val> {
+    let csh = vm.funcs[func_idx].obj_templates[tpl_idx].cached_shape_id
+    if csh == NO_SHAPE { return .None }
+    let cnt = vm.funcs[func_idx].obj_templates[tpl_idx].keys.len()
+    .Some(Val.object(vm.heap.alloc_plain_shaped_from_regs(csh, vm.regs.view_of(), vstart, cnt)))
+}
+
+/// Fast inline `Array.isArray(x)` (non-Proxy).
+priv fn vm_fast_is_array(vm: Vm, arg_base: u64, argc: u32) -> Option<Val> {
+    if argc > 1 { return .None }
+    let av = if argc == 1 { vm.regs[arg_base] } else { Val.undefined() }
+    if !av.is_object() { return .Some(Val.bool(false)) }
+    let ak = vm.heap.objects[av.as_id().to_u64()].kind
+    if ak == .Proxy { return .None }
+    .Some(Val.bool(ak == .Array))
+}
+
+/// Unified fast-path for hot native methods in `OP_CALL_METHOD`:
+/// `charCodeAt` (225), `codePointAt` (226), `Array.isArray` (171 / NATIVE_ID_ARR_IS_ARRAY),
+/// `Array.prototype.pop` (175), and `Date.prototype.toISOString` (305).
+priv fn vm_fast_call_method_builtin(mut vm: Vm, fn_id: u32, this_val: Val, arg_base: u64, argc: u32) -> Option<Val> {
+    if (fn_id == 225 || fn_id == 226) && argc <= 1 {
+        let arg0 = if argc == 1 { vm.regs[arg_base] } else { Val.undefined() }
+        return vm_fast_str_char_code(vm, fn_id, this_val, argc == 1, arg0)
+    }
+    if fn_id == NATIVE_ID_ARR_IS_ARRAY || fn_id == 171 {
+        return vm_fast_is_array(vm, arg_base, argc)
+    }
+    if fn_id == 175 && argc == 0 {
+        if this_val.is_object() {
+            let tidx = this_val.as_id().to_u64()
+            if vm.heap.objects[tidx].kind == .Array
+                && vm.heap.objects[tidx].shape_id == SHAPE_EMPTY
+                && vm.heap.objects[tidx].extensible
+            {
+                let alen = vm.heap.objects[tidx].array_len.to_u64()
+                if alen == 0 {
+                    return .Some(Val.undefined())
+                }
+                if alen == vm.heap.objects[tidx].elements.len() && !vm.heap.objects[tidx].elements[alen - 1].is_hole() {
+                    let top_v = vm.heap.objects[tidx].elements[alen - 1]
+                    vm.heap.objects[tidx].elements.truncate(alen - 1)
+                    vm.heap.objects[tidx].array_len = (alen - 1).to_u32()
+                    return .Some(top_v)
+                }
+            }
+        }
+        return .None
+    }
+    if fn_id == 305 && argc == 0 {
+        return vm_fast_date_to_iso(mut vm, this_val)
+    }
+    .None
+}
+
+/// Checks whether a `BI_ARR_SORT` (183) call qualifies for JIT comparator dispatch via `JitArrayHof`.
+priv fn vm_try_jit_array_sort_match(vm: Vm, this_val: Val, arg_base: u64, argc: u32, dst: u16, base: u64) -> Option<VmRunOutcome> {
+    if argc == 0 { return .None }
+    let cmp_v = vm.regs[arg_base]
+    if !cmp_v.is_object() { return .None }
+    let ck = vm.heap.objects[cmp_v.as_id().to_u64()].kind
+    if ck != .Function && ck != .BoundFn { return .None }
+    .Some(.JitArrayHof {
+        hof_fn_id: 183
+        arr_v: this_val
+        cb_v: cmp_v
+        extra_v: Val.undefined()
+        has_extra: false
+        dst
+        base
+    })
+}
+
+/// First-execution shape builder for `OP_NEW_OBJECT_LIT`.
+priv fn vm_exec_new_obj_lit_slow(mut vm: Vm, func_idx: u64, tpl_idx: u64, vstart: u64) -> Val {
+    let csh = vm.funcs[func_idx].obj_templates[tpl_idx].cached_shape_id
+    let cnt = vm.funcs[func_idx].obj_templates[tpl_idx].keys.len()
+    if csh == NO_SHAPE {
+        let sh: u32 = SHAPE_EMPTY
+        for ki in 0..cnt {
+            let ksid = vm.funcs[func_idx].obj_templates[tpl_idx].keys[ki]
+            let (next_sh, _) = vm.heap.shapes.transition_add(sh, prop_key_str(ksid), ATTR_DEFAULT)
+            sh = next_sh
+        }
+        vm.funcs[func_idx].obj_templates[tpl_idx].cached_shape_id = sh
+        csh = sh
+    }
+    Val.object(vm.heap.alloc_plain_shaped_from_regs(csh, vm.regs.view_of(), vstart, cnt))
+}
+
+/// Outer-loop IC & `MegamorphicCache` population after a slow `OP_SET_PROP` write.
+priv fn vm_set_prop_populate_ic(
+    mut vm: Vm,
+    func_idx: u64,
+    ic_idx: u64,
+    oid: u32,
+    str_id: u32,
+    pre_shape: u32,
+    pre_slots_len: u64,
+) {
+    let oidx = oid.to_u64()
+    let kind = vm.heap.objects[oidx].kind
+    if kind == .Proxy || kind == .TypedArray || kind == .BoxedStr {
+        return
+    }
+    let new_shape = vm.heap.objects[oidx].shape_id
+    if !vm_shape_cacheable(vm.heap, new_shape) {
+        return
+    }
+    let pkey = prop_key_str(str_id)
+    let .Some(entry) = vm.heap.shapes.find(new_shape, pkey) else {
+        return
+    }
+    if (entry.attrs & ATTR_ACCESSOR) != 0 || (entry.attrs & ATTR_WRITABLE) == 0 {
+        return
+    }
+    let is_mega_site = vm.ics[func_idx][ic_idx].pic_id == IC_PIC_MEGAMORPHIC
+    if pre_shape != NO_SHAPE
+        && new_shape != pre_shape
+        && vm_shape_cacheable(vm.heap, pre_shape)
+        && vm.heap.shapes.shapes[new_shape.to_u64()].parent == pre_shape
+        && entry.slot.to_u64() == pre_slots_len
+        && vm.heap.objects[oidx].slots.len() == pre_slots_len + 1
+        && oid >= 64
+        && vm_ic_can_miss_or_set_trans(kind)
+        && !(kind == .Array && str_id == STR_LENGTH)
+        && vm.heap.strings.parse_array_index(str_id) is .None
+    {
+        let p1 = vm.heap.objects[oidx].proto
+        if p1 == NO_OBJ {
+            if is_mega_site {
+                vm_mega_sync_epoch(mut vm)
+                vm_mega_put(mut vm, pre_shape, str_id, new_shape, MEGA_TAG_SET_TRANS_NULL, entry.slot)
+            } else {
+                vm_ic_update(mut vm, func_idx, ic_idx, VmPropIc {
+                    shape_id: pre_shape
+                    slot: entry.slot
+                    proto_obj: NO_OBJ
+                    holder_obj: NO_OBJ
+                    holder_shape_id: new_shape
+                    mid_obj: NO_OBJ
+                    mid_shape_id: NO_SHAPE
+                    kind: IC_KIND_SET_TRANSITION
+                    getter_fn_id: NO_OBJ
+                    accessor_epoch: 0
+                    pic_id: IC_PIC_NONE
+                })
+            }
+            return
+        }
+        let ch_objs: [u32; 6] = [NO_OBJ; 6]
+        let ch_shapes: [u32; 6] = [NO_SHAPE; 6]
+        let depth: u64 = 0
+        let cur_p = p1
+        let chain_clean = true
+        while cur_p != NO_OBJ && depth < 6 {
+            let cidx = cur_p.to_u64()
+            if cidx >= vm.heap.objects.len() {
+                chain_clean = false
+                break
+            }
+            let ckind = vm.heap.objects[cidx].kind
+            let cshape = vm.heap.objects[cidx].shape_id
+            if ckind == .Proxy || ckind == .BoxedStr || ckind == .TypedArray
+                || !vm_shape_cacheable(vm.heap, cshape)
+                || vm.heap.shapes.find(cshape, pkey).is_some()
+                || (cur_p < 64 && !(cur_p == vm.heap.object_proto && ((vm.lazy_inited & LAZY_GRP_STR_ARR_OBJ) != 0 || str_id != STR_PROTO)) && vm.lazy_inited != LAZY_GRP_ALL)
+            {
+                chain_clean = false
+                break
+            }
+            ch_objs[depth] = cur_p
+            ch_shapes[depth] = cshape
+            depth += 1
+            cur_p = vm.heap.objects[cidx].proto
+        }
+        if chain_clean && cur_p == NO_OBJ && depth >= 1 {
+            if is_mega_site {
+                if str_id != STR_PROTO {
+                    vm_mega_sync_epoch(mut vm)
+                    if depth == 1 && ch_objs[0] == vm.heap.object_proto {
+                        vm_mega_put(mut vm, pre_shape, str_id, new_shape, MEGA_TAG_SET_TRANS_OBJ_PROTO, entry.slot)
+                    } else if depth == 2 && ch_objs[1] == vm.heap.object_proto {
+                        let ptag = vm_mega_register_proto(mut vm, ch_objs[0], ch_shapes[0])
+                        vm_mega_put(mut vm, pre_shape, str_id, new_shape, ptag, entry.slot)
+                    }
+                }
+            } else {
+                let mid_id = if depth == 1 {
+                    NO_OBJ
+                } else {
+                    vm_store_proto_chain_pic(mut vm, func_idx, ic_idx, pre_shape, p1, false, VmProtoChain {
+                        depth: depth.to_u8()
+                        objs: ch_objs
+                        shapes: ch_shapes
+                    })
+                }
+                if depth == 1 || mid_id != NO_OBJ {
+                    vm_ic_update(mut vm, func_idx, ic_idx, VmPropIc {
+                        shape_id: pre_shape
+                        slot: entry.slot
+                        proto_obj: p1
+                        holder_obj: ch_objs[depth - 1]
+                        holder_shape_id: new_shape
+                        mid_obj: mid_id
+                        mid_shape_id: if depth == 1 { ch_shapes[0] } else { NO_SHAPE }
+                        kind: IC_KIND_SET_TRANSITION
+                        getter_fn_id: NO_OBJ
+                        accessor_epoch: 0
+                        pic_id: IC_PIC_NONE
+                    })
+                } else {
+                    vm.ics[func_idx][ic_idx].pic_id = IC_PIC_MEGAMORPHIC
+                }
+            }
+            return
+        }
+    }
+    if entry.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
+        if is_mega_site {
+            vm_mega_sync_epoch(mut vm)
+            vm_mega_put(mut vm, new_shape, str_id, NO_SHAPE, MEGA_TAG_SET_OWN, entry.slot)
+        } else {
+            vm_ic_update(mut vm, func_idx, ic_idx, VmPropIc.own(new_shape, entry.slot))
+        }
+    }
 }
 
 priv fn vm_register_script(mut vm: Vm, source: str, file_name: str, eval_origin: str, is_eval: bool, col_delta: i32, line_delta: i32, disk_backed: bool) -> u32 {
@@ -13378,6 +14054,9 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
     node_collect_gc_roots(vm.node, mut roots)
 
     vm.heap.gc_collect_with_upvals(roots.view_of(), live_upvals.view_of())
+
+    // Invalidate MegamorphicCache & clear raw `mega_protos` IDs after sweep so recycled IDs never alias.
+    vm_mega_invalidate(mut vm)
 
     // Release active_iters pins for swept wrapper-backed Map/Set iterator objects (e.g. abandoned `.keys()`/`.entries()`).
     if vm.iter_wrappers.len() > 0 {
@@ -22473,6 +23152,24 @@ priv fn vm_run_frames(mut vm: Vm, entry_frame_depth: u64) -> Val needs { std.sys
     }
 }
 
+/// Depth-guarded JIT wrapper for `Array.prototype.sort(cmpFn)` (matches `vm_run_jit_array_hof`).
+priv fn vm_run_jit_array_sort(
+    mut vm: Vm,
+    arr_v: Val,
+    cb_v: Val,
+) -> Val needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
+    if vm.native_depth + vm.jit_reentry_depth >= VM_MAX_NATIVE_DEPTH {
+        fail vm.throw_error(vm.heap.range_error_proto, "RangeError", "Maximum call stack size exceeded")
+    }
+    vm.jit_reentry_depth += 1
+    let res = try bi_arr_sort_impl_jit(mut vm, arr_v, [cb_v])
+    vm.jit_reentry_depth -= 1
+    match res {
+        .Ok(v) => v
+        .Err(e) => { fail e }
+    }
+}
+
 @overflow(wrap)
 priv fn vm_run_frames_jit(mut vm: Vm, entry_frame_depth: u64) -> Val needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
     if !vm.jit_enabled {
@@ -22523,7 +23220,11 @@ priv fn vm_run_frames_jit(mut vm: Vm, entry_frame_depth: u64) -> Val needs { std
                 }
             }
             .JitArrayHof { hof_fn_id, arr_v, cb_v, extra_v, has_extra, dst, base } => {
-                let hres = try vm_run_jit_array_hof(mut vm, hof_fn_id, arr_v, cb_v, extra_v, has_extra)
+                let hres = if hof_fn_id == 183 {
+                    try vm_run_jit_array_sort(mut vm, arr_v, cb_v)
+                } else {
+                    try vm_run_jit_array_hof(mut vm, hof_fn_id, arr_v, cb_v, extra_v, has_extra)
+                }
                 match hres {
                     .Ok(v) => { vm.regs[base + dst.to_u64()] = v }
                     .Err(e) => {
@@ -23826,6 +24527,20 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     OP_JMP => {
                         pc = ins.imm_u32().to_u64()
                     }
+                    OP_SWITCH_IMM => {
+                        let ra = ins.a()
+                        if ra == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                        pc = vm_exec_switch_imm(vm, func_idx, vm.regs[base + ra.to_u64()], ins.imm_u32().to_u64()).to_u64()
+                    }
+                    OP_GET_ESM_BINDING => {
+                        if vm_fast_get_esm(vm, func_idx, ins.imm_u32().to_u64()) is .Some(sv) {
+                            if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                            vm.regs[base + ins.a().to_u64()] = sv
+                            pc += 1
+                            continue
+                        }
+                        break
+                    }
                     OP_LOOP_BACKEDGE => {
                         if vm.node.process_deadline_ns != 0 {
                             vm.node.process_timeout_tick += 1
@@ -24127,12 +24842,28 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                     }
                                 }
                             }
+                            if !pic_hit && ic.pic_id == IC_PIC_MEGAMORPHIC
+                                && okind != .Proxy && okind != .BoxedStr && okind != .TypedArray
+                            {
+                                if vm_mega_get_own(vm, oidx, obj_shape, vm.funcs[func_idx].ic_keys[ic_idx]) is .Some(sv) {
+                                    vm.regs[base + ra.to_u64()] = sv
+                                    pc += 1
+                                    continue
+                                }
+                            }
                             break
                         } else if obj_val.is_string() {
                             if vm.funcs[func_idx].ic_keys[ic_idx] == STR_LENGTH {
                                 vm.regs[base + ra.to_u64()] = Val.int32(vm.heap.strings.items[obj_val.as_id().to_u64()].utf16_len.to_i32())
                                 pc += 1
                                 continue
+                            }
+                            if has_ics {
+                                if vm_prim_str_ic_get(vm, func_idx, ic_idx) is .Some(sv) {
+                                    vm.regs[base + ra.to_u64()] = sv
+                                    pc += 1
+                                    continue
+                                }
                             }
                             break
                         } else {
@@ -24475,6 +25206,11 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                         continue
                                     }
                                 }
+                            } else if ic.pic_id == IC_PIC_MEGAMORPHIC {
+                                if vm_mega_set_prop(mut vm, oidx, obj_shape, vm.funcs[func_idx].ic_keys[ic_idx], vm.regs[base + rb.to_u64()]) {
+                                    pc += 1
+                                    continue
+                                }
                             }
                         }
                         break
@@ -24498,7 +25234,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                     }
                                     break
                                 }
-                                if sop == OP_JMP || sop == OP_JMP_FALSE || sop == OP_JMP_TRUE || sop == OP_LT_JMP_FALSE
+                                if sop == OP_JMP || sop == OP_JMP_FALSE || sop == OP_JMP_TRUE || sop == OP_LT_JMP_FALSE || sop == OP_SWITCH_IMM
                                     || sop == OP_LOOP_BACKEDGE || sop == OP_RETURN || sop == OP_RETURN_UNDEF
                                     || sop == OP_CALL || sop == OP_CALL_METHOD || sop == OP_SET_GLOBAL
                                 {
@@ -24865,6 +25601,14 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             let nfn_id = vm.heap.native_fns[vm.heap.objects[oidx].extra_id.to_u64()].fn_id
                             let call_argc = ins.flags().to_u32()
                             let call_ab = base + ins.c().to_u64()
+                            if (nfn_id == NATIVE_ID_ARR_IS_ARRAY || nfn_id == 171) && call_argc <= 1 {
+                                if vm_fast_is_array(vm, call_ab, call_argc) is .Some(v) {
+                                    if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                                    vm.regs[base + ins.a().to_u64()] = v
+                                    pc += 1
+                                    continue
+                                }
+                            }
                             if nfn_id == 2401 || nfn_id == 2250 || nfn_id == 2255 || nfn_id == 2256 || nfn_id == 2051 || nfn_id == 2055 {
                                 if node_core_fast_call_from_regs(mut vm, nfn_id, Val.undefined(), call_ab, call_argc) is .Some(v) {
                                     inner_uniq_reg = NO_REG
@@ -25192,6 +25936,12 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             let call_argc = if argc > 0 { argc - 1 } else { 0 }
                             if tkind == .NativeFn {
                                 let tfn_id = vm.heap.native_fns[vm.heap.objects[toidx].extra_id.to_u64()].fn_id
+                                if allow_jit && vm.jit_enabled && tfn_id == 183 && call_argc >= 1 {
+                                    if vm_try_jit_array_sort_match(vm, call_this, call_ab, call_argc, ins.a(), base) is .Some(out) {
+                                        vm.frames[cur_fidx].pc = (pc + 1).to_u32()
+                                        return out
+                                    }
+                                }
                                 inner_uniq_reg = NO_REG
                                 vm.frames[cur_fidx].pc = (pc + 1).to_u32()
                                 let cres = try vm_call_native_from_regs(mut vm, tfn_id, call_this, call_ab, call_argc, false)
@@ -25417,19 +26167,15 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             }
                             break
                         }
-                        if fn_id == NATIVE_ID_ARR_IS_ARRAY && argc == 1 {
-                            let av = vm.regs[base + ins.c().to_u64()]
-                            if !av.is_object() {
-                                if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
-                                vm.regs[base + ins.a().to_u64()] = Val.bool(false)
+                        if fn_id == 225 || fn_id == 226 || fn_id == NATIVE_ID_ARR_IS_ARRAY || fn_id == 171 || fn_id == 175 || fn_id == 305 {
+                            if vm_fast_call_method_builtin(mut vm, fn_id, vm.regs[base + this_reg], base + ins.c().to_u64(), argc) is .Some(v) {
+                                if ins.a() == inner_uniq_reg || this_reg == inner_uniq_reg.to_u64() { inner_uniq_reg = NO_REG }
+                                vm.regs[base + ins.a().to_u64()] = v
                                 pc += 1
-                                continue
-                            }
-                            let ak = vm.heap.objects[av.as_id().to_u64()].kind
-                            if ak != .Proxy {
-                                if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
-                                vm.regs[base + ins.a().to_u64()] = Val.bool(ak == .Array)
-                                pc += 1
+                                if vm.heap.strings.gc_pending {
+                                    vm.frames[cur_fidx].pc = pc.to_u32()
+                                    vm_maybe_gc(mut vm)
+                                }
                                 continue
                             }
                         }
@@ -25528,6 +26274,13 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                         continue
                                     }
                                 }
+                            }
+                        }
+                        // Re-entrant JIT/OSR dispatch for `Array.prototype.sort(cmpFn)`!
+                        if allow_jit && vm.jit_enabled && fn_id == 183 && argc >= 1 {
+                            if vm_try_jit_array_sort_match(vm, vm.regs[base + this_reg], base + ins.c().to_u64(), argc, ins.a(), base) is .Some(out) {
+                                vm.frames[cur_fidx].pc = (pc + 1).to_u32()
+                                return out
                             }
                         }
                         // Re-entrant JIT/OSR dispatch for dense `Array.{forEach,map,filter,reduce,every,some,find,findIndex}`!
@@ -25799,12 +26552,35 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     OP_NEW_OBJECT => {
                         let ra = ins.a()
                         if ra == inner_uniq_reg { inner_uniq_reg = NO_REG }
-                        vm.regs[base + ra.to_u64()] = Val.object(vm.heap.alloc_plain())
+                        let cap_hint = ins.b().to_u64()
+                        let nobj = if cap_hint > 0 { vm.heap.alloc_plain_with_cap(cap_hint) } else { vm.heap.alloc_plain() }
+                        vm.regs[base + ra.to_u64()] = Val.object(nobj)
                         pc += 1
                         if vm.heap.gc_pending || vm.heap.strings.gc_pending {
                             vm.frames[cur_fidx].pc = pc.to_u32()
                             vm_maybe_gc(mut vm)
                         }
+                    }
+                    OP_NEW_OBJECT_LIT => {
+                        let tpl_idx = ins.c().to_u64()
+                        if vm_fast_new_obj_lit(mut vm, func_idx, tpl_idx, base + ins.b().to_u64()) is .Some(v) {
+                            if inner_uniq_reg != NO_REG {
+                                let ur = inner_uniq_reg.to_u64()
+                                let rb = ins.b().to_u64()
+                                let cnt = vm.funcs[func_idx].obj_templates[tpl_idx].keys.len()
+                                if ins.a() == inner_uniq_reg || (cnt > 0 && ur >= rb && ur < rb + cnt) {
+                                    inner_uniq_reg = NO_REG
+                                }
+                            }
+                            vm.regs[base + ins.a().to_u64()] = v
+                            pc += 1
+                            if vm.heap.gc_pending || vm.heap.strings.gc_pending {
+                                vm.frames[cur_fidx].pc = pc.to_u32()
+                                vm_maybe_gc(mut vm)
+                            }
+                            continue
+                        }
+                        break
                     }
                     OP_NEW_ARRAY => {
                         let ra = ins.a()
@@ -25937,13 +26713,13 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     }
                 } else if op == OP_LOOP_BACKEDGE || op == OP_JMP || op == OP_NOP {
                     // Safe control flow.
-                } else if op == OP_JMP_FALSE || op == OP_JMP_TRUE {
+                } else if op == OP_JMP_FALSE || op == OP_JMP_TRUE || op == OP_SWITCH_IMM {
                     if ra == uniq_str_owner || ra == uniq_str_temp {
                         uniq_str_frame = 0xFFFF_FFFF_FFFF_FFFF
                     }
                 } else if op == OP_INC || op == OP_DEC || op == OP_LOAD_INT || op == OP_LOAD_CONST
                     || op == OP_LOAD_UNDEF || op == OP_LOAD_NULL || op == OP_LOAD_TRUE
-                    || op == OP_LOAD_FALSE || op == OP_GET_GLOBAL || op == OP_GET_UPVAL
+                    || op == OP_LOAD_FALSE || op == OP_GET_GLOBAL || op == OP_GET_UPVAL || op == OP_GET_ESM_BINDING
                 {
                     if ra == uniq_str_owner {
                         uniq_str_frame = 0xFFFF_FFFF_FFFF_FFFF
@@ -26848,7 +27624,12 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             let slot_val = vm.heap.objects[oidx].slots[entry.slot.to_u64()]
                             if !slot_val.is_hole() {
                                 if has_func_ics {
-                                    if vm.heap.shapes.shapes[shape_id.to_u64()].parent != NO_SHAPE {
+                                    if vm.ics[func_idx][ic_idx].pic_id == IC_PIC_MEGAMORPHIC {
+                                        if vm_shape_cacheable(vm.heap, shape_id) {
+                                            vm_mega_sync_epoch(mut vm)
+                                            vm_mega_put(mut vm, shape_id, str_id, NO_SHAPE, MEGA_TAG_GET_OWN, entry.slot)
+                                        }
+                                    } else if vm.heap.shapes.shapes[shape_id.to_u64()].parent != NO_SHAPE {
                                         vm_ic_update(mut vm, func_idx, ic_idx, VmPropIc.own(shape_id, entry.slot))
                                     } else {
                                         vm.heap.objects[oidx].dict_ic_watched = true
@@ -27129,6 +27910,10 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     vm.regs[base + ins.a().to_u64()] = Val.int32(vm.heap.strings.items[obj_val.as_id().to_u64()].utf16_len.to_i32())
                     continue
                 }
+                if vm_prim_str_ic_populate(mut vm, func_idx, ic_idx, str_id) is .Some(pval) {
+                    vm.regs[base + ins.a().to_u64()] = pval
+                    continue
+                }
             }
             let str_id = vm.funcs[func_idx].ic_keys[ic_idx]
             if obj_val.is_object() {
@@ -27214,109 +27999,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
             match res {
                 .Ok(_) => {
                     if has_set_ics && obj_val.is_object() {
-                        let oid = obj_val.as_id()
-                        let oidx = oid.to_u64()
-                        let kind = vm.heap.objects[oidx].kind
-                        if kind != .Proxy && kind != .TypedArray && kind != .BoxedStr {
-                            let new_shape = vm.heap.objects[oidx].shape_id
-                            if vm_shape_cacheable(vm.heap, new_shape) {
-                                let pkey = prop_key_str(str_id)
-                                if vm.heap.shapes.find(new_shape, pkey) is .Some(entry) {
-                                    if (entry.attrs & ATTR_ACCESSOR) == 0 && (entry.attrs & ATTR_WRITABLE) != 0 {
-                                        if pre_shape != NO_SHAPE
-                                            && new_shape != pre_shape
-                                            && vm_shape_cacheable(vm.heap, pre_shape)
-                                            && vm.heap.shapes.shapes[new_shape.to_u64()].parent == pre_shape
-                                            && entry.slot.to_u64() == pre_slots_len
-                                            && vm.heap.objects[oidx].slots.len() == pre_slots_len + 1
-                                            && oid >= 64
-                                            && vm_ic_can_miss_or_set_trans(kind)
-                                            && !(kind == .Array && str_id == STR_LENGTH)
-                                            && vm.heap.strings.parse_array_index(str_id) is .None
-                                        {
-                                            // Populate adding-property shape transition IC if prototype chain is clean & cacheable.
-                                            let p1 = vm.heap.objects[oidx].proto
-                                            if p1 == NO_OBJ {
-                                                vm_ic_update(mut vm, func_idx, ic_idx, VmPropIc {
-                                                    shape_id: pre_shape
-                                                    slot: entry.slot
-                                                    proto_obj: NO_OBJ
-                                                    holder_obj: NO_OBJ
-                                                    holder_shape_id: new_shape
-                                                    mid_obj: NO_OBJ
-                                                    mid_shape_id: NO_SHAPE
-                                                    kind: IC_KIND_SET_TRANSITION
-                                                    getter_fn_id: NO_OBJ
-                                                    accessor_epoch: 0
-                                                    pic_id: IC_PIC_NONE
-                                                })
-                                            } else {
-                                                let ch_objs: [u32; 6] = [NO_OBJ; 6]
-                                                let ch_shapes: [u32; 6] = [NO_SHAPE; 6]
-                                                let depth: u64 = 0
-                                                let cur_p = p1
-                                                let chain_clean = true
-                                                while cur_p != NO_OBJ && depth < 6 {
-                                                    let cidx = cur_p.to_u64()
-                                                    if cidx >= vm.heap.objects.len() {
-                                                        chain_clean = false
-                                                        break
-                                                    }
-                                                    let ckind = vm.heap.objects[cidx].kind
-                                                    let cshape = vm.heap.objects[cidx].shape_id
-                                                    if ckind == .Proxy || ckind == .BoxedStr || ckind == .TypedArray
-                                                        || !vm_shape_cacheable(vm.heap, cshape)
-                                                        || vm.heap.shapes.find(cshape, pkey).is_some()
-                                                        || (cur_p < 64 && !(cur_p == vm.heap.object_proto && (vm.lazy_inited & LAZY_GRP_STR_ARR_OBJ) != 0) && vm.lazy_inited != LAZY_GRP_ALL)
-                                                    {
-                                                        chain_clean = false
-                                                        break
-                                                    }
-                                                    ch_objs[depth] = cur_p
-                                                    ch_shapes[depth] = cshape
-                                                    depth += 1
-                                                    cur_p = vm.heap.objects[cidx].proto
-                                                }
-                                                if chain_clean && cur_p == NO_OBJ && depth >= 1 {
-                                                    if vm.ics[func_idx][ic_idx].pic_id != IC_PIC_MEGAMORPHIC {
-                                                        let mid_id = if depth == 1 {
-                                                            NO_OBJ
-                                                        } else {
-                                                            vm_store_proto_chain_pic(mut vm, func_idx, ic_idx, pre_shape, p1, false, VmProtoChain {
-                                                                depth: depth.to_u8()
-                                                                objs: ch_objs
-                                                                shapes: ch_shapes
-                                                            })
-                                                        }
-                                                        if depth == 1 || mid_id != NO_OBJ {
-                                                            vm_ic_update(mut vm, func_idx, ic_idx, VmPropIc {
-                                                                shape_id: pre_shape
-                                                                slot: entry.slot
-                                                                proto_obj: p1
-                                                                holder_obj: ch_objs[depth - 1]
-                                                                holder_shape_id: new_shape
-                                                                mid_obj: mid_id
-                                                                mid_shape_id: if depth == 1 { ch_shapes[0] } else { NO_SHAPE }
-                                                                kind: IC_KIND_SET_TRANSITION
-                                                                getter_fn_id: NO_OBJ
-                                                                accessor_epoch: 0
-                                                                pic_id: IC_PIC_NONE
-                                                            })
-                                                        } else {
-                                                            vm.ics[func_idx][ic_idx].pic_id = IC_PIC_MEGAMORPHIC
-                                                        }
-                                                    }
-                                                } else if entry.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
-                                                    vm_ic_update(mut vm, func_idx, ic_idx, VmPropIc.own(new_shape, entry.slot))
-                                                }
-                                            }
-                                        } else if entry.slot.to_u64() < vm.heap.objects[oidx].slots.len() {
-                                            vm_ic_update(mut vm, func_idx, ic_idx, VmPropIc.own(new_shape, entry.slot))
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        vm_set_prop_populate_ic(mut vm, func_idx, ic_idx, obj_val.as_id(), str_id, pre_shape, pre_slots_len)
                     }
                 }
                 .Err(e) => { if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e } }
@@ -27397,7 +28080,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         }
                         break
                     }
-                    if sop == OP_JMP || sop == OP_JMP_FALSE || sop == OP_JMP_TRUE || sop == OP_LT_JMP_FALSE
+                    if sop == OP_JMP || sop == OP_JMP_FALSE || sop == OP_JMP_TRUE || sop == OP_LT_JMP_FALSE || sop == OP_SWITCH_IMM
                         || sop == OP_LOOP_BACKEDGE || sop == OP_RETURN || sop == OP_RETURN_UNDEF
                         || sop == OP_CALL || sop == OP_CALL_METHOD || sop == OP_SET_GLOBAL
                     {
@@ -28237,6 +28920,16 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
             OP_JMP => {
                 vm.frames[cur_fidx].pc = ins.imm_u32()
             }
+            OP_SWITCH_IMM => {
+                vm.frames[cur_fidx].pc = vm_exec_switch_imm(vm, func_idx, vm.regs[base + ins.a().to_u64()], ins.imm_u32().to_u64())
+            }
+            OP_GET_ESM_BINDING => {
+                let res = try vm_exec_get_esm_slow(mut vm, func_idx, ins.imm_u32().to_u64())
+                match res {
+                    .Ok(v) => { vm.regs[base + ins.a().to_u64()] = v }
+                    .Err(e) => { if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e } }
+                }
+            }
             OP_JMP_FALSE => {
                 let cond = vm.regs[base + ins.a().to_u64()]
                 if !val_to_boolean(vm.heap, cond) {
@@ -28380,7 +29073,15 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
 
             // --- Objects / Arrays / Properties ---
             OP_NEW_OBJECT => {
-                vm.regs[base + ins.a().to_u64()] = Val.object(vm.heap.alloc_plain())
+                let cap_hint = ins.b().to_u64()
+                let nobj = if cap_hint > 0 { vm.heap.alloc_plain_with_cap(cap_hint) } else { vm.heap.alloc_plain() }
+                vm.regs[base + ins.a().to_u64()] = Val.object(nobj)
+            }
+            OP_NEW_OBJECT_LIT => {
+                vm.regs[base + ins.a().to_u64()] = vm_exec_new_obj_lit_slow(mut vm, func_idx, ins.c().to_u64(), base + ins.b().to_u64())
+                if vm.heap.gc_pending || vm.heap.strings.gc_pending {
+                    vm_maybe_gc(mut vm)
+                }
             }
             OP_NEW_ARRAY => {
                 let count = ins.c().to_u64()
