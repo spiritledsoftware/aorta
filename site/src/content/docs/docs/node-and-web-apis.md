@@ -1,15 +1,15 @@
 ---
-title: Node & Web APIs
+title: Node and Web APIs
 description: Compatibility across 25 official Node.js test suites, pure-Blood TLS 1.3, WebSocket, fetch, worker_threads, WebAssembly, and ECMA-402 Intl.
 ---
 
-Aorta implements a modular Node.js and Web API runtime in pure Blood (`src/node_*.blood`, `src/tls13.blood`, `src/wasm_*.blood`). Compatibility is verified against upstream `nodejs/node` `test/parallel` and `test/es-module` using the real `test/common/index.js` harness.
+Aorta implements a modular Node.js and Web API runtime in pure Blood (`src/node_*.blood`, `src/tls13.blood`, `src/wasm_*.blood`). Compatibility is verified against upstream `nodejs/node` `test/parallel` and `test/es-module` using the upstream `test/common/index.js` test helper.
 
 ## Official Node.js test suites (25 / 25 at 100.0%)
 
-Total: **2,504 / 2,504** official tests passing, with zero failures, zero crashes, and zero timeouts.
+Total: **2,504 / 2,504** official tests passing, with zero failures, crashes, or timeouts.
 
-| Suite | Passed / Total | Coverage highlights |
+| Suite | Passed / Total | Coverage |
 | :--- | ---: | :--- |
 | `http` | 422 / 422 | HTTP/1.1 keep-alive, chunked trailers, pipelining, timeouts |
 | `fs` | 373 / 373 | Sync, callback, `fs/promises`, streams, watch, `SIGXFSZ`/`EFBIG` |
@@ -37,7 +37,7 @@ Total: **2,504 / 2,504** official tests passing, with zero failures, zero crashe
 | `string-decoder` | 4 / 4 | Multi-byte UTF-8 and UTF-16 streaming decode |
 | `stream3` | 4 / 4 | Stream3 backpressure and piping |
 
-Additional built-in modules available in the runtime include `http2`, `cluster`, `node:test`, `vm`, and `async_hooks`.
+Additional built-in modules include `http2`, `cluster`, `node:test`, `vm`, and `async_hooks`.
 
 ## Pure-Blood TLS 1.3 and HTTPS
 
@@ -45,12 +45,12 @@ Aorta does not link OpenSSL or BoringSSL. `src/tls13.blood` implements RFC 8446 
 
 ## Multi-threaded `worker_threads`
 
-`node:worker_threads` spawns real OS threads through `std.sys.Thread` with isolated VM instances, `workerData`, `parentPort.postMessage`, and `eval: true` support.
+`node:worker_threads` spawns OS threads through `std.sys.Thread` with isolated VM instances, `workerData`, `parentPort.postMessage`, and `eval: true` support.
 
 ## Global Web APIs
 
-- **`fetch` and HTTP/1.1:** Standard `fetch`, `Request`, `Response`, `Headers`, and `AbortSignal`.
-- **Global `WebSocket`:** RFC 6455 client supporting `ws://` and `wss://`, alongside `http.Server` `'upgrade'` handlers.
-- **`WebAssembly`:** Full `globalThis.WebAssembly` 1.0 MVP + SIMD + JS-String Builtins with bidirectional JS host imports and `SharedArrayBuffer`-backed shared linear memories.
-- **ECMA-402 `Intl`:** Lazy pure-Blood `Intl.NumberFormat`, `Intl.PluralRules`, `Intl.ListFormat`, `Intl.Segmenter`, and related locale formatters with zero external ICU data bundle.
-- **Web Streams and encoding:** `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, and `WebCrypto`.
+- **`fetch` and HTTP/1.1.** Standard `fetch`, `Request`, `Response`, `Headers`, and `AbortSignal`.
+- **Global `WebSocket`.** RFC 6455 client supporting `ws://` and `wss://`, alongside `http.Server` `'upgrade'` handlers.
+- **`WebAssembly`.** Full `globalThis.WebAssembly` 1.0 MVP, SIMD, and JS-String Builtins with bidirectional JS host imports and `SharedArrayBuffer`-backed shared linear memories.
+- **ECMA-402 `Intl`.** Lazy pure-Blood `Intl.NumberFormat`, `Intl.PluralRules`, `Intl.ListFormat`, `Intl.Segmenter`, and related locale formatters with no external ICU data bundle.
+- **Web Streams and encoding.** `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, and `WebCrypto`.

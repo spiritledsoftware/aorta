@@ -1,27 +1,27 @@
 ---
-title: Getting Started
+title: Getting started
 description: Install Aorta via curl, PowerShell, Homebrew, or npm, run JavaScript, TypeScript, and WebAssembly, or build from source.
 ---
 
-Install Aorta as a single prebuilt 16 MB native binary for macOS (Apple Silicon `arm64`), Linux (`x86_64`, `arm64`), or Windows (`x86_64`) with zero external runtime dependencies.
+Prebuilt 16 MB native binaries ship for macOS (Apple Silicon `arm64`), Linux (`x86_64`, `arm64`), and Windows (`x86_64`) with no external runtime dependencies.
 
 ## Install
 
-### Shell script (macOS Apple Silicon & Linux)
+### Shell script (macOS Apple Silicon and Linux)
 
 ```sh
 curl -fsSL https://aorta.spiritledsoftware.com/install.sh | sh
 ```
 
-The installer resolves the latest GitHub Release, verifies the archive's SHA-256 checksum against the release manifest, and installs the binary to `~/.local/bin/aorta`.
+The script fetches the latest GitHub Release, checks the archive's SHA-256 checksum against the release manifest, and installs the binary to `~/.local/bin/aorta`.
 
-Override the release version or install prefix with environment variables (`AORTA_VERSION`, `AORTA_PREFIX`) or CLI flags (`--version`, `--prefix`):
+Override the release version or install prefix with `AORTA_VERSION` and `AORTA_PREFIX` (or `--version` and `--prefix`):
 
 ```sh
-curl -fsSL https://aorta.spiritledsoftware.com/install.sh | AORTA_VERSION=v0.1.0 AORTA_PREFIX="$HOME/.local" sh
+curl -fsSL https://aorta.spiritledsoftware.com/install.sh | AORTA_VERSION=v0.4.0 AORTA_PREFIX="$HOME/.local" sh
 ```
 
-Prebuilt macOS binaries require Apple Silicon (`arm64`); Linux binaries ship for both `x86_64` and `arm64`.
+Prebuilt macOS binaries require Apple Silicon (`arm64`). Linux binaries ship for both `x86_64` and `arm64`.
 
 ### PowerShell (Windows x86_64)
 
@@ -29,12 +29,12 @@ Prebuilt macOS binaries require Apple Silicon (`arm64`); Linux binaries ship for
 irm https://aorta.spiritledsoftware.com/install.ps1 | iex
 ```
 
-The PowerShell installer resolves the latest GitHub Release, verifies the `.zip` archive's SHA-256 checksum against the release manifest, and installs `aorta.exe` to `%LOCALAPPDATA%\Programs\aorta\aorta.exe`.
+The PowerShell script fetches the latest GitHub Release, verifies the `.zip` archive's SHA-256 checksum against the release manifest, and installs `aorta.exe` to `%LOCALAPPDATA%\Programs\aorta\aorta.exe`.
 
 Override the release version or target directory with `AORTA_VERSION` and `AORTA_INSTALL_DIR` (or `AORTA_PREFIX` to install under `<prefix>\bin\aorta.exe`):
 
 ```powershell
-$env:AORTA_VERSION = "v0.1.0"
+$env:AORTA_VERSION = "v0.4.0"
 $env:AORTA_INSTALL_DIR = "$env:LOCALAPPDATA\Programs\aorta"
 irm https://aorta.spiritledsoftware.com/install.ps1 | iex
 ```
@@ -47,7 +47,7 @@ Prebuilt Windows binaries target `x86_64` (`x86_64-pc-windows-msvc`).
 brew install spiritledsoftware/tap/aorta
 ```
 
-### npm / npx
+### npm and npx
 
 Install globally:
 
@@ -81,25 +81,32 @@ Evaluate and print the result:
 aorta -p '2 ** 16'
 ```
 
-Run a native TypeScript file with zero build step:
+Run a TypeScript file directly with no build step:
 
 ```sh
 aorta smoke.ts
 ```
 
-Run a `.wasm` file directly through the native Wasm ESM loader:
+Run a `.wasm` file through the native Wasm ESM loader:
 
 ```sh
 aorta module.wasm
 ```
 
+Install project dependencies or run a `package.json` script with the built-in package manager:
+
+```sh
+aorta install --frozen-lockfile
+aorta --aorta run build
+```
+
 ## Build from source
 
-Contributors and anyone building locally from the repository need:
+Building locally requires:
 
 - [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.23) `v0.0.23` on your `PATH`
 - `clang` and `lld` (for linking and compiling `csrc/jit_mem.c`)
-- macOS on Apple Silicon (`arm64`, required for native ARM64 JIT execution and benchmarks) or Linux (`x86_64` or `arm64`)
+- macOS on Apple Silicon (`arm64`) or Linux (`x86_64` or `arm64`)
 
 Clone the repository and compile a release binary with thin LTO:
 
@@ -109,13 +116,13 @@ cd aorta
 BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta
 ```
 
-To type-check the Blood codebase without running a full release build:
+Type-check the Blood codebase without running a release build:
 
 ```sh
 BLOOD_CC=clang BLOOD_CPU=generic blood check
 ```
 
-Run the repository smoke test (all 8 checks covering `Intl`, `WebAssembly`, `fs`/`zlib`/`crypto`, `worker_threads`, `http`, `WebSocket`, and live TLS 1.3) or a benchmark script against your local binary:
+Run the 8-part smoke suite (`Intl`, `WebAssembly`, `fs`/`zlib`/`crypto`, `worker_threads`, `http`, `WebSocket`, and live TLS 1.3) or a benchmark script against your local binary:
 
 ```sh
 ./target/aorta tools/prod_smoke.ts
@@ -124,7 +131,7 @@ Run the repository smoke test (all 8 checks covering `Intl`, `WebAssembly`, `fs`
 
 ### Run unit and compliance tests
 
-Run a single pure-Blood unit test file while iterating:
+Run one pure-Blood unit test file while iterating:
 
 ```sh
 blood test src/parser_tests.blood
@@ -143,4 +150,4 @@ python3 tools/v8_runner.py --binary ./target/aorta --suite standard --jobs 6 --t
 python3 tools/node_runner.py --binary ./target/aorta --suite http --jobs 6 --timeout 20
 ```
 
-When reporting a bug on GitHub, include your version or commit SHA, OS and architecture, a minimal reproducer, and whether the issue still reproduces with `--no-jit`.
+When reporting a bug on GitHub, include your version or commit SHA, OS and architecture, a minimal reproducer, and whether it still reproduces with `--no-jit`.

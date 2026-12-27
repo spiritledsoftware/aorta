@@ -6,7 +6,7 @@ export const GET: APIRoute = async () => {
   const entries = await getOrderedDocs();
 
   const sections = [
-    "# Aorta Full Documentation Corpus",
+    "# Aorta documentation",
     "",
     `Source: ${PROD_URL}/docs/`,
     `Installer: ${PROD_URL}/install.sh`,

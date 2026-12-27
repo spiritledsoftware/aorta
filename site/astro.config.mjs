@@ -8,7 +8,7 @@ export default defineConfig({
     starlight({
       title: "aorta",
       description:
-        "A 16 MB JavaScript, TypeScript, WebAssembly, and Node.js-compatible runtime written in pure Blood with a pure-Blood ARM64 JIT, TLS 1.3, and 100% V8 and Node.js suite compliance.",
+        "One 16 MB JavaScript, TypeScript, WebAssembly, and Node.js runtime with a built-in package manager, ARM64 and x86_64 JITs, pure-Blood TLS 1.3, and 6,360 / 6,360 passing V8 and Node.js tests.",
       favicon: "/favicon.svg",
       disable404Route: true,
       logo: {
@@ -68,21 +68,21 @@ export default defineConfig({
       ],
       sidebar: [
         {
-          label: "Start Here",
+          label: "Start here",
           items: [
             { label: "Overview", slug: "docs" },
-            { label: "Getting Started", slug: "docs/getting-started" },
+            { label: "Getting started", slug: "docs/getting-started" },
           ],
         },
         {
           label: "Reference",
           items: [
-            { label: "CLI Reference", slug: "docs/cli-reference" },
-            { label: "Node & Web APIs", slug: "docs/node-and-web-apis" },
+            { label: "CLI reference", slug: "docs/cli-reference" },
+            { label: "Node and Web APIs", slug: "docs/node-and-web-apis" },
           ],
         },
         {
-          label: "Internals & Performance",
+          label: "Internals and performance",
           items: [
             { label: "Benchmarks", slug: "docs/benchmarks" },
             { label: "Architecture", slug: "docs/architecture" },
