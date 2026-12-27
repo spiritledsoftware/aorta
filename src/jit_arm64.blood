@@ -1,91 +1,13 @@
 namespace aorta.jit
 
 // ============================================================================
-// Blood-Native ARM64 Optimizing JIT Compiler for Aorta Register Bytecode
+// Blood-Native ARM64 Optimizing JIT Compiler Lowering Backend
 // ============================================================================
-
-/// Sentinel bailout return value distinct from every valid NaN-boxed `Val`.
-/// Signals clean deoptimization back to the Blood register bytecode VM.
-pub const JIT_BAILOUT: u64 = 0xFFF8_0000_0000_0001
-
-/// High-bit flag returned by `CompiledOsrLoop` on entry or mid-loop bailout.
-/// Low 32 bits carry the exact bytecode `resume_pc` where the VM should resume.
-pub const JIT_OSR_BAILOUT_FLAG: u64 = 0x8000_0000_0000_0000
-
-/// Specialization tier selected by `jit_analyze_func`.
-@derive(Copy, Eq)
-pub enum JitTier {
-    /// All numeric virtual registers stay unboxed `i32` in ARM64 `W`/`X` regs,
-    /// with overflow guards (`B.VS`, `smull` sign-extension check) and direct
-    /// unboxed self-recursive `BL` calls.
-    Int32Pure
-    /// All numeric virtual registers stay unboxed IEEE-754 `f64` in ARM64 `D`
-    /// registers, with NaN-safe `fcmp` branches and `Val.number` return boxing.
-    Float64Pure
-    /// Tight integer loops over a dense packed `Val` array (`[arr_ptr + idx*8]`)
-    /// and/or inline-cached object slots (`[slots_ptr + slot_idx*8]`).
-    ArrayIntLoop
-}
-
-/// Handle to a compiled native ARM64 function installed in `JitPool`.
-@derive(Copy, Eq)
-pub struct CompiledJitFn {
-    pub entry_addr: u64
-    pub tier: JitTier
-    pub param_count: u16
-    pub self_name: u32
-    pub self_upval_idx: i32
-    pub uses_mem_ctx: bool
-    pub code_size: u32
-}
-
-/// Specialization tier selected for a compiled OSR hot loop.
-@derive(Copy, Eq)
-pub enum OsrTier {
-    /// Unboxed `i32` arithmetic + optional packed array / IC object slot access.
-    Int32Loop
-    /// Unboxed IEEE-754 `f64` arithmetic in ARM64 `D` registers (with optional 2-lane NEON unrolling).
-    Float64Loop
-}
-
-/// Runtime guard metadata for an OSR loop with an inlined single-listener `EventEmitter.emit` call.
-@derive(Copy, Eq)
-pub struct OsrEeGuard {
-    pub ee_reg: u16
-    pub ev_reg: Option<u16>
-    pub ev_str_id: u32
-    pub emit_str_id: u32
-    pub listener_oid: u32
-    pub listener_func_idx: u32
-    pub upval_count: u8
-    pub upval_caller_regs: [u16; 4]
-    pub call_pc: u32
-    pub call_this_reg: u16
-    pub call_arg_base: u16
-}
-
-/// Handle to a compiled native ARM64 OSR hot-loop installed in `JitPool`.
-pub struct CompiledOsrLoop {
-    pub entry_addr: u64
-    pub tier: OsrTier
-    pub header_pc: u32
-    pub backedge_pc: u32
-    pub exit_pc: u32
-    pub arr_reg: Option<u16>
-    pub obj_reg: Option<u16>
-    pub expected_shape: u32
-    pub has_array_push: bool
-    pub ee_guard: Option<OsrEeGuard>
-    pub used_regs: Vec<u16>
-    pub code_size: u32
-}
+// Arch-neutral IR, types, guard metadata, and bytecode/loop analyzers live in `src/jit_ir.blood`.
 
 // ---------------------------------------------------------------------------
 // Internal Constants & Register Allocation Maps
 // ---------------------------------------------------------------------------
-
-priv const MAX_JIT_PARAMS: u16 = 6
-priv const MAX_JIT_REGS: u16 = 256
 
 // GP operand spill load/store scratch (never allocated to vregs).
 priv const GP_LOAD0: u32 = aorta.arm64.X6
@@ -123,906 +45,11 @@ priv const OSR_ARR_PTR: u32 = aorta.arm64.X2
 priv const OSR_ARR_LEN: u32 = aorta.arm64.X3
 priv const OSR_SLOTS_PTR: u32 = aorta.arm64.X4
 
-// Abstract register type lattice for sound static analysis.
-priv const RS_UNINIT: u8 = 0
-priv const RS_NUM: u8 = 1
-priv const RS_BOOL: u8 = 2
-priv const RS_SELF: u8 = 3
-priv const RS_ARR: u8 = 4
-priv const RS_OBJ: u8 = 5
-priv const RS_CONFLICT: u8 = 6
-priv const RS_PUSH_FN: u8 = 7
-priv const RS_EE: u8 = 8
-priv const RS_EMIT_FN: u8 = 9
-priv const RS_EV_STR: u8 = 10
-
 @derive(Copy, Eq)
 pub struct RegLoc {
     pub is_hw: bool
     pub hw_reg: u32
     pub spill_off: u32
-}
-
-pub struct AnalysisInfo {
-    pub tier: JitTier
-    pub has_self_call: bool
-    pub has_self_global: bool
-    pub self_upval_idx: i32
-    pub returns_bool: bool
-    pub arr_param: Option<u16>
-    pub obj_param: Option<u16>
-    pub jump_targets: Vec<bool>
-    pub visited: Vec<bool>
-    pub ic_static_slots: Vec<u32>
-    pub arr_len_pcs: Vec<bool>
-    pub live_in: Vec<u64>
-    pub live_out: Vec<u64>
-    pub has_exact_liveness: bool
-}
-
-// ---------------------------------------------------------------------------
-// Bytecode Inspection Helpers
-// ---------------------------------------------------------------------------
-
-priv fn is_branch_op(op: u8) -> bool {
-    op == aorta.OP_JMP
-        || op == aorta.OP_JMP_FALSE
-        || op == aorta.OP_JMP_TRUE
-        || op == aorta.OP_LT_JMP_FALSE
-        || op == aorta.OP_LOOP_BACKEDGE
-}
-
-priv fn branch_target_pc(ins: aorta.Instr) -> Option<u32> {
-    let op: u8 = ins.op()
-    if op == aorta.OP_JMP
-        || op == aorta.OP_JMP_FALSE
-        || op == aorta.OP_JMP_TRUE
-        || op == aorta.OP_LOOP_BACKEDGE
-    {
-        let t: i32 = ins.imm()
-        if t < 0 {
-            return .None
-        }
-        return .Some(t.to_u32())
-    }
-    if op == aorta.OP_LT_JMP_FALSE {
-        return .Some(ins.c().to_u32())
-    }
-    .None
-}
-
-pub fn is_cmp_op(op: u8) -> bool {
-    op == aorta.OP_LT
-        || op == aorta.OP_LE
-        || op == aorta.OP_GT
-        || op == aorta.OP_GE
-        || op == aorta.OP_EQ
-        || op == aorta.OP_NE
-        || op == aorta.OP_STRICT_EQ
-        || op == aorta.OP_STRICT_NE
-}
-
-pub fn is_bitwise_op(op: u8) -> bool {
-    op == aorta.OP_BIT_AND
-        || op == aorta.OP_BIT_OR
-        || op == aorta.OP_BIT_XOR
-        || op == aorta.OP_BIT_NOT
-        || op == aorta.OP_SHL
-        || op == aorta.OP_SHR
-        || op == aorta.OP_USHR
-}
-
-pub fn is_terminator_op(op: u8) -> bool {
-    op == aorta.OP_JMP
-        || op == aorta.OP_LOOP_BACKEDGE
-        || op == aorta.OP_RETURN
-        || op == aorta.OP_RETURN_UNDEF
-}
-
-priv fn is_self_global(func: aorta.BytecodeFunc, self_name: u32, ins: aorta.Instr) -> bool {
-    if self_name == aorta.STR_EMPTY {
-        return false
-    }
-    let ic: u64 = ins.c().to_u64()
-    if ic < func.ic_keys.len() && func.ic_keys[ic] == self_name {
-        return true
-    }
-    let kidx: u64 = ins.b().to_u64()
-    if kidx < func.consts.len() {
-        let v: aorta.Val = func.consts[kidx]
-        if v.is_string() && v.as_id() == self_name {
-            return true
-        }
-    }
-    false
-}
-
-priv fn compute_jump_targets(func: aorta.BytecodeFunc) -> Option<Vec<bool>> {
-    let n: u64 = func.code.len()
-    let targets: Vec<bool> = Vec.filled<bool>(n + 1, false)
-    for pc in 0..n {
-        let ins: aorta.Instr = func.code[pc]
-        if is_branch_op(ins.op()) {
-            let .Some(t) = branch_target_pc(ins) else { return .None }
-            if t.to_u64() >= n {
-                return .None
-            }
-            targets[t.to_u64()] = true
-        }
-    }
-    .Some(move targets)
-}
-
-@overflow(wrap)
-pub fn reg_bit(r: u16) -> u64 {
-    if r < 64 {
-        1u64 << r.to_u64()
-    } else {
-        0u64
-    }
-}
-
-priv fn is_pure_dead_eliminable(op: u8) -> bool {
-    op == aorta.OP_MOV
-        || op == aorta.OP_TO_NUMBER
-        || op == aorta.OP_POS
-        || op == aorta.OP_LOAD_INT
-        || op == aorta.OP_LOAD_CONST
-        || op == aorta.OP_LOAD_TRUE
-        || op == aorta.OP_LOAD_FALSE
-        || op == aorta.OP_LOAD_UNDEF
-        || op == aorta.OP_LOAD_HOLE
-        || op == aorta.OP_GET_GLOBAL
-        || op == aorta.OP_GET_UPVAL
-}
-
-/// Computes exact per-instruction live-in and live-out bitmasks when `reg_count <= 64`.
-/// Eliminates dead pure moves/loads/conversions (e.g. postfix `i++` `TO_NUMBER + MOV` temps).
-@overflow(wrap)
-priv fn compute_liveness(func: aorta.BytecodeFunc) -> (Vec<u64>, Vec<u64>, bool) {
-    let n: u64 = func.code.len()
-    if func.reg_count > 64 {
-        return ([], [], false)
-    }
-    let live_in: Vec<u64> = Vec.filled<u64>(n, 0)
-    let live_out: Vec<u64> = Vec.filled<u64>(n, 0)
-
-    let changed: bool = true
-    let iter: u32 = 0
-    while changed && iter < 64 {
-        changed = false
-        iter += 1
-        let pc: u64 = n
-        while pc > 0 {
-            pc -= 1
-            let ins: aorta.Instr = func.code[pc]
-            let op: u8 = ins.op()
-
-            let out_mask: u64 = 0
-            if op == aorta.OP_RETURN || op == aorta.OP_RETURN_UNDEF {
-                out_mask = 0
-            } else if op == aorta.OP_JMP || op == aorta.OP_LOOP_BACKEDGE {
-                if branch_target_pc(ins) is .Some(t) {
-                    if t.to_u64() < n {
-                        out_mask = live_in[t.to_u64()]
-                    }
-                }
-            } else if op == aorta.OP_JMP_FALSE || op == aorta.OP_JMP_TRUE || op == aorta.OP_LT_JMP_FALSE {
-                if pc + 1 < n {
-                    out_mask = out_mask | live_in[pc + 1]
-                }
-                if branch_target_pc(ins) is .Some(t) {
-                    if t.to_u64() < n {
-                        out_mask = out_mask | live_in[t.to_u64()]
-                    }
-                }
-            } else {
-                if pc + 1 < n {
-                    out_mask = live_in[pc + 1]
-                }
-            }
-
-            let use_mask: u64 = 0
-            let def_mask: u64 = 0
-
-            if is_pure_dead_eliminable(op) && (out_mask & reg_bit(ins.a())) == 0 {
-                // Dead pure load/move/conversion: neither defines live state nor needs its source.
-                use_mask = 0
-                def_mask = 0
-            } else if op == aorta.OP_NOP || op == aorta.OP_JMP || op == aorta.OP_LOOP_BACKEDGE || op == aorta.OP_RETURN_UNDEF {
-                // no uses or defs
-            } else if op == aorta.OP_LOAD_INT
-                || op == aorta.OP_LOAD_CONST
-                || op == aorta.OP_LOAD_UNDEF
-                || op == aorta.OP_LOAD_HOLE
-                || op == aorta.OP_LOAD_TRUE
-                || op == aorta.OP_LOAD_FALSE
-                || op == aorta.OP_GET_GLOBAL
-                || op == aorta.OP_GET_UPVAL
-            {
-                def_mask = reg_bit(ins.a())
-            } else if op == aorta.OP_MOV
-                || op == aorta.OP_NEG
-                || op == aorta.OP_POS
-                || op == aorta.OP_BIT_NOT
-                || op == aorta.OP_NOT
-                || op == aorta.OP_TO_BOOL
-                || op == aorta.OP_TO_NUMBER
-                || op == aorta.OP_ADD_INT_IMM
-                || op == aorta.OP_SUB_INT_IMM
-                || op == aorta.OP_GET_PROP
-            {
-                use_mask = reg_bit(ins.b())
-                def_mask = reg_bit(ins.a())
-            } else if op == aorta.OP_INC || op == aorta.OP_DEC {
-                use_mask = reg_bit(ins.a())
-                def_mask = reg_bit(ins.a())
-            } else if op == aorta.OP_ADD
-                || op == aorta.OP_SUB
-                || op == aorta.OP_MUL
-                || op == aorta.OP_DIV
-                || op == aorta.OP_MOD
-                || op == aorta.OP_BIT_AND
-                || op == aorta.OP_BIT_OR
-                || op == aorta.OP_BIT_XOR
-                || op == aorta.OP_SHL
-                || op == aorta.OP_SHR
-                || op == aorta.OP_USHR
-                || is_cmp_op(op)
-                || op == aorta.OP_GET_ELEM
-            {
-                use_mask = reg_bit(ins.b()) | reg_bit(ins.c())
-                def_mask = reg_bit(ins.a())
-            } else if op == aorta.OP_JMP_FALSE || op == aorta.OP_JMP_TRUE || op == aorta.OP_RETURN {
-                use_mask = reg_bit(ins.a())
-            } else if op == aorta.OP_LT_JMP_FALSE {
-                use_mask = reg_bit(ins.a()) | reg_bit(ins.b())
-            } else if op == aorta.OP_SET_PROP || op == aorta.OP_INIT_PROP {
-                use_mask = reg_bit(ins.a()) | reg_bit(ins.b())
-            } else if op == aorta.OP_SET_ELEM {
-                use_mask = reg_bit(ins.a()) | reg_bit(ins.b()) | reg_bit(ins.c())
-            } else if op == aorta.OP_STR_CONCAT {
-                let sbase: u16 = ins.b()
-                let scnt: u16 = ins.c()
-                for k in 0..scnt {
-                    use_mask = use_mask | reg_bit(sbase + k)
-                }
-                def_mask = reg_bit(ins.a())
-            } else if op == aorta.OP_CALL {
-                use_mask = reg_bit(ins.b())
-                let base: u16 = ins.c()
-                let argc: u16 = ins.flags().to_u16()
-                for k in 0..argc {
-                    use_mask = use_mask | reg_bit(base + k)
-                }
-                def_mask = reg_bit(ins.a())
-            } else if op == aorta.OP_CALL_METHOD {
-                let this_r: u16 = ins.b()
-                use_mask = reg_bit(this_r) | reg_bit(this_r + 1)
-                let base: u16 = ins.c()
-                let argc: u16 = ins.flags().to_u16()
-                for k in 0..argc {
-                    use_mask = use_mask | reg_bit(base + k)
-                }
-                def_mask = reg_bit(ins.a())
-            } else {
-                use_mask = 0xFFFF_FFFF_FFFF_FFFF
-            }
-
-            let in_mask: u64 = use_mask | (out_mask & (~def_mask))
-            if in_mask != live_in[pc] || out_mask != live_out[pc] {
-                live_in[pc] = in_mask
-                live_out[pc] = out_mask
-                changed = true
-            }
-        }
-    }
-
-    (move live_in, move live_out, true)
-}
-
-@overflow(wrap)
-pub fn is_reg_live_after(info: AnalysisInfo, pc: u64, reg: u16) -> bool {
-    if !info.has_exact_liveness || reg >= 64 {
-        return true
-    }
-    (info.live_out[pc] & (1u64 << reg.to_u64())) != 0
-}
-
-@overflow(wrap)
-pub fn is_reg_live_in_mask(mask: u64, has_exact: bool, reg: u16) -> bool {
-    if !has_exact || reg >= 64 {
-        return true
-    }
-    (mask & (1u64 << reg.to_u64())) != 0
-}
-
-// ---------------------------------------------------------------------------
-// Origin Parameter Detection for `ArrayIntLoop`
-// ---------------------------------------------------------------------------
-
-priv fn join_orig(a: i32, b: i32) -> i32 {
-    if a == b { a } else { -2 }
-}
-
-priv fn merge_orig_into_pc(
-    mut in_orig: Vec<i32>,
-    mut visited: Vec<bool>,
-    rc: u64,
-    target_pc: u64,
-    cur: [i32],
-) -> bool {
-    let base: u64 = target_pc * rc
-    if !visited[target_pc] {
-        visited[target_pc] = true
-        for r in 0..rc {
-            in_orig[base + r] = cur[r]
-        }
-        return true
-    }
-    let changed: bool = false
-    for r in 0..rc {
-        let j: i32 = join_orig(in_orig[base + r], cur[r])
-        if j != in_orig[base + r] {
-            in_orig[base + r] = j
-            changed = true
-        }
-    }
-    changed
-}
-
-priv fn instr_def_reg(ins: aorta.Instr) -> Option<u16> {
-    let op: u8 = ins.op()
-    if op == aorta.OP_NOP
-        || op == aorta.OP_JMP
-        || op == aorta.OP_LOOP_BACKEDGE
-        || op == aorta.OP_JMP_FALSE
-        || op == aorta.OP_JMP_TRUE
-        || op == aorta.OP_LT_JMP_FALSE
-        || op == aorta.OP_SET_PROP
-        || op == aorta.OP_SET_ELEM
-        || op == aorta.OP_RETURN
-        || op == aorta.OP_RETURN_UNDEF
-    {
-        return .None
-    }
-    .Some(ins.a())
-}
-
-priv fn detect_mem_params(func: aorta.BytecodeFunc) -> Option<(Option<u16>, Option<u16>, Vec<u32>)> {
-    let rc: u64 = func.reg_count.to_u64()
-    let n: u64 = func.code.len()
-    let in_orig: Vec<i32> = Vec.filled<i32>(n * rc, -1)
-    let visited: Vec<bool> = Vec.filled<bool>(n, false)
-
-    visited[0] = true
-    for p in 0..func.param_count {
-        in_orig[p.to_u64()] = p.to_i32()
-    }
-
-    let cur: Vec<i32> = Vec.filled<i32>(rc, -1)
-    let changed: bool = true
-    let iter: u32 = 0
-    while changed && iter < 64 {
-        changed = false
-        iter += 1
-        for pc in 0..n {
-            if !visited[pc] {
-                continue
-            }
-            let base: u64 = pc * rc
-            for r in 0..rc {
-                cur[r] = in_orig[base + r]
-            }
-
-            let ins: aorta.Instr = func.code[pc]
-            let op: u8 = ins.op()
-
-            if op == aorta.OP_MOV {
-                let dst: u64 = ins.a().to_u64()
-                let src: u64 = ins.b().to_u64()
-                if dst < rc && src < rc {
-                    cur[dst] = cur[src]
-                }
-            } else if instr_def_reg(ins) is .Some(d) {
-                if d.to_u64() < rc {
-                    cur[d.to_u64()] = -1
-                }
-            }
-
-            if op == aorta.OP_RETURN || op == aorta.OP_RETURN_UNDEF {
-                continue
-            } else if op == aorta.OP_JMP || op == aorta.OP_LOOP_BACKEDGE {
-                if branch_target_pc(ins) is .Some(t) {
-                    if t.to_u64() < n && merge_orig_into_pc(mut in_orig, mut visited, rc, t.to_u64(), cur.view_of()) {
-                        changed = true
-                    }
-                }
-                continue
-            } else if op == aorta.OP_JMP_FALSE || op == aorta.OP_JMP_TRUE || op == aorta.OP_LT_JMP_FALSE {
-                if branch_target_pc(ins) is .Some(t) {
-                    if t.to_u64() < n && merge_orig_into_pc(mut in_orig, mut visited, rc, t.to_u64(), cur.view_of()) {
-                        changed = true
-                    }
-                }
-            }
-
-            if pc + 1 < n {
-                if merge_orig_into_pc(mut in_orig, mut visited, rc, pc + 1, cur.view_of()) {
-                    changed = true
-                }
-            }
-        }
-    }
-
-    let arr_param: Option<u16> = .None
-    let obj_param: Option<u16> = .None
-
-    for pc in 0..n {
-        if !visited[pc] { continue }
-        let base: u64 = pc * rc
-        let ins: aorta.Instr = func.code[pc]
-        let op: u8 = ins.op()
-        if op == aorta.OP_GET_ELEM {
-            let r: u64 = ins.b().to_u64()
-            if r >= rc || in_orig[base + r] < 0 {
-                return .None
-            }
-            let p: u16 = in_orig[base + r].to_u16()
-            if arr_param is .Some(prev) {
-                if prev != p { return .None }
-            } else {
-                arr_param = .Some(p)
-            }
-        } else if op == aorta.OP_SET_ELEM {
-            let r: u64 = ins.a().to_u64()
-            if r >= rc || in_orig[base + r] < 0 {
-                return .None
-            }
-            let p: u16 = in_orig[base + r].to_u16()
-            if arr_param is .Some(prev) {
-                if prev != p { return .None }
-            } else {
-                arr_param = .Some(p)
-            }
-        }
-    }
-
-    let unique_keys: Vec<u32> = []
-    let ic_static_slots: Vec<u32> = Vec.filled<u32>(func.ic_keys.len(), 0)
-
-    for pc in 0..n {
-        if !visited[pc] { continue }
-        let base: u64 = pc * rc
-        let ins: aorta.Instr = func.code[pc]
-        let op: u8 = ins.op()
-        if op == aorta.OP_GET_PROP || op == aorta.OP_SET_PROP {
-            let ic: u64 = ins.c().to_u64()
-            if ic >= func.ic_keys.len() {
-                return .None
-            }
-            let key_id: u32 = func.ic_keys[ic]
-            let r: u64 = if op == aorta.OP_GET_PROP { ins.b().to_u64() } else { ins.a().to_u64() }
-            if r >= rc || in_orig[base + r] < 0 {
-                return .None
-            }
-            let p: u16 = in_orig[base + r].to_u16()
-            if op == aorta.OP_GET_PROP && key_id == aorta.STR_LENGTH {
-                if arr_param is .Some(ap) {
-                    if ap == p {
-                        continue
-                    }
-                }
-            }
-            if obj_param is .Some(prev) {
-                if prev != p { return .None }
-            } else {
-                obj_param = .Some(p)
-            }
-
-            let found_idx: Option<u32> = .None
-            for k in 0..unique_keys.len() {
-                if unique_keys[k] == key_id {
-                    found_idx = .Some(k.to_u32())
-                    break
-                }
-            }
-            if found_idx is .Some(idx) {
-                ic_static_slots[ic] = idx
-            } else {
-                let idx: u32 = unique_keys.len().to_u32()
-                unique_keys.push(key_id)
-                ic_static_slots[ic] = idx
-            }
-        }
-    }
-
-    if arr_param is .Some(ap) {
-        if obj_param is .Some(op_idx) {
-            if ap == op_idx {
-                return .None
-            }
-        }
-    }
-    if arr_param.is_none() && obj_param.is_none() {
-        return .None
-    }
-
-    .Some((arr_param, obj_param, move ic_static_slots))
-}
-
-// ---------------------------------------------------------------------------
-// Sound Forward Dataflow Verifier per Tier
-// ---------------------------------------------------------------------------
-
-priv fn join_state(a: u8, b: u8) -> u8 {
-    if a == b { a } else { RS_CONFLICT }
-}
-
-priv fn merge_into_pc(
-    mut in_states: Vec<u8>,
-    mut visited: Vec<bool>,
-    rc: u64,
-    target_pc: u64,
-    cur: [u8],
-) -> bool {
-    let base: u64 = target_pc * rc
-    if !visited[target_pc] {
-        visited[target_pc] = true
-        for r in 0..rc {
-            in_states[base + r] = cur[r]
-        }
-        return true
-    }
-    let changed: bool = false
-    for r in 0..rc {
-        let joined: u8 = join_state(in_states[base + r], cur[r])
-        if joined != in_states[base + r] {
-            in_states[base + r] = joined
-            changed = true
-        }
-    }
-    changed
-}
-
-priv fn analyze_for_tier(
-    func: aorta.BytecodeFunc,
-    self_name: u32,
-    tier: JitTier,
-    move jump_targets: Vec<bool>,
-) -> Option<AnalysisInfo> {
-    let rc: u64 = func.reg_count.to_u64()
-    let n: u64 = func.code.len()
-    if rc == 0 || n == 0 {
-        return .None
-    }
-
-    let arr_param: Option<u16> = .None
-    let obj_param: Option<u16> = .None
-    let ic_static_slots: Vec<u32> = []
-
-    if tier == .ArrayIntLoop {
-        let .Some(mem_info) = detect_mem_params(func) else { return .None }
-        arr_param = mem_info.0
-        obj_param = mem_info.1
-        ic_static_slots = move mem_info.2
-    }
-
-    let in_states: Vec<u8> = Vec.filled<u8>(n * rc, RS_UNINIT)
-    let visited: Vec<bool> = Vec.filled<bool>(n, false)
-
-    visited[0] = true
-    for p in 0..func.param_count {
-        let p_u64: u64 = p.to_u64()
-        let st: u8 = RS_NUM
-        if arr_param is .Some(ap) {
-            if ap == p { st = RS_ARR }
-        }
-        if obj_param is .Some(op_idx) {
-            if op_idx == p { st = RS_OBJ }
-        }
-        in_states[p_u64] = st
-    }
-
-    let cur: Vec<u8> = Vec.filled<u8>(rc, RS_UNINIT)
-    let has_self_call: bool = false
-    let has_self_global: bool = false
-    let self_upval_idx: i32 = -1
-
-    let changed: bool = true
-    let iter: u32 = 0
-    while changed && iter < 64 {
-        changed = false
-        iter += 1
-        for pc in 0..n {
-            if !visited[pc] {
-                continue
-            }
-            let base: u64 = pc * rc
-            for r in 0..rc {
-                cur[r] = in_states[base + r]
-            }
-
-            let ins: aorta.Instr = func.code[pc]
-            let op: u8 = ins.op()
-            let a: u64 = ins.a().to_u64()
-            let b: u64 = ins.b().to_u64()
-            let c: u64 = ins.c().to_u64()
-
-            if op == aorta.OP_NOP {
-                // unchanged
-            } else if op == aorta.OP_LOAD_UNDEF || op == aorta.OP_LOAD_HOLE {
-                if a >= rc { return .None }
-                cur[a] = RS_UNINIT
-            } else if op == aorta.OP_LOAD_INT {
-                if a >= rc { return .None }
-                cur[a] = RS_NUM
-            } else if op == aorta.OP_LOAD_CONST {
-                if a >= rc { return .None }
-                let kidx: i32 = ins.imm()
-                if kidx < 0 || kidx.to_u64() >= func.consts.len() {
-                    return .None
-                }
-                let kv: aorta.Val = func.consts[kidx.to_u64()]
-                if tier == .Float64Pure {
-                    if !kv.is_number() { return .None }
-                } else {
-                    if !kv.is_int32() { return .None }
-                }
-                cur[a] = RS_NUM
-            } else if op == aorta.OP_LOAD_TRUE || op == aorta.OP_LOAD_FALSE {
-                if a >= rc { return .None }
-                cur[a] = RS_BOOL
-            } else if op == aorta.OP_MOV {
-                if a >= rc || b >= rc { return .None }
-                let sb: u8 = cur[b]
-                if sb == RS_UNINIT || sb == RS_CONFLICT { return .None }
-                cur[a] = sb
-            } else if op == aorta.OP_TO_NUMBER || op == aorta.OP_POS || op == aorta.OP_NEG {
-                if a >= rc || b >= rc { return .None }
-                if cur[b] != RS_NUM { return .None }
-                cur[a] = RS_NUM
-            } else if op == aorta.OP_BIT_NOT {
-                if a >= rc || b >= rc { return .None }
-                if cur[b] != RS_NUM { return .None }
-                cur[a] = RS_NUM
-            } else if op == aorta.OP_INC || op == aorta.OP_DEC {
-                if a >= rc { return .None }
-                if cur[a] != RS_NUM { return .None }
-                cur[a] = RS_NUM
-            } else if op == aorta.OP_ADD_INT_IMM || op == aorta.OP_SUB_INT_IMM {
-                if a >= rc || b >= rc { return .None }
-                if cur[b] != RS_NUM { return .None }
-                cur[a] = RS_NUM
-            } else if op == aorta.OP_ADD
-                || op == aorta.OP_SUB
-                || op == aorta.OP_MUL
-                || op == aorta.OP_DIV
-                || op == aorta.OP_MOD
-                || op == aorta.OP_BIT_AND
-                || op == aorta.OP_BIT_OR
-                || op == aorta.OP_BIT_XOR
-                || op == aorta.OP_SHL
-                || op == aorta.OP_SHR
-                || op == aorta.OP_USHR
-            {
-                if a >= rc || b >= rc || c >= rc { return .None }
-                if cur[b] != RS_NUM || cur[c] != RS_NUM { return .None }
-                cur[a] = RS_NUM
-            } else if is_cmp_op(op) {
-                if a >= rc || b >= rc || c >= rc { return .None }
-                if cur[b] != RS_NUM || cur[c] != RS_NUM { return .None }
-                cur[a] = RS_BOOL
-            } else if op == aorta.OP_NOT || op == aorta.OP_TO_BOOL {
-                if a >= rc || b >= rc { return .None }
-                if cur[b] != RS_NUM && cur[b] != RS_BOOL { return .None }
-                cur[a] = RS_BOOL
-            } else if op == aorta.OP_JMP || op == aorta.OP_LOOP_BACKEDGE {
-                let .Some(t) = branch_target_pc(ins) else { return .None }
-                if merge_into_pc(mut in_states, mut visited, rc, t.to_u64(), cur.view_of()) {
-                    changed = true
-                }
-                continue
-            } else if op == aorta.OP_JMP_FALSE || op == aorta.OP_JMP_TRUE {
-                if a >= rc { return .None }
-                if cur[a] != RS_NUM && cur[a] != RS_BOOL { return .None }
-                let .Some(t) = branch_target_pc(ins) else { return .None }
-                if merge_into_pc(mut in_states, mut visited, rc, t.to_u64(), cur.view_of()) {
-                    changed = true
-                }
-            } else if op == aorta.OP_LT_JMP_FALSE {
-                if a >= rc || b >= rc { return .None }
-                if cur[a] != RS_NUM || cur[b] != RS_NUM { return .None }
-                let .Some(t) = branch_target_pc(ins) else { return .None }
-                if merge_into_pc(mut in_states, mut visited, rc, t.to_u64(), cur.view_of()) {
-                    changed = true
-                }
-            } else if op == aorta.OP_GET_GLOBAL {
-                if tier == .ArrayIntLoop { return .None }
-                if a >= rc { return .None }
-                if !is_self_global(func, self_name, ins) { return .None }
-                has_self_global = true
-                cur[a] = RS_SELF
-            } else if op == aorta.OP_GET_UPVAL {
-                if tier == .ArrayIntLoop { return .None }
-                if a >= rc || func.upval_descs.len() != 1 || b != 0 { return .None }
-                self_upval_idx = 0
-                cur[a] = RS_SELF
-            } else if op == aorta.OP_CALL {
-                if tier == .ArrayIntLoop { return .None }
-                let argc: u16 = ins.flags().to_u16()
-                if argc != func.param_count || argc > MAX_JIT_PARAMS { return .None }
-                if a >= rc || b >= rc { return .None }
-                if cur[b] != RS_SELF { return .None }
-                let arg_base: u64 = c
-                for k in 0..argc.to_u64() {
-                    if arg_base + k >= rc { return .None }
-                    if cur[arg_base + k] != RS_NUM { return .None }
-                }
-                has_self_call = true
-                cur[a] = RS_NUM
-            } else if op == aorta.OP_GET_ELEM {
-                if tier != .ArrayIntLoop { return .None }
-                if a >= rc || b >= rc || c >= rc { return .None }
-                if cur[b] != RS_ARR || cur[c] != RS_NUM { return .None }
-                cur[a] = RS_NUM
-            } else if op == aorta.OP_SET_ELEM {
-                if tier != .ArrayIntLoop { return .None }
-                if a >= rc || b >= rc || c >= rc { return .None }
-                if cur[a] != RS_ARR || cur[b] != RS_NUM || cur[c] != RS_NUM { return .None }
-            } else if op == aorta.OP_GET_PROP {
-                if tier != .ArrayIntLoop { return .None }
-                if a >= rc || b >= rc || c >= func.ic_keys.len() { return .None }
-                let key_id: u32 = func.ic_keys[c]
-                if cur[b] == RS_ARR && key_id == aorta.STR_LENGTH {
-                    cur[a] = RS_NUM
-                } else if cur[b] == RS_OBJ {
-                    cur[a] = RS_NUM
-                } else {
-                    return .None
-                }
-            } else if op == aorta.OP_SET_PROP {
-                if tier != .ArrayIntLoop { return .None }
-                if a >= rc || b >= rc || c >= func.ic_keys.len() { return .None }
-                if cur[a] != RS_OBJ || cur[b] != RS_NUM { return .None }
-            } else if op == aorta.OP_RETURN {
-                if a >= rc { return .None }
-                if cur[a] != RS_NUM && cur[a] != RS_BOOL { return .None }
-                continue
-            } else if op == aorta.OP_RETURN_UNDEF {
-                continue
-            } else {
-                return .None
-            }
-
-            if pc + 1 < n {
-                if merge_into_pc(mut in_states, mut visited, rc, pc + 1, cur.view_of()) {
-                    changed = true
-                }
-            }
-        }
-    }
-
-    if changed {
-        return .None
-    }
-
-    let saw_ret_num: bool = false
-    let saw_ret_bool: bool = false
-    let arr_len_pcs: Vec<bool> = Vec.filled<bool>(n, false)
-    for pc in 0..n {
-        if !visited[pc] {
-            continue
-        }
-        let base: u64 = pc * rc
-        let ins: aorta.Instr = func.code[pc]
-        let op: u8 = ins.op()
-        if op == aorta.OP_RETURN {
-            let st: u8 = in_states[base + ins.a().to_u64()]
-            if st == RS_NUM {
-                saw_ret_num = true
-            } else if st == RS_BOOL {
-                saw_ret_bool = true
-            } else {
-                return .None
-            }
-        } else if tier == .ArrayIntLoop && op == aorta.OP_GET_PROP {
-            let st_obj: u8 = in_states[base + ins.b().to_u64()]
-            let key_id: u32 = func.ic_keys[ins.c().to_u64()]
-            if st_obj == RS_ARR && key_id == aorta.STR_LENGTH {
-                arr_len_pcs[pc] = true
-            }
-        }
-    }
-
-    if saw_ret_num && saw_ret_bool {
-        return .None
-    }
-    if has_self_call && saw_ret_bool {
-        return .None
-    }
-
-    let (live_in, live_out, has_exact_liveness) = compute_liveness(func)
-
-    .Some(AnalysisInfo {
-        tier
-        has_self_call
-        has_self_global
-        self_upval_idx
-        returns_bool: saw_ret_bool && !saw_ret_num
-        arr_param
-        obj_param
-        jump_targets: move jump_targets
-        visited: move visited
-        ic_static_slots: move ic_static_slots
-        arr_len_pcs: move arr_len_pcs
-        live_in: move live_in
-        live_out: move live_out
-        has_exact_liveness
-    })
-}
-
-pub fn analyze_detailed(func: aorta.BytecodeFunc, self_name: u32) -> Option<AnalysisInfo> {
-    if func.is_async
-        || func.is_generator
-        || func.handlers.len() > 0
-        || func.upval_descs.len() > 1
-        || func.param_count > MAX_JIT_PARAMS
-        || func.code.len() == 0
-        || func.reg_count > MAX_JIT_REGS
-    {
-        return .None
-    }
-
-    let .Some(jump_targets) = compute_jump_targets(func) else { return .None }
-
-    let has_elem_or_prop: bool = false
-    let has_f64_const: bool = false
-    let has_div: bool = false
-    let has_bitwise: bool = false
-
-    for pc in 0..func.code.len() {
-        let ins: aorta.Instr = func.code[pc]
-        let op: u8 = ins.op()
-        if op == aorta.OP_GET_ELEM
-            || op == aorta.OP_SET_ELEM
-            || op == aorta.OP_GET_PROP
-            || op == aorta.OP_SET_PROP
-        {
-            has_elem_or_prop = true
-        } else if op == aorta.OP_DIV {
-            has_div = true
-        } else if is_bitwise_op(op) {
-            has_bitwise = true
-        } else if op == aorta.OP_LOAD_CONST {
-            let kidx: i32 = ins.imm()
-            if kidx >= 0 && kidx.to_u64() < func.consts.len() {
-                let kv: aorta.Val = func.consts[kidx.to_u64()]
-                if kv.is_f64() {
-                    has_f64_const = true
-                }
-            }
-        }
-    }
-
-    if has_elem_or_prop {
-        return analyze_for_tier(func, self_name, .ArrayIntLoop, move jump_targets)
-    }
-    if has_f64_const || (has_div && !has_bitwise) {
-        return analyze_for_tier(func, self_name, .Float64Pure, move jump_targets)
-    }
-
-    let jt_copy: Vec<bool> = jump_targets.clone()
-    if analyze_for_tier(func, self_name, .Int32Pure, move jump_targets) is .Some(info) {
-        return .Some(move info)
-    }
-    analyze_for_tier(func, self_name, .Float64Pure, move jt_copy)
-}
-
-/// Analyzes a `BytecodeFunc` to determine which native ARM64 JIT tier (if any) applies.
-pub fn jit_analyze_func(func: aorta.BytecodeFunc, self_name: u32) -> Option<JitTier> {
-    let .Some(info) = analyze_detailed(func, self_name) else { return .None }
-    .Some(info.tier)
 }
 
 // ---------------------------------------------------------------------------
@@ -1525,178 +552,6 @@ priv fn match_wrapping_or_zero(
         }
     }
 
-    .None
-}
-
-/// Destination coalescing: if `last_pc + 1` is `MOV target, r_out` and `r_out` is dead after it,
-/// write directly to `target` and return `(target, last_pc + 1)`.
-pub fn try_coalesce_mov(
-    func: aorta.BytecodeFunc,
-    jump_targets: [bool],
-    live_out: [u64],
-    has_exact: bool,
-    end_pc_excl: u64,
-    last_pc: u64,
-    r_out: u16,
-) -> (u16, u64) {
-    if !has_exact || last_pc + 1 >= end_pc_excl || jump_targets[last_pc + 1] {
-        return (r_out, last_pc)
-    }
-    let next_ins: aorta.Instr = func.code[last_pc + 1]
-    if next_ins.op() == aorta.OP_MOV && next_ins.b() == r_out && next_ins.a() != r_out {
-        if !is_reg_live_in_mask(live_out[last_pc + 1], true, r_out) {
-            return (next_ins.a(), last_pc + 1)
-        }
-    }
-    (r_out, last_pc)
-}
-
-/// Detects a clean side-effect-free loop header test starting at `target_pc` so
-/// `OP_LOOP_BACKEDGE target_pc` can invert the test at the bottom of the loop
-/// (eliminating the unconditional `b loop_head` on every iteration!).
-pub struct InvertedLoopTest {
-    pub body_pc: u64
-    pub exit_pc: u64
-    pub lhs_is_imm: bool
-    pub lhs_reg: u16
-    pub lhs_imm: i32
-    pub rhs_is_imm: bool
-    pub rhs_reg: u16
-    pub rhs_imm: i32
-    pub continue_cmp_op: u8
-    pub invert_continue: bool
-}
-
-pub fn match_loop_header_test(
-    func: aorta.BytecodeFunc,
-    jump_targets: [bool],
-    live_out: [u64],
-    has_exact: bool,
-    region_start: u64,
-    region_end_excl: u64,
-    target_pc: u64,
-    is_fp: bool,
-) -> Option<InvertedLoopTest> {
-    if !has_exact || target_pc < region_start || target_pc >= region_end_excl {
-        return .None
-    }
-    let rc: u64 = func.reg_count.to_u64()
-    let alias: Vec<i32> = Vec.filled<i32>(rc, -1)
-    let has_imm: Vec<bool> = Vec.filled<bool>(rc, false)
-    let imm_val: Vec<i32> = Vec.filled<i32>(rc, 0)
-    let written: Vec<u16> = []
-
-    let p: u64 = target_pc
-    let steps: u32 = 0
-    while p < region_end_excl && steps < 8 {
-        if p > target_pc && jump_targets[p] {
-            return .None
-        }
-        let ins: aorta.Instr = func.code[p]
-        let op: u8 = ins.op()
-        if op == aorta.OP_MOV {
-            let dst: u16 = ins.a()
-            let src: u16 = ins.b()
-            let su: u64 = src.to_u64()
-            let du: u64 = dst.to_u64()
-            // Don't allow overwriting a previously referenced source in this tiny header.
-            if has_imm[su] {
-                has_imm[du] = true
-                imm_val[du] = imm_val[su]
-                alias[du] = -1
-            } else if alias[su] >= 0 {
-                alias[du] = alias[su]
-                has_imm[du] = false
-            } else {
-                alias[du] = src.to_i32()
-                has_imm[du] = false
-            }
-            written.push(dst)
-            p += 1
-            steps += 1
-        } else if op == aorta.OP_LOAD_INT {
-            let dst: u16 = ins.a()
-            let du: u64 = dst.to_u64()
-            has_imm[du] = true
-            imm_val[du] = ins.imm()
-            alias[du] = -1
-            written.push(dst)
-            p += 1
-            steps += 1
-        } else if op == aorta.OP_LT_JMP_FALSE {
-            let exit_pc: u64 = ins.c().to_u64()
-            let body_pc: u64 = p + 1
-            if body_pc >= region_end_excl {
-                return .None
-            }
-            let out_m: u64 = live_out[p]
-            for wi in 0..written.len() {
-                if is_reg_live_in_mask(out_m, true, written[wi]) {
-                    return .None
-                }
-            }
-            let la: u64 = ins.a().to_u64()
-            let lb: u64 = ins.b().to_u64()
-            let lhs_is_imm: bool = has_imm[la]
-            let lhs_reg: u16 = if alias[la] >= 0 { alias[la].to_u16() } else { ins.a() }
-            let rhs_is_imm: bool = has_imm[lb]
-            let rhs_reg: u16 = if alias[lb] >= 0 { alias[lb].to_u16() } else { ins.b() }
-            return .Some(InvertedLoopTest {
-                body_pc
-                exit_pc
-                lhs_is_imm
-                lhs_reg
-                lhs_imm: imm_val[la]
-                rhs_is_imm
-                rhs_reg
-                rhs_imm: imm_val[lb]
-                continue_cmp_op: aorta.OP_LT
-                invert_continue: false
-            })
-        } else if is_cmp_op(op) && p + 1 < region_end_excl && !jump_targets[p + 1] {
-            let ins1: aorta.Instr = func.code[p + 1]
-            let op1: u8 = ins1.op()
-            if (op1 == aorta.OP_JMP_FALSE || op1 == aorta.OP_JMP_TRUE) && ins1.a() == ins.a() {
-                let exit_pc: u64 = ins1.imm().to_u64()
-                let body_pc: u64 = p + 2
-                if body_pc >= region_end_excl {
-                    return .None
-                }
-                let out_m: u64 = live_out[p + 1]
-                if is_reg_live_in_mask(out_m, true, ins.a()) {
-                    return .None
-                }
-                for wi in 0..written.len() {
-                    if is_reg_live_in_mask(out_m, true, written[wi]) {
-                        return .None
-                    }
-                }
-                let lb: u64 = ins.b().to_u64()
-                let lc: u64 = ins.c().to_u64()
-                let lhs_is_imm: bool = has_imm[lb]
-                let lhs_reg: u16 = if alias[lb] >= 0 { alias[lb].to_u16() } else { ins.b() }
-                let rhs_is_imm: bool = has_imm[lc]
-                let rhs_reg: u16 = if alias[lc] >= 0 { alias[lc].to_u16() } else { ins.c() }
-                // For FP, OP_LOAD_INT converts integer to exact f64.
-                let _ = is_fp
-                return .Some(InvertedLoopTest {
-                    body_pc
-                    exit_pc
-                    lhs_is_imm
-                    lhs_reg
-                    lhs_imm: imm_val[lb]
-                    rhs_is_imm
-                    rhs_reg
-                    rhs_imm: imm_val[lc]
-                    continue_cmp_op: op
-                    invert_continue: op1 == aorta.OP_JMP_TRUE
-                })
-            }
-            return .None
-        } else {
-            return .None
-        }
-    }
     .None
 }
 
@@ -3637,25 +2492,6 @@ priv fn FpDefState.resolve_vreg(st: FpDefState, r: u16) -> u16 {
     }
 }
 
-priv fn emit_fp_to_i32_guarded(
-    mut asm: aorta.arm64.Arm64Asm,
-    w_dst: u32,
-    d_src: u32,
-    bailout: aorta.arm64.Label,
-) {
-    asm.fcmp_d(d_src, d_src)
-    asm.b_cond(.Vs, bailout)
-    asm.mov_imm64(GP_S1, std.f64.to_bits(-2147483648.0))
-    asm.fmov_x_to_d(FP_S2, GP_S1)
-    asm.fcmp_d(d_src, FP_S2)
-    asm.b_cond(.Mi, bailout)
-    asm.mov_imm64(GP_S1, std.f64.to_bits(2147483648.0))
-    asm.fmov_x_to_d(FP_S2, GP_S1)
-    asm.fcmp_d(d_src, FP_S2)
-    asm.b_cond(.Ge, bailout)
-    asm.fcvtzs_d_to_w(w_dst, d_src)
-}
-
 /// Collects the most-frequently-used f64 constants (loop-weighted) for hoisting into free `D` regs.
 pub fn collect_hot_fp_consts(func: aorta.BytecodeFunc, info: AnalysisInfo, max_slots: u64) -> Vec<u64> {
     if max_slots == 0 {
@@ -4466,6 +3302,7 @@ priv fn emit_neon_escape_2d(p: Escape2dParams) -> aorta.arm64.Arm64Asm {
 priv fn compile_float64_pure(
     func: aorta.BytecodeFunc,
     info: AnalysisInfo,
+    has_jscvt: bool,
 ) -> aorta.arm64.Arm64Asm {
     // Fast path: 2-lane NEON 2D auto-vectorized escape-time FP grid kernel (e.g. `mandelbrot`).
     if detect_escape_2d_kernel(func, info) is .Some(esc_params) {
@@ -4857,43 +3694,7 @@ priv fn compile_float64_pure(
         } else if is_bitwise_op(op) {
             let (dst_r, last_pc) = try_coalesce_mov(func, info.jump_targets.view_of(), info.live_out.view_of(), info.has_exact_liveness, n, pc, a)
             let lm: u64 = if info.has_exact_liveness { info.live_out[last_pc] } else { 0xFFFF_FFFF_FFFF_FFFF }
-            let db: u32 = def.read_d(mut asm, locs.view_of(), h_view, b, FP_LOAD0)
-            emit_fp_to_i32_guarded(mut asm, GP_LOAD0, db, bailout)
-            if op == aorta.OP_BIT_NOT {
-                def.before_write(mut asm, locs.view_of(), h_view, lm, info.has_exact_liveness, dst_r)
-                let loc_a: RegLoc = locs[dst_r.to_u64()]
-                let dd: u32 = fp_dst_d(loc_a, FP_DST)
-                asm.mvn_w(GP_S0, GP_LOAD0)
-                asm.scvtf_w_to_d(dd, GP_S0)
-                fp_commit_d(mut asm, loc_a, dd)
-            } else {
-                let dc: u32 = def.read_d(mut asm, locs.view_of(), h_view, c, FP_LOAD1)
-                emit_fp_to_i32_guarded(mut asm, GP_LOAD1, dc, bailout)
-                def.before_write(mut asm, locs.view_of(), h_view, lm, info.has_exact_liveness, dst_r)
-                let loc_a: RegLoc = locs[dst_r.to_u64()]
-                let dd: u32 = fp_dst_d(loc_a, FP_DST)
-                if op == aorta.OP_BIT_AND {
-                    asm.and_w(GP_S0, GP_LOAD0, GP_LOAD1)
-                    asm.scvtf_w_to_d(dd, GP_S0)
-                } else if op == aorta.OP_BIT_OR {
-                    asm.orr_w(GP_S0, GP_LOAD0, GP_LOAD1)
-                    asm.scvtf_w_to_d(dd, GP_S0)
-                } else if op == aorta.OP_BIT_XOR {
-                    asm.eor_w(GP_S0, GP_LOAD0, GP_LOAD1)
-                    asm.scvtf_w_to_d(dd, GP_S0)
-                } else if op == aorta.OP_SHL {
-                    asm.lsl_w_reg(GP_S0, GP_LOAD0, GP_LOAD1)
-                    asm.scvtf_w_to_d(dd, GP_S0)
-                } else if op == aorta.OP_SHR {
-                    asm.asr_w_reg(GP_S0, GP_LOAD0, GP_LOAD1)
-                    asm.scvtf_w_to_d(dd, GP_S0)
-                } else {
-                    asm.lsr_w_reg(GP_S0, GP_LOAD0, GP_LOAD1)
-                    asm.uxtw(GP_S0, GP_S0)
-                    asm.scvtf_x_to_d(dd, GP_S0)
-                }
-                fp_commit_d(mut asm, loc_a, dd)
-            }
+            emit_fp_bitwise_op(mut asm, op, mut def, locs.view_of(), h_view, b, c, dst_r, lm, info.has_exact_liveness, has_jscvt, bailout)
             pc = last_pc + 1
             continue
         } else if is_cmp_op(op) {
@@ -5214,50 +4015,397 @@ priv fn compile_array_int_loop(
 // General OSR Hot-Loop ARM64 JIT (`CompiledOsrLoop` + `jit_compile_loop_osr`)
 // ============================================================================
 
-pub struct OsrSlotInfo {
-    pub slot_idx: u32
-    pub is_read: bool
-    pub is_written: bool
-    pub hw_reg: Option<u32>
+/// Converts IEEE-754 `f64` in `src_d` to JS `ToInt32` in `dst_w`.
+/// Uses ARMv8.3-A `FJCVTZS` when `has_jscvt` is true (never bails); otherwise uses
+/// baseline ARMv8.0-A `frintz + fcvtzs + scvtf` round-trip check, bailing cleanly to `bail_lbl`
+/// on NaN / Infinity / values outside `[-2^31, 2^31 - 1]` so the VM runs exact `js_to_uint32`.
+priv fn emit_fp_to_i32_js(
+    mut asm: aorta.arm64.Arm64Asm,
+    dst_w: u32,
+    src_d: u32,
+    has_jscvt: bool,
+    bail_lbl: aorta.arm64.Label,
+) {
+    if has_jscvt {
+        asm.fjcvtzs_d_to_w(dst_w, src_d)
+        return
+    }
+    asm.frintz_d(FP_S0, src_d)
+    asm.fcvtzs_d_to_w(dst_w, FP_S0)
+    asm.scvtf_w_to_d(FP_S1, dst_w)
+    asm.fcmp_d(FP_S1, FP_S0)
+    asm.b_cond(.Ne, bail_lbl)
 }
 
-pub struct EeListenerPlan {
-    pub wrapping: Vec<bool>
-    pub can_bail: bool
-    pub read_upval_mask: u8
-    pub write_upval_mask: u8
-    pub upval_count: u8
-    pub upval_caller_regs: [u16; 4]
-    pub reg_count: u16
+/// Emits exact ECMAScript 32-bit bitwise ops (`&`, `|`, `^`, `~`, `<<`, `>>`, `>>>`) on unboxed
+/// `f64` registers using ARMv8.3-A `FJCVTZS` when available (with baseline ARMv8.0-A fallback),
+/// compile-time immediate folding, and immediate shift lowering.
+@overflow(wrap)
+priv fn emit_fp_bitwise_op(
+    mut asm: aorta.arm64.Arm64Asm,
+    op: u8,
+    mut def: FpDefState,
+    locs: [RegLoc],
+    h_view: [FpHoistedConst],
+    b: u16,
+    c: u16,
+    dst_r: u16,
+    lm: u64,
+    has_exact: bool,
+    has_jscvt: bool,
+    bail_lbl: aorta.arm64.Label,
+) {
+    let imm_b: Option<u64> = def.get_imm(b)
+    if imm_b is .Some(bb) {
+        let ub: u32 = aorta.js_to_uint32(std.f64.from_bits(bb))
+        asm.mov_imm32(GP_LOAD0, ub.to_i32())
+    } else {
+        let db: u32 = def.read_d(mut asm, locs, h_view, b, FP_LOAD0)
+        emit_fp_to_i32_js(mut asm, GP_LOAD0, db, has_jscvt, bail_lbl)
+    }
+
+    if op == aorta.OP_BIT_NOT {
+        def.before_write(mut asm, locs, h_view, lm, has_exact, dst_r)
+        let loc_a: RegLoc = locs[dst_r.to_u64()]
+        let dd: u32 = fp_dst_d(loc_a, FP_DST)
+        asm.mvn_w(GP_S0, GP_LOAD0)
+        asm.scvtf_w_to_d(dd, GP_S0)
+        fp_commit_d(mut asm, loc_a, dd)
+        return
+    }
+
+    let imm_c: Option<u64> = def.get_imm(c)
+    if op == aorta.OP_SHL || op == aorta.OP_SHR || op == aorta.OP_USHR {
+        if imm_c is .Some(cb) {
+            let sh: u32 = aorta.js_to_uint32(std.f64.from_bits(cb)) & 31
+            def.before_write(mut asm, locs, h_view, lm, has_exact, dst_r)
+            let loc_a: RegLoc = locs[dst_r.to_u64()]
+            let dd: u32 = fp_dst_d(loc_a, FP_DST)
+            if sh == 0 {
+                if op == aorta.OP_USHR {
+                    asm.ucvtf_w_to_d(dd, GP_LOAD0)
+                } else {
+                    asm.scvtf_w_to_d(dd, GP_LOAD0)
+                }
+            } else if op == aorta.OP_SHL {
+                asm.lsl_w_imm(GP_S0, GP_LOAD0, sh)
+                asm.scvtf_w_to_d(dd, GP_S0)
+            } else if op == aorta.OP_SHR {
+                asm.asr_w_imm(GP_S0, GP_LOAD0, sh)
+                asm.scvtf_w_to_d(dd, GP_S0)
+            } else {
+                asm.lsr_w_imm(GP_S0, GP_LOAD0, sh)
+                asm.ucvtf_w_to_d(dd, GP_S0)
+            }
+            fp_commit_d(mut asm, loc_a, dd)
+            return
+        }
+    }
+
+    if imm_c is .Some(cb) {
+        let uc: u32 = aorta.js_to_uint32(std.f64.from_bits(cb))
+        asm.mov_imm32(GP_LOAD1, uc.to_i32())
+    } else {
+        let dc: u32 = def.read_d(mut asm, locs, h_view, c, FP_LOAD1)
+        emit_fp_to_i32_js(mut asm, GP_LOAD1, dc, has_jscvt, bail_lbl)
+    }
+
+    def.before_write(mut asm, locs, h_view, lm, has_exact, dst_r)
+    let loc_a: RegLoc = locs[dst_r.to_u64()]
+    let dd: u32 = fp_dst_d(loc_a, FP_DST)
+    if op == aorta.OP_BIT_AND {
+        asm.and_w(GP_S0, GP_LOAD0, GP_LOAD1)
+        asm.scvtf_w_to_d(dd, GP_S0)
+    } else if op == aorta.OP_BIT_OR {
+        asm.orr_w(GP_S0, GP_LOAD0, GP_LOAD1)
+        asm.scvtf_w_to_d(dd, GP_S0)
+    } else if op == aorta.OP_BIT_XOR {
+        asm.eor_w(GP_S0, GP_LOAD0, GP_LOAD1)
+        asm.scvtf_w_to_d(dd, GP_S0)
+    } else if op == aorta.OP_SHL {
+        asm.lsl_w_reg(GP_S0, GP_LOAD0, GP_LOAD1)
+        asm.scvtf_w_to_d(dd, GP_S0)
+    } else if op == aorta.OP_SHR {
+        asm.asr_w_reg(GP_S0, GP_LOAD0, GP_LOAD1)
+        asm.scvtf_w_to_d(dd, GP_S0)
+    } else {
+        asm.lsr_w_reg(GP_S0, GP_LOAD0, GP_LOAD1)
+        asm.ucvtf_w_to_d(dd, GP_S0)
+    }
+    fp_commit_d(mut asm, loc_a, dd)
 }
 
-pub struct OsrAnalysis {
-    pub header_pc: u32
-    pub backedge_pc: u32
-    pub exit_pc: u32
-    pub exit_pcs: Vec<u32>
-    pub arr_reg: Option<u16>
-    pub obj_reg: Option<u16>
-    pub jump_targets: Vec<bool>
-    pub visited: Vec<bool>
-    pub arr_len_pcs: Vec<bool>
-    pub arr_push_get_pcs: Vec<bool>
-    pub ee_emit_get_pcs: Vec<bool>
-    pub ee_ev_const_pcs: Vec<bool>
-    pub live_in: Vec<u64>
-    pub live_out: Vec<u64>
-    pub entry_load_regs: Vec<u16>
-    pub def_in_loop_mask: u64
-    pub force_writeback_mask: u64
-    pub used_regs: Vec<u16>
-    pub max_reg_needed: u32
-    pub max_slot_needed: u32
-    pub has_arr_access: bool
-    pub has_obj_access: bool
-    pub has_array_push: bool
-    pub ee_guard: Option<OsrEeGuard>
-    pub ee_plan: Option<EeListenerPlan>
-    pub obj_slots: Vec<OsrSlotInfo>
+/// Loads `arr[r_idx]` into `GP_DST` (`W5`) for `Int32Loop` (`DenseIntArray` or integer `TypedArray`).
+priv fn emit_osr_int_elem_load(
+    mut asm: aorta.arm64.Arm64Asm,
+    arr_kind: OsrArrKind,
+    r_idx: u32,
+    bail_lbl: aorta.arm64.Label,
+) {
+    match arr_kind {
+        .DenseIntArray => {
+            asm.ldr_x_reg_lsl3(GP_DST, OSR_ARR_PTR, r_idx)
+            emit_guard_int32_fast(mut asm, GP_DST, OSR_TAG_INT32, bail_lbl)
+        }
+        .TypedArray(tk) => match tk {
+            .Uint8 | .Uint8Clamped => {
+                asm.ldrb_reg(GP_DST, OSR_ARR_PTR, r_idx)
+            }
+            .Int8 => {
+                asm.ldrsb_w_reg(GP_DST, OSR_ARR_PTR, r_idx)
+            }
+            .Uint16 => {
+                asm.ldrh_reg_lsl1(GP_DST, OSR_ARR_PTR, r_idx)
+            }
+            .Int16 => {
+                asm.ldrsh_w_reg_lsl1(GP_DST, OSR_ARR_PTR, r_idx)
+            }
+            .Int32 => {
+                asm.ldr_w_reg_lsl2(GP_DST, OSR_ARR_PTR, r_idx)
+            }
+            .Uint32 => {
+                asm.ldr_w_reg_lsl2(GP_DST, OSR_ARR_PTR, r_idx)
+                asm.cmp_w_imm(GP_DST, 0)
+                asm.b_cond(.Lt, bail_lbl)
+            }
+            _ => asm.b(bail_lbl)
+        }
+        .DenseObjArray => {
+            asm.b(bail_lbl)
+        }
+    }
+}
+
+/// Stores an unboxed `i32` (immediate or `r_val`) into `arr[r_idx]` for `Int32Loop`.
+@overflow(wrap)
+priv fn emit_osr_int_elem_store(
+    mut asm: aorta.arm64.Arm64Asm,
+    arr_kind: OsrArrKind,
+    r_idx: u32,
+    imm_opt: Option<i32>,
+    r_val: u32,
+    hb_view: [OsrHoistedBoxed],
+) {
+    match arr_kind {
+        .DenseIntArray => {
+            if imm_opt is .Some(cv) {
+                if find_hoisted_boxed(hb_view, cv) is .Some(hr_boxed) {
+                    asm.str_x_reg_lsl3(hr_boxed, OSR_ARR_PTR, r_idx)
+                } else {
+                    emit_box_const_int32(mut asm, GP_S0, cv)
+                    asm.str_x_reg_lsl3(GP_S0, OSR_ARR_PTR, r_idx)
+                }
+            } else {
+                emit_box_int32(mut asm, GP_S0, r_val)
+                asm.str_x_reg_lsl3(GP_S0, OSR_ARR_PTR, r_idx)
+            }
+        }
+        .TypedArray(tk) => {
+            let rv: u32 = if imm_opt is .Some(cv) {
+                let eff_cv: i32 = if tk == .Uint8Clamped {
+                    if cv < 0 { 0 } else if cv > 255 { 255 } else { cv }
+                } else {
+                    cv
+                }
+                if eff_cv == 0 {
+                    aorta.arm64.XZR
+                } else {
+                    asm.mov_imm32(GP_S0, eff_cv)
+                    GP_S0
+                }
+            } else if tk == .Uint8Clamped {
+                asm.cmp_w_imm(r_val, 0)
+                asm.csel_w(GP_S0, aorta.arm64.XZR, r_val, .Lt)
+                asm.mov_imm32(GP_S1, 255)
+                asm.cmp_w(GP_S0, GP_S1)
+                asm.csel_w(GP_S0, GP_S1, GP_S0, .Gt)
+                GP_S0
+            } else {
+                r_val
+            }
+            match tk {
+                .Uint8 | .Int8 | .Uint8Clamped => asm.strb_reg(rv, OSR_ARR_PTR, r_idx)
+                .Uint16 | .Int16 => asm.strh_reg_lsl1(rv, OSR_ARR_PTR, r_idx)
+                .Int32 | .Uint32 => asm.str_w_reg_lsl2(rv, OSR_ARR_PTR, r_idx)
+                _ => {}
+            }
+        }
+        .DenseObjArray => {}
+    }
+}
+
+/// Loads `packed[r_idx * stride_k + ord]` from `OSR_SLOTS_PTR` (`X4`) into `GP_DST` (`X5`).
+/// `r_idx` must be a non-negative zero-extended 32-bit index in a reg distinct from `GP_S0`/`GP_S1`.
+priv fn emit_osr_packed_slot_load(
+    mut asm: aorta.arm64.Arm64Asm,
+    r_idx: u32,
+    stride_k: u32,
+    ord: u32,
+) {
+    if stride_k == 1 {
+        asm.ldr_x_reg_lsl3(GP_DST, OSR_SLOTS_PTR, r_idx)
+    } else if stride_k == 2 {
+        asm.lsl_x_imm(GP_S0, r_idx, 1)
+        if ord != 0 {
+            asm.add_x_imm(GP_S0, GP_S0, ord)
+        }
+        asm.ldr_x_reg_lsl3(GP_DST, OSR_SLOTS_PTR, GP_S0)
+    } else if stride_k == 4 {
+        asm.lsl_x_imm(GP_S0, r_idx, 2)
+        if ord != 0 {
+            asm.add_x_imm(GP_S0, GP_S0, ord)
+        }
+        asm.ldr_x_reg_lsl3(GP_DST, OSR_SLOTS_PTR, GP_S0)
+    } else {
+        asm.mov_imm32(GP_S1, stride_k.to_i32())
+        asm.mul_x(GP_S0, r_idx, GP_S1)
+        if ord != 0 {
+            asm.add_x_imm(GP_S0, GP_S0, ord)
+        }
+        asm.ldr_x_reg_lsl3(GP_DST, OSR_SLOTS_PTR, GP_S0)
+    }
+}
+
+/// Reloads `o[idx]` from `OSR_ARR_PTR` (`X2`) into `[OSR_REGS_PTR + r*8]`, converting `VAL_HOLE` to `VAL_UNDEFINED`.
+priv fn emit_osr_elem_obj_bail_reload(
+    mut asm: aorta.arm64.Arm64Asm,
+    r_idx: u32,
+    dst_vreg: u16,
+) {
+    asm.ldr_x_reg_lsl3(GP_S0, OSR_ARR_PTR, r_idx)
+    asm.mov_imm64(GP_S1, aorta.VAL_HOLE)
+    asm.cmp_x(GP_S0, GP_S1)
+    asm.mov_imm64(GP_S1, aorta.VAL_UNDEFINED)
+    asm.csel_x(GP_S0, GP_S1, GP_S0, .Eq)
+    asm.str_x(GP_S0, OSR_REGS_PTR, dst_vreg.to_u32() * 8)
+}
+
+/// Guarded conversion of `d_idx` (`f64`) to non-negative `u32` array index in `GP_LOAD0` (`W6`/`X6`).
+priv fn emit_osr_fp_idx_guard(
+    mut asm: aorta.arm64.Arm64Asm,
+    d_idx: u32,
+    bail_lbl: aorta.arm64.Label,
+) {
+    asm.fcvtzs_d_to_w(GP_LOAD0, d_idx)
+    asm.scvtf_w_to_d(FP_S0, GP_LOAD0)
+    asm.fcmp_d(FP_S0, d_idx)
+    asm.b_cond(.Ne, bail_lbl)
+    asm.cmp_w(GP_LOAD0, OSR_ARR_LEN)
+    asm.b_cond(.Hs, bail_lbl)
+}
+
+/// Loads `arr[r_idx]` into FP register `d_dst` for `Float64Loop` (`DenseIntArray` or any numeric `TypedArray`).
+priv fn emit_osr_fp_elem_load(
+    mut asm: aorta.arm64.Arm64Asm,
+    arr_kind: OsrArrKind,
+    d_dst: u32,
+    r_idx: u32,
+    bail_lbl: aorta.arm64.Label,
+) {
+    match arr_kind {
+        .DenseIntArray => {
+            asm.ldr_x_reg_lsl3(GP_DST, OSR_ARR_PTR, r_idx)
+            emit_unbox_val_to_f64(mut asm, d_dst, GP_DST, bail_lbl)
+        }
+        .TypedArray(tk) => match tk {
+            .Uint8 | .Uint8Clamped => {
+                asm.ldrb_reg(GP_DST, OSR_ARR_PTR, r_idx)
+                asm.scvtf_w_to_d(d_dst, GP_DST)
+            }
+            .Int8 => {
+                asm.ldrsb_w_reg(GP_DST, OSR_ARR_PTR, r_idx)
+                asm.scvtf_w_to_d(d_dst, GP_DST)
+            }
+            .Uint16 => {
+                asm.ldrh_reg_lsl1(GP_DST, OSR_ARR_PTR, r_idx)
+                asm.scvtf_w_to_d(d_dst, GP_DST)
+            }
+            .Int16 => {
+                asm.ldrsh_w_reg_lsl1(GP_DST, OSR_ARR_PTR, r_idx)
+                asm.scvtf_w_to_d(d_dst, GP_DST)
+            }
+            .Int32 => {
+                asm.ldr_w_reg_lsl2(GP_DST, OSR_ARR_PTR, r_idx)
+                asm.scvtf_w_to_d(d_dst, GP_DST)
+            }
+            .Uint32 => {
+                asm.ldr_w_reg_lsl2(GP_DST, OSR_ARR_PTR, r_idx)
+                asm.ucvtf_w_to_d(d_dst, GP_DST)
+            }
+            .Float32 => {
+                asm.ldr_s_reg_lsl2(FP_S0, OSR_ARR_PTR, r_idx)
+                asm.fcvt_s_to_d(d_dst, FP_S0)
+            }
+            .Float64 => {
+                asm.ldr_d_reg_lsl3(d_dst, OSR_ARR_PTR, r_idx)
+            }
+            _ => asm.b(bail_lbl)
+        }
+        .DenseObjArray => asm.b(bail_lbl)
+    }
+}
+
+/// Stores `d_val` (`f64`) into `arr[r_idx]` for `Float64Loop` (`DenseIntArray` or any numeric `TypedArray`).
+priv fn emit_osr_fp_elem_store(
+    mut asm: aorta.arm64.Arm64Asm,
+    arr_kind: OsrArrKind,
+    r_idx: u32,
+    d_val: u32,
+    has_jscvt: bool,
+    bail_lbl: aorta.arm64.Label,
+) {
+    match arr_kind {
+        .DenseIntArray => {
+            emit_box_f64_to_val_inline(mut asm, GP_DST, d_val)
+            asm.str_x_reg_lsl3(GP_DST, OSR_ARR_PTR, r_idx)
+        }
+        .TypedArray(tk) => match tk {
+            .Uint8 | .Int8 => {
+                emit_fp_to_i32_js(mut asm, GP_S0, d_val, has_jscvt, bail_lbl)
+                asm.strb_reg(GP_S0, OSR_ARR_PTR, r_idx)
+            }
+            .Uint8Clamped => {
+                // Exact ECMAScript ToUint8Clamp(d_val): <=0 or NaN -> 0; >=255 -> 255; else ties-to-even.
+                let zero_lbl: aorta.arm64.Label = asm.new_label()
+                let max_lbl: aorta.arm64.Label = asm.new_label()
+                let store_lbl: aorta.arm64.Label = asm.new_label()
+                asm.fcmp_d_zero(d_val)
+                asm.b_cond(.Le, zero_lbl)
+                asm.b_cond(.Vs, zero_lbl)
+                asm.mov_imm64(GP_S1, std.f64.to_bits(255.0))
+                asm.fmov_x_to_d(FP_S0, GP_S1)
+                asm.fcmp_d(d_val, FP_S0)
+                asm.b_cond(.Ge, max_lbl)
+                asm.frintn_d(FP_S0, d_val)
+                asm.fcvtzu_d_to_w(GP_S0, FP_S0)
+                asm.b(store_lbl)
+                asm.bind(zero_lbl)
+                asm.movz_x(GP_S0, 0, 0)
+                asm.b(store_lbl)
+                asm.bind(max_lbl)
+                asm.movz_x(GP_S0, 255, 0)
+                asm.bind(store_lbl)
+                asm.strb_reg(GP_S0, OSR_ARR_PTR, r_idx)
+            }
+            .Uint16 | .Int16 => {
+                emit_fp_to_i32_js(mut asm, GP_S0, d_val, has_jscvt, bail_lbl)
+                asm.strh_reg_lsl1(GP_S0, OSR_ARR_PTR, r_idx)
+            }
+            .Int32 | .Uint32 => {
+                emit_fp_to_i32_js(mut asm, GP_S0, d_val, has_jscvt, bail_lbl)
+                asm.str_w_reg_lsl2(GP_S0, OSR_ARR_PTR, r_idx)
+            }
+            .Float32 => {
+                asm.fcvt_d_to_s(FP_S0, d_val)
+                asm.str_s_reg_lsl2(FP_S0, OSR_ARR_PTR, r_idx)
+            }
+            .Float64 => {
+                asm.str_d_reg_lsl3(d_val, OSR_ARR_PTR, r_idx)
+            }
+            _ => {}
+        }
+        .DenseObjArray => {}
+    }
 }
 
 priv struct OsrBailSite {
@@ -5273,6 +4421,54 @@ priv struct OsrBailSite {
     pub undo_add_dst: Option<u32>
     pub undo_add_src: u32
     pub undo_is_sub: bool
+}
+
+priv struct OsrFpBailSite {
+    pub label: aorta.arm64.Label
+    pub pc: u32
+    pub deferred_regs: Vec<u16>
+    pub deferred_is_imm: Vec<bool>
+    pub deferred_srcs: Vec<u16>
+    pub deferred_imm_bits: Vec<u64>
+}
+
+priv fn record_osr_fp_bail(
+    mut asm: aorta.arm64.Arm64Asm,
+    mut bail_sites: Vec<OsrFpBailSite>,
+    def: FpDefState,
+    live_in_pc: u64,
+    pc: u32,
+) -> aorta.arm64.Label {
+    let lbl: aorta.arm64.Label = asm.new_label()
+    let d_regs: Vec<u16> = []
+    let d_is_imm: Vec<bool> = []
+    let d_srcs: Vec<u16> = []
+    let d_bits: Vec<u64> = []
+    for u in 0..def.src.len() {
+        let u16r: u16 = u.to_u16()
+        if (live_in_pc & reg_bit(u16r)) != 0 {
+            if def.has_imm[u] {
+                d_regs.push(u16r)
+                d_is_imm.push(true)
+                d_srcs.push(0)
+                d_bits.push(def.imm_bits[u])
+            } else if def.src[u] >= 0 {
+                d_regs.push(u16r)
+                d_is_imm.push(false)
+                d_srcs.push(def.src[u].to_u16())
+                d_bits.push(0)
+            }
+        }
+    }
+    bail_sites.push(OsrFpBailSite {
+        label: lbl
+        pc
+        deferred_regs: move d_regs
+        deferred_is_imm: move d_is_imm
+        deferred_srcs: move d_srcs
+        deferred_imm_bits: move d_bits
+    })
+    lbl
 }
 
 pub struct OsrHoistedBoxed {
@@ -5376,902 +4572,6 @@ pub fn osr_find_slot_hw(slots: [OsrSlotInfo], slot_idx: u32) -> Option<u32> {
     .None
 }
 
-priv fn add_u32_unique(mut v: Vec<u32>, x: u32) {
-    for i in 0..v.len() {
-        if v[i] == x { return }
-    }
-    v.push(x)
-}
-
-/// Analyzes a single-basic-block pure Int32 `EventEmitter` listener for OSR inlining.
-@overflow(wrap)
-priv fn analyze_ee_listener(
-    listener_fn: aorta.BytecodeFunc,
-    emit_argc: u16,
-    upval_caller_regs: [u16],
-) -> Option<EeListenerPlan> {
-    if listener_fn.is_async
-        || listener_fn.is_generator
-        || listener_fn.handlers.len() > 0
-        || listener_fn.param_count > 4
-        || emit_argc < listener_fn.param_count
-        || listener_fn.reg_count == 0
-        || listener_fn.reg_count > 32
-        || listener_fn.code.len() == 0
-        || listener_fn.code.len() > 64
-        || upval_caller_regs.len() > 4
-        || upval_caller_regs.len() != listener_fn.upval_descs.len()
-    {
-        return .None
-    }
-
-    // Require pairwise distinct caller local registers for captured upvalues.
-    let uv_len: u64 = upval_caller_regs.len()
-    let uv_arr: [u16; 4] = [0u16; 4]
-    for i in 0..uv_len {
-        uv_arr[i] = upval_caller_regs[i]
-        for j in 0..i {
-            if upval_caller_regs[j] == upval_caller_regs[i] {
-                return .None
-            }
-        }
-    }
-
-    let lrc: u64 = listener_fn.reg_count.to_u64()
-    let init: Vec<bool> = Vec.filled<bool>(lrc, false)
-    for p in 0..listener_fn.param_count.to_u64() {
-        init[p] = true
-    }
-
-    let read_uv: u8 = 0
-    let write_uv: u8 = 0
-    let eff_len: u64 = listener_fn.code.len()
-
-    for pc in 0..listener_fn.code.len() {
-        let ins: aorta.Instr = listener_fn.code[pc]
-        let op: u8 = ins.op()
-        let a: u64 = ins.a().to_u64()
-        let b: u64 = ins.b().to_u64()
-        let c: u64 = ins.c().to_u64()
-
-        if op == aorta.OP_NOP {
-            // ok
-        } else if op == aorta.OP_LOAD_INT {
-            if a >= lrc { return .None }
-            init[a] = true
-        } else if op == aorta.OP_LOAD_CONST {
-            if a >= lrc { return .None }
-            let ki: i32 = ins.imm()
-            if ki < 0 || ki.to_u64() >= listener_fn.consts.len() { return .None }
-            if !listener_fn.consts[ki.to_u64()].is_int32() { return .None }
-            init[a] = true
-        } else if op == aorta.OP_MOV
-            || op == aorta.OP_POS
-            || op == aorta.OP_TO_NUMBER
-            || op == aorta.OP_NEG
-            || op == aorta.OP_BIT_NOT
-        {
-            if a >= lrc || b >= lrc || !init[b] { return .None }
-            init[a] = true
-        } else if op == aorta.OP_INC || op == aorta.OP_DEC {
-            if a >= lrc || !init[a] { return .None }
-        } else if op == aorta.OP_ADD_INT_IMM || op == aorta.OP_SUB_INT_IMM {
-            if a >= lrc || b >= lrc || !init[b] { return .None }
-            init[a] = true
-        } else if op == aorta.OP_ADD
-            || op == aorta.OP_SUB
-            || op == aorta.OP_MUL
-            || op == aorta.OP_BIT_AND
-            || op == aorta.OP_BIT_OR
-            || op == aorta.OP_BIT_XOR
-            || op == aorta.OP_SHL
-            || op == aorta.OP_SHR
-            || op == aorta.OP_USHR
-        {
-            if a >= lrc || b >= lrc || c >= lrc || !init[b] || !init[c] { return .None }
-            init[a] = true
-        } else if op == aorta.OP_GET_UPVAL {
-            if a >= lrc || b >= uv_len { return .None }
-            read_uv = read_uv | (1u8 << b.to_u8())
-            init[a] = true
-        } else if op == aorta.OP_SET_UPVAL {
-            if a >= uv_len || b >= lrc || !init[b] { return .None }
-            write_uv = write_uv | (1u8 << a.to_u8())
-        } else if op == aorta.OP_RETURN {
-            if a >= lrc || !init[a] { return .None }
-            eff_len = pc + 1
-            break
-        } else if op == aorta.OP_RETURN_UNDEF {
-            eff_len = pc + 1
-            break
-        } else {
-            return .None
-        }
-    }
-
-    // Backward truncation analysis: additive chains of length <= 16 consumed solely by
-    // 32-bit bitwise ops (`| 0`, `&`, `^`, `<<`, `>>`, `>>>`, `~`) stay strictly < 2^36 << 2^53,
-    // so 32-bit two's-complement wrapping is bit-for-bit identical to IEEE-754 double + ToInt32.
-    let exact_needed: Vec<bool> = Vec.filled<bool>(lrc, false)
-    let add_depth: Vec<u8> = Vec.filled<u8>(lrc, 0)
-    let wrapping: Vec<bool> = Vec.filled<bool>(eff_len, false)
-    let can_bail: bool = false
-
-    let pc_b: u64 = eff_len
-    while pc_b > 0 {
-        pc_b -= 1
-        let ins: aorta.Instr = listener_fn.code[pc_b]
-        let op: u8 = ins.op()
-        let a: u64 = ins.a().to_u64()
-        let b: u64 = ins.b().to_u64()
-        let c: u64 = ins.c().to_u64()
-
-        if op == aorta.OP_NOP || op == aorta.OP_RETURN || op == aorta.OP_RETURN_UNDEF {
-            // Listener return value is discarded by EventEmitter.emit.
-        } else if op == aorta.OP_SET_UPVAL {
-            exact_needed[b] = true
-            add_depth[b] = 0
-        } else if op == aorta.OP_LOAD_INT || op == aorta.OP_LOAD_CONST || op == aorta.OP_GET_UPVAL {
-            exact_needed[a] = false
-            add_depth[a] = 0
-        } else if op == aorta.OP_MOV || op == aorta.OP_POS || op == aorta.OP_TO_NUMBER {
-            let need: bool = exact_needed[a]
-            let d: u8 = add_depth[a]
-            exact_needed[a] = false
-            add_depth[a] = 0
-            if need {
-                exact_needed[b] = true
-                add_depth[b] = 0
-            } else if d > add_depth[b] {
-                add_depth[b] = d
-            }
-        } else if op == aorta.OP_BIT_AND
-            || op == aorta.OP_BIT_OR
-            || op == aorta.OP_BIT_XOR
-            || op == aorta.OP_SHL
-            || op == aorta.OP_SHR
-            || op == aorta.OP_USHR
-        {
-            exact_needed[a] = false
-            add_depth[a] = 0
-            if op == aorta.OP_USHR {
-                can_bail = true
-            }
-        } else if op == aorta.OP_BIT_NOT {
-            exact_needed[a] = false
-            add_depth[a] = 0
-        } else if op == aorta.OP_ADD || op == aorta.OP_SUB {
-            let can_wrap: bool = !exact_needed[a] && add_depth[a] < 16
-            wrapping[pc_b] = can_wrap
-            let nd: u8 = add_depth[a] + 1
-            exact_needed[a] = false
-            add_depth[a] = 0
-            if !can_wrap {
-                can_bail = true
-                exact_needed[b] = true
-                exact_needed[c] = true
-                add_depth[b] = 0
-                add_depth[c] = 0
-            } else {
-                if nd > add_depth[b] { add_depth[b] = nd }
-                if nd > add_depth[c] { add_depth[c] = nd }
-            }
-        } else if op == aorta.OP_ADD_INT_IMM || op == aorta.OP_SUB_INT_IMM {
-            let can_wrap: bool = !exact_needed[a] && add_depth[a] < 16
-            wrapping[pc_b] = can_wrap
-            let nd: u8 = add_depth[a] + 1
-            exact_needed[a] = false
-            add_depth[a] = 0
-            if !can_wrap {
-                can_bail = true
-                exact_needed[b] = true
-                add_depth[b] = 0
-            } else if nd > add_depth[b] {
-                add_depth[b] = nd
-            }
-        } else if op == aorta.OP_INC || op == aorta.OP_DEC {
-            let can_wrap: bool = !exact_needed[a] && add_depth[a] < 16
-            wrapping[pc_b] = can_wrap
-            let nd: u8 = add_depth[a] + 1
-            if !can_wrap {
-                can_bail = true
-                exact_needed[a] = true
-                add_depth[a] = 0
-            } else {
-                add_depth[a] = nd
-            }
-        } else if op == aorta.OP_MUL {
-            can_bail = true
-            exact_needed[a] = false
-            add_depth[a] = 0
-            exact_needed[b] = true
-            exact_needed[c] = true
-            add_depth[b] = 0
-            add_depth[c] = 0
-        } else if op == aorta.OP_NEG {
-            can_bail = true
-            exact_needed[a] = false
-            add_depth[a] = 0
-            exact_needed[b] = true
-            add_depth[b] = 0
-        }
-    }
-
-    .Some(EeListenerPlan {
-        wrapping: move wrapping
-        can_bail
-        read_upval_mask: read_uv
-        write_upval_mask: write_uv
-        upval_count: uv_len.to_u8()
-        upval_caller_regs: uv_arr
-        reg_count: listener_fn.reg_count
-    })
-}
-
-@overflow(wrap)
-pub fn analyze_osr_loop(
-    func: aorta.BytecodeFunc,
-    header_pc: u32,
-    backedge_pc: u32,
-    ic_slots: [u32],
-    push_str_id: u32,
-    has_ee: bool,
-    ee_emit_str_id: u32,
-    ee_ev_str_id: u32,
-    ee_listener_oid: u32,
-    ee_listener_func_idx: u32,
-    ee_listener_fn: aorta.BytecodeFunc,
-    ee_upval_caller_regs: [u16],
-) -> Option<OsrAnalysis> {
-    let n: u64 = func.code.len()
-    let rc: u64 = func.reg_count.to_u64()
-    if rc == 0 || rc > 64 || n == 0 || header_pc >= backedge_pc || backedge_pc.to_u64() >= n {
-        return .None
-    }
-    // Reject if any try handler overlaps [header_pc..=backedge_pc].
-    for hi in 0..func.handlers.len() {
-        let h: aorta.TryHandler = func.handlers[hi]
-        if h.start_pc <= backedge_pc && h.end_pc >= header_pc {
-            return .None
-        }
-    }
-
-    let h_u64: u64 = header_pc.to_u64()
-    let b_u64: u64 = backedge_pc.to_u64()
-    let be_ins: aorta.Instr = func.code[b_u64]
-    if be_ins.op() != aorta.OP_LOOP_BACKEDGE && be_ins.op() != aorta.OP_JMP {
-        return .None
-    }
-    let .Some(be_target) = branch_target_pc(be_ins) else { return .None }
-    if be_target != header_pc {
-        return .None
-    }
-
-    let (live_in, live_out, has_exact) = compute_liveness(func)
-    if !has_exact {
-        return .None
-    }
-
-    // Collect internal jump targets and external exit targets.
-    let jump_targets: Vec<bool> = Vec.filled<bool>(n + 1, false)
-    jump_targets[h_u64] = true
-    let exit_pcs: Vec<u32> = []
-    for pc in h_u64..=b_u64 {
-        let ins: aorta.Instr = func.code[pc]
-        if is_branch_op(ins.op()) {
-            let .Some(t) = branch_target_pc(ins) else { return .None }
-            if t.to_u64() >= n {
-                return .None
-            }
-            if t >= header_pc && t <= backedge_pc {
-                jump_targets[t.to_u64()] = true
-            } else {
-                add_u32_unique(mut exit_pcs, t)
-            }
-        }
-    }
-    if exit_pcs.len() == 0 {
-        return .None
-    }
-
-    // Choose primary exit_pc (prefer backedge_pc + 1 if present).
-    let primary_exit: u32 = exit_pcs[0]
-    for i in 0..exit_pcs.len() {
-        if exit_pcs[i] == backedge_pc + 1 {
-            primary_exit = exit_pcs[i]
-            break
-        }
-    }
-
-    // Copy-origin analysis over [header_pc..=backedge_pc] to find unique arr_reg & obj_reg.
-    let in_orig: Vec<i32> = Vec.filled<i32>(n * rc, -1)
-    let orig_vis: Vec<bool> = Vec.filled<bool>(n, false)
-    orig_vis[h_u64] = true
-    for r in 0..rc {
-        in_orig[h_u64 * rc + r] = r.to_i32()
-    }
-    let cur_o: Vec<i32> = Vec.filled<i32>(rc, -1)
-    let changed: bool = true
-    let iter: u32 = 0
-    while changed && iter < 64 {
-        changed = false
-        iter += 1
-        for pc in h_u64..=b_u64 {
-            if !orig_vis[pc] { continue }
-            let base: u64 = pc * rc
-            for r in 0..rc { cur_o[r] = in_orig[base + r] }
-            let ins: aorta.Instr = func.code[pc]
-            let op: u8 = ins.op()
-            if op == aorta.OP_MOV {
-                let d: u64 = ins.a().to_u64()
-                let s: u64 = ins.b().to_u64()
-                if d < rc && s < rc { cur_o[d] = cur_o[s] }
-            } else if instr_def_reg(ins) is .Some(d) {
-                if d.to_u64() < rc { cur_o[d.to_u64()] = -1 }
-            }
-            if op == aorta.OP_JMP || op == aorta.OP_LOOP_BACKEDGE {
-                if branch_target_pc(ins) is .Some(t) {
-                    if t >= header_pc && t <= backedge_pc {
-                        if merge_orig_into_pc(mut in_orig, mut orig_vis, rc, t.to_u64(), cur_o.view_of()) {
-                            changed = true
-                        }
-                    }
-                }
-                continue
-            } else if op == aorta.OP_JMP_FALSE || op == aorta.OP_JMP_TRUE || op == aorta.OP_LT_JMP_FALSE {
-                if branch_target_pc(ins) is .Some(t) {
-                    if t >= header_pc && t <= backedge_pc {
-                        if merge_orig_into_pc(mut in_orig, mut orig_vis, rc, t.to_u64(), cur_o.view_of()) {
-                            changed = true
-                        }
-                    }
-                }
-            }
-            if pc + 1 <= b_u64 {
-                if merge_orig_into_pc(mut in_orig, mut orig_vis, rc, pc + 1, cur_o.view_of()) {
-                    changed = true
-                }
-            }
-        }
-    }
-
-    let arr_reg: Option<u16> = .None
-    let obj_reg: Option<u16> = .None
-    let ee_reg: Option<u16> = .None
-    let ev_reg: Option<u16> = .None
-    let ee_call_pc: Option<u32> = .None
-    let ee_call_this_reg: u16 = 0
-    let ee_call_arg_base: u16 = 0
-    let ee_call_argc: u16 = 0
-    let has_arr_access: bool = false
-    let has_obj_access: bool = false
-    let has_array_push: bool = false
-
-    // Pass 1: find arr_reg from OP_GET_ELEM / OP_SET_ELEM / OP_CALL_METHOD(arr.push),
-    // or ee_reg + ev_reg from OP_CALL_METHOD(ee.emit) when `has_ee`.
-    for pc in h_u64..=b_u64 {
-        if !orig_vis[pc] { continue }
-        let base: u64 = pc * rc
-        let ins: aorta.Instr = func.code[pc]
-        let op: u8 = ins.op()
-        if op == aorta.OP_GET_ELEM || op == aorta.OP_SET_ELEM {
-            if has_ee { return .None }
-            let r: u64 = if op == aorta.OP_GET_ELEM { ins.b().to_u64() } else { ins.a().to_u64() }
-            if r >= rc || in_orig[base + r] < 0 { return .None }
-            let orig_r: u16 = in_orig[base + r].to_u16()
-            if arr_reg is .Some(prev) {
-                if prev != orig_r { return .None }
-            } else {
-                arr_reg = .Some(orig_r)
-            }
-            has_arr_access = true
-        } else if op == aorta.OP_CALL_METHOD && has_ee {
-            let argc_u16: u16 = ins.flags().to_u16()
-            if ee_call_pc.is_some() || argc_u16 < 1 || argc_u16 > 5 {
-                return .None
-            }
-            let r_this: u64 = ins.b().to_u64()
-            if r_this >= rc || in_orig[base + r_this] < 0 {
-                return .None
-            }
-            ee_reg = .Some(in_orig[base + r_this].to_u16())
-            let r_ev: u64 = ins.c().to_u64()
-            if r_ev < rc && in_orig[base + r_ev] >= 0 {
-                ev_reg = .Some(in_orig[base + r_ev].to_u16())
-            }
-            ee_call_pc = .Some(pc.to_u32())
-            ee_call_this_reg = ins.b()
-            ee_call_arg_base = ins.c()
-            ee_call_argc = argc_u16
-        } else if op == aorta.OP_CALL_METHOD && push_str_id != aorta.STR_EMPTY && ins.flags() == 1 {
-            let r: u64 = ins.b().to_u64()
-            if r >= rc || in_orig[base + r] < 0 { return .None }
-            let orig_r: u16 = in_orig[base + r].to_u16()
-            if arr_reg is .Some(prev) {
-                if prev != orig_r { return .None }
-            } else {
-                arr_reg = .Some(orig_r)
-            }
-            has_arr_access = true
-            has_array_push = true
-        }
-    }
-
-    let ee_plan_opt: Option<EeListenerPlan> = .None
-    let ee_upval_mask: u64 = 0
-    let ee_write_mask: u64 = 0
-    let ee_uv_count: u8 = 0
-    let ee_uv_regs: [u16; 4] = [0u16; 4]
-    if has_ee {
-        if ee_emit_str_id == aorta.STR_EMPTY || ee_ev_str_id == aorta.STR_EMPTY {
-            return .None
-        }
-        if ee_call_pc.is_none() || ee_reg.is_none() {
-            return .None
-        }
-        let .Some(plan) = analyze_ee_listener(ee_listener_fn, ee_call_argc - 1, ee_upval_caller_regs) else {
-            return .None
-        }
-        if ev_reg is .Some(evr) {
-            if ee_reg == .Some(evr) { return .None }
-        }
-        ee_uv_count = plan.upval_count
-        ee_uv_regs = plan.upval_caller_regs
-        for u in 0..plan.upval_count.to_u64() {
-            let cr: u16 = plan.upval_caller_regs[u]
-            if cr.to_u64() >= rc || ee_reg == .Some(cr) || ev_reg == .Some(cr) {
-                return .None
-            }
-            let ub: u8 = 1u8 << u.to_u8()
-            if (plan.read_upval_mask & ub) != 0 || (plan.write_upval_mask & ub) != 0 {
-                ee_upval_mask = ee_upval_mask | reg_bit(cr)
-            }
-            if (plan.write_upval_mask & ub) != 0 {
-                ee_write_mask = ee_write_mask | reg_bit(cr)
-            }
-        }
-        ee_plan_opt = .Some(move plan)
-    }
-
-    // Pass 2: find obj_reg and validate ic_slots from OP_GET_PROP / OP_SET_PROP.
-    let obj_slots: Vec<OsrSlotInfo> = []
-    let max_slot_needed: u32 = 0
-    for pc in h_u64..=b_u64 {
-        if !orig_vis[pc] { continue }
-        let base: u64 = pc * rc
-        let ins: aorta.Instr = func.code[pc]
-        let op: u8 = ins.op()
-        if op == aorta.OP_GET_PROP || op == aorta.OP_SET_PROP {
-            let ic: u64 = ins.c().to_u64()
-            if ic >= func.ic_keys.len() { return .None }
-            let key_id: u32 = func.ic_keys[ic]
-            let r: u64 = if op == aorta.OP_GET_PROP { ins.b().to_u64() } else { ins.a().to_u64() }
-            if r >= rc || in_orig[base + r] < 0 { return .None }
-            let orig_r: u16 = in_orig[base + r].to_u16()
-            if has_ee {
-                if op == aorta.OP_GET_PROP && key_id == ee_emit_str_id && ee_reg == .Some(orig_r) {
-                    continue
-                }
-                return .None
-            }
-            if op == aorta.OP_GET_PROP && key_id == aorta.STR_LENGTH {
-                if arr_reg is .Some(ar) {
-                    if ar == orig_r {
-                        if has_array_push { return .None }
-                        continue
-                    }
-                }
-            }
-            if op == aorta.OP_GET_PROP && push_str_id != aorta.STR_EMPTY && key_id == push_str_id {
-                if arr_reg is .Some(ar) {
-                    if ar == orig_r {
-                        continue
-                    }
-                }
-            }
-            if ic >= ic_slots.len() || ic_slots[ic] == 0xFFFF_FFFF {
-                return .None
-            }
-            let slot_idx: u32 = ic_slots[ic]
-            if slot_idx > 4095 { return .None }
-            if obj_reg is .Some(prev) {
-                if prev != orig_r { return .None }
-            } else {
-                obj_reg = .Some(orig_r)
-            }
-            has_obj_access = true
-            if slot_idx > max_slot_needed {
-                max_slot_needed = slot_idx
-            }
-            let found_s: bool = false
-            for si in 0..obj_slots.len() {
-                if obj_slots[si].slot_idx == slot_idx {
-                    if op == aorta.OP_GET_PROP {
-                        obj_slots[si].is_read = true
-                    } else {
-                        obj_slots[si].is_written = true
-                    }
-                    found_s = true
-                    break
-                }
-            }
-            if !found_s {
-                obj_slots.push(OsrSlotInfo {
-                    slot_idx
-                    is_read: op == aorta.OP_GET_PROP
-                    is_written: op == aorta.OP_SET_PROP
-                    hw_reg: .None
-                })
-            }
-        }
-    }
-
-    if arr_reg is .Some(ar) {
-        if obj_reg is .Some(or_reg) {
-            if ar == or_reg { return .None }
-        }
-    }
-    if has_array_push && has_obj_access {
-        return .None
-    }
-
-    // Ensure arr_reg, obj_reg, ee_reg, and ev_reg are never overwritten inside the loop.
-    for pc in h_u64..=b_u64 {
-        if !orig_vis[pc] { continue }
-        if instr_def_reg(func.code[pc]) is .Some(d) {
-            if arr_reg == .Some(d) || obj_reg == .Some(d) || ee_reg == .Some(d) || ev_reg == .Some(d) {
-                return .None
-            }
-        }
-    }
-
-    // Propagate listener-captured caller upvalue registers into loop liveness so deferred copies
-    // and bailout writebacks stay consistent across the entire loop.
-    if ee_upval_mask != 0 {
-        for pc in h_u64..=b_u64 {
-            live_in[pc] = live_in[pc] | ee_upval_mask
-            live_out[pc] = live_out[pc] | ee_upval_mask
-        }
-    }
-
-    // Forward dataflow type verification over [header_pc..=backedge_pc].
-    let in_states: Vec<u8> = Vec.filled<u8>(n * rc, RS_UNINIT)
-    let visited: Vec<bool> = Vec.filled<bool>(n, false)
-    visited[h_u64] = true
-    let h_live_in: u64 = live_in[h_u64]
-    for r in 0..rc {
-        let ru16: u16 = r.to_u16()
-        if arr_reg == .Some(ru16) {
-            in_states[h_u64 * rc + r] = RS_ARR
-        } else if obj_reg == .Some(ru16) {
-            in_states[h_u64 * rc + r] = RS_OBJ
-        } else if ee_reg == .Some(ru16) {
-            in_states[h_u64 * rc + r] = RS_EE
-        } else if ev_reg == .Some(ru16) {
-            in_states[h_u64 * rc + r] = RS_EV_STR
-        } else if (h_live_in & reg_bit(ru16)) != 0 {
-            in_states[h_u64 * rc + r] = RS_NUM
-        }
-    }
-
-    let cur_st: Vec<u8> = Vec.filled<u8>(rc, RS_UNINIT)
-    let st_changed: bool = true
-    let st_iter: u32 = 0
-    while st_changed && st_iter < 64 {
-        st_changed = false
-        st_iter += 1
-        for pc in h_u64..=b_u64 {
-            if !visited[pc] { continue }
-            let base: u64 = pc * rc
-            for r in 0..rc { cur_st[r] = in_states[base + r] }
-
-            let ins: aorta.Instr = func.code[pc]
-            let op: u8 = ins.op()
-            let a: u64 = ins.a().to_u64()
-            let b: u64 = ins.b().to_u64()
-            let c: u64 = ins.c().to_u64()
-
-            if op == aorta.OP_NOP {
-                // no-op
-            } else if op == aorta.OP_LOAD_INT {
-                if a >= rc { return .None }
-                cur_st[a] = RS_NUM
-            } else if op == aorta.OP_LOAD_CONST {
-                if a >= rc { return .None }
-                let kidx: i32 = ins.imm()
-                if kidx < 0 || kidx.to_u64() >= func.consts.len() { return .None }
-                let kv: aorta.Val = func.consts[kidx.to_u64()]
-                if kv.is_int32() {
-                    cur_st[a] = RS_NUM
-                } else if has_ee && kv.is_string() && kv.as_id() == ee_ev_str_id {
-                    cur_st[a] = RS_EV_STR
-                } else {
-                    return .None
-                }
-            } else if op == aorta.OP_LOAD_TRUE || op == aorta.OP_LOAD_FALSE {
-                if a >= rc { return .None }
-                cur_st[a] = RS_BOOL
-            } else if op == aorta.OP_MOV {
-                if a >= rc || b >= rc { return .None }
-                let sb: u8 = cur_st[b]
-                if sb == RS_UNINIT || sb == RS_CONFLICT { return .None }
-                cur_st[a] = sb
-            } else if op == aorta.OP_TO_NUMBER || op == aorta.OP_POS || op == aorta.OP_NEG || op == aorta.OP_BIT_NOT {
-                if a >= rc || b >= rc { return .None }
-                if cur_st[b] != RS_NUM { return .None }
-                cur_st[a] = RS_NUM
-            } else if op == aorta.OP_INC || op == aorta.OP_DEC {
-                if a >= rc || cur_st[a] != RS_NUM { return .None }
-                cur_st[a] = RS_NUM
-            } else if op == aorta.OP_ADD_INT_IMM || op == aorta.OP_SUB_INT_IMM {
-                if a >= rc || b >= rc || cur_st[b] != RS_NUM { return .None }
-                cur_st[a] = RS_NUM
-            } else if op == aorta.OP_ADD
-                || op == aorta.OP_SUB
-                || op == aorta.OP_MUL
-                || op == aorta.OP_DIV
-                || op == aorta.OP_MOD
-                || op == aorta.OP_BIT_AND
-                || op == aorta.OP_BIT_OR
-                || op == aorta.OP_BIT_XOR
-                || op == aorta.OP_SHL
-                || op == aorta.OP_SHR
-                || op == aorta.OP_USHR
-            {
-                if a >= rc || b >= rc || c >= rc { return .None }
-                if cur_st[b] != RS_NUM || cur_st[c] != RS_NUM { return .None }
-                cur_st[a] = RS_NUM
-            } else if is_cmp_op(op) {
-                if a >= rc || b >= rc || c >= rc { return .None }
-                if cur_st[b] != RS_NUM || cur_st[c] != RS_NUM { return .None }
-                cur_st[a] = RS_BOOL
-            } else if op == aorta.OP_NOT || op == aorta.OP_TO_BOOL {
-                if a >= rc || b >= rc { return .None }
-                if cur_st[b] != RS_NUM && cur_st[b] != RS_BOOL { return .None }
-                cur_st[a] = RS_BOOL
-            } else if op == aorta.OP_JMP || op == aorta.OP_LOOP_BACKEDGE {
-                let .Some(t) = branch_target_pc(ins) else { return .None }
-                if t >= header_pc && t <= backedge_pc {
-                    if merge_into_pc(mut in_states, mut visited, rc, t.to_u64(), cur_st.view_of()) {
-                        st_changed = true
-                    }
-                }
-                continue
-            } else if op == aorta.OP_JMP_FALSE || op == aorta.OP_JMP_TRUE {
-                if a >= rc { return .None }
-                if cur_st[a] != RS_NUM && cur_st[a] != RS_BOOL { return .None }
-                let .Some(t) = branch_target_pc(ins) else { return .None }
-                if t >= header_pc && t <= backedge_pc {
-                    if merge_into_pc(mut in_states, mut visited, rc, t.to_u64(), cur_st.view_of()) {
-                        st_changed = true
-                    }
-                }
-            } else if op == aorta.OP_LT_JMP_FALSE {
-                if a >= rc || b >= rc { return .None }
-                if cur_st[a] != RS_NUM || cur_st[b] != RS_NUM { return .None }
-                let .Some(t) = branch_target_pc(ins) else { return .None }
-                if t >= header_pc && t <= backedge_pc {
-                    if merge_into_pc(mut in_states, mut visited, rc, t.to_u64(), cur_st.view_of()) {
-                        st_changed = true
-                    }
-                }
-            } else if op == aorta.OP_GET_ELEM {
-                if a >= rc || b >= rc || c >= rc { return .None }
-                if cur_st[b] != RS_ARR || cur_st[c] != RS_NUM { return .None }
-                cur_st[a] = RS_NUM
-            } else if op == aorta.OP_SET_ELEM {
-                if a >= rc || b >= rc || c >= rc { return .None }
-                if cur_st[a] != RS_ARR || cur_st[b] != RS_NUM || cur_st[c] != RS_NUM { return .None }
-            } else if op == aorta.OP_GET_PROP {
-                if a >= rc || b >= rc || c >= func.ic_keys.len() { return .None }
-                let key_id: u32 = func.ic_keys[c]
-                if cur_st[b] == RS_ARR && key_id == aorta.STR_LENGTH {
-                    cur_st[a] = RS_NUM
-                } else if cur_st[b] == RS_ARR && push_str_id != aorta.STR_EMPTY && key_id == push_str_id {
-                    cur_st[a] = RS_PUSH_FN
-                } else if has_ee && cur_st[b] == RS_EE && key_id == ee_emit_str_id {
-                    cur_st[a] = RS_EMIT_FN
-                } else if cur_st[b] == RS_OBJ {
-                    cur_st[a] = RS_NUM
-                } else {
-                    return .None
-                }
-            } else if op == aorta.OP_SET_PROP {
-                if a >= rc || b >= rc || c >= func.ic_keys.len() { return .None }
-                if cur_st[a] != RS_OBJ || cur_st[b] != RS_NUM { return .None }
-            } else if op == aorta.OP_CALL_METHOD {
-                if has_ee {
-                    let argc_u64: u64 = ins.flags().to_u64()
-                    if argc_u64 < 1 || argc_u64 > 5 || a >= rc || b + 1 >= rc || c + argc_u64 > rc {
-                        return .None
-                    }
-                    if cur_st[b] != RS_EE || cur_st[b + 1] != RS_EMIT_FN || cur_st[c] != RS_EV_STR {
-                        return .None
-                    }
-                    for k in 1..argc_u64 {
-                        if cur_st[c + k] != RS_NUM { return .None }
-                    }
-                    cur_st[a] = RS_BOOL
-                } else {
-                    if !has_array_push || ins.flags() != 1 { return .None }
-                    if a >= rc || b + 1 >= rc || c >= rc { return .None }
-                    if cur_st[b] != RS_ARR || cur_st[b + 1] != RS_PUSH_FN || cur_st[c] != RS_NUM { return .None }
-                    cur_st[a] = RS_NUM
-                }
-            } else {
-                return .None
-            }
-
-            if pc + 1 <= b_u64 {
-                if merge_into_pc(mut in_states, mut visited, rc, pc + 1, cur_st.view_of()) {
-                    st_changed = true
-                }
-            }
-        }
-    }
-    if st_changed {
-        return .None
-    }
-
-    let arr_len_pcs: Vec<bool> = Vec.filled<bool>(n, false)
-    let arr_push_get_pcs: Vec<bool> = Vec.filled<bool>(n, false)
-    let ee_emit_get_pcs: Vec<bool> = Vec.filled<bool>(n, false)
-    let ee_ev_const_pcs: Vec<bool> = Vec.filled<bool>(n, false)
-    let def_in_loop_mask: u64 = ee_write_mask
-    let used_mask: u64 = ee_upval_mask
-
-    let entry_load_regs: Vec<u16> = []
-    for r in 0..rc {
-        let ru16: u16 = r.to_u16()
-        if arr_reg == .Some(ru16) || obj_reg == .Some(ru16) || ee_reg == .Some(ru16) || ev_reg == .Some(ru16) {
-            continue
-        }
-        if (h_live_in & reg_bit(ru16)) != 0 {
-            entry_load_regs.push(ru16)
-            used_mask = used_mask | reg_bit(ru16)
-        }
-    }
-
-    for pc in h_u64..=b_u64 {
-        if !visited[pc] { continue }
-        let base: u64 = pc * rc
-        let ins: aorta.Instr = func.code[pc]
-        let op: u8 = ins.op()
-        if op == aorta.OP_LOAD_CONST && has_ee {
-            let kidx: i32 = ins.imm()
-            let kv: aorta.Val = func.consts[kidx.to_u64()]
-            if kv.is_string() && kv.as_id() == ee_ev_str_id {
-                ee_ev_const_pcs[pc] = true
-                continue
-            }
-        }
-        if op == aorta.OP_GET_PROP {
-            let st_obj: u8 = in_states[base + ins.b().to_u64()]
-            let key_id: u32 = func.ic_keys[ins.c().to_u64()]
-            if st_obj == RS_ARR && key_id == aorta.STR_LENGTH {
-                arr_len_pcs[pc] = true
-            } else if st_obj == RS_ARR && push_str_id != aorta.STR_EMPTY && key_id == push_str_id {
-                arr_push_get_pcs[pc] = true
-                continue
-            } else if has_ee && st_obj == RS_EE && key_id == ee_emit_str_id {
-                ee_emit_get_pcs[pc] = true
-                continue
-            }
-        }
-        if op == aorta.OP_CALL_METHOD && has_ee {
-            if is_reg_live_in_mask(live_out[pc], true, ins.a()) {
-                def_in_loop_mask = def_in_loop_mask | reg_bit(ins.a())
-                used_mask = used_mask | reg_bit(ins.a())
-            }
-            continue
-        }
-        if instr_def_reg(ins) is .Some(d) {
-            let b_st: u8 = if op == aorta.OP_MOV { in_states[base + ins.b().to_u64()] } else { RS_UNINIT }
-            let is_handle_copy: bool = op == aorta.OP_MOV
-                && (b_st == RS_ARR
-                    || b_st == RS_OBJ
-                    || b_st == RS_PUSH_FN
-                    || b_st == RS_EE
-                    || b_st == RS_EMIT_FN
-                    || b_st == RS_EV_STR)
-            if !is_handle_copy
-                && arr_reg != .Some(d)
-                && obj_reg != .Some(d)
-                && ee_reg != .Some(d)
-                && ev_reg != .Some(d)
-            {
-                def_in_loop_mask = def_in_loop_mask | reg_bit(d)
-                used_mask = used_mask | reg_bit(d)
-            }
-        }
-    }
-
-    // Any register that holds a boolean value at any loop exit must be rejected from raw int32 boxing
-    // (or verified to be RS_NUM at exits). Check that every live reg at every exit is RS_NUM.
-    for ei in 0..exit_pcs.len() {
-        let epc: u64 = exit_pcs[ei].to_u64()
-        let exit_live: u64 = live_in[epc] & def_in_loop_mask
-        // Check from all branches jumping to epc that live defined regs are RS_NUM.
-        for pc in h_u64..=b_u64 {
-            if !visited[pc] { continue }
-            let ins: aorta.Instr = func.code[pc]
-            if is_branch_op(ins.op()) {
-                if branch_target_pc(ins) == .Some(exit_pcs[ei]) {
-                    let base: u64 = pc * rc
-                    for r in 0..rc {
-                        if (exit_live & reg_bit(r.to_u16())) != 0 {
-                            if in_states[base + r] == RS_BOOL {
-                                return .None
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let used_regs: Vec<u16> = []
-    let max_reg_needed: u32 = 0
-    for r in 0..rc {
-        let ru16: u16 = r.to_u16()
-        if (used_mask & reg_bit(ru16)) != 0 {
-            used_regs.push(ru16)
-            if r.to_u32() > max_reg_needed {
-                max_reg_needed = r.to_u32()
-            }
-        }
-    }
-
-    let ee_guard_opt: Option<OsrEeGuard> = if has_ee {
-        let .Some(eer) = ee_reg else { return .None }
-        let .Some(cpc) = ee_call_pc else { return .None }
-        .Some(OsrEeGuard {
-            ee_reg: eer
-            ev_reg
-            ev_str_id: ee_ev_str_id
-            emit_str_id: ee_emit_str_id
-            listener_oid: ee_listener_oid
-            listener_func_idx: ee_listener_func_idx
-            upval_count: ee_uv_count
-            upval_caller_regs: ee_uv_regs
-            call_pc: cpc
-            call_this_reg: ee_call_this_reg
-            call_arg_base: ee_call_arg_base
-        })
-    } else {
-        .None
-    }
-
-    .Some(OsrAnalysis {
-        header_pc
-        backedge_pc
-        exit_pc: primary_exit
-        exit_pcs: move exit_pcs
-        arr_reg
-        obj_reg
-        jump_targets: move jump_targets
-        visited: move visited
-        arr_len_pcs: move arr_len_pcs
-        arr_push_get_pcs: move arr_push_get_pcs
-        ee_emit_get_pcs: move ee_emit_get_pcs
-        ee_ev_const_pcs: move ee_ev_const_pcs
-        live_in: move live_in
-        live_out: move live_out
-        entry_load_regs: move entry_load_regs
-        def_in_loop_mask
-        force_writeback_mask: ee_write_mask
-        used_regs: move used_regs
-        max_reg_needed
-        max_slot_needed
-        has_arr_access
-        has_obj_access
-        has_array_push
-        ee_guard: ee_guard_opt
-        ee_plan: move ee_plan_opt
-        obj_slots: move obj_slots
-    })
-}
-
 /// Records a cold deoptimization site for OSR mid-loop bailout at `pc`.
 priv fn record_osr_bail_ext(
     mut asm: aorta.arm64.Arm64Asm,
@@ -6347,255 +4647,6 @@ priv fn record_osr_bail(
 // ---------------------------------------------------------------------------
 // Unboxed `Float64Loop` OSR Hot-Loop ARM64 JIT (`OsrTier.Float64Loop`)
 // ---------------------------------------------------------------------------
-
-pub struct OsrFpAnalysis {
-    pub header_pc: u32
-    pub backedge_pc: u32
-    pub exit_pc: u32
-    pub exit_pcs: Vec<u32>
-    pub jump_targets: Vec<bool>
-    pub visited: Vec<bool>
-    pub live_in: Vec<u64>
-    pub live_out: Vec<u64>
-    pub entry_load_regs: Vec<u16>
-    pub def_in_loop_mask: u64
-    pub used_regs: Vec<u16>
-    pub max_reg_needed: u32
-}
-
-@overflow(wrap)
-pub fn analyze_osr_float64_loop(
-    func: aorta.BytecodeFunc,
-    header_pc: u32,
-    backedge_pc: u32,
-) -> Option<OsrFpAnalysis> {
-    let n: u64 = func.code.len()
-    let rc: u64 = func.reg_count.to_u64()
-    if rc == 0 || rc > 64 || n == 0 || header_pc >= backedge_pc || backedge_pc.to_u64() >= n {
-        return .None
-    }
-    for hi in 0..func.handlers.len() {
-        let h: aorta.TryHandler = func.handlers[hi]
-        if h.start_pc <= backedge_pc && h.end_pc >= header_pc {
-            return .None
-        }
-    }
-
-    let h_u64: u64 = header_pc.to_u64()
-    let b_u64: u64 = backedge_pc.to_u64()
-    let be_ins: aorta.Instr = func.code[b_u64]
-    if be_ins.op() != aorta.OP_LOOP_BACKEDGE && be_ins.op() != aorta.OP_JMP {
-        return .None
-    }
-    let .Some(be_target) = branch_target_pc(be_ins) else { return .None }
-    if be_target != header_pc {
-        return .None
-    }
-
-    let (live_in, live_out, has_exact) = compute_liveness(func)
-    if !has_exact {
-        return .None
-    }
-
-    let jump_targets: Vec<bool> = Vec.filled<bool>(n + 1, false)
-    jump_targets[h_u64] = true
-    let exit_pcs: Vec<u32> = []
-    for pc in h_u64..=b_u64 {
-        let ins: aorta.Instr = func.code[pc]
-        if is_branch_op(ins.op()) {
-            let .Some(t) = branch_target_pc(ins) else { return .None }
-            if t.to_u64() >= n {
-                return .None
-            }
-            if t >= header_pc && t <= backedge_pc {
-                jump_targets[t.to_u64()] = true
-            } else {
-                add_u32_unique(mut exit_pcs, t)
-            }
-        }
-    }
-    if exit_pcs.len() == 0 {
-        return .None
-    }
-
-    let primary_exit: u32 = exit_pcs[0]
-    for i in 0..exit_pcs.len() {
-        if exit_pcs[i] == backedge_pc + 1 {
-            primary_exit = exit_pcs[i]
-            break
-        }
-    }
-
-    let in_states: Vec<u8> = Vec.filled<u8>(n * rc, RS_UNINIT)
-    let visited: Vec<bool> = Vec.filled<bool>(n, false)
-    visited[h_u64] = true
-    let h_live_in: u64 = live_in[h_u64]
-    for r in 0..rc {
-        if (h_live_in & reg_bit(r.to_u16())) != 0 {
-            in_states[h_u64 * rc + r] = RS_NUM
-        }
-    }
-
-    let cur_st: Vec<u8> = Vec.filled<u8>(rc, RS_UNINIT)
-    let st_changed: bool = true
-    let st_iter: u32 = 0
-    while st_changed && st_iter < 64 {
-        st_changed = false
-        st_iter += 1
-        for pc in h_u64..=b_u64 {
-            if !visited[pc] { continue }
-            let base: u64 = pc * rc
-            for r in 0..rc { cur_st[r] = in_states[base + r] }
-
-            let ins: aorta.Instr = func.code[pc]
-            let op: u8 = ins.op()
-            let a: u64 = ins.a().to_u64()
-            let b: u64 = ins.b().to_u64()
-            let c: u64 = ins.c().to_u64()
-
-            if op == aorta.OP_NOP {
-                // no-op
-            } else if op == aorta.OP_LOAD_INT {
-                if a >= rc { return .None }
-                cur_st[a] = RS_NUM
-            } else if op == aorta.OP_LOAD_CONST {
-                if a >= rc { return .None }
-                let kidx: i32 = ins.imm()
-                if kidx < 0 || kidx.to_u64() >= func.consts.len() { return .None }
-                if !func.consts[kidx.to_u64()].is_number() { return .None }
-                cur_st[a] = RS_NUM
-            } else if op == aorta.OP_LOAD_TRUE || op == aorta.OP_LOAD_FALSE {
-                if a >= rc { return .None }
-                cur_st[a] = RS_BOOL
-            } else if op == aorta.OP_MOV {
-                if a >= rc || b >= rc { return .None }
-                let sb: u8 = cur_st[b]
-                if sb == RS_UNINIT || sb == RS_CONFLICT { return .None }
-                cur_st[a] = sb
-            } else if op == aorta.OP_TO_NUMBER || op == aorta.OP_POS || op == aorta.OP_NEG {
-                if a >= rc || b >= rc || cur_st[b] != RS_NUM { return .None }
-                cur_st[a] = RS_NUM
-            } else if op == aorta.OP_INC || op == aorta.OP_DEC {
-                if a >= rc || cur_st[a] != RS_NUM { return .None }
-                cur_st[a] = RS_NUM
-            } else if op == aorta.OP_ADD_INT_IMM || op == aorta.OP_SUB_INT_IMM {
-                if a >= rc || b >= rc || cur_st[b] != RS_NUM { return .None }
-                cur_st[a] = RS_NUM
-            } else if op == aorta.OP_ADD || op == aorta.OP_SUB || op == aorta.OP_MUL || op == aorta.OP_DIV {
-                if a >= rc || b >= rc || c >= rc { return .None }
-                if cur_st[b] != RS_NUM || cur_st[c] != RS_NUM { return .None }
-                cur_st[a] = RS_NUM
-            } else if is_cmp_op(op) {
-                if a >= rc || b >= rc || c >= rc { return .None }
-                if cur_st[b] != RS_NUM || cur_st[c] != RS_NUM { return .None }
-                cur_st[a] = RS_BOOL
-            } else if op == aorta.OP_NOT || op == aorta.OP_TO_BOOL {
-                if a >= rc || b >= rc { return .None }
-                if cur_st[b] != RS_NUM && cur_st[b] != RS_BOOL { return .None }
-                cur_st[a] = RS_BOOL
-            } else if op == aorta.OP_JMP || op == aorta.OP_LOOP_BACKEDGE {
-                let .Some(t) = branch_target_pc(ins) else { return .None }
-                if t >= header_pc && t <= backedge_pc {
-                    if merge_into_pc(mut in_states, mut visited, rc, t.to_u64(), cur_st.view_of()) {
-                        st_changed = true
-                    }
-                }
-                continue
-            } else if op == aorta.OP_JMP_FALSE || op == aorta.OP_JMP_TRUE {
-                if a >= rc { return .None }
-                if cur_st[a] != RS_NUM && cur_st[a] != RS_BOOL { return .None }
-                let .Some(t) = branch_target_pc(ins) else { return .None }
-                if t >= header_pc && t <= backedge_pc {
-                    if merge_into_pc(mut in_states, mut visited, rc, t.to_u64(), cur_st.view_of()) {
-                        st_changed = true
-                    }
-                }
-            } else if op == aorta.OP_LT_JMP_FALSE {
-                if a >= rc || b >= rc { return .None }
-                if cur_st[a] != RS_NUM || cur_st[b] != RS_NUM { return .None }
-                let .Some(t) = branch_target_pc(ins) else { return .None }
-                if t >= header_pc && t <= backedge_pc {
-                    if merge_into_pc(mut in_states, mut visited, rc, t.to_u64(), cur_st.view_of()) {
-                        st_changed = true
-                    }
-                }
-            } else {
-                return .None
-            }
-
-            if pc + 1 <= b_u64 {
-                if merge_into_pc(mut in_states, mut visited, rc, pc + 1, cur_st.view_of()) {
-                    st_changed = true
-                }
-            }
-        }
-    }
-    if st_changed {
-        return .None
-    }
-
-    let def_in_loop_mask: u64 = 0
-    let used_mask: u64 = 0
-    let entry_load_regs: Vec<u16> = []
-    for r in 0..rc {
-        let ru16: u16 = r.to_u16()
-        if (h_live_in & reg_bit(ru16)) != 0 {
-            entry_load_regs.push(ru16)
-            used_mask = used_mask | reg_bit(ru16)
-        }
-    }
-    for pc in h_u64..=b_u64 {
-        if !visited[pc] { continue }
-        if instr_def_reg(func.code[pc]) is .Some(d) {
-            def_in_loop_mask = def_in_loop_mask | reg_bit(d)
-            used_mask = used_mask | reg_bit(d)
-        }
-    }
-
-    for ei in 0..exit_pcs.len() {
-        let epc: u64 = exit_pcs[ei].to_u64()
-        let exit_live: u64 = live_in[epc] & def_in_loop_mask
-        for pc in h_u64..=b_u64 {
-            if !visited[pc] { continue }
-            let ins: aorta.Instr = func.code[pc]
-            if is_branch_op(ins.op()) && branch_target_pc(ins) == .Some(exit_pcs[ei]) {
-                let base: u64 = pc * rc
-                for r in 0..rc {
-                    if (exit_live & reg_bit(r.to_u16())) != 0 && in_states[base + r] == RS_BOOL {
-                        return .None
-                    }
-                }
-            }
-        }
-    }
-
-    let used_regs: Vec<u16> = []
-    let max_reg_needed: u32 = 0
-    for r in 0..rc {
-        let ru16: u16 = r.to_u16()
-        if (used_mask & reg_bit(ru16)) != 0 {
-            used_regs.push(ru16)
-            if r.to_u32() > max_reg_needed {
-                max_reg_needed = r.to_u32()
-            }
-        }
-    }
-
-    .Some(OsrFpAnalysis {
-        header_pc
-        backedge_pc
-        exit_pc: primary_exit
-        exit_pcs: move exit_pcs
-        jump_targets: move jump_targets
-        visited: move visited
-        live_in: move live_in
-        live_out: move live_out
-        entry_load_regs: move entry_load_regs
-        def_in_loop_mask
-        used_regs: move used_regs
-        max_reg_needed
-    })
-}
 
 pub fn collect_osr_hot_fp_consts(
     func: aorta.BytecodeFunc,
@@ -7085,9 +5136,8 @@ priv fn emit_osr_fp_alt_series(osr: OsrFpAnalysis, pat: FpAltSeriesPat) -> aorta
     asm
 }
 
-/// Compiles a pure numeric floating-point hot loop `[header_pc..=backedge_pc]` into an unboxed
-/// ARM64 `Float64Loop` OSR function (with hoisted FP constants, zero mid-loop bailouts, and
-/// automatic 2-lane NEON `fdiv.2d` pipelining for alternating rational series).
+/// Compiles a pure floating-point hot loop `[header_pc..=backedge_pc]` into an unboxed
+/// ARM64 `Float64Loop` OSR function (backwards-compatible wrapper for pure scalar loops).
 @overflow(wrap)
 pub fn jit_compile_loop_osr_fp(
     mut pool: aorta.arm64.JitPool,
@@ -7095,41 +5145,101 @@ pub fn jit_compile_loop_osr_fp(
     header_pc: u32,
     backedge_pc: u32,
 ) -> Option<CompiledOsrLoop> needs { aorta.jit_ffi.JitMem } {
+    let empty_ic: Vec<u32> = []
+    let empty_fns: Vec<aorta.BytecodeFunc> = []
+    let cap_mask: u64 = compute_closure_captures_mask(empty_fns.view_of(), func)
+    jit_compile_loop_osr_fp_ext(
+        mut pool,
+        func,
+        header_pc,
+        backedge_pc,
+        .DenseIntArray,
+        empty_ic.view_of(),
+        aorta.NO_SHAPE,
+        .Plain,
+        cap_mask,
+    )
+}
+
+/// Extended `Float64Loop` OSR compiler supporting IEEE-754 arithmetic, exact JS 32-bit bitwise ops
+/// (`&`, `|`, `^`, `~`, `<<`, `>>`, `>>>`), numeric `TypedArray`s, dense numeric `Array`s,
+/// dense array-of-objects (`o[i].x`), and NEON alternating rational series pipelining.
+@overflow(wrap)
+pub fn jit_compile_loop_osr_fp_ext(
+    mut pool: aorta.arm64.JitPool,
+    func: aorta.BytecodeFunc,
+    header_pc: u32,
+    backedge_pc: u32,
+    arr_kind_hint: OsrArrKind,
+    ic_slots: [u32],
+    elem_expected_shape: u32,
+    elem_expected_kind: aorta.ObjKind,
+    closure_capture_mask: u64,
+) -> Option<CompiledOsrLoop> needs { aorta.jit_ffi.JitMem } {
     let arch: u32 = aorta.jit_ffi.jit_arch()
-    if arch == aorta.jit_ffi.JIT_ARCH_X86_64_SYSV {
-        return jit_x86_64_compile_loop_osr_fp(mut pool, func, header_pc, backedge_pc, false)
-    }
-    if arch == aorta.jit_ffi.JIT_ARCH_X86_64_WIN64 {
-        return jit_x86_64_compile_loop_osr_fp(mut pool, func, header_pc, backedge_pc, true)
+    if arch == aorta.jit_ffi.JIT_ARCH_X86_64_SYSV || arch == aorta.jit_ffi.JIT_ARCH_X86_64_WIN64 {
+        if arr_kind_hint != .DenseIntArray {
+            return .None
+        }
+        return jit_x86_64_compile_loop_osr_fp_with_captures(
+            mut pool,
+            func,
+            header_pc,
+            backedge_pc,
+            closure_capture_mask,
+            arch == aorta.jit_ffi.JIT_ARCH_X86_64_WIN64,
+        )
     }
     if arch != aorta.jit_ffi.JIT_ARCH_ARM64 {
         return .None
     }
-    let .Some(osr) = analyze_osr_float64_loop(func, header_pc, backedge_pc) else { return .None }
+    let has_jscvt: bool = aorta.jit_ffi.jit_arm64_has_jscvt()
+    let .Some(osr) = analyze_osr_float64_loop(
+        func,
+        header_pc,
+        backedge_pc,
+        arr_kind_hint,
+        ic_slots,
+        elem_expected_shape,
+        elem_expected_kind,
+        closure_capture_mask,
+    ) else { return .None }
 
-    if detect_fp_osr_alt_series(func, osr) is .Some(alt_pat) {
-        let asm_vec: aorta.arm64.Arm64Asm = emit_osr_fp_alt_series(osr, alt_pat)
-        let bytes_v: Vec<u8> = asm_vec.finalize() catch {
-            aorta.arm64.AsmErr { .. } => return .None
+    if !osr.has_arr_access && !osr.has_bitwise {
+        if detect_fp_osr_alt_series(func, osr) is .Some(alt_pat) {
+            let asm_vec: aorta.arm64.Arm64Asm = emit_osr_fp_alt_series(osr, alt_pat)
+            let bytes_v: Vec<u8> = asm_vec.finalize() catch {
+                aorta.arm64.AsmErr { .. } => return .None
+            }
+            let code_size_v: u32 = bytes_v.len().to_u32()
+            let entry_addr_v: u64 = pool.alloc_fn(bytes_v.view_of()) catch {
+                aorta.arm64.AsmErr { .. } => return .None
+            }
+            return .Some(CompiledOsrLoop {
+                entry_addr: entry_addr_v
+                tier: .Float64Loop
+                header_pc
+                backedge_pc
+                exit_pc: osr.exit_pc
+                arr_reg: .None
+                arr_kind: .DenseIntArray
+                has_arr_write: false
+                has_arr_len_read: false
+                obj_reg: .None
+                expected_shape: 0
+                elem_expected_shape: aorta.NO_SHAPE
+                elem_expected_kind: .Plain
+                elem_slot_ids: []
+                has_array_push: false
+                ee_guard: .None
+                used_regs: move osr.used_regs
+                code_size: code_size_v
+            })
         }
-        let code_size_v: u32 = bytes_v.len().to_u32()
-        let entry_addr_v: u64 = pool.alloc_fn(bytes_v.view_of()) catch {
-            aorta.arm64.AsmErr { .. } => return .None
-        }
-        return .Some(CompiledOsrLoop {
-            entry_addr: entry_addr_v
-            tier: .Float64Loop
-            header_pc
-            backedge_pc
-            exit_pc: osr.exit_pc
-            arr_reg: .None
-            obj_reg: .None
-            expected_shape: 0
-            has_array_push: false
-            ee_guard: .None
-            used_regs: move osr.used_regs
-            code_size: code_size_v
-        })
+    }
+
+    if osr.elem_obj_regs.len() > 7 {
+        return .None
     }
 
     let n: u64 = func.code.len()
@@ -7137,17 +5247,24 @@ pub fn jit_compile_loop_osr_fp(
     let h_u64: u64 = header_pc.to_u64()
     let b_u64: u64 = backedge_pc.to_u64()
     let end_excl: u64 = b_u64 + 1
+    let is_obj_arr: bool = osr.arr_kind == .DenseObjArray
+    let elem_stride_k: u32 = osr.elem_slot_ids.len().to_u32()
 
     let asm: aorta.arm64.Arm64Asm = aorta.arm64.Arm64Asm.with_capacity((b_u64 - h_u64 + 1) * 6 + 64)
 
-    // Hardware FP register allocation:
-    //   18 caller-saved (D6, D7, D16..D31) FIRST, then 8 callee-saved (D8..D15).
-    //   Allocate loop-carried entry regs first, then remaining used regs, then up to 8 hoisted constants!
+    // Hardware FP register allocation for numeric vregs (D6, D7, D16..D31, D8..D15)
+    // and caller-saved GP allocation (X9..X15) for `RS_ELEM_OBJ` index regs.
     let locs: Vec<RegLoc> = Vec.filled<RegLoc>(rc, RegLoc { is_hw: false, hw_reg: 0, spill_off: 0 })
+    let elem_locs: Vec<RegLoc> = Vec.filled<RegLoc>(rc, RegLoc { is_hw: false, hw_reg: 0, spill_off: 0 })
     let assigned: Vec<bool> = Vec.filled<bool>(rc, false)
     let spill_idx: Vec<u32> = Vec.filled<u32>(rc, 0)
     let next_idx: u64 = 0
     let num_spills: u32 = 0
+
+    for i in 0..osr.elem_obj_regs.len() {
+        let r: u64 = osr.elem_obj_regs[i].to_u64()
+        elem_locs[r] = RegLoc { is_hw: true, hw_reg: aorta.arm64.X9 + i.to_u32(), spill_off: 0 }
+    }
 
     for i in 0..osr.entry_load_regs.len() {
         let r: u64 = osr.entry_load_regs[i].to_u64()
@@ -7207,10 +5324,11 @@ pub fn jit_compile_loop_osr_fp(
 
     let entry_bail_raw: aorta.arm64.Label = asm.new_label()
     let entry_bail: aorta.arm64.Label = asm.new_label()
+    let bail_writeback: aorta.arm64.Label = asm.new_label()
     let restore_and_ret: aorta.arm64.Label = asm.new_label()
 
-    // --- Prologue: Bounds check regs BEFORE touching callee-saved D8..D15 ---
-    if osr.used_regs.len() > 0 {
+    // --- Prologue: Bounds check regs/arr/packed BEFORE touching callee-saved D8..D15 ---
+    if osr.used_regs.len() > 0 || osr.elem_obj_regs.len() > 0 {
         asm.cbz_x(OSR_REGS_PTR, entry_bail_raw)
         let need_regs: u32 = osr.max_reg_needed + 1
         if need_regs <= 4095 {
@@ -7219,6 +5337,22 @@ pub fn jit_compile_loop_osr_fp(
             asm.mov_imm32(GP_S0, need_regs.to_i32())
             asm.cmp_x(aorta.arm64.X1, GP_S0)
         }
+        asm.b_cond(.Lo, entry_bail_raw)
+    }
+    if osr.has_arr_access {
+        let arr_ok: aorta.arm64.Label = asm.new_label()
+        asm.cbnz_x(OSR_ARR_PTR, arr_ok)
+        asm.cbnz_x(OSR_ARR_LEN, entry_bail_raw)
+        asm.bind(arr_ok)
+        asm.mov_imm64(GP_S0, 0x7FFF_FFFF)
+        asm.cmp_x(OSR_ARR_LEN, GP_S0)
+        asm.b_cond(.Hi, entry_bail_raw)
+    }
+    if is_obj_arr {
+        asm.cbz_x(OSR_SLOTS_PTR, entry_bail_raw)
+        asm.mov_imm32(GP_S0, elem_stride_k.to_i32())
+        asm.mul_x(GP_S0, OSR_ARR_LEN, GP_S0)
+        asm.cmp_x(aorta.arm64.X5, GP_S0)
         asm.b_cond(.Lo, entry_bail_raw)
     }
 
@@ -7252,6 +5386,7 @@ pub fn jit_compile_loop_osr_fp(
 
     // --- General Unboxed Float64 OSR Loop Body ---
     let def: FpDefState = FpDefState.new(rc)
+    let bail_sites: Vec<OsrFpBailSite> = []
     let h_view: [FpHoistedConst] = hoisted.view_of()
     let locs_view: [RegLoc] = locs.view_of()
     let osr_jt_view: [bool] = osr.jump_targets.view_of()
@@ -7279,6 +5414,7 @@ pub fn jit_compile_loop_osr_fp(
         let b: u16 = ins.b()
         let c: u16 = ins.c()
         let out_m: u64 = osr.live_out[pc]
+        let in_m: u64 = osr.live_in[pc]
 
         // Peephole: FP comparison + JMP_FALSE/JMP_TRUE with dead cmp reg (+ branch-over-jump fusion).
         if is_cmp_op(op) && pc + 1 <= b_u64 && !osr.jump_targets[pc + 1] {
@@ -7332,8 +5468,12 @@ pub fn jit_compile_loop_osr_fp(
             }
         }
 
-        if op == aorta.OP_NOP {
-            // no-op
+        if op == aorta.OP_NOP || op == aorta.OP_CHECK_TDZ {
+            // no-op (TDZ verified statically initialized by forward dataflow)
+        } else if op == aorta.OP_LOAD_UNDEF || op == aorta.OP_LOAD_HOLE {
+            if a.to_u64() < rc {
+                def.before_write(mut asm, locs_view, h_view, out_m, true, a)
+            }
         } else if op == aorta.OP_LOAD_INT {
             if is_reg_live_in_mask(out_m, true, a) {
                 def.before_write(mut asm, locs_view, h_view, out_m, true, a)
@@ -7355,7 +5495,15 @@ pub fn jit_compile_loop_osr_fp(
                 def.imm_bits[a.to_u64()] = bits
             }
         } else if op == aorta.OP_MOV || op == aorta.OP_TO_NUMBER || op == aorta.OP_POS {
-            if is_reg_live_in_mask(out_m, true, a) && a != b {
+            if osr.arr_reg == .Some(b) {
+                // Handle copy tracked statically.
+            } else if osr.elem_mov_pcs[pc] {
+                if is_reg_live_in_mask(out_m, true, a) && a != b {
+                    def.has_imm[a.to_u64()] = false
+                    def.src[a.to_u64()] = -1
+                    asm.mov_w(elem_locs[a.to_u64()].hw_reg, elem_locs[b.to_u64()].hw_reg)
+                }
+            } else if assigned[a.to_u64()] && is_reg_live_in_mask(out_m, true, a) && a != b {
                 let bu: u64 = b.to_u64()
                 if def.has_imm[bu] {
                     let bits: u64 = def.imm_bits[bu]
@@ -7447,6 +5595,60 @@ pub fn jit_compile_loop_osr_fp(
                 asm.fsub_d(dd, da, d_one)
             }
             fp_commit_d(mut asm, loc_a, dd)
+        } else if is_bitwise_op(op) {
+            let (dst_r, last_pc) = try_coalesce_mov(func, osr_jt_view, osr_lo_view, true, end_excl, pc, a)
+            let lm: u64 = osr.live_out[last_pc]
+            let bail_lbl: aorta.arm64.Label = if has_jscvt {
+                entry_bail
+            } else {
+                record_osr_fp_bail(mut asm, mut bail_sites, def, in_m, pc.to_u32())
+            }
+            emit_fp_bitwise_op(mut asm, op, mut def, locs_view, h_view, b, c, dst_r, lm, true, has_jscvt, bail_lbl)
+            pc = last_pc + 1
+            continue
+        } else if op == aorta.OP_GET_ELEM {
+            let bail_lbl: aorta.arm64.Label = record_osr_fp_bail(mut asm, mut bail_sites, def, in_m, pc.to_u32())
+            let d_idx: u32 = def.read_d(mut asm, locs_view, h_view, c, FP_LOAD0)
+            emit_osr_fp_idx_guard(mut asm, d_idx, bail_lbl)
+            if is_obj_arr {
+                def.has_imm[a.to_u64()] = false
+                def.src[a.to_u64()] = -1
+                asm.mov_w(elem_locs[a.to_u64()].hw_reg, GP_LOAD0)
+            } else {
+                let (dst_r, last_pc) = try_coalesce_mov(func, osr_jt_view, osr_lo_view, true, end_excl, pc, a)
+                let lm: u64 = osr.live_out[last_pc]
+                emit_osr_fp_elem_load(mut asm, osr.arr_kind, FP_DST, GP_LOAD0, bail_lbl)
+                def.before_write(mut asm, locs_view, h_view, lm, true, dst_r)
+                fp_commit_d(mut asm, locs[dst_r.to_u64()], FP_DST)
+                pc = last_pc + 1
+                continue
+            }
+        } else if op == aorta.OP_SET_ELEM {
+            let bail_lbl: aorta.arm64.Label = record_osr_fp_bail(mut asm, mut bail_sites, def, in_m, pc.to_u32())
+            let d_idx: u32 = def.read_d(mut asm, locs_view, h_view, b, FP_LOAD0)
+            emit_osr_fp_idx_guard(mut asm, d_idx, bail_lbl)
+            let d_val: u32 = def.read_d(mut asm, locs_view, h_view, c, FP_LOAD1)
+            emit_osr_fp_elem_store(mut asm, osr.arr_kind, GP_LOAD0, d_val, has_jscvt, bail_lbl)
+        } else if op == aorta.OP_GET_PROP {
+            let (dst_r, last_pc) = try_coalesce_mov(func, osr_jt_view, osr_lo_view, true, end_excl, pc, a)
+            let lm: u64 = osr.live_out[last_pc]
+            if osr.arr_len_pcs[pc] {
+                def.before_write(mut asm, locs_view, h_view, lm, true, dst_r)
+                let loc_a: RegLoc = locs[dst_r.to_u64()]
+                let dd: u32 = fp_dst_d(loc_a, FP_DST)
+                asm.ucvtf_w_to_d(dd, OSR_ARR_LEN)
+                fp_commit_d(mut asm, loc_a, dd)
+            } else {
+                let bail_lbl: aorta.arm64.Label = record_osr_fp_bail(mut asm, mut bail_sites, def, in_m, pc.to_u32())
+                let ord: u32 = osr.elem_ic_ord[c.to_u64()]
+                let r_idx: u32 = elem_locs[b.to_u64()].hw_reg
+                emit_osr_packed_slot_load(mut asm, r_idx, elem_stride_k, ord)
+                emit_unbox_val_to_f64(mut asm, FP_DST, GP_DST, bail_lbl)
+                def.before_write(mut asm, locs_view, h_view, lm, true, dst_r)
+                fp_commit_d(mut asm, locs[dst_r.to_u64()], FP_DST)
+            }
+            pc = last_pc + 1
+            continue
         } else if is_cmp_op(op) {
             let db: u32 = def.read_d(mut asm, locs_view, h_view, b, FP_LOAD0)
             let dc: u32 = def.read_d(mut asm, locs_view, h_view, c, FP_LOAD1)
@@ -7590,7 +5792,7 @@ pub fn jit_compile_loop_osr_fp(
             }
         }
         asm.mov_imm64(aorta.arm64.X0, epc.to_u64())
-        if ei + 1 < osr.exit_pcs.len() {
+        if ei + 1 < osr.exit_pcs.len() || bail_sites.len() > 0 {
             asm.b(restore_and_ret)
         }
     }
@@ -7604,6 +5806,74 @@ pub fn jit_compile_loop_osr_fp(
         asm.add_sp(frame_size)
     }
     asm.ret()
+
+    // --- Cold Per-PC Mid-Loop Bailout Stubs ---
+    if bail_sites.len() > 0 {
+        for bi in 0..bail_sites.len() {
+            let bs: OsrFpBailSite = bail_sites[bi]
+            let el_mask: u64 = osr.elem_live_in[bs.pc.to_u64()]
+            let arr_mask: u64 = osr.arr_live_in[bs.pc.to_u64()]
+            let handle_mask: u64 = el_mask | arr_mask
+            asm.bind(bs.label)
+            for di in 0..bs.deferred_regs.len() {
+                let dr: u16 = bs.deferred_regs[di]
+                if (handle_mask & reg_bit(dr)) != 0 { continue }
+                if bs.deferred_is_imm[di] {
+                    let loc_d: RegLoc = locs[dr.to_u64()]
+                    let dd: u32 = emit_load_fp_bits(mut asm, h_view, bs.deferred_imm_bits[di], FP_LOAD0)
+                    fp_commit_d(mut asm, loc_d, dd)
+                } else {
+                    let sr: u16 = bs.deferred_srcs[di]
+                    let ds: u32 = fp_load_d(mut asm, locs[sr.to_u64()], FP_LOAD0)
+                    fp_commit_d(mut asm, locs[dr.to_u64()], ds)
+                }
+            }
+            if handle_mask != 0 {
+                // Inline writeback for sites with live `RS_ELEM_OBJ` / `RS_ARR` regs so reloaded handles are never overwritten.
+                for i in 0..osr.used_regs.len() {
+                    let r: u16 = osr.used_regs[i]
+                    if ((osr.def_in_loop_mask & (~handle_mask)) & reg_bit(r)) != 0 {
+                        let dv: u32 = fp_load_d(mut asm, locs[r.to_u64()], FP_LOAD0)
+                        emit_box_f64_to_val_inline(mut asm, GP_DST, dv)
+                        asm.str_x(GP_DST, OSR_REGS_PTR, r.to_u32() * 8)
+                    }
+                }
+                for ei in 0..osr.elem_obj_regs.len() {
+                    let er: u16 = osr.elem_obj_regs[ei]
+                    if (el_mask & reg_bit(er)) != 0 {
+                        emit_osr_elem_obj_bail_reload(mut asm, elem_locs[er.to_u64()].hw_reg, er)
+                    }
+                }
+                if arr_mask != 0 {
+                    if osr.arr_reg is .Some(ar) {
+                        asm.ldr_x(GP_DST, OSR_REGS_PTR, ar.to_u32() * 8)
+                        for r in 0..func.reg_count {
+                            if (arr_mask & reg_bit(r)) != 0 {
+                                asm.str_x(GP_DST, OSR_REGS_PTR, r.to_u32() * 8)
+                            }
+                        }
+                    }
+                }
+                asm.mov_imm64(aorta.arm64.X0, JIT_OSR_BAILOUT_FLAG | bs.pc.to_u64())
+                asm.b(restore_and_ret)
+            } else {
+                asm.mov_imm64(GP_S2, JIT_OSR_BAILOUT_FLAG | bs.pc.to_u64())
+                asm.b(bail_writeback)
+            }
+        }
+
+        asm.bind(bail_writeback)
+        for i in 0..osr.used_regs.len() {
+            let r: u16 = osr.used_regs[i]
+            if (osr.def_in_loop_mask & reg_bit(r)) != 0 {
+                let dv: u32 = fp_load_d(mut asm, locs[r.to_u64()], FP_LOAD0)
+                emit_box_f64_to_val_inline(mut asm, GP_DST, dv)
+                asm.str_x(GP_DST, OSR_REGS_PTR, r.to_u32() * 8)
+            }
+        }
+        asm.mov_x(aorta.arm64.X0, GP_S2)
+        asm.b(restore_and_ret)
+    }
 
     // --- Entry Bailouts (zero mutations!) ---
     asm.bind(entry_bail)
@@ -7628,9 +5898,15 @@ pub fn jit_compile_loop_osr_fp(
         header_pc
         backedge_pc
         exit_pc: osr.exit_pc
-        arr_reg: .None
+        arr_reg: osr.arr_reg
+        arr_kind: osr.arr_kind
+        has_arr_write: osr.has_arr_write
+        has_arr_len_read: osr.has_arr_len_read
         obj_reg: .None
         expected_shape: 0
+        elem_expected_shape: osr.elem_expected_shape
+        elem_expected_kind: osr.elem_expected_kind
+        elem_slot_ids: move osr.elem_slot_ids
         has_array_push: false
         ee_guard: .None
         used_regs: move osr.used_regs
@@ -7944,6 +6220,8 @@ pub fn jit_compile_loop_osr_ext(
         return .None
     }
     let empty_u16: Vec<u16> = []
+    let empty_fns: Vec<aorta.BytecodeFunc> = []
+    let cap_mask: u64 = compute_closure_captures_mask(empty_fns.view_of(), func)
     jit_compile_loop_osr_full(
         mut pool,
         func,
@@ -7952,6 +6230,9 @@ pub fn jit_compile_loop_osr_ext(
         ic_slots,
         expected_shape,
         push_str_id,
+        .DenseIntArray,
+        aorta.NO_SHAPE,
+        .Plain,
         false,
         aorta.STR_EMPTY,
         aorta.STR_EMPTY,
@@ -7959,6 +6240,78 @@ pub fn jit_compile_loop_osr_ext(
         0,
         func,
         empty_u16.view_of(),
+        cap_mask,
+    )
+}
+
+/// Arch-neutral typed OSR loop compiler supporting `DenseIntArray`, numeric `TypedArray`s,
+/// `DenseObjArray` (`o[i].x`), bitwise/overflowing `Float64Loop`, and `Array.prototype.push`.
+@overflow(wrap)
+pub fn jit_compile_loop_osr_typed(
+    mut pool: aorta.arm64.JitPool,
+    func: aorta.BytecodeFunc,
+    header_pc: u32,
+    backedge_pc: u32,
+    ic_slots: [u32],
+    expected_shape: u32,
+    push_str_id: u32,
+    arr_kind_hint: OsrArrKind,
+    elem_expected_shape: u32,
+    elem_expected_kind: aorta.ObjKind,
+    force_fp: bool,
+    closure_capture_mask: u64,
+) -> Option<CompiledOsrLoop> needs { aorta.jit_ffi.JitMem } {
+    let arch: u32 = aorta.jit_ffi.jit_arch()
+    if arch == aorta.jit_ffi.JIT_ARCH_X86_64_SYSV || arch == aorta.jit_ffi.JIT_ARCH_X86_64_WIN64 {
+        if arr_kind_hint != .DenseIntArray {
+            return .None
+        }
+        let is_win64: bool = arch == aorta.jit_ffi.JIT_ARCH_X86_64_WIN64
+        if force_fp {
+            return jit_x86_64_compile_loop_osr_fp_with_captures(
+                mut pool, func, header_pc, backedge_pc, closure_capture_mask, is_win64,
+            )
+        }
+        return jit_x86_64_compile_loop_osr_ext_with_captures(
+            mut pool, func, header_pc, backedge_pc, ic_slots, expected_shape, push_str_id, closure_capture_mask, is_win64,
+        )
+    }
+    if arch != aorta.jit_ffi.JIT_ARCH_ARM64 {
+        return .None
+    }
+    if force_fp || osr_arr_kind_is_fp_ta(arr_kind_hint) {
+        return jit_compile_loop_osr_fp_ext(
+            mut pool,
+            func,
+            header_pc,
+            backedge_pc,
+            arr_kind_hint,
+            ic_slots,
+            elem_expected_shape,
+            elem_expected_kind,
+            closure_capture_mask,
+        )
+    }
+    let empty_u16: Vec<u16> = []
+    jit_compile_loop_osr_full(
+        mut pool,
+        func,
+        header_pc,
+        backedge_pc,
+        ic_slots,
+        expected_shape,
+        push_str_id,
+        arr_kind_hint,
+        elem_expected_shape,
+        elem_expected_kind,
+        false,
+        aorta.STR_EMPTY,
+        aorta.STR_EMPTY,
+        aorta.NO_OBJ,
+        0,
+        func,
+        empty_u16.view_of(),
+        closure_capture_mask,
     )
 }
 
@@ -7976,16 +6329,17 @@ pub fn jit_compile_loop_osr_ee(
     listener_func_idx: u32,
     listener_fn: aorta.BytecodeFunc,
     upval_caller_regs: [u16],
+    closure_capture_mask: u64,
 ) -> Option<CompiledOsrLoop> needs { aorta.jit_ffi.JitMem } {
     let arch: u32 = aorta.jit_ffi.jit_arch()
     if arch == aorta.jit_ffi.JIT_ARCH_X86_64_SYSV {
         return jit_x86_64_compile_loop_osr_ee(
-            mut pool, func, header_pc, backedge_pc, emit_str_id, ev_str_id, listener_oid, listener_func_idx, listener_fn, upval_caller_regs, false,
+            mut pool, func, header_pc, backedge_pc, emit_str_id, ev_str_id, listener_oid, listener_func_idx, listener_fn, upval_caller_regs, closure_capture_mask, false,
         )
     }
     if arch == aorta.jit_ffi.JIT_ARCH_X86_64_WIN64 {
         return jit_x86_64_compile_loop_osr_ee(
-            mut pool, func, header_pc, backedge_pc, emit_str_id, ev_str_id, listener_oid, listener_func_idx, listener_fn, upval_caller_regs, true,
+            mut pool, func, header_pc, backedge_pc, emit_str_id, ev_str_id, listener_oid, listener_func_idx, listener_fn, upval_caller_regs, closure_capture_mask, true,
         )
     }
     if arch != aorta.jit_ffi.JIT_ARCH_ARM64 {
@@ -8000,6 +6354,9 @@ pub fn jit_compile_loop_osr_ee(
         empty_ic.view_of(),
         0,
         aorta.STR_EMPTY,
+        .DenseIntArray,
+        aorta.NO_SHAPE,
+        .Plain,
         true,
         emit_str_id,
         ev_str_id,
@@ -8007,6 +6364,7 @@ pub fn jit_compile_loop_osr_ee(
         listener_func_idx,
         listener_fn,
         upval_caller_regs,
+        closure_capture_mask,
     )
 }
 
@@ -8040,6 +6398,7 @@ pub struct OsrArrLoopPat {
 pub fn match_osr_array_loop(
     func: aorta.BytecodeFunc,
     arr_reg: Option<u16>,
+    arr_kind: OsrArrKind,
     obj_reg: Option<u16>,
     visited: [bool],
     jump_targets: [bool],
@@ -8051,6 +6410,10 @@ pub fn match_osr_array_loop(
     end_excl: u64,
     loop_hdr_pc: u64,
 ) -> Option<OsrArrLoopPat> {
+    let is_byte_ta: bool = arr_kind == .TypedArray(.Uint8) || arr_kind == .TypedArray(.Int8)
+    if arr_kind != .DenseIntArray && !is_byte_ta {
+        return .None
+    }
     // Locate backedge targeting `loop_hdr_pc`.
     let be_pc_opt: Option<u64> = .None
     for k in (loop_hdr_pc + 1)..end_excl {
@@ -8125,7 +6488,15 @@ pub fn match_osr_array_loop(
         let b: u16 = ins.b()
         let c: u16 = ins.c()
 
-        if op == aorta.OP_NOP {
+        if op == aorta.OP_NOP || op == aorta.OP_CHECK_TDZ {
+            p += 1
+            continue
+        }
+        if op == aorta.OP_LOAD_UNDEF || op == aorta.OP_LOAD_HOLE {
+            if a == idx_reg || a == limit_reg { return .None }
+            def.has_imm[a.to_u64()] = false
+            def.src[a.to_u64()] = -1
+            modified_mask = modified_mask | reg_bit(a)
             p += 1
             continue
         }
@@ -8300,10 +6671,12 @@ pub fn match_osr_array_loop(
     if !saw_update { return .None }
     let final_kind: OsrArrLoopKind = if update_is_stride {
         if mut_kind != .ConstStoreStep1 { return .None }
-        if find_hoisted_boxed(hb_view, const_val).is_none() { return .None }
+        if !is_byte_ta && find_hoisted_boxed(hb_view, const_val).is_none() { return .None }
         aux_reg = stride_reg
         .ConstStoreStride
     } else {
+        if is_byte_ta && mut_kind == .LinearFillStep1 { return .None }
+        if arr_kind == .TypedArray(.Int8) && mut_kind == .SumElemsStep1 { return .None }
         mut_kind
     }
 
@@ -8351,6 +6724,7 @@ pub fn match_osr_array_loop(
 priv fn emit_osr_array_loop_fast(
     mut asm: aorta.arm64.Arm64Asm,
     pat: OsrArrLoopPat,
+    arr_kind: OsrArrKind,
     locs: [RegLoc],
     hb_view: [OsrHoistedBoxed],
     exit_lbl: aorta.arm64.Label,
@@ -8358,6 +6732,7 @@ priv fn emit_osr_array_loop_fast(
     let scalar_fb: aorta.arm64.Label = asm.new_label()
     let r_idx: u32 = locs[pat.idx_reg.to_u64()].hw_reg
     let r_lim: u32 = locs[pat.limit_reg.to_u64()].hw_reg
+    let is_byte_ta: bool = arr_kind == .TypedArray(.Uint8) || arr_kind == .TypedArray(.Int8)
 
     // Fast 0-iteration exit check.
     asm.cmp_w(r_idx, r_lim)
@@ -8383,9 +6758,45 @@ priv fn emit_osr_array_loop_fast(
         asm.cmp_w(GP_S0, GP_S1)
         asm.b_cond(.Gt, scalar_fb)
 
-        // count = eff_limit - idx + 1; ptr = OSR_ARR_PTR + uxtw(idx) << 3
         asm.sub_w(GP_LOAD0, GP_S0, r_idx)
         asm.add_w_imm(GP_LOAD0, GP_LOAD0, 1)
+
+        if is_byte_ta {
+            asm.uxtw(GP_DST, r_idx)
+            asm.add_x(GP_DST, OSR_ARR_PTR, GP_DST)
+            let b8: u64 = (pat.const_val.to_u32() & 0xFF).to_u64()
+            let rep8: u64 = b8 | (b8 << 8) | (b8 << 16) | (b8 << 24) | (b8 << 32) | (b8 << 40) | (b8 << 48) | (b8 << 56)
+            asm.mov_imm64(GP_LOAD1, rep8)
+
+            asm.subs_w_imm(GP_LOAD0, GP_LOAD0, 32)
+            asm.b_cond(.Lt, tail_chk)
+
+            asm.bind(loop4)
+            arm64_stp_x_post(mut asm, GP_LOAD1, GP_LOAD1, GP_DST, 16)
+            arm64_stp_x_post(mut asm, GP_LOAD1, GP_LOAD1, GP_DST, 16)
+            asm.subs_w_imm(GP_LOAD0, GP_LOAD0, 32)
+            asm.b_cond(.Ge, loop4)
+
+            asm.bind(tail_chk)
+            asm.adds_w_imm(GP_LOAD0, GP_LOAD0, 32)
+            asm.b_cond(.Eq, fast_done)
+
+            asm.bind(tail1)
+            asm.strb_imm(GP_LOAD1, GP_DST, 0)
+            asm.add_x_imm(GP_DST, GP_DST, 1)
+            asm.subs_w_imm(GP_LOAD0, GP_LOAD0, 1)
+            asm.b_cond(.Ne, tail1)
+
+            asm.bind(fast_done)
+            if pat.idx_live_after {
+                asm.add_w_imm(r_idx, GP_S0, 1)
+            }
+            asm.b(exit_lbl)
+            asm.bind(scalar_fb)
+            return
+        }
+
+        // count = eff_limit - idx + 1; ptr = OSR_ARR_PTR + uxtw(idx) << 3
         arm64_add_x_uxtw_lsl3(mut asm, GP_DST, OSR_ARR_PTR, r_idx)
 
         let r_val: u32 = if find_hoisted_boxed(hb_view, pat.const_val) is .Some(hr) {
@@ -8425,13 +6836,87 @@ priv fn emit_osr_array_loop_fast(
 
     if pat.kind == .ConstStoreStride {
         let r_step: u32 = locs[pat.aux_reg.to_u64()].hw_reg
+        let stride4_loop: aorta.arm64.Label = asm.new_label()
+        let tail_loop: aorta.arm64.Label = asm.new_label()
+        let fast_done: aorta.arm64.Label = asm.new_label()
+
+        if is_byte_ta {
+            // 4x unrolled byte-strided prime-marking loop for `Uint8Array` / `Int8Array`!
+            asm.cmp_w_imm(r_step, 0)
+            asm.b_cond(.Le, scalar_fb)
+            asm.cmp_w_imm(r_idx, 0)
+            asm.b_cond(.Lt, scalar_fb)
+            if pat.is_le {
+                asm.mov_w(GP_S1, r_lim)
+            } else {
+                asm.subs_w_imm(GP_S1, r_lim, 1)
+                asm.b_cond(.Vs, scalar_fb)
+            }
+            asm.cmp_w(GP_S1, OSR_ARR_LEN)
+            asm.b_cond(.Hs, scalar_fb)
+            asm.sxtw(GP_DST, GP_S1)
+            asm.sxtw(GP_LOAD0, r_step)
+            asm.add_x(GP_DST, GP_DST, GP_LOAD0)
+            asm.mov_imm64(GP_S2, 0x7FFF_FFFF)
+            asm.cmp_x(GP_DST, GP_S2)
+            asm.b_cond(.Gt, scalar_fb)
+
+            // X5=ptr, X17=ptr_end, X6=stride, X7=stride*2, X8=stride*3, X16=ptr_limit4
+            asm.uxtw(GP_DST, r_idx)
+            asm.add_x(GP_DST, OSR_ARR_PTR, GP_DST)
+            asm.uxtw(GP_S2, GP_S1)
+            asm.add_x(GP_S2, OSR_ARR_PTR, GP_S2)
+            asm.lsl_x_imm(GP_LOAD1, GP_LOAD0, 1)
+            asm.add_x(GP_S0, GP_LOAD0, GP_LOAD1)
+
+            let byte_v: u32 = pat.const_val.to_u32() & 0xFF
+            let r_bval: u32 = if byte_v == 0 {
+                aorta.arm64.XZR
+            } else {
+                asm.movz_x(OSR_TAG_INT32, byte_v, 0)
+                OSR_TAG_INT32
+            }
+
+            asm.sub_x(GP_S1, GP_S2, GP_DST)
+            asm.cmp_x(GP_S1, GP_S0)
+            asm.b_cond(.Lo, tail_loop)
+            asm.sub_x(GP_S1, GP_S2, GP_S0)
+
+            asm.bind(stride4_loop)
+            asm.strb_imm(r_bval, GP_DST, 0)
+            asm.strb_reg(r_bval, GP_DST, GP_LOAD0)
+            asm.strb_reg(r_bval, GP_DST, GP_LOAD1)
+            asm.strb_reg(r_bval, GP_DST, GP_S0)
+            arm64_add_x_lsl(mut asm, GP_DST, GP_DST, GP_LOAD0, 2)
+            asm.cmp_x(GP_DST, GP_S1)
+            asm.b_cond(.Ls, stride4_loop)
+
+            asm.cmp_x(GP_DST, GP_S2)
+            asm.b_cond(.Hi, fast_done)
+
+            asm.bind(tail_loop)
+            asm.strb_imm(r_bval, GP_DST, 0)
+            asm.add_x(GP_DST, GP_DST, GP_LOAD0)
+            asm.cmp_x(GP_DST, GP_S2)
+            asm.b_cond(.Ls, tail_loop)
+
+            asm.bind(fast_done)
+            if byte_v != 0 {
+                asm.movz_x(OSR_TAG_INT32, 0xFFF9, 0)
+            }
+            if pat.idx_live_after {
+                asm.sub_x(GP_DST, GP_DST, OSR_ARR_PTR)
+                asm.mov_w(r_idx, GP_DST)
+            }
+            asm.b(exit_lbl)
+            asm.bind(scalar_fb)
+            return
+        }
+
         let .Some(r_val) = find_hoisted_boxed(hb_view, pat.const_val) else {
             asm.bind(scalar_fb)
             return
         }
-        let stride4_loop: aorta.arm64.Label = asm.new_label()
-        let tail_loop: aorta.arm64.Label = asm.new_label()
-        let fast_done: aorta.arm64.Label = asm.new_label()
 
         // Guard: step > 0, idx >= 0, eff_limit < arr_len, eff_limit + step <= 0x7FFF_FFFF.
         asm.cmp_w_imm(r_step, 0)
@@ -8586,6 +7071,37 @@ priv fn emit_osr_array_loop_fast(
         asm.add_w_imm(GP_LOAD0, GP_LOAD0, 1)
         asm.subs_w_imm(GP_LOAD0, GP_LOAD0, 4)
         asm.b_cond(.Lt, scalar_fb)
+
+        if is_byte_ta {
+            asm.uxtw(GP_DST, r_idx)
+            asm.add_x(GP_DST, OSR_ARR_PTR, GP_DST)
+
+            asm.bind(sum4_loop)
+            asm.ldrb_imm(GP_LOAD1, GP_DST, 0)
+            asm.ldrb_imm(GP_S0, GP_DST, 1)
+            asm.ldrb_imm(GP_S1, GP_DST, 2)
+            asm.ldrb_imm(GP_S2, GP_DST, 3)
+            asm.add_w(GP_LOAD1, GP_LOAD1, GP_S0)
+            asm.add_w(GP_S1, GP_S1, GP_S2)
+            asm.add_w(GP_LOAD1, GP_LOAD1, GP_S1)
+            if pat.sum_wrapping {
+                asm.add_w(r_sum, r_sum, GP_LOAD1)
+            } else {
+                asm.adds_w(GP_S0, r_sum, GP_LOAD1)
+                asm.b_cond(.Vs, sync_idx)
+                asm.mov_w(r_sum, GP_S0)
+            }
+            asm.add_x_imm(GP_DST, GP_DST, 4)
+            asm.subs_w_imm(GP_LOAD0, GP_LOAD0, 4)
+            asm.b_cond(.Ge, sum4_loop)
+
+            asm.bind(sync_idx)
+            asm.sub_x(GP_DST, GP_DST, OSR_ARR_PTR)
+            asm.mov_w(r_idx, GP_DST)
+            asm.bind(scalar_fb)
+            return
+        }
+
         arm64_add_x_uxtw_lsl3(mut asm, GP_DST, OSR_ARR_PTR, r_idx)
 
         asm.bind(sum4_loop)
@@ -8655,6 +7171,9 @@ priv fn jit_compile_loop_osr_full(
     ic_slots: [u32],
     expected_shape: u32,
     push_str_id: u32,
+    arr_kind_hint: OsrArrKind,
+    elem_expected_shape: u32,
+    elem_expected_kind: aorta.ObjKind,
     has_ee: bool,
     ee_emit_str_id: u32,
     ee_ev_str_id: u32,
@@ -8662,6 +7181,7 @@ priv fn jit_compile_loop_osr_full(
     ee_listener_func_idx: u32,
     ee_listener_fn: aorta.BytecodeFunc,
     ee_upval_caller_regs: [u16],
+    closure_capture_mask: u64,
 ) -> Option<CompiledOsrLoop> needs { aorta.jit_ffi.JitMem } {
     let n_pre: u64 = func.code.len()
     let h_pre: u64 = header_pc.to_u64()
@@ -8696,8 +7216,18 @@ priv fn jit_compile_loop_osr_full(
             }
         }
     }
-    if !has_mem_or_call && (has_f64_const || (has_div && !has_bitwise)) {
-        if jit_compile_loop_osr_fp(mut pool, func, header_pc, backedge_pc) is .Some(fp_osr) {
+    if !has_ee && (has_f64_const || (!has_mem_or_call && has_div && !has_bitwise)) {
+        if jit_compile_loop_osr_fp_ext(
+            mut pool,
+            func,
+            header_pc,
+            backedge_pc,
+            arr_kind_hint,
+            ic_slots,
+            elem_expected_shape,
+            elem_expected_kind,
+            closure_capture_mask,
+        ) is .Some(fp_osr) {
             return .Some(move fp_osr)
         }
     }
@@ -8708,6 +7238,9 @@ priv fn jit_compile_loop_osr_full(
         backedge_pc,
         ic_slots,
         push_str_id,
+        arr_kind_hint,
+        elem_expected_shape,
+        elem_expected_kind,
         has_ee,
         ee_emit_str_id,
         ee_ev_str_id,
@@ -8715,13 +7248,27 @@ priv fn jit_compile_loop_osr_full(
         ee_listener_func_idx,
         ee_listener_fn,
         ee_upval_caller_regs,
+        closure_capture_mask,
     )
     let .Some(osr) = osr_opt else {
-        if !has_mem_or_call {
-            return jit_compile_loop_osr_fp(mut pool, func, header_pc, backedge_pc)
+        if !has_ee {
+            return jit_compile_loop_osr_fp_ext(
+                mut pool,
+                func,
+                header_pc,
+                backedge_pc,
+                arr_kind_hint,
+                ic_slots,
+                elem_expected_shape,
+                elem_expected_kind,
+                closure_capture_mask,
+            )
         }
         return .None
     }
+
+    let is_obj_arr: bool = osr.arr_kind == .DenseObjArray
+    let elem_stride_k: u32 = osr.elem_slot_ids.len().to_u32()
 
     let n: u64 = func.code.len()
     let rc: u64 = func.reg_count.to_u64()
@@ -8806,10 +7353,8 @@ priv fn jit_compile_loop_osr_full(
     }
 
     // Pass 2.5: hoist frequent boxed `Val.int32(imm)` constants used by `OP_SET_ELEM` BEFORE temp regs!
-    // Doing this before Pass 3 guarantees nested loops like Sieve (`flags[j] = 0`) always get a hoisted
-    // caller-saved register so 4x strided unrolling fires with zero stack spill.
     let hoisted_boxed: Vec<OsrHoistedBoxed> = []
-    if osr.has_arr_access {
+    if osr.has_arr_access && osr.arr_kind == .DenseIntArray {
         for p in h_u64..=b_u64 {
             if hoisted_boxed.len() >= 2 { break }
             if !osr.visited[p] { continue }
@@ -8901,6 +7446,7 @@ priv fn jit_compile_loop_osr_full(
     let entry_bail_raw: aorta.arm64.Label = asm.new_label()
     let entry_bail: aorta.arm64.Label = asm.new_label()
     let bail_writeback: aorta.arm64.Label = asm.new_label()
+    let bail_writeback_slots: aorta.arm64.Label = asm.new_label()
     let restore_and_ret: aorta.arm64.Label = asm.new_label()
 
     // --- OSR Prologue: Bounds/Null Checks BEFORE touching callee-saved regs ---
@@ -8926,7 +7472,13 @@ priv fn jit_compile_loop_osr_full(
         asm.cmp_x(OSR_ARR_LEN, GP_S0)
         asm.b_cond(.Hi, entry_bail_raw)
     }
-    if osr.has_obj_access || osr.has_array_push {
+    if is_obj_arr {
+        asm.cbz_x(OSR_SLOTS_PTR, entry_bail_raw)
+        asm.mov_imm32(GP_S0, elem_stride_k.to_i32())
+        asm.mul_x(GP_S0, OSR_ARR_LEN, GP_S0)
+        asm.cmp_x(aorta.arm64.X5, GP_S0)
+        asm.b_cond(.Lo, entry_bail_raw)
+    } else if osr.has_obj_access || osr.has_array_push {
         asm.cbz_x(OSR_SLOTS_PTR, entry_bail_raw)
         let need_slots: u32 = if osr.has_obj_access { osr.max_slot_needed + 1 } else { 1 }
         if need_slots <= 4095 {
@@ -9011,10 +7563,11 @@ priv fn jit_compile_loop_osr_full(
         asm.bind(pc_labels[pc])
 
         // Peephole 0: 4x unrolled array loops (`flags[i]=1`, `flags[j]=0` strided, `arr[i]=(i+r)|0`, `sum+=arr[i]`)!
-        if osr.jump_targets[pc] && osr.has_arr_access && !osr.has_array_push && !has_ee_plan {
+        if osr.jump_targets[pc] && osr.has_arr_access && !osr.has_array_push && !has_ee_plan && !is_obj_arr {
             if match_osr_array_loop(
                 func,
                 osr.arr_reg,
+                osr.arr_kind,
                 osr.obj_reg,
                 osr.visited.view_of(),
                 osr_jt_view,
@@ -9029,7 +7582,7 @@ priv fn jit_compile_loop_osr_full(
                 let arr_exit_lbl: aorta.arm64.Label = osr_target_label(
                     header_pc, backedge_pc, arr_pat.exit_pc.to_u32(), pc_labels.view_of(), osr.exit_pcs.view_of(), exit_labels.view_of(),
                 )
-                emit_osr_array_loop_fast(mut asm, arr_pat, locs_view, hb_view, arr_exit_lbl)
+                emit_osr_array_loop_fast(mut asm, arr_pat, osr.arr_kind, locs_view, hb_view, arr_exit_lbl)
             }
         }
 
@@ -9141,8 +7694,8 @@ priv fn jit_compile_loop_osr_full(
             continue
         }
 
-        // Peephole 2: `GET_ELEM r_v, arr, idx; JMP_FALSE/JMP_TRUE r_v, target` with dead `r_v` (e.g. `if (flags[i])`)!
-        if op == aorta.OP_GET_ELEM && pc + 1 <= b_u64 && !osr.jump_targets[pc + 1] {
+        // Peephole 2: `GET_ELEM r_v, arr, idx; [NOT r_t, r_v;] JMP_FALSE/JMP_TRUE r, target` (e.g. `if (flags[i])` / `if (!flags[i])`)!
+        if op == aorta.OP_GET_ELEM && !is_obj_arr && pc + 1 <= b_u64 && !osr.jump_targets[pc + 1] {
             let ins1: aorta.Instr = func.code[pc + 1]
             let op1: u8 = ins1.op()
             if (op1 == aorta.OP_JMP_FALSE || op1 == aorta.OP_JMP_TRUE)
@@ -9164,8 +7717,7 @@ priv fn jit_compile_loop_osr_full(
                 }
                 asm.cmp_w(r_idx, OSR_ARR_LEN)
                 asm.b_cond(.Hs, bail_lbl)
-                asm.ldr_x_reg_lsl3(GP_DST, OSR_ARR_PTR, r_idx)
-                emit_guard_int32_fast(mut asm, GP_DST, OSR_TAG_INT32, bail_lbl)
+                emit_osr_int_elem_load(mut asm, osr.arr_kind, r_idx, bail_lbl)
                 let t: u32 = ins1.imm().to_u32()
                 let t_lbl: aorta.arm64.Label = osr_target_label(header_pc, backedge_pc, t, pc_labels.view_of(), osr.exit_pcs.view_of(), exit_labels.view_of())
                 if op1 == aorta.OP_JMP_FALSE {
@@ -9175,6 +7727,46 @@ priv fn jit_compile_loop_osr_full(
                 }
                 pc += 2
                 continue
+            }
+            if op1 == aorta.OP_NOT
+                && ins1.b() == a
+                && pc + 2 <= b_u64
+                && !osr.jump_targets[pc + 2]
+            {
+                let ins2: aorta.Instr = func.code[pc + 2]
+                let op2: u8 = ins2.op()
+                if (op2 == aorta.OP_JMP_FALSE || op2 == aorta.OP_JMP_TRUE)
+                    && ins2.a() == ins1.a()
+                    && !is_reg_live_in_mask(osr.live_out[pc + 2], true, a)
+                    && !is_reg_live_in_mask(osr.live_out[pc + 2], true, ins1.a())
+                {
+                    let bail_lbl: aorta.arm64.Label = record_osr_bail(mut asm, mut bail_sites, def, in_m, pc.to_u32(), .None, .None)
+                    if def.hw_src[c.to_u64()] >= 0 {
+                        def.materialize(mut asm, locs_view, c.to_u64())
+                    }
+                    let idx_imm: Option<i32> = def.get_imm(c)
+                    let idx_reg: u16 = def.resolve_vreg(c)
+                    def.flush_live(mut asm, locs_view, osr.live_out[pc + 2], true)
+                    let r_idx: u32 = if idx_imm is .Some(iv) {
+                        asm.mov_imm32(GP_LOAD0, iv)
+                        GP_LOAD0
+                    } else {
+                        gp_load_w(mut asm, locs[idx_reg.to_u64()], GP_LOAD0)
+                    }
+                    asm.cmp_w(r_idx, OSR_ARR_LEN)
+                    asm.b_cond(.Hs, bail_lbl)
+                    emit_osr_int_elem_load(mut asm, osr.arr_kind, r_idx, bail_lbl)
+                    let t: u32 = ins2.imm().to_u32()
+                    let t_lbl: aorta.arm64.Label = osr_target_label(header_pc, backedge_pc, t, pc_labels.view_of(), osr.exit_pcs.view_of(), exit_labels.view_of())
+                    // NOT inverts JMP_FALSE -> cbnz, JMP_TRUE -> cbz!
+                    if op2 == aorta.OP_JMP_FALSE {
+                        asm.cbnz_w(GP_DST, t_lbl)
+                    } else {
+                        asm.cbz_w(GP_DST, t_lbl)
+                    }
+                    pc += 3
+                    continue
+                }
             }
         }
 
@@ -9207,8 +7799,12 @@ priv fn jit_compile_loop_osr_full(
             }
         }
 
-        if op == aorta.OP_NOP {
-            // no-op
+        if op == aorta.OP_NOP || op == aorta.OP_CHECK_TDZ {
+            // no-op (TDZ verified statically initialized by forward dataflow)
+        } else if op == aorta.OP_LOAD_UNDEF || op == aorta.OP_LOAD_HOLE {
+            if a.to_u64() < rc {
+                def.before_write(mut asm, locs_view, out_m, true, a)
+            }
         } else if op == aorta.OP_LOAD_INT {
             if is_reg_live_in_mask(out_m, true, a) {
                 def.before_write(mut asm, locs_view, out_m, true, a)
@@ -9544,10 +8140,14 @@ priv fn jit_compile_loop_osr_full(
             let r_idx: u32 = def.read_w(mut asm, locs_view, c, GP_LOAD0)
             asm.cmp_w(r_idx, OSR_ARR_LEN)
             asm.b_cond(.Hs, bail_lbl)
-            asm.ldr_x_reg_lsl3(GP_DST, OSR_ARR_PTR, r_idx)
-            emit_guard_int32_fast(mut asm, GP_DST, OSR_TAG_INT32, bail_lbl)
-            def.before_write(mut asm, locs_view, lm, true, dst_r)
-            gp_commit_w(mut asm, locs[dst_r.to_u64()], GP_DST)
+            if is_obj_arr {
+                def.before_write(mut asm, locs_view, lm, true, dst_r)
+                gp_commit_w(mut asm, locs[dst_r.to_u64()], r_idx)
+            } else {
+                emit_osr_int_elem_load(mut asm, osr.arr_kind, r_idx, bail_lbl)
+                def.before_write(mut asm, locs_view, lm, true, dst_r)
+                gp_commit_w(mut asm, locs[dst_r.to_u64()], GP_DST)
+            }
             pc = last_pc + 1
             continue
         } else if op == aorta.OP_SET_ELEM {
@@ -9555,18 +8155,13 @@ priv fn jit_compile_loop_osr_full(
             let r_idx: u32 = def.read_w(mut asm, locs_view, b, GP_LOAD0)
             asm.cmp_w(r_idx, OSR_ARR_LEN)
             asm.b_cond(.Hs, bail_lbl)
-            if def.get_imm(c) is .Some(cv) {
-                if find_hoisted_boxed(hb_view, cv) is .Some(hr_boxed) {
-                    asm.str_x_reg_lsl3(hr_boxed, OSR_ARR_PTR, r_idx)
-                } else {
-                    emit_box_const_int32(mut asm, GP_S0, cv)
-                    asm.str_x_reg_lsl3(GP_S0, OSR_ARR_PTR, r_idx)
-                }
+            let imm_c: Option<i32> = def.get_imm(c)
+            let r_val: u32 = if imm_c.is_none() {
+                def.read_w(mut asm, locs_view, c, GP_LOAD1)
             } else {
-                let r_val: u32 = def.read_w(mut asm, locs_view, c, GP_LOAD1)
-                emit_box_int32(mut asm, GP_S0, r_val)
-                asm.str_x_reg_lsl3(GP_S0, OSR_ARR_PTR, r_idx)
+                GP_LOAD1
             }
+            emit_osr_int_elem_store(mut asm, osr.arr_kind, r_idx, imm_c, r_val, hb_view)
         } else if op == aorta.OP_GET_PROP {
             if osr.arr_push_get_pcs[pc] || osr.ee_emit_get_pcs[pc] {
                 pc += 1
@@ -9577,6 +8172,14 @@ priv fn jit_compile_loop_osr_full(
             if osr.arr_len_pcs[pc] {
                 def.before_write(mut asm, locs_view, lm, true, dst_r)
                 gp_commit_w(mut asm, locs[dst_r.to_u64()], OSR_ARR_LEN)
+            } else if osr.elem_prop_pcs[pc] {
+                let bail_lbl: aorta.arm64.Label = record_osr_bail(mut asm, mut bail_sites, def, in_m, pc.to_u32(), .None, .None)
+                let ord: u32 = osr.elem_ic_ord[c.to_u64()]
+                let r_idx: u32 = def.read_w(mut asm, locs_view, b, GP_LOAD0)
+                emit_osr_packed_slot_load(mut asm, r_idx, elem_stride_k, ord)
+                emit_guard_int32_fast(mut asm, GP_DST, OSR_TAG_INT32, bail_lbl)
+                def.before_write(mut asm, locs_view, lm, true, dst_r)
+                gp_commit_w(mut asm, locs[dst_r.to_u64()], GP_DST)
             } else {
                 let slot_idx: u32 = ic_slots[c.to_u64()]
                 if osr_find_slot_hw(slots_view, slot_idx) is .Some(hr) {
@@ -9827,8 +8430,52 @@ priv fn jit_compile_loop_osr_full(
                 gp_commit_w(mut asm, locs[dr.to_u64()], rs)
             }
         }
-        asm.mov_imm64(GP_S1, JIT_OSR_BAILOUT_FLAG | bs.pc.to_u64())
-        asm.b(bail_writeback)
+        let el_mask: u64 = osr.elem_live_in[bs.pc.to_u64()]
+        let arr_mask: u64 = osr.arr_live_in[bs.pc.to_u64()]
+        let obj_mask: u64 = osr.obj_live_in[bs.pc.to_u64()]
+        let handle_mask: u64 = el_mask | arr_mask | obj_mask
+        if handle_mask != 0 {
+            for i in 0..osr.used_regs.len() {
+                let r: u16 = osr.used_regs[i]
+                if ((osr.def_in_loop_mask & (~handle_mask)) & reg_bit(r)) != 0 {
+                    let rw: u32 = gp_load_w(mut asm, locs[r.to_u64()], GP_LOAD0)
+                    emit_box_int32(mut asm, GP_S0, rw)
+                    asm.str_x(GP_S0, OSR_REGS_PTR, r.to_u32() * 8)
+                }
+            }
+            for ei in 0..osr.elem_obj_regs.len() {
+                let er: u16 = osr.elem_obj_regs[ei]
+                if (el_mask & reg_bit(er)) != 0 {
+                    let r_idx: u32 = gp_load_w(mut asm, locs[er.to_u64()], GP_LOAD0)
+                    emit_osr_elem_obj_bail_reload(mut asm, r_idx, er)
+                }
+            }
+            if arr_mask != 0 {
+                if osr.arr_reg is .Some(ar) {
+                    asm.ldr_x(GP_S0, OSR_REGS_PTR, ar.to_u32() * 8)
+                    for r in 0..func.reg_count {
+                        if (arr_mask & reg_bit(r)) != 0 {
+                            asm.str_x(GP_S0, OSR_REGS_PTR, r.to_u32() * 8)
+                        }
+                    }
+                }
+            }
+            if obj_mask != 0 {
+                if osr.obj_reg is .Some(or_reg) {
+                    asm.ldr_x(GP_S0, OSR_REGS_PTR, or_reg.to_u32() * 8)
+                    for r in 0..func.reg_count {
+                        if (obj_mask & reg_bit(r)) != 0 {
+                            asm.str_x(GP_S0, OSR_REGS_PTR, r.to_u32() * 8)
+                        }
+                    }
+                }
+            }
+            asm.mov_imm64(GP_S1, JIT_OSR_BAILOUT_FLAG | bs.pc.to_u64())
+            asm.b(bail_writeback_slots)
+        } else {
+            asm.mov_imm64(GP_S1, JIT_OSR_BAILOUT_FLAG | bs.pc.to_u64())
+            asm.b(bail_writeback)
+        }
     }
 
     // --- Shared Mid-Loop Bailout Writeback ---
@@ -9841,6 +8488,7 @@ priv fn jit_compile_loop_osr_full(
             asm.str_x(GP_S0, OSR_REGS_PTR, r.to_u32() * 8)
         }
     }
+    asm.bind(bail_writeback_slots)
     for si in 0..obj_slots.len() {
         let s: OsrSlotInfo = obj_slots[si]
         if s.is_written {
@@ -9881,8 +8529,14 @@ priv fn jit_compile_loop_osr_full(
         backedge_pc
         exit_pc: osr.exit_pc
         arr_reg: osr.arr_reg
+        arr_kind: osr.arr_kind
+        has_arr_write: osr.has_arr_write
+        has_arr_len_read: osr.has_arr_len_read
         obj_reg: osr.obj_reg
         expected_shape
+        elem_expected_shape: osr.elem_expected_shape
+        elem_expected_kind: osr.elem_expected_kind
+        elem_slot_ids: move osr.elem_slot_ids
         has_array_push: osr.has_array_push
         ee_guard: osr.ee_guard
         used_regs: move osr.used_regs
@@ -9979,24 +8633,35 @@ pub fn jit_compile_func(
     func: aorta.BytecodeFunc,
     self_name: u32,
 ) -> Option<CompiledJitFn> needs { aorta.jit_ffi.JitMem } {
+    jit_compile_func_with_tier(mut pool, func, self_name, false)
+}
+
+/// Compiles `func` into native machine code, optionally forcing `Float64Pure` (for Int32 -> Float64 re-tiering).
+pub fn jit_compile_func_with_tier(
+    mut pool: aorta.arm64.JitPool,
+    func: aorta.BytecodeFunc,
+    self_name: u32,
+    force_fp: bool,
+) -> Option<CompiledJitFn> needs { aorta.jit_ffi.JitMem } {
     let arch: u32 = aorta.jit_ffi.jit_arch()
     if arch == aorta.jit_ffi.JIT_ARCH_X86_64_SYSV {
-        return jit_x86_64_compile_func(mut pool, func, self_name, false)
+        return jit_x86_64_compile_func_with_tier(mut pool, func, self_name, force_fp, false)
     }
     if arch == aorta.jit_ffi.JIT_ARCH_X86_64_WIN64 {
-        return jit_x86_64_compile_func(mut pool, func, self_name, true)
+        return jit_x86_64_compile_func_with_tier(mut pool, func, self_name, force_fp, true)
     }
     if arch != aorta.jit_ffi.JIT_ARCH_ARM64 {
         return .None
     }
-    let .Some(info) = analyze_detailed(func, self_name) else { return .None }
+    let .Some(info) = analyze_detailed_with_tier(func, self_name, force_fp) else { return .None }
     let tier: JitTier = info.tier
     let has_self: bool = info.has_self_call
     let has_self_global: bool = info.has_self_global
     let self_upval_idx: i32 = info.self_upval_idx
+    let has_jscvt: bool = aorta.jit_ffi.jit_arm64_has_jscvt()
     let asm: aorta.arm64.Arm64Asm = match tier {
         .Int32Pure => compile_int32_pure(func, info)
-        .Float64Pure => compile_float64_pure(func, info)
+        .Float64Pure => compile_float64_pure(func, info, has_jscvt)
         .ArrayIntLoop => compile_array_int_loop(func, info)
     }
 

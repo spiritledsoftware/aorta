@@ -10,6 +10,8 @@
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
+#elif defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
 #endif
 #endif
 
@@ -27,6 +29,18 @@ uint32_t aorta_jit_arch(void) {
 #else
     return 2;
 #endif
+#else
+    return 0;
+#endif
+}
+
+// Returns 1 if host ARM64 CPU supports ARMv8.3-A FEAT_JSCVT (`FJCVTZS`), 0 otherwise.
+uint32_t aorta_jit_arm64_has_jscvt(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return 1;
+#elif defined(__linux__) && defined(__aarch64__)
+    // Linux ARM64 HWCAP_JSCVT = (1UL << 13)
+    return (getauxval(AT_HWCAP) & (1UL << 13)) ? 1 : 0;
 #else
     return 0;
 #endif
@@ -123,12 +137,21 @@ typedef uint64_t (*bjs_osr_fn_t)(
     uint64_t *slots, size_t slots_len
 );
 
+typedef uint64_t (*bjs_osr_bytes_fn_t)(
+    uint64_t *regs, size_t regs_len,
+    uint8_t *buf, size_t elem_len,
+    uint64_t *slots, size_t slots_len
+);
+
 uint64_t aorta_jit_call_osr(
     uint64_t fn_addr,
     uint64_t *regs, size_t regs_len,
     uint64_t *arr, size_t arr_len,
     uint64_t *slots, size_t slots_len
 ) {
+    if (fn_addr == 0) {
+        return 0xFFFFFFFFFFFFFFFFULL;
+    }
     return ((bjs_osr_fn_t)(uintptr_t)fn_addr)(regs, regs_len, arr, arr_len, slots, slots_len);
 }
 
@@ -139,12 +162,41 @@ uint64_t aorta_jit_call_osr_vals(
     uint64_t *arr, size_t arr_len,
     uint64_t *slots, size_t slots_len
 ) {
-    if (regs_base > regs_len) {
-        return 0x8000000000000000ULL;
+    if (fn_addr == 0 || regs_base > regs_len || (regs == NULL && regs_len > 0)) {
+        return 0xFFFFFFFFFFFFFFFFULL;
     }
+    uint64_t *regs_ptr = (regs != NULL) ? (regs + regs_base) : NULL;
     return ((bjs_osr_fn_t)(uintptr_t)fn_addr)(
-        regs + regs_base, regs_len - regs_base,
+        regs_ptr, regs_len - regs_base,
         arr, arr_len,
+        slots, slots_len
+    );
+}
+
+uint64_t aorta_jit_call_osr_bytes(
+    uint64_t fn_addr,
+    uint64_t *regs, size_t regs_len,
+    uint64_t regs_base,
+    uint8_t *buf, size_t buf_len,
+    uint64_t byte_offset,
+    uint64_t elem_len,
+    uint64_t elem_size,
+    uint64_t *slots, size_t slots_len
+) {
+    if (fn_addr == 0
+        || regs_base > regs_len
+        || byte_offset > buf_len
+        || elem_size == 0
+        || elem_len > (buf_len - byte_offset) / elem_size
+        || (regs == NULL && regs_len > 0)
+        || (buf == NULL && (buf_len > 0 || elem_len > 0))) {
+        return 0xFFFFFFFFFFFFFFFFULL;
+    }
+    uint64_t *regs_ptr = (regs != NULL) ? (regs + regs_base) : NULL;
+    uint8_t *buf_ptr = (buf != NULL) ? (buf + byte_offset) : NULL;
+    return ((bjs_osr_bytes_fn_t)(uintptr_t)fn_addr)(
+        regs_ptr, regs_len - regs_base,
+        buf_ptr, (size_t)elem_len,
         slots, slots_len
     );
 }
