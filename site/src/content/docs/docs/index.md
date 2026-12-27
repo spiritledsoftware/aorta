@@ -8,7 +8,8 @@ description: A 16 MB JavaScript, TypeScript, WebAssembly, and Node.js-compatible
 ## What ships in the binary
 
 - **64-bit NaN-boxed VM and GC:** Register-based bytecode VM (`src/vm.blood`), hidden classes (`Shape`), global, prototype-holder, missing-property, and native-getter inline caches, suspendable `async`/`await`, `for await`, generators, Top-Level `await`, and an adaptive mark-sweep GC with ephemeral string and `ArrayBuffer` byte-budget reclamation.
-- **Pure-Blood ARM64 JIT + OSR:** Function-entry and hot-loop compiler (`src/jit_arm64.blood`) covering JS compute, native OSR loops (`path`, `URL`, `Buffer`, `structuredClone`), NEON vectorization, tail-recursion unrolling, and guarded `EventEmitter.emit` inlining.
+- **Pure-Blood ARM64 and x86_64 JS JIT + OSR:** Function-entry and hot-loop compilers (`src/jit_arm64.blood`, `src/jit_x86_64.blood`) covering JS compute, native OSR loops (`path`, `URL`, `Buffer`, `structuredClone`), NEON vectorization on ARM64, SSE2 kernels on x86_64 (System V AMD64 and Windows x64 ABIs), tail-recursion unrolling, and guarded `EventEmitter.emit` inlining.
+- **Built-in package manager:** Native dependency management (`aorta install`, `add`, `remove`, `run`, `exec`, `dlx`, `verify`, `migrate`) with drop-in `pnpm`, `bun`, and `npm` lockfile support, plain-text `aorta.lock`, `aorta migrate`, and the `--aorta` force-runtime flag (like `bun --bun`) to force child scripts onto Aorta.
 - **Native TypeScript execution:** Line-preserving pure-Blood type-stripper (`src/ts_strip.blood`) for `.ts`, `.mts`, `.cts`, and `.tsx`.
 - **WebAssembly 1.0 MVP + SIMD + ARM64 Wasm JIT:** Pure-Blood engine (`src/wasm_engine.blood`, `src/wasm_js.blood`) with ARM64 JIT compilation, bidirectional JS host imports, `SharedArrayBuffer` shared memories, JS-String Builtins, and direct `.wasm` ESM entrypoints.
 - **Pure-Blood TLS 1.3 and Node.js runtime:** RFC 8446 TLS 1.3 client/server and X.509 verifier (`src/tls13.blood`), persistent-poller HTTP/1.1 keep-alive server (`124,669 req/s` at `11.5 MB` RSS), OS-threaded `worker_threads.Worker`, global RFC 6455 `WebSocket`, `fetch`, ECMA-402 `Intl`, and modular `node:*` built-ins.
@@ -24,7 +25,7 @@ description: A 16 MB JavaScript, TypeScript, WebAssembly, and Node.js-compatible
 
 ## Footprint and benchmarks
 
-On Apple M1 (macOS, direct binaries), Aorta starts in `4.88 ms` (`1.73 MB` peak RAM), sweeps all 10 Node suites at `2.14x` geomean over Bun 1.5.0 and `5.12x` over Node.js v26.15.1, uses `5.12x` less peak RAM than Node, and wins `36 / 36` memory benchmarks against both Bun and Node across the full showcase suite.
+On Apple M1 (16 GB RAM, macOS 27.2.1), direct-native `aorta 0.4.0` starts in `5.67 ms` (`5.53 MB` RSS) vs Bun `1.5.0` at `13.03 ms` (`9.14 MB`) and Node `v26.15.1` at `36.27 ms` (`48.91 MB`), runs real TypeScript CLIs in `12.7 ms` to `15.0 ms`, and completes warm `aorta install --frozen-lockfile` on `aorta/site` (`aorta.lock`) in `11.3 ms` at `7.0 MB` RSS. Across the Waves 20-22 core runtime suite, Aorta sweeps all 10 Node suites at `2.14x` geomean over Bun and `5.12x` over Node, uses `5.12x` less peak RAM than Node, and wins `36 / 36` memory benchmarks against both Bun and Node.
 
 ## Where to go next
 

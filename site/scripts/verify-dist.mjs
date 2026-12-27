@@ -54,19 +54,22 @@ assert.ok(
 );
 
 assert.ok(
-  indexHtml.includes('id="tab-bun-node"') &&
+  indexHtml.includes('id="tab-real-world"') &&
+    indexHtml.includes('id="tab-bun-node"') &&
     indexHtml.includes('id="tab-ram-cpu"') &&
     indexHtml.includes('id="tab-jsc"') &&
     indexHtml.includes('id="tab-showcase"'),
-  "Landing page must include all four benchmark tabs",
+  "Landing page must include Real-World Projects plus all four core benchmark tabs",
 );
 
 assert.ok(
-  indexHtml.includes("4.9ms") &&
+  indexHtml.includes("5.67 ms") &&
+    indexHtml.includes("12.7 ms") &&
+    indexHtml.includes("4.9ms") &&
     indexHtml.includes("7.1x FASTER") &&
     indexHtml.includes("16 MB") &&
     indexHtml.includes("2.14x"),
-  "Landing page must reflect verified Waves 20-22 (a6540ec) benchmark numbers",
+  "Landing page must reflect verified direct-native v0.4.0 and Waves 20-22 benchmark numbers",
 );
 
 // Verify zero em-dashes, en-dashes, or spaced hyphens in visible landing page prose.
