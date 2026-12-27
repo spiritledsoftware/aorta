@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.0](https://github.com/spiritledsoftware/aorta/compare/v0.3.0...v0.4.0) (2026-12-27)
+
+
+### Features
+
+* **pm:** add --aorta / --no-aorta force-runtime flag and node shim ([#30](https://github.com/spiritledsoftware/aorta/issues/30)) ([a459376](https://github.com/spiritledsoftware/aorta/commit/a4593760092b4af726db1daa17df3453adef1f16))
+
+
+### Performance
+
+* **builtins:** optimize collections/RegExp/Array HOFs and fix ajv native call depth ([#29](https://github.com/spiritledsoftware/aorta/issues/29)) ([bc94d63](https://github.com/spiritledsoftware/aorta/commit/bc94d632e96599234188b9e67babda978a9e3a15))
+* **esm:** beat Bun on ESM barrel imports via lazy barrels, caching, and lazy ESM compilation ([#25](https://github.com/spiritledsoftware/aorta/issues/25)) ([706babc](https://github.com/spiritledsoftware/aorta/commit/706babc41e8f608fb2c05ac3ab0542e70fce3d73))
+* **frontend,cjs:** fix TS object return types, linearize strip/parse/compile, and add CJS lazy compile & unified caches ([#32](https://github.com/spiritledsoftware/aorta/issues/32)) ([b4ea286](https://github.com/spiritledsoftware/aorta/commit/b4ea2865a528f7cb948265ca21d892efcd2526b1))
+* **jit,vm:** tune JIT warmup, enable re-entrant JIT, add 4-shape PICs, and lift try/catch ban ([#33](https://github.com/spiritledsoftware/aorta/issues/33)) ([5eb764b](https://github.com/spiritledsoftware/aorta/commit/5eb764bbe112f06d4f5e8c4a8612b77a4c0ee666))
+* **jit:** extract arch-neutral JIT IR, fix OSR bailouts, and add TypedArray/hash/DenseObjArray OSR ([#24](https://github.com/spiritledsoftware/aorta/issues/24)) ([e98cb8a](https://github.com/spiritledsoftware/aorta/commit/e98cb8a1b075e60fc4e80caa6b98e8ba224a738a))
+* **node:** linear streaming zlib, fast AES, and zero-copy stream buffers ([#28](https://github.com/spiritledsoftware/aorta/issues/28)) ([dfa383d](https://github.com/spiritledsoftware/aorta/commit/dfa383da740931f87529e452bd8daecf6992e581))
+* **string,gc:** add Rope/ConsString and fix pinned-string & JSON shape leaks ([#31](https://github.com/spiritledsoftware/aorta/issues/31)) ([df8c1dd](https://github.com/spiritledsoftware/aorta/commit/df8c1dd320c751f1e1f7697da269c6462807a9ad))
+
 ## [0.3.0](https://github.com/spiritledsoftware/aorta/compare/v0.2.1...v0.3.0) (2026-12-27)
 
 
