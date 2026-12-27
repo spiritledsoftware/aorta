@@ -1,3 +1,23 @@
+export interface RealWorldRow {
+  name: string;
+  detail: string;
+  aortaMs: number;
+  aortaMb: number;
+  bunMs: number | null;
+  bunMb: number | null;
+  nodeMs: number | null;
+  nodeMb: number | null;
+  vsBun: string;
+  vsNode: string;
+  aortaWinsBun: boolean;
+}
+
+export interface ReleaseBreakthrough {
+  workload: string;
+  metric: string;
+  detail: string;
+}
+
 export interface BunNodeRow {
   name: string;
   aortaMs: number;
@@ -58,6 +78,120 @@ export interface ShowcaseHighlight {
   vsNodeRam: string;
   winsNote: string;
 }
+
+// Verified direct-native v0.4.0 (Mach-O arm64, zero Node wrapper), Apple M1 16 GB, macOS 27.2.1
+// Median of 3 runs via /usr/bin/time -l (median of 5 for cold startup) vs Bun 1.5.0 and Node v26.15.1
+export const REAL_WORLD_BENCHMARKS: RealWorldRow[] = [
+  {
+    name: "Cold startup (-e 1+1)",
+    detail: "med of 5, direct native",
+    aortaMs: 5.67,
+    aortaMb: 5.53,
+    bunMs: 13.03,
+    bunMb: 9.14,
+    nodeMs: 36.27,
+    nodeMb: 48.91,
+    vsBun: "2.3x",
+    vsNode: "6.4x",
+    aortaWinsBun: true,
+  },
+  {
+    name: "skills check-refs",
+    detail: "real TS CLI",
+    aortaMs: 12.7,
+    aortaMb: 12.8,
+    bunMs: 24.0,
+    bunMb: 22.2,
+    nodeMs: 67.1,
+    nodeMb: 75.5,
+    vsBun: "1.9x",
+    vsNode: "5.3x",
+    aortaWinsBun: true,
+  },
+  {
+    name: "agent-evals lint",
+    detail: "real TS CLI",
+    aortaMs: 15.0,
+    aortaMb: 16.1,
+    bunMs: 16.9,
+    bunMb: 18.2,
+    nodeMs: 66.8,
+    nodeMb: 82.5,
+    vsBun: "1.1x",
+    vsNode: "4.5x",
+    aortaWinsBun: true,
+  },
+  {
+    name: "zlib multi-chunk stream",
+    detail: "1 MB, 9.7x JIT win",
+    aortaMs: 12.0,
+    aortaMb: 13.2,
+    bunMs: 26.8,
+    bunMb: 27.1,
+    nodeMs: 47.4,
+    nodeMb: 61.7,
+    vsBun: "2.2x",
+    vsNode: "4.0x",
+    aortaWinsBun: true,
+  },
+  {
+    name: "crypto AES-256-CBC + HMAC",
+    detail: "2 MB, 3.2x less RSS vs Node",
+    aortaMs: 23.7,
+    aortaMb: 20.3,
+    bunMs: 21.0,
+    bunMb: 24.0,
+    nodeMs: 41.1,
+    nodeMb: 65.2,
+    vsBun: "0.89x",
+    vsNode: "1.7x",
+    aortaWinsBun: false,
+  },
+  {
+    name: "15_crypto_aes_hmac",
+    detail: "crypto micro-probe",
+    aortaMs: 11.1,
+    aortaMb: 19.0,
+    bunMs: 19.9,
+    bunMb: 21.2,
+    nodeMs: 44.3,
+    nodeMb: 61.6,
+    vsBun: "1.8x",
+    vsNode: "4.0x",
+    aortaWinsBun: true,
+  },
+  {
+    name: "aorta install --frozen-lockfile",
+    detail: "aorta/site warm (aorta.lock)",
+    aortaMs: 11.3,
+    aortaMb: 7.0,
+    bunMs: null,
+    bunMb: null,
+    nodeMs: null,
+    nodeMb: null,
+    vsBun: "Built-in PM",
+    vsNode: "Built-in PM",
+    aortaWinsBun: true,
+  },
+];
+
+export const V040_BREAKTHROUGHS: ReleaseBreakthrough[] = [
+  {
+    workload: "marked (287 KB Markdown)",
+    metric: "13.7x less RSS, 2.7x faster",
+    detail: "696.2 MB -> 50.9 MB RSS and 884.4 ms -> 328.2 ms from v0.2.1 to v0.4.0",
+  },
+  {
+    workload: "ts.transpileModule",
+    metric: ">60s timeout -> 3.93 s",
+    detail: "Fixed from v0.2.1 timeout to 3934.9 ms / 349.4 MB with exact stdout parity",
+  },
+  {
+    workload: "tsc --noEmit (opencode project)",
+    metric: "28% faster",
+    detail: "36.3 s -> 26.2 s (26176.7 ms) with exact stdout parity",
+  },
+];
 
 // Verified Waves 20-22 (a6540ec), 5-run median, direct binaries, zero shim overhead
 // Apple M1 8-core / 16 GB, macOS 27.2.1, Bun 1.5.0, Node.js v26.15.1
