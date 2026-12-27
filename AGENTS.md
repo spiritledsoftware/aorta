@@ -1,7 +1,7 @@
 # Aorta — High-Performance ECMAScript Engine in Blood
 
 Aorta is an ECMAScript (JavaScript) engine written in Blood (`v0.0.23`), targeting:
-1. **Speed faster than JavaScriptCore (`jsc`)** via NaN-boxed 64-bit `Val`, register-based bytecode VM, hidden classes (Shapes), inline caches (ICs), packed dense arrays, and a **Blood-native ARM64 JIT compiler**.
+1. **Speed faster than JavaScriptCore (`jsc`)** via NaN-boxed 64-bit `Val`, register-based bytecode VM, hidden classes (Shapes), inline caches (ICs), packed dense arrays, and **Blood-native ARM64 & x86_64 JIT compilers**.
 2. **V8-level compliance**, continuously tracked against V8's `mjsunit` suite (`~/src/v8-tests/test/mjsunit`).
 3. **10x lower memory (peak RSS / footprint) and CPU utilization** than JSCore via compact arena-indexed `Vec` heaps, zero-RC Blood data structures, and lean startup.
 
@@ -39,5 +39,7 @@ Aorta is an ECMAScript (JavaScript) engine written in Blood (`v0.0.23`), targeti
 - `src/vm.blood` (`namespace aorta`): Register bytecode VM with `@overflow(wrap)`, inline caches, prototype chain lookup, ES abstract operations (`ToPrimitive`, `ToNumber`, `ToString`, `ToPropertyKey`, `AbstractEquality`, `StrictEquality`, `SameValue`, `SameValueZero`), microtask queue, exception unwinding.
 - `src/builtins_*.blood` (`namespace aorta`): Modular built-ins (`builtins_core.blood`, `builtins_object.blood`, `builtins_array.blood`, `builtins_string.blood`, `builtins_math_num.blood`, `builtins_json.blood`, `builtins_regexp.blood`, `builtins_collections.blood`, `builtins_typedarray.blood`, `builtins_date.blood`, `builtins_promise.blood`, `builtins_proxy.blood`).
 - `src/jit_ffi.blood` + `csrc/jit_mem.c`: Minimal `MAP_JIT` / W^X / icache / trampoline FFI layer.
-- `src/jit_arm64.blood` (`namespace aorta`): Pure-Blood ARM64 machine code emitter, type-speculative register allocator, hot-loop/hot-function JIT compiler with inline caches, packed array fast paths, direct JS-to-JS calls, and clean deoptimization back to VM.
+- `src/jit_arm64.blood` (`namespace aorta.jit`): Pure-Blood ARM64 machine code emitter, type-speculative register allocator, hot-loop/hot-function JIT compiler with inline caches, packed array fast paths, direct JS-to-JS calls, and clean deoptimization back to VM.
+- `src/x86_64_asm.blood` (`namespace aorta.x86_64`): Pure-Blood x86_64 machine code assembler supporting System V AMD64 and Windows x64 ABIs.
+- `src/jit_x86_64.blood` (`namespace aorta.jit`): Pure-Blood x86_64 optimizing JIT & OSR compiler (Int32Pure, Float64Pure, SSE2 kernels, Int32/Float64 loop OSR, Win64 & SysV ABIs).
 - `src/main.blood` (`namespace aorta`): CLI (`aorta [-e CODE] [--allow-natives-syntax] [--no-jit] [FILE...]`).

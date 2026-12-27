@@ -13,6 +13,25 @@
 #endif
 #endif
 
+// Returns host JIT target architecture / calling convention:
+//   0 = unsupported
+//   1 = aarch64 (macOS / Linux ARM64)
+//   2 = x86_64 System V AMD64 ABI (Linux / macOS x86_64)
+//   3 = x86_64 Windows x64 ABI (Win64)
+uint32_t aorta_jit_arch(void) {
+#if defined(__aarch64__) && !defined(_WIN32)
+    return 1;
+#elif defined(__x86_64__) || defined(_M_X64)
+#if defined(_WIN32)
+    return 3;
+#else
+    return 2;
+#endif
+#else
+    return 0;
+#endif
+}
+
 // Allocate an executable RWX/MAP_JIT page region for Blood-emitted ARM64/x86_64 code.
 uint64_t aorta_jit_alloc(uint64_t size) {
     if (size == 0) return 0;
