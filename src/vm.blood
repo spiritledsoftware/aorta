@@ -5474,11 +5474,34 @@ priv fn vm_mega_get_own(vm: Vm, oidx: u64, obj_shape: u32, key_id: u32) -> Optio
     .None
 }
 
+/// Unconditionally invalidates `Vm.mega_cache` and clears `Vm.mega_protos` (e.g. after GC sweep
+/// so swept/recycled object IDs can never alias stale prototype entries).
+priv fn vm_mega_invalidate(mut vm: Vm) {
+    vm.mega_epoch += 1
+    if vm.mega_epoch >= 8192 {
+        vm.mega_epoch = 1
+        let empty = MegaCacheEntry.empty()
+        for i in 0..MEGA_CACHE_SIZE {
+            vm.mega_cache[i] = empty
+        }
+    }
+    let op_idx = vm.heap.object_proto.to_u64()
+    vm.mega_obj_proto_shape = vm.heap.objects[op_idx].shape_id
+    vm.mega_last_accessor_epoch = vm.heap.accessor_epoch
+    vm.mega_last_dict_epoch = vm.heap.dict_epoch
+    vm.mega_protos = [NO_OBJ; 4]
+    vm.mega_proto_shapes = [NO_SHAPE; 4]
+    vm.mega_proto_next = 0
+}
+
 /// Fast megamorphic `OP_SET_PROP` (existing writable slot + clean shape transition) probe.
 @overflow(wrap)
 priv fn vm_mega_set_prop(mut vm: Vm, oidx: u64, obj_shape: u32, key_id: u32, val: Val) -> bool {
     let okind = vm.heap.objects[oidx].kind
     if okind == .Proxy || okind == .BoxedStr || okind == .TypedArray {
+        return false
+    }
+    if vm.heap.accessor_epoch != vm.mega_last_accessor_epoch {
         return false
     }
     let me = vm.mega_cache[vm_mega_hash(obj_shape, key_id)]
@@ -5499,6 +5522,7 @@ priv fn vm_mega_set_prop(mut vm: Vm, oidx: u64, obj_shape: u32, key_id: u32, val
         return false
     }
     if me_tag >= MEGA_TAG_SET_TRANS_NULL
+        && oidx >= 64
         && vm_ic_can_miss_or_set_trans(okind)
         && !(okind == .Array && key_id == STR_LENGTH)
         && !(key_id == STR_LENGTH
@@ -5522,6 +5546,9 @@ priv fn vm_mega_set_prop(mut vm: Vm, oidx: u64, obj_shape: u32, key_id: u32, val
             mp != NO_OBJ && obj_p == mp
                 && mpu < vm.heap.objects.len()
                 && vm.heap.objects[mpu].alive
+                && vm.heap.objects[mpu].kind != .Proxy
+                && vm.heap.objects[mpu].kind != .BoxedStr
+                && vm.heap.objects[mpu].kind != .TypedArray
                 && vm.heap.objects[mpu].shape_id == vm.mega_proto_shapes[pi]
                 && vm.heap.objects[mpu].proto == vm.heap.object_proto
                 && vm.heap.objects[op_u].shape_id == vm.mega_obj_proto_shape
@@ -14027,6 +14054,9 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
     node_collect_gc_roots(vm.node, mut roots)
 
     vm.heap.gc_collect_with_upvals(roots.view_of(), live_upvals.view_of())
+
+    // Invalidate MegamorphicCache & clear raw `mega_protos` IDs after sweep so recycled IDs never alias.
+    vm_mega_invalidate(mut vm)
 
     // Release active_iters pins for swept wrapper-backed Map/Set iterator objects (e.g. abandoned `.keys()`/`.entries()`).
     if vm.iter_wrappers.len() > 0 {
@@ -23122,6 +23152,24 @@ priv fn vm_run_frames(mut vm: Vm, entry_frame_depth: u64) -> Val needs { std.sys
     }
 }
 
+/// Depth-guarded JIT wrapper for `Array.prototype.sort(cmpFn)` (matches `vm_run_jit_array_hof`).
+priv fn vm_run_jit_array_sort(
+    mut vm: Vm,
+    arr_v: Val,
+    cb_v: Val,
+) -> Val needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
+    if vm.native_depth + vm.jit_reentry_depth >= VM_MAX_NATIVE_DEPTH {
+        fail vm.throw_error(vm.heap.range_error_proto, "RangeError", "Maximum call stack size exceeded")
+    }
+    vm.jit_reentry_depth += 1
+    let res = try bi_arr_sort_impl_jit(mut vm, arr_v, [cb_v])
+    vm.jit_reentry_depth -= 1
+    match res {
+        .Ok(v) => v
+        .Err(e) => { fail e }
+    }
+}
+
 @overflow(wrap)
 priv fn vm_run_frames_jit(mut vm: Vm, entry_frame_depth: u64) -> Val needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
     if !vm.jit_enabled {
@@ -23173,7 +23221,7 @@ priv fn vm_run_frames_jit(mut vm: Vm, entry_frame_depth: u64) -> Val needs { std
             }
             .JitArrayHof { hof_fn_id, arr_v, cb_v, extra_v, has_extra, dst, base } => {
                 let hres = if hof_fn_id == 183 {
-                    try bi_arr_sort_impl_jit(mut vm, arr_v, [cb_v])
+                    try vm_run_jit_array_sort(mut vm, arr_v, cb_v)
                 } else {
                     try vm_run_jit_array_hof(mut vm, hof_fn_id, arr_v, cb_v, extra_v, has_extra)
                 }
@@ -26514,8 +26562,16 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         }
                     }
                     OP_NEW_OBJECT_LIT => {
-                        if vm_fast_new_obj_lit(mut vm, func_idx, ins.c().to_u64(), base + ins.b().to_u64()) is .Some(v) {
-                            if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
+                        let tpl_idx = ins.c().to_u64()
+                        if vm_fast_new_obj_lit(mut vm, func_idx, tpl_idx, base + ins.b().to_u64()) is .Some(v) {
+                            if inner_uniq_reg != NO_REG {
+                                let ur = inner_uniq_reg.to_u64()
+                                let rb = ins.b().to_u64()
+                                let cnt = vm.funcs[func_idx].obj_templates[tpl_idx].keys.len()
+                                if ins.a() == inner_uniq_reg || (cnt > 0 && ur >= rb && ur < rb + cnt) {
+                                    inner_uniq_reg = NO_REG
+                                }
+                            }
                             vm.regs[base + ins.a().to_u64()] = v
                             pc += 1
                             if vm.heap.gc_pending || vm.heap.strings.gc_pending {
