@@ -84,7 +84,7 @@ export interface ShowcaseHighlight {
 export const REAL_WORLD_BENCHMARKS: RealWorldRow[] = [
   {
     name: "Cold startup (-e 1+1)",
-    detail: "med of 5, direct native",
+    detail: "median of 5, direct native",
     aortaMs: 5.67,
     aortaMb: 5.53,
     bunMs: 13.03,
@@ -162,15 +162,15 @@ export const REAL_WORLD_BENCHMARKS: RealWorldRow[] = [
   },
   {
     name: "aorta install --frozen-lockfile",
-    detail: "aorta/site warm (aorta.lock)",
+    detail: "site/ warm cache, aorta.lock",
     aortaMs: 11.3,
     aortaMb: 7.0,
     bunMs: null,
     bunMb: null,
     nodeMs: null,
     nodeMb: null,
-    vsBun: "Built-in PM",
-    vsNode: "Built-in PM",
+    vsBun: "Built-in",
+    vsNode: "Built-in",
     aortaWinsBun: true,
   },
 ];
@@ -179,17 +179,17 @@ export const V040_BREAKTHROUGHS: ReleaseBreakthrough[] = [
   {
     workload: "marked (287 KB Markdown)",
     metric: "13.7x less RSS, 2.7x faster",
-    detail: "696.2 MB -> 50.9 MB RSS and 884.4 ms -> 328.2 ms from v0.2.1 to v0.4.0",
+    detail: "696.2 MB to 50.9 MB RSS and 884.4 ms to 328.2 ms since v0.2.1",
   },
   {
     workload: "ts.transpileModule",
-    metric: ">60s timeout -> 3.93 s",
-    detail: "Fixed from v0.2.1 timeout to 3934.9 ms / 349.4 MB with exact stdout parity",
+    metric: "From >60s timeout to 3.93 s",
+    detail: "Completes in 3934.9 ms at 349.4 MB RSS with exact stdout parity",
   },
   {
     workload: "tsc --noEmit (opencode project)",
     metric: "28% faster",
-    detail: "36.3 s -> 26.2 s (26176.7 ms) with exact stdout parity",
+    detail: "36.3 s to 26.2 s (26176.7 ms) with exact stdout parity",
   },
 ];
 
@@ -236,7 +236,7 @@ export const JSC_BENCHMARKS: JscRow[] = [
   { name: "10_fp_pi", detail: "20M iter", aortaMs: 15.52, jscMs: 32.94, speedup: "2.12x", aortaMb: 1.95, jscMb: 8.48, memRatio: "4.34x", aortaGins: 0.072, jscGins: 0.229, cpuRatio: "3.18x" },
 ];
 
-// tools/bench_release.py --runs 5 (36-benchmark Public-Release Showcase)
+// tools/bench_release.py --runs 5 (36-benchmark release suite)
 export const SHOWCASE_SERVERS: ShowcaseServerRow[] = [
   {
     name: "http_hello",
@@ -281,17 +281,17 @@ export const SHOWCASE_SERVERS: ShowcaseServerRow[] = [
 
 export const SHOWCASE_HIGHLIGHTS: ShowcaseHighlight[] = [
   {
-    category: "Startup, TS & Modules",
-    detail: "6 suites incl. Express 5.3 cold start (16.80 MB)",
+    category: "Startup, TS, and modules",
+    detail: "6 suites, Express 5.3 cold start at 16.80 MB",
     vsBunSpeed: "1.99x",
     vsNodeSpeed: "4.80x",
     vsBunRam: "2.52x",
     vsNodeRam: "4.88x",
-    winsNote: "6 / 6 speed & RAM",
+    winsNote: "6 / 6 speed and RAM",
   },
   {
-    category: "Web, Node & Concurrency",
-    detail: "18 suites: streams, zlib, Wasm JIT, workers, WS",
+    category: "Web, Node, and concurrency",
+    detail: "18 suites: streams, zlib, Wasm JIT, workers, WebSocket",
     vsBunSpeed: "1.88x",
     vsNodeSpeed: "4.12x",
     vsBunRam: "3.85x",
@@ -299,12 +299,12 @@ export const SHOWCASE_HIGHLIGHTS: ShowcaseHighlight[] = [
     winsNote: "17 / 18 vs Bun · 18 / 18 RAM",
   },
   {
-    category: "Core JS Compute",
+    category: "Core JS compute",
     detail: "9 suites: fib, sieve, Mandelbrot, JSON, GC churn",
     vsBunSpeed: "2.65x",
     vsNodeSpeed: "5.31x",
     vsBunRam: "4.25x",
     vsNodeRam: "6.23x",
-    winsNote: "9 / 9 speed & RAM",
+    winsNote: "9 / 9 speed and RAM",
   },
 ];

@@ -3,9 +3,9 @@ title: Benchmarks
 description: Direct-native v0.4.0 real-world project benchmarks, 16 micro-probes, and the 36-benchmark Apple Silicon core runtime ledger comparing Aorta against Bun 1.5.0, Node.js v26.15.1, and JavaScriptCore.
 ---
 
-Every benchmark runs the exact same script across runtimes and checks stdout parity before recording timings. The top sections report the direct-native `v0.4.0` real-world project and micro-probe audit (Apple M1, 16 GB RAM, macOS 27.2.1), followed by the Waves 20-22 (`a6540ec`) 36-benchmark core runtime, memory, and HTTP server ledger.
+Every benchmark runs the same script across runtimes and checks stdout parity before recording timings. The first section covers the direct-native `v0.4.0` real-world project and micro-probe audit on Apple M1 (16 GB RAM, macOS 27.2.1), followed by the Waves 20-22 (`a6540ec`) 36-benchmark core runtime, memory, and HTTP server ledger.
 
-## Direct-native v0.4.0 real-world & micro-probe audit
+## Direct-native v0.4.0 real-world and micro-probe audit
 
 ### Environment and methodology
 
@@ -16,66 +16,66 @@ Every benchmark runs the exact same script across runtimes and checks stdout par
 | **Aorta binary** | Direct native Mach-O `@spiritledsoftware/aorta-darwin-arm64@0.4.0` (`bin/aorta`, `aorta 0.4.0`) |
 | **Bun** | `1.5.0` (direct binary) |
 | **Node.js** | `v26.15.1` (direct binary) |
-| **Protocol** | Sequential execution, zero concurrent builds, median of 3 runs via `/usr/bin/time -l` (median of 5 for cold startup) |
+| **Protocol** | Sequential runs, no concurrent builds, median of 3 via `/usr/bin/time -l` (median of 5 for cold startup) |
 
-Invoking Aorta through `npm` or `mise` (`node_modules/.bin/aorta`) adds roughly `50 ms` and `52.8 MB` of Node.js JS-wrapper overhead on every process launch. Installing the native binary directly (`brew install`, `install.sh`, or the platform package `bin/aorta`) avoids that wrapper completely.
+Invoking Aorta through `npm` or `mise` (`node_modules/.bin/aorta`) adds roughly `50 ms` and `52.8 MB` of Node.js JS-wrapper overhead per launch. Installing the native binary directly (`brew install`, `install.sh`, or the platform package `bin/aorta`) skips that wrapper.
 
 ### Cold startup and built-in package manager
 
 | Workload | Aorta 0.4.0 (native) | Bun 1.5.0 | Node v26.15.1 | vs Bun | vs Node |
 | :--- | ---: | ---: | ---: | :--- | :--- |
-| Cold startup (`-e '1+1'`, med of 5) | **5.67 ms / 5.53 MB** | 13.03 ms / 9.14 MB | 36.27 ms / 48.91 MB | **2.3x faster**, **1.7x less RSS** | **6.4x faster**, **8.8x less RSS** |
-| `site/` `aorta install --frozen-lockfile` (warm, `aorta.lock`, med of 3) | **11.3 ms / 7.0 MB** | n/a | n/a | Native PM (`aorta.lock`) | Native PM (`aorta.lock`) |
+| Cold startup (`-e '1+1'`, median of 5) | **5.67 ms / 5.53 MB** | 13.03 ms / 9.14 MB | 36.27 ms / 48.91 MB | **2.3x faster**, **1.7x less RSS** | **6.4x faster**, **8.8x less RSS** |
+| `site/` `aorta install --frozen-lockfile` (warm, `aorta.lock`, median of 3) | **11.3 ms / 7.0 MB** | n/a | n/a | Built-in | Built-in |
 
-### 14 real-world JS/TS project probes (`rw01` to `rw14`, direct-native `0.4.0`, median of 3)
+### 14 real-world JS and TS project probes (`rw01` to `rw14`, direct-native `0.4.0`, median of 3)
 
 | Probe | Aorta 0.4.0 (ms / MB) | Aorta `--no-jit` (ms / MB) | Bun 1.5.0 (ms / MB) | Node v26.15.1 (ms / MB) | Notes and parity |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `rw11_repo_skills_check_refs` (real TS CLI) | **12.7 ms / 12.8 MB** | 12.4 ms / 12.9 MB | 24.0 ms / 22.2 MB | 67.1 ms / 75.5 MB | **1.9x faster than Bun, 5.3x faster than Node**, 5.9x less RSS than Node, exact stdout match |
-| `rw12_repo_agent_evals_lint` (real TS CLI) | **15.0 ms / 16.1 MB** | 14.0 ms / 15.9 MB | 16.9 ms / 18.2 MB | 66.8 ms / 82.5 MB | **1.1x faster than Bun, 4.5x faster than Node**, 5.1x less RSS than Node, fixed from 0.2.1 SyntaxError |
-| `rw14_zlib_multichunk_gunzip` (1 MB stream) | **12.0 ms / 13.2 MB** | 115.8 ms / 13.0 MB | 26.8 ms / 27.1 MB | 47.4 ms / 61.7 MB | **2.2x faster than Bun, 4.0x faster than Node**, 9.7x JIT win, 1,048,576 B round-trip match (diff gz level) |
-| `rw13_crypto_aes_cbc_2mb` (AES-256-CBC + HMAC) | **23.7 ms / 20.3 MB** | 23.2 ms / 20.4 MB | 21.0 ms / 24.0 MB | 41.1 ms / 65.2 MB | **1.7x faster than Node**, 3.2x less RSS than Node, exact stdout match |
-| `rw08_hono_router` (Hono HTTP router) | 115.8 ms / **16.9 MB** | 113.7 ms / 16.4 MB | 31.1 ms / 41.8 MB | 109.0 ms / 91.2 MB | **2.5x less RSS than Bun, 5.4x less RSS than Node**, exact stdout match |
-| `rw10_lodash_cjs` (Lodash CJS ops) | 144.3 ms / **29.7 MB** | 143.2 ms / 29.5 MB | 34.0 ms / 39.2 MB | 57.3 ms / 75.1 MB | **2.5x less RSS than Node**, exact stdout match |
-| `rw06_marked_markdown` (Marked 287 KB MD) | 328.2 ms / **50.9 MB** | 329.3 ms / 50.6 MB | 40.1 ms / 43.7 MB | 81.2 ms / 77.2 MB | **13.7x less RSS than 0.2.1** (696.2 MB -> 50.9 MB), 2.7x faster than 0.2.1 (884.4 ms -> 328.2 ms), exact stdout match |
-| `rw03_acorn_parse_lodash` (Acorn 546 KB JS) | 588.9 ms / **44.5 MB** | 578.9 ms / 43.4 MB | 39.2 ms / 48.4 MB | 65.8 ms / 75.3 MB | **Lower RSS than both Bun and Node**, exact stdout match |
-| `rw05_zod_validate` (10k nested schemas) | 856.4 ms / **44.5 MB** | 829.4 ms / 44.0 MB | 58.7 ms / 59.4 MB | 87.6 ms / 71.5 MB | **Lower RSS than both Bun and Node**, exact stdout match |
-| `rw04_prettier_ts` (80 KB TS format) | 2583.4 ms / 229.5 MB | 2414.4 ms / 459.4 MB | 319.3 ms / 147.0 MB | 458.6 ms / 140.5 MB | 2.1x less RSS than 0.2.1 (486.5 MB -> 229.5 MB), Round 2 polymorphic JIT target, exact stdout match |
-| `rw02_ts_transpile_api` (`ts.transpileModule`) | 3934.9 ms / 349.4 MB | 3914.0 ms / 348.9 MB | 311.8 ms / 162.7 MB | 331.2 ms / 209.6 MB | **Fixed from 0.2.1 >60s timeout**, Round 2 polymorphic JIT target, exact stdout match |
-| `rw01_tsc_opencode_project` (real `tsc --noEmit`) | 26176.7 ms / 2367.0 MB | 33372.2 ms / 1137.6 MB | 1036.2 ms / 603.7 MB | 1223.5 ms / 496.1 MB | **28% faster than 0.2.1** (36.3 s -> 26.2 s), Round 2 polymorphic JIT target, exact stdout match |
-| `rw09_ajv_validate` (Ajv JSON schema) | FAIL (JIT stack overflow) | 327.9 ms / **31.5 MB** | 46.6 ms / 46.4 MB | 70.5 ms / 67.8 MB | Passes with `--no-jit` (exact stdout match, lower RSS than Bun and Node), tracked JIT recursion bug |
-| `rw07_yaml_pnpm_lock` (multi-doc YAML) | FAIL (`MULTIPLE_DOCS`) | FAIL (`MULTIPLE_DOCS`) | FAIL (`MULTIPLE_DOCS`) | FAIL (`MULTIPLE_DOCS`) | All 4 runtimes reject the multi-doc fixture with identical `YAMLParseError` |
+| `rw11_repo_skills_check_refs` (TS CLI) | **12.7 ms / 12.8 MB** | 12.4 ms / 12.9 MB | 24.0 ms / 22.2 MB | 67.1 ms / 75.5 MB | **1.9x vs Bun, 5.3x vs Node**, 5.9x less RSS vs Node, exact match |
+| `rw12_repo_agent_evals_lint` (TS CLI) | **15.0 ms / 16.1 MB** | 14.0 ms / 15.9 MB | 16.9 ms / 18.2 MB | 66.8 ms / 82.5 MB | **1.1x vs Bun, 4.5x vs Node**, 5.1x less RSS vs Node, fixed from 0.2.1 SyntaxError |
+| `rw14_zlib_multichunk_gunzip` (1 MB stream) | **12.0 ms / 13.2 MB** | 115.8 ms / 13.0 MB | 26.8 ms / 27.1 MB | 47.4 ms / 61.7 MB | **2.2x vs Bun, 4.0x vs Node**, 9.7x JIT win, 1,048,576 B round-trip (different gzip level) |
+| `rw13_crypto_aes_cbc_2mb` (AES-256-CBC + HMAC) | **23.7 ms / 20.3 MB** | 23.2 ms / 20.4 MB | 21.0 ms / 24.0 MB | 41.1 ms / 65.2 MB | **1.7x vs Node**, 3.2x less RSS vs Node, exact match |
+| `rw08_hono_router` (Hono HTTP router) | 115.8 ms / **16.9 MB** | 113.7 ms / 16.4 MB | 31.1 ms / 41.8 MB | 109.0 ms / 91.2 MB | **2.5x less RSS vs Bun, 5.4x vs Node**, exact match |
+| `rw10_lodash_cjs` (Lodash CJS ops) | 144.3 ms / **29.7 MB** | 143.2 ms / 29.5 MB | 34.0 ms / 39.2 MB | 57.3 ms / 75.1 MB | **2.5x less RSS vs Node**, exact match |
+| `rw06_marked_markdown` (Marked 287 KB MD) | 328.2 ms / **50.9 MB** | 329.3 ms / 50.6 MB | 40.1 ms / 43.7 MB | 81.2 ms / 77.2 MB | **13.7x less RSS vs 0.2.1** (696.2 MB to 50.9 MB), 2.7x faster (884.4 ms to 328.2 ms), exact match |
+| `rw03_acorn_parse_lodash` (Acorn 546 KB JS) | 588.9 ms / **44.5 MB** | 578.9 ms / 43.4 MB | 39.2 ms / 48.4 MB | 65.8 ms / 75.3 MB | **Lower RSS than Bun and Node**, exact match |
+| `rw05_zod_validate` (10k nested schemas) | 856.4 ms / **44.5 MB** | 829.4 ms / 44.0 MB | 58.7 ms / 59.4 MB | 87.6 ms / 71.5 MB | **Lower RSS than Bun and Node**, exact match |
+| `rw04_prettier_ts` (80 KB TS format) | 2583.4 ms / 229.5 MB | 2414.4 ms / 459.4 MB | 319.3 ms / 147.0 MB | 458.6 ms / 140.5 MB | 2.1x less RSS vs 0.2.1 (486.5 MB to 229.5 MB), Round 2 JIT target, exact match |
+| `rw02_ts_transpile_api` (`ts.transpileModule`) | 3934.9 ms / 349.4 MB | 3914.0 ms / 348.9 MB | 311.8 ms / 162.7 MB | 331.2 ms / 209.6 MB | **Fixed from 0.2.1 >60s timeout**, Round 2 JIT target, exact match |
+| `rw01_tsc_opencode_project` (`tsc --noEmit`) | 26176.7 ms / 2367.0 MB | 33372.2 ms / 1137.6 MB | 1036.2 ms / 603.7 MB | 1223.5 ms / 496.1 MB | **28% faster vs 0.2.1** (36.3 s to 26.2 s), Round 2 JIT target, exact match |
+| `rw09_ajv_validate` (Ajv JSON schema) | FAIL (JIT stack overflow) | 327.9 ms / **31.5 MB** | 46.6 ms / 46.4 MB | 70.5 ms / 67.8 MB | Passes with `--no-jit` (exact match, lower RSS than Bun and Node), tracked JIT recursion bug |
+| `rw07_yaml_pnpm_lock` (multi-doc YAML) | FAIL (`MULTIPLE_DOCS`) | FAIL (`MULTIPLE_DOCS`) | FAIL (`MULTIPLE_DOCS`) | FAIL (`MULTIPLE_DOCS`) | All 4 runtimes reject the multi-doc fixture with the same `YAMLParseError` |
 
 ### 16 micro-probes (`01` to `16`, direct-native `0.4.0`, median of 3, 16/16 exact stdout match)
 
 | Probe | Aorta 0.4.0 (ms / MB) | Aorta `--no-jit` (ms / MB) | Bun 1.5.0 (ms / MB) | Node v26.15.1 (ms / MB) | Highlight |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `01_array_hof` | 69.9 ms / **12.7 MB** | 81.6 ms / 12.0 MB | 23.4 ms / 26.6 MB | 48.7 ms / 63.3 MB | 2.1x less RSS than Bun, 5.0x less than Node |
+| `01_array_hof` | 69.9 ms / **12.7 MB** | 81.6 ms / 12.0 MB | 23.4 ms / 26.6 MB | 48.7 ms / 63.3 MB | 2.1x less RSS vs Bun, 5.0x vs Node |
 | `02_map_set_churn` | 133.8 ms / 70.2 MB | 129.5 ms / 69.9 MB | 81.8 ms / 68.6 MB | 103.1 ms / 84.4 MB | Lower RSS than Node |
-| `03_string_ops` | 89.3 ms / **14.5 MB** | 88.3 ms / 14.1 MB | 19.0 ms / 20.7 MB | 43.4 ms / 63.7 MB | 4.4x less RSS than Node |
-| `04_json_large` | **36.7 ms** / 32.8 MB | 35.1 ms / 32.6 MB | 21.0 ms / 23.5 MB | 51.9 ms / 72.8 MB | **1.4x faster than Node**, 2.2x less RSS |
+| `03_string_ops` | 89.3 ms / **14.5 MB** | 88.3 ms / 14.1 MB | 19.0 ms / 20.7 MB | 43.4 ms / 63.7 MB | 4.4x less RSS vs Node |
+| `04_json_large` | **36.7 ms** / 32.8 MB | 35.1 ms / 32.6 MB | 21.0 ms / 23.5 MB | 51.9 ms / 72.8 MB | **1.4x vs Node**, 2.2x less RSS |
 | `05_async_promises` | 61.1 ms / 80.6 MB | 322.3 ms / 81.6 MB | 20.8 ms / 27.2 MB | 54.1 ms / 88.9 MB | 5.3x JIT speedup |
 | `06_poly_shapes_class` | 234.2 ms / 52.0 MB | 233.8 ms / 51.7 MB | 30.4 ms / 36.7 MB | 53.0 ms / 75.4 MB | Round 2 inline-cache and JIT target |
-| `07_obj_keys_spread` | 72.4 ms / **30.2 MB** | 73.2 ms / 29.9 MB | 25.7 ms / 33.9 MB | 55.1 ms / 80.6 MB | 2.7x less RSS than Node |
+| `07_obj_keys_spread` | 72.4 ms / **30.2 MB** | 73.2 ms / 29.9 MB | 25.7 ms / 33.9 MB | 55.1 ms / 80.6 MB | 2.7x less RSS vs Node |
 | `08_for_of` | 135.1 ms / 50.6 MB | 209.9 ms / 52.1 MB | 34.0 ms / 44.4 MB | 62.2 ms / 79.1 MB | 1.6x JIT speedup |
-| `09_try_catch_loop` | **13.8 ms / 9.7 MB** | 380.6 ms / 9.3 MB | 20.1 ms / 20.5 MB | 59.8 ms / 59.1 MB | **1.5x faster than Bun, 4.3x faster than Node**, 27.6x JIT win |
-| `10_ts_strip_large` | **27.4 ms** / 29.7 MB | 24.2 ms / 29.4 MB | 19.7 ms / 12.6 MB | 184.2 ms / 107.3 MB | **6.7x faster than Node**, 3.6x less RSS |
-| `11_cjs_require_graph` | **15.0 ms / 10.8 MB** | 13.4 ms / 10.7 MB | 25.2 ms / 17.3 MB | 51.1 ms / 60.9 MB | **1.7x faster than Bun, 3.4x faster than Node** |
-| `12_buffer_textcodec` | **38.5 ms** / 100.2 MB | 48.4 ms / 100.3 MB | 34.7 ms / 66.6 MB | 55.4 ms / 106.8 MB | **1.4x faster than Node** |
-| `13_stream_zlib` | **19.9 ms / 22.2 MB** | 18.8 ms / 22.4 MB | 38.8 ms / 26.4 MB | 52.5 ms / 56.9 MB | **2.0x faster than Bun, 2.6x faster than Node** |
-| `14_math_date_url` | 358.2 ms / **11.1 MB** | 359.3 ms / 10.9 MB | 44.7 ms / 37.7 MB | 92.9 ms / 65.5 MB | 3.4x less RSS than Bun, 5.9x less than Node |
-| `15_crypto_aes_hmac` | **11.1 ms / 19.0 MB** | 10.5 ms / 19.0 MB | 19.9 ms / 21.2 MB | 44.3 ms / 61.6 MB | **1.8x faster than Bun, 4.0x faster than Node** |
-| `16_cold_jit_regression` | **11.8 ms** / 11.5 MB | 11.7 ms / 11.6 MB | 17.1 ms / 10.7 MB | 39.2 ms / 52.4 MB | **1.5x faster than Bun, 3.3x faster than Node** |
+| `09_try_catch_loop` | **13.8 ms / 9.7 MB** | 380.6 ms / 9.3 MB | 20.1 ms / 20.5 MB | 59.8 ms / 59.1 MB | **1.5x vs Bun, 4.3x vs Node**, 27.6x JIT win |
+| `10_ts_strip_large` | **27.4 ms** / 29.7 MB | 24.2 ms / 29.4 MB | 19.7 ms / 12.6 MB | 184.2 ms / 107.3 MB | **6.7x vs Node**, 3.6x less RSS |
+| `11_cjs_require_graph` | **15.0 ms / 10.8 MB** | 13.4 ms / 10.7 MB | 25.2 ms / 17.3 MB | 51.1 ms / 60.9 MB | **1.7x vs Bun, 3.4x vs Node** |
+| `12_buffer_textcodec` | **38.5 ms** / 100.2 MB | 48.4 ms / 100.3 MB | 34.7 ms / 66.6 MB | 55.4 ms / 106.8 MB | **1.4x vs Node** |
+| `13_stream_zlib` | **19.9 ms / 22.2 MB** | 18.8 ms / 22.4 MB | 38.8 ms / 26.4 MB | 52.5 ms / 56.9 MB | **2.0x vs Bun, 2.6x vs Node** |
+| `14_math_date_url` | 358.2 ms / **11.1 MB** | 359.3 ms / 10.9 MB | 44.7 ms / 37.7 MB | 92.9 ms / 65.5 MB | 3.4x less RSS vs Bun, 5.9x vs Node |
+| `15_crypto_aes_hmac` | **11.1 ms / 19.0 MB** | 10.5 ms / 19.0 MB | 19.9 ms / 21.2 MB | 44.3 ms / 61.6 MB | **1.8x vs Bun, 4.0x vs Node** |
+| `16_cold_jit_regression` | **11.8 ms** / 11.5 MB | 11.7 ms / 11.6 MB | 17.1 ms / 10.7 MB | 39.2 ms / 52.4 MB | **1.5x vs Bun, 3.3x vs Node** |
 
 ### Where Round 2 JIT work is focused
 
-Aorta `0.4.0` already beats both Bun and Node on cold startup, short-lived TypeScript CLIs, streaming `zlib`, `crypto`, CJS module graphs, and peak RSS across most real-world scripts. Multi-second polymorphic compiler and AST workloads (`tsc`, `prettier`, `ts.transpileModule`, and polymorphic class/shape dispatch in `06_poly_shapes_class`) still spend most of their time in the interpreter or megamorphic property paths, and `rw09_ajv_validate` hits a tracked JIT recursion stack-overflow bug (passing cleanly with `--no-jit` in `327.9 ms / 31.5 MB`). Round 2 JIT work targets polymorphic inline caches, deeper call-site inlining, and JIT stack-frame budgeting for these workloads.
+Aorta `0.4.0` beats both Bun and Node on cold startup, short-lived TypeScript CLIs, streaming `zlib`, crypto micro-probes, CJS module graphs, and peak RSS across most real-world scripts. Multi-second polymorphic compiler and AST workloads (`tsc`, `prettier`, `ts.transpileModule`, and polymorphic class/shape dispatch in `06_poly_shapes_class`) still spend most of their time in the interpreter or megamorphic property paths. `rw09_ajv_validate` hits a tracked JIT recursion stack-overflow bug and passes with `--no-jit` in `327.9 ms / 31.5 MB`. Round 2 JIT work targets polymorphic inline caches, deeper call-site inlining, and JIT stack-frame budgeting for those paths.
 
 ---
 
-## Core runtime & memory ledger (Waves 20-22, commit `a6540ec`)
+## Core runtime and memory ledger (Waves 20-22, commit `a6540ec`)
 
-All numbers below are 5-run medians from commit `a6540ec` on Apple M1 (8 cores, 16 GB RAM, macOS 27.2.1) using direct resolved binaries (zero shim overhead) and the release build (`BLOOD_JOBS=2 BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta`).
+All numbers below are 5-run medians from commit `a6540ec` on Apple M1 (8 cores, 16 GB RAM, macOS 27.2.1) using direct resolved binaries (no shim overhead) and the release build (`BLOOD_JOBS=2 BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta`).
 
 ### Hardware and binary metadata
 
@@ -91,9 +91,9 @@ All numbers below are 5-run medians from commit `a6540ec` on Apple M1 (8 cores, 
 
 ## 1. Direct-binary 10-suite comparison (`bench/node/*.js`)
 
-5-run median wall-clock time via direct subprocess execution. Strict stdout parity verified across Aorta, Bun, and Node.js (`10 / 10`). Aorta sweeps all 10 suites against both Bun and Node.
+5-run median wall-clock time via direct subprocess execution with stdout parity verified across Aorta, Bun, and Node.js (`10 / 10`).
 
-| Node Benchmark | Aorta (ms) | Bun 1.5 (ms) | Node (ms) | vs Bun 1.5 | vs Node |
+| Node benchmark | Aorta (ms) | Bun 1.5 (ms) | Node (ms) | vs Bun 1.5 | vs Node |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | `01_startup.js` | 4.88 | 12.38 | 34.61 | **2.54x** | **7.09x** |
 | `02_fs_io.js` | 26.08 | 35.21 | 57.12 | **1.35x** | **2.19x** |
@@ -109,9 +109,9 @@ All numbers below are 5-run medians from commit `a6540ec` on Apple M1 (8 cores, 
 
 ## 2. RAM, CPU, and speed vs Node.js v26.15.1
 
-Measured with `tools/bench_vs_node.py --aorta ./target/aorta --runs 5` via `/usr/bin/time -l`. All 10 benchmarks win on wall time, peak RSS, and retired CPU instructions.
+Measured with `tools/bench_vs_node.py --aorta ./target/aorta --runs 5` via `/usr/bin/time -l`. All 10 suites win on wall time, peak RSS, and retired CPU instructions.
 
-| Node Benchmark | Aorta (ms) | Node (ms) | Speedup | Aorta (MB) | Node (MB) | Mem Ratio | Aorta (GIns) | Node (GIns) | CPU Ratio |
+| Node benchmark | Aorta (ms) | Node (ms) | Speedup | Aorta (MB) | Node (MB) | Mem ratio | Aorta (GIns) | Node (GIns) | CPU ratio |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `01_startup` | 5.37 | 36.02 | **6.71x** | 1.73 | 12.96 | **7.47x** | 0.023 | 0.319 | **13.61x** |
 | `02_fs_io` | 28.13 | 59.12 | **2.10x** | 5.36 | 19.11 | **3.57x** | 0.265 | 0.551 | **2.08x** |
@@ -129,7 +129,7 @@ Measured with `tools/bench_vs_node.py --aorta ./target/aorta --runs 5` via `/usr
 
 Measured with `tools/bench_vs_jsc.py --aorta ./target/aorta --runs 5`. All 10 compute benchmarks win on speed, peak RSS, and retired CPU instructions.
 
-| Benchmark | Aorta (ms) | JSC (ms) | Speedup | Aorta (MB) | JSC (MB) | Mem Ratio | Aorta (GIns) | JSC (GIns) | CPU Ratio |
+| Benchmark | Aorta (ms) | JSC (ms) | Speedup | Aorta (MB) | JSC (MB) | Mem ratio | Aorta (GIns) | JSC (GIns) | CPU ratio |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `01_startup` | 5.57 | 13.65 | **2.45x** | 1.73 | 5.84 | **3.37x** | 0.023 | 0.066 | **2.80x** |
 | `02_fib` (`fib(35)`) | 9.64 | 60.89 | **6.31x** | 1.81 | 7.58 | **4.18x** | 0.059 | 0.980 | **16.56x** |
@@ -143,19 +143,19 @@ Measured with `tools/bench_vs_jsc.py --aorta ./target/aorta --runs 5`. All 10 co
 | `10_fp_pi` (20M) | 15.52 | 32.94 | **2.12x** | 1.95 | 8.48 | **4.34x** | 0.072 | 0.229 | **3.18x** |
 | **Geomean** | | | **2.79x** | | | **4.78x** | | | **3.83x** |
 
-## 4. 36-benchmark public-release showcase (`tools/bench_release.py`)
+## 4. 36-benchmark release suite (`tools/bench_release.py`)
 
 Measured with `tools/bench_release.py --runs 5` against direct `bun` 1.5.0 and `node` v26.15.1 binaries. Across all 36 benchmarks, Aorta wins **36 / 36** memory comparisons against both Bun and Node, **33 / 36** speed comparisons against Bun, and **35 / 36** against Node.
 
-### Overall showcase summary
+### Overall suite summary
 
 | Metric | vs Bun 1.5.0 | vs Node.js v26.15.1 |
 | :--- | :--- | :--- |
 | **33 script benchmarks (speed geomean)** | **2.08x faster** (32 / 33 wins) | **4.54x faster** (33 / 33 wins) |
 | **33 script benchmarks (peak RAM geomean)** | **3.66x less RAM** (33 / 33 wins) | **5.56x less RAM** (33 / 33 wins) |
-| **33 script benchmarks (retired CPU insns)** | **2.67x fewer** | **7.42x fewer** |
-| **All 36 benchmarks (speed / throughput wins)** | **33 / 36** | **35 / 36** |
-| **All 36 benchmarks (memory / RSS wins)** | **36 / 36** | **36 / 36** |
+| **33 script benchmarks (retired CPU instructions)** | **2.67x fewer** | **7.42x fewer** |
+| **All 36 benchmarks (speed or throughput wins)** | **33 / 36** | **35 / 36** |
+| **All 36 benchmarks (memory or RSS wins)** | **36 / 36** | **36 / 36** |
 
 ### Startup, native TypeScript, and module graph (6 benchmarks)
 
@@ -210,7 +210,7 @@ Measured with `tools/bench_release.py --runs 5` against direct `bun` 1.5.0 and `
 
 ### Sustained HTTP/1.1 servers (3 benchmarks, `c=16`, `d=2.5s` keep-alive)
 
-| Server Benchmark | Runtime | Req/sec | vs Aorta | p50 ms | p99 ms | RSS MB | RAM Ratio | Errs |
+| Server benchmark | Runtime | Req/sec | vs Aorta | p50 ms | p99 ms | RSS MB | RAM ratio | Errors |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `http_hello` | **aorta** | **124,669** | 1.00x | 0.11 | 0.27 | **11.5** | 1.00x | 0 |
 | `http_hello` | bun | 107,068 | Aorta **1.16x** | 0.13 | 0.31 | 69.0 | **6.00x less** | 0 |
@@ -245,7 +245,7 @@ python3 tools/bench_vs_node.py --aorta ./target/aorta --runs 5
 # Head-to-head vs JavaScriptCore (speed, peak RSS, retired CPU instructions)
 python3 tools/bench_vs_jsc.py --aorta ./target/aorta --runs 5
 
-# Full 36-benchmark public release suite vs Bun and Node.js (JSON, Markdown, HTML report)
+# Full 36-benchmark release suite vs Bun and Node.js (JSON, Markdown, HTML report)
 python3 tools/bench_release.py --runs 5
 
 # Compliance runners

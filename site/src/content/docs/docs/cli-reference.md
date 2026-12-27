@@ -1,13 +1,13 @@
 ---
-title: CLI Reference
-description: Command-line flags, file extensions, STDIN execution, NODE_OPTIONS, TLS options, and permission flags verified from src/main.blood.
+title: CLI reference
+description: Command-line flags, package manager options, file extensions, STDIN execution, NODE_OPTIONS, TLS options, and permission flags verified from src/main.blood.
 ---
 
 ```text
 Usage: aorta [FLAGS...] [FILE...] [-- ARGS...]
 ```
 
-Running `aorta` with no arguments on an interactive TTY prints `aorta 0.1.0` and exits `0`. When STDIN is piped and no file or `-e`/`-p` snippet is passed, Aorta executes STDIN directly.
+Running `aorta` with no arguments on an interactive TTY prints the version banner and exits `0`. When STDIN is piped with no file or `-e`/`-p` snippet, Aorta executes STDIN directly.
 
 ## Supported file extensions
 
@@ -30,7 +30,7 @@ Scripts starting with a `#!` shebang have the shebang line stripped automaticall
 | `-p`, `--print CODE`, `-pe`, `-ep` | Evaluate inline JS code and print the result to stdout |
 | `-c`, `--check` | Check syntax without executing the file |
 | `--module` | Force ES Module execution for the next file or snippet |
-| `--input-type=module`, `--input-type=commonjs` | Explicitly set module or CommonJS mode for `-e`, `-p`, or STDIN (disallowed on file entrypoints, matching Node.js) |
+| `--input-type=module`, `--input-type=commonjs` | Set module or CommonJS mode for `-e`, `-p`, or STDIN (disallowed on file entrypoints, matching Node.js) |
 | `--entry-url` | Treat the entrypoint as a `file://` or `data:` URL |
 | `-r`, `--require SPEC` | Preload a CommonJS module before running the entrypoint |
 | `--import SPEC` | Preload an ES Module (including `file://` and `data:` URLs) with Top-Level `await` completion |
@@ -38,17 +38,17 @@ Scripts starting with a `#!` shebang have the shebang line stripped automaticall
 | `--experimental-package-map PATH` | Load a package map file for ESM resolution |
 | `--env-file PATH` | Load environment variables from a `.env` file before execution |
 | `--env-file-if-exists PATH` | Load a `.env` file if present |
-| `-v`, `--version` | Print `aorta 0.1.0` and exit |
+| `-v`, `--version` | Print `aorta 0.4.0` and exit |
 | `-h`, `--help` | Print CLI usage summary and exit |
 
 ## Engine, GC, and JIT flags
 
 | Flag | Behavior |
 | :--- | :--- |
-| `--no-jit` | Disable the pure-Blood ARM64 JIT and OSR compiler (runs strictly in the bytecode VM) |
+| `--no-jit` | Disable the pure-Blood ARM64 and x86_64 JIT and OSR compiler (runs strictly in the bytecode VM) |
 | `--expose-gc`, `--expose_gc` | Expose `globalThis.gc()` to trigger mark-sweep collection |
 | `--allow-natives-syntax` | Enable V8 `%` intrinsic syntax (used by V8 `mjsunit` suites) |
-| `--expose-externalize-string` | Expose string externalization helpers for test harnesses |
+| `--expose-externalize-string` | Expose string externalization helpers for test runners |
 | `--build-snapshot [ENTRY]` | Build a startup snapshot blob (default `snapshot.blob`) |
 | `--snapshot-blob PATH` | Boot the runtime from a snapshot blob |
 
@@ -82,9 +82,9 @@ Scripts starting with a `#!` shebang have the shebang line stripped automaticall
 | `--permission`, `--experimental-permission` | Enable the Node.js permission model |
 | `--allow-fs-read`, `--allow-fs-write`, `--allow-child-process`, `--allow-env` | Grant specific permission scopes when permission mode is enabled |
 
-## Package Manager & Forced Aorta Runtime (`--aorta`)
+## Package manager and forced Aorta runtime (`--aorta`)
 
-When running package scripts or binaries via `aorta run`, `aorta exec`, `aorta dlx` / `aorta x`, workspace `-r run`, or `aorta install` lifecycle scripts, pass `--aorta` to force `node` and `#!/usr/bin/env node` (or `#!/usr/bin/node`) scripts — including nested `node` subprocesses — to execute on Aorta instead of Node.js or Bun:
+When running package scripts or binaries via `aorta run`, `aorta exec`, `aorta dlx`, `aorta x`, workspace `-r run`, or `aorta install` lifecycle scripts, pass `--aorta` to force `node` and `#!/usr/bin/env node` (or `#!/usr/bin/node`) scripts, including nested `node` subprocesses, onto Aorta instead of Node.js or Bun:
 
 ```text
 aorta --aorta run <script> [-- ARGS...]
@@ -96,11 +96,11 @@ aorta dlx --aorta <pkg> [ARGS...]
 aorta x --aorta <pkg> [ARGS...]
 ```
 
-- **Disable / override:** Pass `--no-aorta` (globally or before the script/command name) to disable forced Aorta runtime even when enabled via environment variable or config.
-- **Passthrough boundaries:** `--aorta` / `--no-aorta` appearing after `--` or after the executed command/package name in `exec`, `dlx`, or `x` are passed through unmodified to the target tool.
-- **Environment variable:** Set `AORTA_FORCE_RUNTIME=1` to enable by default (`AORTA_FORCE_RUNTIME=0` disables).
-- **Config toggle:** Run `aorta config set runtime aorta` (add `--location=project` for project `.npmrc`), and `aorta config set runtime default` (or `aorta config delete runtime`) to disable.
-- **Precedence:** CLI flag (`--aorta` / `--no-aorta`) > `AORTA_FORCE_RUNTIME` > `runtime` config > default (off).
+- **Override.** Pass `--no-aorta` (globally or before the script or command name) to disable forced Aorta runtime even when enabled via environment variable or config.
+- **Passthrough boundaries.** `--aorta` and `--no-aorta` after `--` or after the executed command or package name in `exec`, `dlx`, or `x` pass through unmodified to the target tool.
+- **Environment variable.** Set `AORTA_FORCE_RUNTIME=1` to enable by default (`AORTA_FORCE_RUNTIME=0` disables).
+- **Config toggle.** Run `aorta config set runtime aorta` (add `--location=project` for project `.npmrc`), and `aorta config set runtime default` (or `aorta config delete runtime`) to disable.
+- **Precedence.** CLI flags (`--aorta`, `--no-aorta`) override `AORTA_FORCE_RUNTIME`, which overrides `runtime` config, which defaults to off.
 
 ## `NODE_OPTIONS`
 
