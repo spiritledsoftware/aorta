@@ -1,11 +1,11 @@
 # Aorta — High-Performance ECMAScript Engine in Blood
 
-Aorta is an ECMAScript (JavaScript) engine written in Blood (`v0.0.23`), targeting:
+Aorta is an ECMAScript (JavaScript) engine written in Blood (`v0.0.25`), targeting:
 1. **Speed faster than JavaScriptCore (`jsc`)** via NaN-boxed 64-bit `Val`, register-based bytecode VM, hidden classes (Shapes), inline caches (ICs), packed dense arrays, and **Blood-native ARM64 & x86_64 JIT compilers**.
 2. **V8-level compliance**, continuously tracked against V8's `mjsunit` suite (`~/src/v8-tests/test/mjsunit`).
 3. **10x lower memory (peak RSS / footprint) and CPU utilization** than JSCore via compact arena-indexed `Vec` heaps, zero-RC Blood data structures, and lean startup.
 
-## Blood v0.0.23 Quick Reference & Daytona Offloading (CRITICAL!)
+## Blood v0.0.25 Quick Reference & Daytona Offloading (CRITICAL!)
 - **OFFLOAD BUILDS & TESTS TO DAYTONA VIA `offrig`!** The local Mac is under heavy load. Always run heavy `blood test`, `blood check`, `blood build`, and V8 `mjsunit` runs remotely on Daytona using:
   - `offrig --rig daytona --ro -- blood test src/<file>_tests.blood`
   - `offrig --rig daytona --ro -- blood check`

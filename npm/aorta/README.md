@@ -24,7 +24,7 @@ Prebuilt binaries are installed automatically via platform-specific optional dep
 - Linux arm64 (`linux-arm64`)
 - Windows x64 (`win32-x64`)
 
-Intel macOS (`darwin-x64`) and Windows arm64 are not currently prebuilt (Blood `v0.0.23` has no Intel macOS or Windows arm64 toolchain).
+Intel macOS (`darwin-x64`) and Windows arm64 are not currently prebuilt (Blood `v0.0.25` has no Intel macOS or Windows arm64 toolchain).
 
 To point the CLI shim at a custom binary, set `AORTA_BINARY_PATH=/path/to/aorta`.
 

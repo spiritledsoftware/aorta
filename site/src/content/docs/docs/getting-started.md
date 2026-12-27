@@ -104,7 +104,7 @@ aorta --aorta run build
 
 Building locally requires:
 
-- [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.23) `v0.0.23` on your `PATH`
+- [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.25) `v0.0.25` on your `PATH`
 - `clang` and `lld` (for linking and compiling `csrc/jit_mem.c`)
 - macOS on Apple Silicon (`arm64`) or Linux (`x86_64` or `arm64`)
 

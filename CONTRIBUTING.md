@@ -19,7 +19,7 @@ you spend time on it.
 
 You need:
 
-- [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.23) `v0.0.23`
+- [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.25) `v0.0.25`
 - `clang` and `lld` (for linking and compiling `csrc/jit_mem.c`)
 - macOS (Apple Silicon arm64 for native ARM64 JIT tests) or Linux (`x86_64`)
 
@@ -40,7 +40,7 @@ blood test
 If you use [offrig](https://github.com/spiritledsoftware/offrig), `offrig.toml` is configured to offload heavy builds
 and test suites onto remote Linux sandboxes.
 
-Read [AGENTS.md](AGENTS.md) before making changes for Blood `v0.0.23` syntax conventions and module layout.
+Read [AGENTS.md](AGENTS.md) before making changes for Blood `v0.0.25` syntax conventions and module layout.
 
 ## Making a change
 
