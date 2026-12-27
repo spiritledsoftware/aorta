@@ -1816,6 +1816,51 @@ def build_tests(offline_only: bool) -> list[tuple[str, str, Callable[[TestCtx], 
         assert not (proj / "node_modules" / "my-cli").exists()
         assert not (proj / "node_modules" / ".bin" / "my-cli").exists(), "P1-4: dangling .bin/my-cli remained after remove"
 
+    def t_reg_p1_4_gvs_package_json_edit_prune(ctx: TestCtx) -> None:
+        proj, _, env = ctx.make_sandbox("reg_p1_4_edit")
+        ctx.write_npmrc(proj)
+        ctx.write_pkg(proj, {
+            "name": "reg-p1-4-edit",
+            "version": "1.0.0",
+            "dependencies": {
+                "leaf-a": "^1.0.0",
+                "my-cli": "^1.0.0",
+                "@acme/greeter": "^1.0.0",
+            },
+        })
+        # 1. Initial install in default scriptless GVS mode
+        ctx.aorta(["install"], proj, env)
+        nm = proj / "node_modules"
+        assert (nm / "leaf-a").exists()
+        assert (nm / "my-cli").exists()
+        assert (nm / ".bin" / "my-cli").exists()
+        assert (nm / "@acme" / "greeter").exists()
+
+        # 2. Directly edit package.json to remove my-cli (with bin) and @acme/greeter (scoped)
+        ctx.write_pkg(proj, {
+            "name": "reg-p1-4-edit",
+            "version": "1.0.0",
+            "dependencies": {
+                "leaf-a": "^1.0.0",
+            },
+        })
+        ctx.aorta(["install"], proj, env)
+
+        # 3. Verify stale direct packages, empty @scope dir, and stale .bin shim are all pruned!
+        assert (nm / "leaf-a").exists()
+        assert not (nm / "my-cli").exists() and not (nm / "my-cli").is_symlink(), (
+            "P1-4: stale node_modules/my-cli remained after package.json edit + GVS install"
+        )
+        assert not (nm / ".bin" / "my-cli").exists() and not (nm / ".bin" / "my-cli").is_symlink(), (
+            "P1-4: stale node_modules/.bin/my-cli remained after package.json edit + GVS install"
+        )
+        assert not (nm / "@acme" / "greeter").exists() and not (nm / "@acme" / "greeter").is_symlink(), (
+            "P1-4: stale node_modules/@acme/greeter remained after package.json edit + GVS install"
+        )
+        assert not (nm / "@acme").exists(), "P1-4: empty @acme scope dir remained after pruning"
+        ctx.assert_node_and_aorta_eval("console.log(require('leaf-a'));", "42", proj, env)
+        ctx.aorta(["verify"], proj, env)
+
     def t_reg_p1_6_transitive_allowed_scripts_gvs(ctx: TestCtx) -> None:
         proj, _, env = ctx.make_sandbox("reg_p1_6")
         ctx.write_npmrc(proj)
@@ -1870,6 +1915,7 @@ def build_tests(offline_only: bool) -> list[tuple[str, str, Callable[[TestCtx], 
     add("regression", "p1_1_stage_prune_integrity", t_reg_p1_1_stage_prune_integrity)
     add("regression", "p1_2_offline_meta_cache", t_reg_p1_2_offline_meta_cache)
     add("regression", "p1_4_stale_nm_and_bin_shims", t_reg_p1_4_stale_nm_and_bin_shims)
+    add("regression", "p1_4_gvs_package_json_edit_prune", t_reg_p1_4_gvs_package_json_edit_prune)
     add("regression", "p1_6_transitive_allowed_scripts_gvs", t_reg_p1_6_transitive_allowed_scripts_gvs)
     add("regression", "p1_7_concurrent_installs", t_reg_p1_7_concurrent_installs)
 

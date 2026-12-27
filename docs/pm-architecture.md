@@ -1,8 +1,8 @@
 # Aorta Pure-Blood JavaScript/Node.js Package Manager — Architecture & Module Contracts
 
-**Status:** Wave 1 Definitive Design Specification & Interface Contract  
-**Target Implementation:** Wave 2 Parallel Workers (4 Groups, 10 Modules in `namespace aorta`)  
-**Blood Compiler Baseline:** `0.0.23` (`package.blood` unchanged — zero new C/FFI)  
+**Status:** Implemented, Verified & Ready for Merge (100% Pure-Blood; all Wave 5 adversarial P0/P1 findings resolved)  
+**Implementation:** 10 Core PM Modules + 10 Unit Test Suites in `namespace aorta`, plus TLS 1.3 hardening & E2E/Bench harnesses  
+**Blood Compiler Baseline:** `0.0.23` (`package.blood` & `csrc/` unchanged — zero new C/FFI)  
 **Verified Inputs:**
 - Blood v0.0.23 stdlib & Aorta `src/` audit (`aorta-pm-stdlib-audit.md`)
 - Live `pnpm 12.30.1` / `bun 1.5.0` / `aube 2.13.0` / `aubr` probe & baseline benchmarks (`aorta-pm-baseline-bench.md`)
@@ -1393,3 +1393,36 @@ Runs locally on Apple Silicon (release build `BLOOD_JOBS=2 BLOOD_CPU=native bloo
   4. Script run (`true` and `node -e "console.log(1)"`)
   5. Monorepo warm install & `-r run ping`
 - Fails CI/gate check if any target in Section 2.1 regresses behind the current best-in-class leader.
+
+---
+
+## 7. Verified Benchmarks & Final Status
+
+Measured on Apple Silicon (`macOS-27.2.1-arm64`, 8 CPUs, `BLOOD_CPU=native blood build --opt 3 --lto thin`) using fair sequential `os.wait4()` timing across 5 runs (1 warmup), full dataset in `/Users/ianpascoe/src/hq/ops/reports/aorta-pm-bench-final.md` (126/126 rows `OK` and post-run verified):
+
+| Workload | `aorta_gvs` Wall (ms) | `aorta_gvs` CPU (ms) | `aorta_gvs` RSS (MiB) | Fastest Competitor Wall (ms) | Speedup vs Fastest |
+| --- | ---: | ---: | ---: | --- | ---: |
+| `warm/small` (5 pkgs) | **5.15** *(5.03 post-P1-4)* | **3.64** | **4.50** | `bun` (13.76 ms / 9.27 MiB) | **2.67x** |
+| `warm/medium` (86 pkgs) | **5.31** *(5.22 post-P1-4)* | **3.84** | **5.12** | `bun` (32.19 ms / 9.22 MiB) | **6.06x** |
+| `warm/large` (270 pkgs) | **6.72** *(6.61 post-P1-4)* | **5.19** | **5.92** | `pnpm_gvs` (76.73 ms), `aube_gvs` (85.11 ms) | **11.42x** |
+| `noop/small` | **3.62** *(3.71 post-P1-4)* | **2.45** | **3.78** | `bun` (13.21 ms / 9.12 MiB) | **3.65x** |
+| `noop/medium` | **3.61** *(3.63 post-P1-4)* | **2.47** | **3.81** | `bun` (12.76 ms / 9.20 MiB) | **3.53x** |
+| `noop/large` | **3.70** *(3.82 post-P1-4)* | **2.49** | **3.78** | `bun` (17.19 ms / 9.22 MiB) | **4.65x** |
+| `cold_mock/medium_100` | **55.07** | **157.57** | **9.34** | `bun` (59.20 ms / 13.27 MiB) | **1.07x** |
+| `cold_mock/large_300` | **156.15** | **466.79** | **12.27** | `bun` (150.03 ms / 14.08 MiB) | 0.96x (lowest RSS) |
+| `cold_npm/small` | 311.40* | 127.15 | 26.12 | `bun` (136.42 ms), `pnpm` (216.20 ms) | *Keychain `denied_der` floor (~170 ms) |
+| `cold_npm/medium` | 622.22* | 449.31 | 42.59 | `bun` (494.10 ms), `aube_local` (608.95 ms) | Beats `pnpm` (670 ms) & `aube_gvs` (651 ms) |
+| `run/true` | **5.85** | **4.17** | **1.62** | `pnpm` (18.44 ms), `bun` (19.89 ms), `aubr` (20.76 ms) | **3.15x** |
+| `run/node_echo` | **36.59** | **33.28** | **50.81** | `pnpm` (50.12 ms), `aubr` (51.03 ms), `bun` (52.28 ms) | **1.37x** |
+| `monorepo/warm` | **5.88** | **4.31** | **4.91** | `bun` (14.64 ms), `aube_gvs` (39.68 ms) | **2.49x** |
+| `monorepo/r_run` | **69.00** | **65.71** | **52.00** | `aube_gvs` (95.35 ms), `bun` (98.85 ms), `pnpm` (110.52 ms) | **1.38x** |
+| `add_rm/add` | **8.35** | **5.16** | **6.64** | `bun` (11.87 ms), `aube_local` (49.50 ms), `pnpm` (60.45 ms) | **1.42x** |
+| `add_rm/rm` | **5.53** | **3.99** | **5.05** | `bun` (12.67 ms), `aube_local` (38.53 ms), `pnpm` (60.06 ms) | **2.29x** |
+
+*Note on `cold_npm`: Aorta's cold HTTPS installs load both OS trust anchors and OS-distrusted certificates (`denied_der`) via macOS `Security.framework` (`SecTrustCopyAnchorCertificates` / `SecTrustSettings`), incurring ~170 ms of one-time cold Keychain overhead to enforce OS certificate distrust strictly (see `P0-1`).
+
+**Final Verification Status:**
+- **Pure-Blood Compliance:** `git diff main -- package.blood csrc/` is empty; zero new FFI/extern symbols or non-Blood runtime dependencies.
+- **Unit Tests (Daytona):** `blood check` passes; all 25/25 unit suites (332+ tests, including all 10 `src/pm_*_tests.blood` and `src/tls13_tests.blood`) pass.
+- **End-to-End Suite (Apple Silicon `--opt 3 --lto thin`):** **41/41 PASS** (`0 failed`, `0 skipped`) covering all package shapes, all 3 linkers + `--shamefully-hoist`, full CLI parity, security defenses, live `registry.npmjs.org` + `pnpm 12.30.1` v9.0 round-trip, and all Wave 5 adversarial regressions.
+- **Adversarial Review:** All **5 `P0`** and **7 `P1`** findings (including `P1-4` GVS fast-path stale pruning on direct `package.json` edits) are resolved and regression-tested.
