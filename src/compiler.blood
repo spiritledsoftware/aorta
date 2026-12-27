@@ -89,6 +89,45 @@ pub struct CompiledFuncDebug {
     pub pc_offsets: Vec<(u32, u32)>
 }
 
+/// Deferred function metadata emitted when compiling an ES module in lazy-function mode.
+pub struct LazyFuncStub {
+    pub local_func_idx: u32
+    pub source_start: u32
+    pub source_end: u32
+    pub is_strict: bool
+    pub bind_self_name: bool
+    pub name_override: str
+}
+
+/// Captured `<module>` root-scope variable layout for lazy function compilation.
+pub struct LazyModLayout {
+    pub local_names: Vec<str>
+    pub local_is_const: Vec<bool>
+    pub local_is_lexical: Vec<bool>
+    pub local_regs: Vec<u16>
+    pub stubs: Vec<LazyFuncStub>
+}
+
+/// Checks if a top-level ES module function is eligible for deferred (compile-on-first-call) compilation.
+pub fn esm_is_lazy_eligible_func(source: str, f: FuncData) -> bool {
+    if f.is_generator || f.span.end <= f.span.start { return false }
+    let s = f.span.start.to_u64()
+    let e = f.span.end.to_u64()
+    if e > source.len() { return false }
+    if f.is_arrow { return true }
+    let b0 = source.byte(s)
+    if b0 == 'f' && s + 8 <= e && source[s..s + 8] == "function" {
+        return true
+    }
+    if b0 == 'a' && s + 6 <= e && source[s..s + 5] == "async" {
+        let b5 = source.byte(s + 5)
+        if b5 == ' ' || b5 == '\t' || b5 == '\n' || b5 == '\r' || b5 == '/' {
+            return true
+        }
+    }
+    false
+}
+
 priv struct FuncCompiler {
     pub func_idx: u32
     pub name: u32
@@ -117,6 +156,7 @@ priv struct FuncCompiler {
     pub max_reg: u16
     pub locals: Vec<LocalVar>
     pub local_heads: Map<u64, i64>
+    pub use_local_map: bool
     pub scopes: Vec<ScopeFrame>
     pub loops: Vec<LoopCtx>
     pub finally_stack: Vec<FinallyCtx>
@@ -175,6 +215,17 @@ priv struct Compiler {
     pub tmpl_counter: u32
     pub wtf8_table: Vec<Vec<u8>>
     pub has_any_arrow: bool
+    pub has_any_args_or_eval: bool
+    pub lazy_mod_enabled: bool
+    pub lazy_stubs: Vec<LazyFuncStub>
+    pub lazy_mod_names: Vec<str>
+    pub lazy_mod_is_const: Vec<bool>
+    pub lazy_mod_is_lexical: Vec<bool>
+    pub lazy_mod_regs: Vec<u16>
+    pub lazy_env_map: Map<str, u32>
+    pub lazy_env_is_const: Vec<bool>
+    pub lazy_env_is_lexical: Vec<bool>
+    pub lazy_env_initialized: bool
 }
 
 // ============================================================================
@@ -185,31 +236,36 @@ priv fn prog_may_have_closure(arena: AstArena) -> bool {
     arena.funcs.len() > 0
 }
 
-priv fn arena_has_arrow(arena: AstArena) -> bool {
+/// Single-pass scan over `arena` computing `(has_arrow, has_tagged_tmpl, has_priv, has_args_or_eval)`.
+priv fn arena_scan_flags(arena: AstArena) -> (bool, bool, bool, bool) {
+    let has_arrow = false
     for i in 0..arena.funcs.len() {
-        if arena.funcs[i].is_arrow { return true }
+        if arena.funcs[i].is_arrow { has_arrow = true; break }
     }
-    false
-}
-
-priv fn arena_has_tagged_template(arena: AstArena) -> bool {
-    for i in 0..arena.exprs.len() {
-        if arena.exprs[i] is .Template { tag, .. } {
-            if ExprId.is_some(tag) { return true }
-        }
-    }
-    false
-}
-
-priv fn arena_has_private(arena: AstArena) -> bool {
+    let has_tagged = false
+    let has_priv = false
+    let has_ae = false
     for i in 0..arena.exprs.len() {
         match arena.exprs[i] {
-            .PrivateIdent { .. } => { return true }
-            .Member { is_private: true, .. } => { return true }
+            .Ident { name, .. } => {
+                if !has_ae && (name == "arguments" || name == "eval") { has_ae = true }
+            }
+            .Template { tag, .. } => {
+                if ExprId.is_some(tag) { has_tagged = true }
+            }
+            .PrivateIdent { .. } => { has_priv = true }
+            .Member { is_private: true, .. } => { has_priv = true }
             _ => {}
         }
     }
-    false
+    if !has_ae {
+        for i in 0..arena.pats.len() {
+            if arena.pats[i] is .Ident { name, .. } {
+                if name == "arguments" || name == "eval" { has_ae = true; break }
+            }
+        }
+    }
+    (has_arrow, has_tagged, has_priv, has_ae)
 }
 
 /// Loads script-level `this`, respecting `@aorta_eval_this` when executing inside direct `eval(...)`.
@@ -262,6 +318,33 @@ pub fn compile_program_with_debug(
     prog: Program,
     mut pool: StringPool,
 ) -> (CompiledProgram, Vec<CompiledFuncDebug>) fails { CompileErr } {
+    let (cp, dbg, _) = compile_esm_program_lazy(arena, prog, mut pool, false)?
+    (move cp, move dbg)
+}
+
+/// Compiles a parsed ECMAScript `Program` with optional lazy top-level ES module function deferral.
+pub fn compile_esm_program_lazy(
+    arena: AstArena,
+    prog: Program,
+    mut pool: StringPool,
+    allow_lazy: bool,
+) -> (CompiledProgram, Vec<CompiledFuncDebug>, LazyModLayout) fails { CompileErr } {
+    let (has_any_arrow, has_tagged_tmpl, has_priv, has_any_args_or_eval) = arena_scan_flags(arena)
+    let has_eval_or_with = false
+    if allow_lazy {
+        for i in 0..arena.stmts.len() {
+            if arena.stmts[i] is .With { .. } { has_eval_or_with = true; break }
+        }
+        if !has_eval_or_with && has_any_args_or_eval {
+            for i in 0..arena.exprs.len() {
+                if arena.exprs[i] is .Ident { name, .. } && name == "eval" {
+                    has_eval_or_with = true
+                    break
+                }
+            }
+        }
+    }
+    let lazy_enabled = allow_lazy && !has_priv && !has_tagged_tmpl && !has_eval_or_with && arena.wtf8_table.len() == 0
     let c = Compiler {
         funcs: [],
         func_debugs: [],
@@ -273,7 +356,18 @@ pub fn compile_program_with_debug(
         expr_depth: 0,
         tmpl_counter: 0,
         wtf8_table: clone_wtf8_table(arena.wtf8_table),
-        has_any_arrow: arena_has_arrow(arena),
+        has_any_arrow,
+        has_any_args_or_eval,
+        lazy_mod_enabled: lazy_enabled,
+        lazy_stubs: [],
+        lazy_mod_names: [],
+        lazy_mod_is_const: [],
+        lazy_mod_is_lexical: [],
+        lazy_mod_regs: [],
+        lazy_env_map: Map.new(),
+        lazy_env_is_const: [],
+        lazy_env_is_lexical: [],
+        lazy_env_initialized: true,
     }
     let is_strict = prog.is_strict || prog.is_module || has_use_strict(arena, prog.body)
     let is_eval_script = arena.is_direct_eval || arena.is_indirect_eval
@@ -295,7 +389,7 @@ pub fn compile_program_with_debug(
     )
     c.stack[top_idx(c)].is_strict_eval = is_strict_eval
 
-    let has_priv_check_jmp = need_completion && arena_has_private(arena)
+    let has_priv_check_jmp = need_completion && has_priv
     let jmp_priv_check_pc: u32 = 0
     let after_priv_check_pc: u32 = 0
     if has_priv_check_jmp {
@@ -311,7 +405,7 @@ pub fn compile_program_with_debug(
         c.stack[top].completion_reg = .Some(comp_reg)
         // Capture enclosing direct-eval scope bridge `@aorta_eval_env` into a real local ONLY when
         // this script is a direct eval containing a nested function/closure or private name.
-        if arena.is_direct_eval && (prog_may_have_closure(arena) || arena_has_private(arena)) {
+        if arena.is_direct_eval && (prog_may_have_closure(arena) || has_priv) {
             let r_cap = add_local(mut c, "@eval_env_cap", true, false, true, false, 1)?
             c.stack[top_idx(c)].has_eval_env_cap = true
             emit(mut c, Instr.abc(OP_LOAD_UNDEF, r_cap, 0, 0))
@@ -334,7 +428,7 @@ pub fn compile_program_with_debug(
     }
 
     // Hoist var/function declarations (and lexical bindings in modules).
-    if arena_has_tagged_template(arena) {
+    if has_tagged_tmpl {
         let r_tc = add_local(mut c, "@tmpl_cache", true, false, true, false, 1)?
         emit(mut c, Instr.abc(OP_NEW_ARRAY, r_tc, 0, 0))
     }
@@ -398,6 +492,78 @@ pub fn compile_program_with_debug(
             entry: entry_idx,
         },
         move c.func_debugs,
+        LazyModLayout {
+            local_names: move c.lazy_mod_names,
+            local_is_const: move c.lazy_mod_is_const,
+            local_is_lexical: move c.lazy_mod_is_lexical,
+            local_regs: move c.lazy_mod_regs,
+            stubs: move c.lazy_stubs,
+        },
+    )
+}
+
+/// Compiles a single deferred top-level ES module function on first call against its pre-indexed module scope map.
+pub fn compile_lazy_esm_func(
+    arena: AstArena,
+    fid: FuncId,
+    outer_strict: bool,
+    bind_self_name: bool,
+    name_override: str,
+    mut env_name_map: Map<str, u32>,
+    mut env_is_const: Vec<bool>,
+    mut env_is_lexical: Vec<bool>,
+    env_initialized: bool,
+    mut pool: StringPool,
+) -> (CompiledProgram, Vec<CompiledFuncDebug>) fails { CompileErr } {
+    let (has_any_arrow, _, _, has_any_args_or_eval) = arena_scan_flags(arena)
+    let c = Compiler {
+        funcs: [],
+        func_debugs: [],
+        stack: [],
+        priv_scopes: [],
+        priv_cls_counter: 0,
+        unresolved_priv_names: [],
+        is_function_ctor: false,
+        expr_depth: 0,
+        tmpl_counter: 0,
+        wtf8_table: clone_wtf8_table(arena.wtf8_table),
+        has_any_arrow,
+        has_any_args_or_eval,
+        lazy_mod_enabled: false,
+        lazy_stubs: [],
+        lazy_mod_names: [],
+        lazy_mod_is_const: [],
+        lazy_mod_is_lexical: [],
+        lazy_mod_regs: [],
+        lazy_env_map: std.mem.replace(mut env_name_map, Map.new()),
+        lazy_env_is_const: std.mem.replace(mut env_is_const, []),
+        lazy_env_is_lexical: std.mem.replace(mut env_is_lexical, []),
+        lazy_env_initialized: env_initialized,
+    }
+    let res = try compile_func_data_named_ex(
+        mut c,
+        arena,
+        arena.func(fid),
+        outer_strict,
+        bind_self_name,
+        name_override,
+        false,
+        false,
+        mut pool,
+    )
+    env_name_map = std.mem.replace(mut c.lazy_env_map, Map.new())
+    env_is_const = std.mem.replace(mut c.lazy_env_is_const, [])
+    env_is_lexical = std.mem.replace(mut c.lazy_env_is_lexical, [])
+    let entry_idx = match res {
+        .Ok(ei) => ei
+        .Err(ce) => fail ce
+    }
+    (
+        CompiledProgram {
+            funcs: move c.funcs,
+            entry: entry_idx,
+        },
+        move c.func_debugs,
     )
 }
 
@@ -407,6 +573,7 @@ pub fn compile_function_body(
     func: FuncData,
     mut pool: StringPool,
 ) -> CompiledProgram fails { CompileErr } {
+    let (has_any_arrow, _, _, has_any_args_or_eval) = arena_scan_flags(arena)
     let c = Compiler {
         funcs: [],
         func_debugs: [],
@@ -418,7 +585,18 @@ pub fn compile_function_body(
         expr_depth: 0,
         tmpl_counter: 0,
         wtf8_table: clone_wtf8_table(arena.wtf8_table),
-        has_any_arrow: arena_has_arrow(arena),
+        has_any_arrow,
+        has_any_args_or_eval,
+        lazy_mod_enabled: false,
+        lazy_stubs: [],
+        lazy_mod_names: [],
+        lazy_mod_is_const: [],
+        lazy_mod_is_lexical: [],
+        lazy_mod_regs: [],
+        lazy_env_map: Map.new(),
+        lazy_env_is_const: [],
+        lazy_env_is_lexical: [],
+        lazy_env_initialized: true,
     }
     let entry_idx = compile_func_data(mut c, arena, func, false, false, mut pool)?
     CompiledProgram {
@@ -518,6 +696,7 @@ priv fn push_func_compiler(
         max_reg: param_count,
         locals: [],
         local_heads: Map.new(),
+        use_local_map: false,
         scopes: move scopes,
         loops: [],
         finally_stack: [],
@@ -740,10 +919,26 @@ priv fn strict_flag(c: Compiler) -> u8 {
 
 priv fn add_const(mut c: Compiler, v: Val) -> u32 {
     let top = top_idx(c)
+    let clen = c.stack[top].consts.len()
+    if clen <= 8 && c.stack[top].const_map.len() == 0 {
+        for i in 0..clen {
+            if c.stack[top].consts[i].bits == v.bits {
+                return i.to_u32()
+            }
+        }
+        let idx = clen.to_u32()
+        c.stack[top].consts.push(v)
+        if clen == 8 {
+            for i in 0..=8u64 {
+                c.stack[top].const_map.insert(c.stack[top].consts[i].bits, i.to_u32())
+            }
+        }
+        return idx
+    }
     if c.stack[top].const_map.lookup(v.bits) is .Some(existing) {
         return existing
     }
-    let idx = c.stack[top].consts.len().to_u32()
+    let idx = clen.to_u32()
     c.stack[top].consts.push(v)
     c.stack[top].const_map.insert(v.bits, idx)
     idx
@@ -779,18 +974,26 @@ priv fn add_str_const(mut c: Compiler, mut pool: StringPool, s: str) -> (u32, u3
 
 priv fn alloc_ic(mut c: Compiler, str_id: u32, line: u32) -> u16 fails { CompileErr } {
     let top = top_idx(c)
-    if c.stack[top].ic_keys.len() >= 32768 {
+    let idx = c.stack[top].ic_keys.len()
+    if idx >= 32768 {
+        if c.stack[top].ic_map.len() == 0 {
+            for i in 0..idx {
+                let k = c.stack[top].ic_keys[i]
+                if c.stack[top].ic_map.lookup(k) is .None {
+                    c.stack[top].ic_map.insert(k, i.to_u16())
+                }
+            }
+        }
         if c.stack[top].ic_map.lookup(str_id) is .Some(existing) {
             return existing
         }
     }
-    let idx = c.stack[top].ic_keys.len()
     if idx >= 65535 {
         fail CompileErr { message: "Too many inline cache slots in function", line }
     }
     let slot = idx.to_u16()
     c.stack[top].ic_keys.push(str_id)
-    if c.stack[top].ic_map.lookup(str_id) is .None {
+    if idx >= 32768 && c.stack[top].ic_map.lookup(str_id) is .None {
         c.stack[top].ic_map.insert(str_id, slot)
     }
     slot
@@ -911,12 +1114,30 @@ priv fn end_scope(mut c: Compiler) {
         }
     }
 
-    while c.stack[top].locals.len() > frame.locals_start {
-        if (try c.stack[top].locals.pop()) is .Ok(popped) {
-            c.stack[top].local_heads.insert(popped.name_hash, popped.prev_same_hash)
+    if c.stack[top].use_local_map {
+        while c.stack[top].locals.len() > frame.locals_start {
+            if (try c.stack[top].locals.pop()) is .Ok(popped) {
+                c.stack[top].local_heads.insert(popped.name_hash, popped.prev_same_hash)
+            }
+        }
+    } else {
+        while c.stack[top].locals.len() > frame.locals_start {
+            let _ = try c.stack[top].locals.pop()
         }
     }
     c.stack[top].next_reg = frame.reg_base
+}
+
+priv fn promote_local_map(mut c: Compiler, frame_idx: u64) {
+    c.stack[frame_idx].use_local_map = true
+    let n = c.stack[frame_idx].locals.len()
+    for i in 0..n {
+        let h = hash_ident_name(c.stack[frame_idx].locals[i].name)
+        let prev = c.stack[frame_idx].local_heads.lookup(h) ?? -1
+        c.stack[frame_idx].locals[i].name_hash = h
+        c.stack[frame_idx].locals[i].prev_same_hash = prev
+        c.stack[frame_idx].local_heads.insert(h, i.to_i64())
+    }
 }
 
 priv fn emit_scope_close_patches_down_to(mut c: Compiler, target_scope_depth: u32) {
@@ -934,6 +1155,17 @@ priv fn emit_scope_close_patches_down_to(mut c: Compiler, target_scope_depth: u3
 }
 
 priv fn find_local_in_scope_at(c: Compiler, frame_idx: u64, name: str, scope_depth: u32) -> Option<u64> {
+    if !c.stack[frame_idx].use_local_map {
+        let i = c.stack[frame_idx].locals.len()
+        while i > 0 {
+            i -= 1
+            let lv_depth = c.stack[frame_idx].locals[i].scope_depth
+            if lv_depth == scope_depth && c.stack[frame_idx].locals[i].name == name {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
     let h = hash_ident_name(name)
     let cur: i64 = c.stack[frame_idx].local_heads.lookup(h) ?? -1
     while cur >= 0 {
@@ -962,6 +1194,20 @@ priv fn resolve_var_in_outer(mut c: Compiler, name: str) -> Option<u16> {
 
 priv fn find_local_in_scope(c: Compiler, name: str, scope_depth: u32) -> Option<u64> {
     let top = top_idx(c)
+    if !c.stack[top].use_local_map {
+        let i = c.stack[top].locals.len()
+        while i > 0 {
+            i -= 1
+            let lv_depth = c.stack[top].locals[i].scope_depth
+            if lv_depth < scope_depth {
+                return .None
+            }
+            if lv_depth == scope_depth && c.stack[top].locals[i].name == name {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
     let h = hash_ident_name(name)
     let cur: i64 = c.stack[top].local_heads.lookup(h) ?? -1
     while cur >= 0 {
@@ -990,9 +1236,32 @@ priv fn add_local(
     let reg = alloc_reg(mut c, line)?
     let top = top_idx(c)
     let depth = current_scope_depth(c)
+    let cur_len = c.stack[top].locals.len()
+    if !c.stack[top].use_local_map {
+        c.stack[top].locals.push(LocalVar {
+            name: move name,
+            name_hash: 0,
+            prev_same_hash: -1,
+            reg,
+            scope_depth: depth,
+            is_const,
+            is_fn_name: false,
+            using_kind: 0,
+            is_lexical,
+            initialized,
+            is_captured: false,
+            is_hoisted_func,
+            is_param: false,
+            is_simple_catch: false,
+        })
+        if cur_len >= 16 {
+            promote_local_map(mut c, top)
+        }
+        return reg
+    }
     let h = hash_ident_name(name)
     let prev = c.stack[top].local_heads.lookup(h) ?? -1
-    let idx = c.stack[top].locals.len().to_i64()
+    let idx = cur_len.to_i64()
     c.stack[top].locals.push(LocalVar {
         name: move name,
         name_hash: h,
@@ -1015,9 +1284,32 @@ priv fn add_local(
 
 priv fn add_param_local(mut c: Compiler, move name: str, reg: u16) {
     let top = top_idx(c)
+    let cur_len = c.stack[top].locals.len()
+    if !c.stack[top].use_local_map {
+        c.stack[top].locals.push(LocalVar {
+            name: move name,
+            name_hash: 0,
+            prev_same_hash: -1,
+            reg,
+            scope_depth: 0,
+            is_const: false,
+            is_fn_name: false,
+            using_kind: 0,
+            is_lexical: false,
+            initialized: true,
+            is_captured: false,
+            is_hoisted_func: false,
+            is_param: true,
+            is_simple_catch: false,
+        })
+        if cur_len >= 16 {
+            promote_local_map(mut c, top)
+        }
+        return
+    }
     let h = hash_ident_name(name)
     let prev = c.stack[top].local_heads.lookup(h) ?? -1
-    let idx = c.stack[top].locals.len().to_i64()
+    let idx = cur_len.to_i64()
     c.stack[top].locals.push(LocalVar {
         name: move name,
         name_hash: h,
@@ -1043,12 +1335,32 @@ priv fn add_or_find_upval(
     is_local: bool,
     index: u16,
 ) -> u16 {
+    let ulen = c.stack[depth].upval_descs.len()
+    if ulen <= 12 && c.stack[depth].upval_map.len() == 0 {
+        for i in 0..ulen {
+            let d = c.stack[depth].upval_descs[i]
+            if d.is_local == is_local && d.index == index {
+                return i.to_u16()
+            }
+        }
+        let desc = UpvalDesc { is_local, index }
+        let uidx = ulen.to_u16()
+        c.stack[depth].upval_descs.push(desc)
+        if ulen == 12 {
+            for i in 0..=12u64 {
+                let di = c.stack[depth].upval_descs[i]
+                let k: u32 = (if di.is_local { 0x10000 } else { 0 }) | di.index.to_u32()
+                c.stack[depth].upval_map.insert(k, i.to_u16())
+            }
+        }
+        return uidx
+    }
     let key: u32 = (if is_local { 0x10000 } else { 0 }) | index.to_u32()
     if c.stack[depth].upval_map.lookup(key) is .Some(existing) {
         return existing
     }
     let desc = UpvalDesc { is_local, index }
-    let uidx = c.stack[depth].upval_descs.len().to_u16()
+    let uidx = ulen.to_u16()
     c.stack[depth].upval_descs.push(desc)
     c.stack[depth].upval_map.insert(key, uidx)
     uidx
@@ -1056,26 +1368,67 @@ priv fn add_or_find_upval(
 
 priv fn resolve_var(mut c: Compiler, name: str) -> VarResolution {
     let top = top_idx(c)
-    let h = hash_ident_name(name)
-    // Walk outwards from `top` to `0` to find the nearest enclosing local declaration in O(1) per frame.
+    let h_computed = false
+    let h: u64 = 0
+    // Walk outwards from `top` to `0` to find the nearest enclosing local declaration.
     let d = top
     let found_depth: Option<u64> = .None
     let found_local_idx: u64 = 0
     loop {
-        let cur: i64 = c.stack[d].local_heads.lookup(h) ?? -1
-        while cur >= 0 {
-            let idx = cur.to_u64()
-            if c.stack[d].locals[idx].name == name {
-                found_depth = .Some(d)
-                found_local_idx = idx
-                break
+        if !c.stack[d].use_local_map {
+            let i = c.stack[d].locals.len()
+            while i > 0 {
+                i -= 1
+                if c.stack[d].locals[i].name == name {
+                    found_depth = .Some(d)
+                    found_local_idx = i
+                    break
+                }
             }
-            cur = c.stack[d].locals[idx].prev_same_hash
+        } else {
+            if !h_computed {
+                h = hash_ident_name(name)
+                h_computed = true
+            }
+            let cur: i64 = c.stack[d].local_heads.lookup(h) ?? -1
+            while cur >= 0 {
+                let idx = cur.to_u64()
+                if c.stack[d].locals[idx].name == name {
+                    found_depth = .Some(d)
+                    found_local_idx = idx
+                    break
+                }
+                cur = c.stack[d].locals[idx].prev_same_hash
+            }
         }
         if found_depth is .Some(_) {
             break
         }
         if d == 0 {
+            if c.lazy_env_map.len() > 0 {
+                if c.lazy_env_map.lookup(name) is .Some(eidx) {
+                    let eu = eidx.to_u64()
+                    let is_c = eu < c.lazy_env_is_const.len() && c.lazy_env_is_const[eu]
+                    let is_l = eu < c.lazy_env_is_lexical.len() && c.lazy_env_is_lexical[eu]
+                    let needs_tdz = is_l && !c.lazy_env_initialized
+                    let cur_is_local = true
+                    let cur_idx = eidx.to_u16()
+                    let cur_depth: u64 = 0
+                    while cur_depth <= top {
+                        let uidx = add_or_find_upval(mut c, cur_depth, cur_is_local, cur_idx)
+                        cur_is_local = false
+                        cur_idx = uidx
+                        cur_depth += 1
+                    }
+                    return VarResolution.Upval {
+                        uidx: cur_idx,
+                        is_const: is_c,
+                        is_fn_name: false,
+                        using_kind: 0,
+                        needs_tdz,
+                    }
+                }
+            }
             return VarResolution.Global
         }
         d -= 1
@@ -2749,6 +3102,807 @@ priv fn has_enclosing_allow_super(c: Compiler) -> bool {
     false
 }
 
+/// Lightweight AST-only validator for strict-mode body-level early `SyntaxError`s inside
+/// deferred (uncalled) lazy ES module functions.
+priv struct LazyEarlyCtx {
+    pub in_loop: u32
+    pub in_switch: u32
+    pub allow_super: bool
+    pub label_names: Vec<str>
+    pub label_is_loop: Vec<bool>
+    pub depth: u32
+}
+
+priv fn validate_lazy_strict_bind_name(name: str, line: u32) fails { CompileErr } {
+    if name.len() == 0 { return }
+    if is_strict_forbidden_ident(name) {
+        if name == "eval" || name == "arguments" {
+            fail CompileErr { message: "Unexpected eval or arguments in strict mode", line }
+        }
+        fail CompileErr { message: "Unexpected strict mode reserved word", line }
+    }
+}
+
+priv fn validate_lazy_bind_pat(
+    arena: AstArena,
+    pat_id: PatId,
+    mut ctx: LazyEarlyCtx,
+) fails { CompileErr } {
+    if PatId.is_none(pat_id) { return }
+    if ctx.depth > 256 {
+        fail CompileErr { message: "Maximum call stack size exceeded", line: 1 }
+    }
+    ctx.depth += 1
+    match arena.pat(pat_id) {
+        .Ident { name, span } => {
+            validate_lazy_strict_bind_name(name, span.line)?
+        }
+        .Assign { left, right, .. } => {
+            validate_lazy_bind_pat(arena, left, mut ctx)?
+            validate_lazy_expr(arena, right, mut ctx)?
+        }
+        .Rest { arg, .. } => {
+            validate_lazy_bind_pat(arena, arg, mut ctx)?
+        }
+        .Array { elems, .. } => {
+            for i in 0..elems.len() {
+                validate_lazy_bind_pat(arena, elems[i], mut ctx)?
+            }
+        }
+        .Object { props, .. } => {
+            for i in 0..props.len() {
+                if props[i].key is .Computed { expr } {
+                    validate_lazy_expr(arena, expr, mut ctx)?
+                }
+                validate_lazy_bind_pat(arena, props[i].value, mut ctx)?
+            }
+        }
+        .Expr { span, .. } => {
+            ctx.depth -= 1
+            fail CompileErr { message: "Invalid binding pattern", line: span.line }
+        }
+    }
+    ctx.depth -= 1
+}
+
+priv fn validate_lazy_assign_pat(
+    arena: AstArena,
+    pat_id: PatId,
+    mut ctx: LazyEarlyCtx,
+) fails { CompileErr } {
+    if PatId.is_none(pat_id) { return }
+    if ctx.depth > 256 {
+        fail CompileErr { message: "Maximum call stack size exceeded", line: 1 }
+    }
+    ctx.depth += 1
+    match arena.pat(pat_id) {
+        .Ident { name, span } => {
+            if name == "eval" || name == "arguments" {
+                ctx.depth -= 1
+                fail CompileErr { message: "Unexpected eval or arguments in strict mode", line: span.line }
+            }
+        }
+        .Assign { left, right, .. } => {
+            validate_lazy_assign_pat(arena, left, mut ctx)?
+            validate_lazy_expr(arena, right, mut ctx)?
+        }
+        .Rest { arg, .. } => {
+            validate_lazy_assign_pat(arena, arg, mut ctx)?
+        }
+        .Array { elems, .. } => {
+            for i in 0..elems.len() {
+                validate_lazy_assign_pat(arena, elems[i], mut ctx)?
+            }
+        }
+        .Object { props, .. } => {
+            for i in 0..props.len() {
+                if props[i].key is .Computed { expr } {
+                    validate_lazy_expr(arena, expr, mut ctx)?
+                }
+                validate_lazy_assign_pat(arena, props[i].value, mut ctx)?
+            }
+        }
+        .Expr { expr, span } => {
+            if ExprId.is_none(expr) {
+                ctx.depth -= 1
+                fail CompileErr { message: "Invalid left-hand side in assignment", line: span.line }
+            }
+            match arena.expr(expr) {
+                .Ident { name, span: ispan } => {
+                    if name == "eval" || name == "arguments" {
+                        ctx.depth -= 1
+                        fail CompileErr { message: "Unexpected eval or arguments in strict mode", line: ispan.line }
+                    }
+                }
+                .Member { object, computed, prop_expr, optional, span: mspan, .. } => {
+                    if optional {
+                        ctx.depth -= 1
+                        fail CompileErr { message: "Invalid left-hand side in assignment", line: mspan.line }
+                    }
+                    validate_lazy_expr(arena, object, mut ctx)?
+                    if computed {
+                        validate_lazy_expr(arena, prop_expr, mut ctx)?
+                    }
+                }
+                _ => {
+                    ctx.depth -= 1
+                    fail CompileErr { message: "Invalid left-hand side in assignment", line: span.line }
+                }
+            }
+        }
+    }
+    ctx.depth -= 1
+}
+
+priv fn validate_lazy_class(
+    arena: AstArena,
+    data: ClassData,
+    mut ctx: LazyEarlyCtx,
+) fails { CompileErr } {
+    if data.name.len() > 0 {
+        validate_lazy_strict_bind_name(data.name, data.span.line)?
+    }
+    validate_lazy_expr(arena, data.super_class, mut ctx)?
+    for i in 0..data.members.len() {
+        let m = data.members[i]
+        if m.key is .Computed { expr } {
+            validate_lazy_expr(arena, expr, mut ctx)?
+        }
+        if ExprId.is_some(m.value) {
+            let prev_super = ctx.allow_super
+            ctx.allow_super = true
+            validate_lazy_expr(arena, m.value, mut ctx)?
+            ctx.allow_super = prev_super
+        }
+        if FuncId.is_some(m.func_id) {
+            validate_lazy_func_early(arena, arena.func(m.func_id), true, false, ctx.depth + 1)?
+        }
+        if m.static_block.len() > 0 {
+            let sb_ctx = LazyEarlyCtx {
+                in_loop: 0
+                in_switch: 0
+                allow_super: true
+                label_names: []
+                label_is_loop: []
+                depth: ctx.depth + 1
+            }
+            validate_lazy_block_stmts(arena, m.static_block.view_of(), [], false, mut sb_ctx)?
+        }
+    }
+}
+
+priv fn validate_lazy_expr(
+    arena: AstArena,
+    eid: ExprId,
+    mut ctx: LazyEarlyCtx,
+) fails { CompileErr } {
+    if ExprId.is_none(eid) { return }
+    if ctx.depth > 256 {
+        fail CompileErr { message: "Maximum call stack size exceeded", line: expr_span(arena, eid).line }
+    }
+    ctx.depth += 1
+    match arena.expr(eid) {
+        .Num { .. } | .BigInt { .. } | .Str { .. } | .Bool { .. } | .Null { .. } | .This { .. } | .Ident { .. } | .PrivateIdent { .. } | .Regex { .. } | .NewTarget { .. } | .ImportMeta { .. } => {}
+        .Super { span } => {
+            if !ctx.allow_super {
+                ctx.depth -= 1
+                fail CompileErr { message: "'super' keyword unexpected here", line: span.line }
+            }
+        }
+        .Array { elems, .. } => {
+            for i in 0..elems.len() {
+                validate_lazy_expr(arena, elems[i], mut ctx)?
+            }
+        }
+        .Object { props, .. } => {
+            for i in 0..props.len() {
+                if props[i].key is .Computed { expr } {
+                    validate_lazy_expr(arena, expr, mut ctx)?
+                }
+                let is_m = props[i].kind != PropKind.Init
+                if is_m && ExprId.is_some(props[i].value) {
+                    if arena.expr(props[i].value) is .Func { id: fid, .. } {
+                        validate_lazy_func_early(arena, arena.func(fid), true, false, ctx.depth)?
+                        continue
+                    }
+                }
+                validate_lazy_expr(arena, props[i].value, mut ctx)?
+            }
+        }
+        .Func { id, .. } => {
+            let f = arena.func(id)
+            validate_lazy_func_early(arena, f, if f.is_arrow { ctx.allow_super } else { false }, false, ctx.depth)?
+        }
+        .Class { data, .. } => {
+            validate_lazy_class(arena, data, mut ctx)?
+        }
+        .Template { tag, exprs, .. } => {
+            validate_lazy_expr(arena, tag, mut ctx)?
+            for i in 0..exprs.len() {
+                validate_lazy_expr(arena, exprs[i], mut ctx)?
+            }
+        }
+        .Unary { op, arg, span } => {
+            if op == UnaryOp.Delete && ExprId.is_some(arg) {
+                let del_e = arg
+                while ExprId.is_some(del_e) {
+                    if arena.expr(del_e) is .Chain { expr: inner, .. } {
+                        del_e = inner
+                    } else {
+                        break
+                    }
+                }
+                if ExprId.is_some(del_e) {
+                    match arena.expr(del_e) {
+                        .Ident { span: ispan, .. } => {
+                            ctx.depth -= 1
+                            fail CompileErr { message: "Delete of an unqualified identifier in strict mode", line: ispan.line }
+                        }
+                        .Member { is_private: true, span: mspan, .. } => {
+                            ctx.depth -= 1
+                            fail CompileErr { message: "Private fields cannot be deleted", line: mspan.line }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            validate_lazy_expr(arena, arg, mut ctx)?
+        }
+        .Update { arg, span, .. } => {
+            if ExprId.is_none(arg) {
+                ctx.depth -= 1
+                fail CompileErr { message: "Invalid left-hand side expression in update operation", line: span.line }
+            }
+            match arena.expr(arg) {
+                .Ident { name, span: ispan } => {
+                    if name == "eval" || name == "arguments" {
+                        ctx.depth -= 1
+                        fail CompileErr { message: "Unexpected eval or arguments in strict mode", line: ispan.line }
+                    }
+                }
+                .Member { object, computed, prop_expr, optional, span: mspan, .. } => {
+                    if optional {
+                        ctx.depth -= 1
+                        fail CompileErr { message: "Invalid left-hand side expression in update operation", line: mspan.line }
+                    }
+                    validate_lazy_expr(arena, object, mut ctx)?
+                    if computed {
+                        validate_lazy_expr(arena, prop_expr, mut ctx)?
+                    }
+                }
+                _ => {
+                    ctx.depth -= 1
+                    fail CompileErr { message: "Invalid left-hand side expression in update operation", line: span.line }
+                }
+            }
+        }
+        .Binary { left, right, .. } => {
+            validate_lazy_expr(arena, left, mut ctx)?
+            validate_lazy_expr(arena, right, mut ctx)?
+        }
+        .Assign { op, left, right, span } => {
+            if op == AssignOp.Assign {
+                validate_lazy_assign_pat(arena, left, mut ctx)?
+            } else {
+                if PatId.is_none(left) {
+                    ctx.depth -= 1
+                    fail CompileErr { message: "Invalid left-hand side in compound assignment", line: span.line }
+                }
+                match arena.pat(left) {
+                    .Expr { expr, span: pspan } => {
+                        if ExprId.is_none(expr) {
+                            ctx.depth -= 1
+                            fail CompileErr { message: "Invalid left-hand side in compound assignment", line: pspan.line }
+                        }
+                        match arena.expr(expr) {
+                            .Ident { name, span: ispan } => {
+                                if name == "eval" || name == "arguments" {
+                                    ctx.depth -= 1
+                                    fail CompileErr { message: "Unexpected eval or arguments in strict mode", line: ispan.line }
+                                }
+                            }
+                            .Member { object, computed, prop_expr, optional, span: mspan, .. } => {
+                                if optional {
+                                    ctx.depth -= 1
+                                    fail CompileErr { message: "Invalid left-hand side in assignment", line: mspan.line }
+                                }
+                                validate_lazy_expr(arena, object, mut ctx)?
+                                if computed {
+                                    validate_lazy_expr(arena, prop_expr, mut ctx)?
+                                }
+                            }
+                            _ => {
+                                ctx.depth -= 1
+                                fail CompileErr { message: "Invalid left-hand side in assignment", line: pspan.line }
+                            }
+                        }
+                    }
+                    .Ident { name, span: ispan } => {
+                        if name == "eval" || name == "arguments" {
+                            ctx.depth -= 1
+                            fail CompileErr { message: "Unexpected eval or arguments in strict mode", line: ispan.line }
+                        }
+                    }
+                    _ => {
+                        ctx.depth -= 1
+                        fail CompileErr { message: "Invalid left-hand side in compound assignment", line: span.line }
+                    }
+                }
+            }
+            validate_lazy_expr(arena, right, mut ctx)?
+        }
+        .Conditional { cond, consequent, alternate, .. } => {
+            validate_lazy_expr(arena, cond, mut ctx)?
+            validate_lazy_expr(arena, consequent, mut ctx)?
+            validate_lazy_expr(arena, alternate, mut ctx)?
+        }
+        .Sequence { exprs, .. } => {
+            for i in 0..exprs.len() {
+                validate_lazy_expr(arena, exprs[i], mut ctx)?
+            }
+        }
+        .Member { object, computed, prop_expr, .. } => {
+            validate_lazy_expr(arena, object, mut ctx)?
+            if computed {
+                validate_lazy_expr(arena, prop_expr, mut ctx)?
+            }
+        }
+        .Call { callee, args, .. } | .New { callee, args, .. } => {
+            validate_lazy_expr(arena, callee, mut ctx)?
+            for i in 0..args.len() {
+                validate_lazy_expr(arena, args[i], mut ctx)?
+            }
+        }
+        .Chain { expr, .. } | .Spread { arg: expr, .. } | .Yield { arg: expr, .. } | .Await { arg: expr, .. } => {
+            validate_lazy_expr(arena, expr, mut ctx)?
+        }
+        .DynamicImport { source, options, .. } => {
+            validate_lazy_expr(arena, source, mut ctx)?
+            validate_lazy_expr(arena, options, mut ctx)?
+        }
+        .V8Intrinsic { args, .. } => {
+            for i in 0..args.len() {
+                validate_lazy_expr(arena, args[i], mut ctx)?
+            }
+        }
+    }
+    ctx.depth -= 1
+}
+
+priv fn validate_lazy_block_stmts(
+    arena: AstArena,
+    stmts: [StmtId],
+    extra_lex: [str],
+    check_extra_vs_vars: bool,
+    mut ctx: LazyEarlyCtx,
+) fails { CompileErr } {
+    let lex_names: Vec<str> = []
+    let lex_lines: Vec<u32> = []
+    for i in 0..extra_lex.len() {
+        lex_names.push(extra_lex[i].clone())
+        lex_lines.push(1)
+    }
+    let has_own_lex = false
+    for i in 0..stmts.len() {
+        match arena.stmt(stmts[i]) {
+            .VarDecl { kind, decls, span } => {
+                if kind == VarKind.Let || kind == VarKind.Const {
+                    has_own_lex = true
+                    for j in 0..decls.len() {
+                        let dnames: Vec<str> = []
+                        collect_pat_names(arena, decls[j].pat, mut dnames)
+                        for k in 0..dnames.len() {
+                            if str_vec_contains(lex_names, dnames[k]) {
+                                fail CompileErr { message: "Identifier '${dnames[k]}' has already been declared", line: span.line }
+                            }
+                            lex_names.push(dnames[k].clone())
+                            lex_lines.push(span.line)
+                        }
+                    }
+                }
+            }
+            .ClassDecl { data, span } => {
+                if data.name.len() > 0 {
+                    has_own_lex = true
+                    if str_vec_contains(lex_names, data.name) {
+                        fail CompileErr { message: "Identifier '${data.name}' has already been declared", line: span.line }
+                    }
+                    lex_names.push(data.name.clone())
+                    lex_lines.push(span.line)
+                }
+            }
+            .FuncDecl { id, .. } => {
+                let fn_nm = arena.func(id).name
+                if fn_nm.len() > 0 {
+                    has_own_lex = true
+                    if str_vec_contains(lex_names, fn_nm) {
+                        fail CompileErr { message: "Identifier '${fn_nm}' has already been declared", line: arena.func(id).span.line }
+                    }
+                    lex_names.push(fn_nm.clone())
+                    lex_lines.push(arena.func(id).span.line)
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_own_lex || (check_extra_vs_vars && extra_lex.len() > 0) {
+        let block_vars: Vec<str> = []
+        for i in 0..stmts.len() {
+            collect_hoisted_vars_stmt(arena, stmts[i], mut block_vars)
+        }
+        if block_vars.len() > 0 {
+            let start_idx: u64 = if check_extra_vs_vars { 0 } else { extra_lex.len() }
+            for i in start_idx..lex_names.len() {
+                if str_vec_contains(block_vars, lex_names[i]) {
+                    fail CompileErr { message: "Identifier '${lex_names[i]}' has already been declared", line: lex_lines[i] }
+                }
+            }
+        }
+    }
+    for i in 0..stmts.len() {
+        validate_lazy_stmt(arena, stmts[i], mut ctx)?
+    }
+}
+
+priv fn validate_lazy_is_loop_stmt(arena: AstArena, sid: StmtId) -> bool {
+    let cur = sid
+    while StmtId.is_some(cur) {
+        match arena.stmt(cur) {
+            .While { .. } | .DoWhile { .. } | .For { .. } | .ForIn { .. } | .ForOf { .. } => { return true }
+            .Labeled { body, .. } => { cur = body }
+            _ => { return false }
+        }
+    }
+    false
+}
+
+priv fn validate_lazy_stmt(
+    arena: AstArena,
+    sid: StmtId,
+    mut ctx: LazyEarlyCtx,
+) fails { CompileErr } {
+    if StmtId.is_none(sid) { return }
+    if ctx.depth > 256 {
+        fail CompileErr { message: "Maximum call stack size exceeded", line: 1 }
+    }
+    ctx.depth += 1
+    match arena.stmt(sid) {
+        .Empty { .. } | .Debugger { .. } | .ImportDecl { .. } | .ExportNamed { .. } | .ExportDefault { .. } | .ExportAll { .. } => {}
+        .Expr { expr, .. } => {
+            validate_lazy_expr(arena, expr, mut ctx)?
+        }
+        .Block { stmts, .. } => {
+            validate_lazy_block_stmts(arena, stmts.view_of(), [], false, mut ctx)?
+        }
+        .VarDecl { kind, decls, .. } => {
+            for i in 0..decls.len() {
+                let d = decls[i]
+                if kind == VarKind.Const && ExprId.is_none(d.init) {
+                    ctx.depth -= 1
+                    fail CompileErr { message: "Missing initializer in const declaration", line: d.span.line }
+                }
+                validate_lazy_bind_pat(arena, d.pat, mut ctx)?
+                validate_lazy_expr(arena, d.init, mut ctx)?
+            }
+        }
+        .FuncDecl { id, .. } => {
+            validate_lazy_func_early(arena, arena.func(id), false, false, ctx.depth)?
+        }
+        .ClassDecl { data, .. } => {
+            validate_lazy_class(arena, data, mut ctx)?
+        }
+        .If { cond, consequent, alternate, .. } => {
+            validate_lazy_expr(arena, cond, mut ctx)?
+            validate_lazy_stmt(arena, consequent, mut ctx)?
+            validate_lazy_stmt(arena, alternate, mut ctx)?
+        }
+        .While { cond, body, .. } | .DoWhile { cond, body, .. } => {
+            validate_lazy_expr(arena, cond, mut ctx)?
+            ctx.in_loop += 1
+            validate_lazy_stmt(arena, body, mut ctx)?
+            ctx.in_loop -= 1
+        }
+        .For { init, cond, update, body, span } => {
+            match init {
+                .None => {}
+                .Expr { expr } => {
+                    validate_lazy_expr(arena, expr, mut ctx)?
+                }
+                .Var { kind, decls } => {
+                    let is_lex = kind == VarKind.Let || kind == VarKind.Const
+                    let head_names: Vec<str> = []
+                    for i in 0..decls.len() {
+                        let d = decls[i]
+                        if kind == VarKind.Const && ExprId.is_none(d.init) {
+                            ctx.depth -= 1
+                            fail CompileErr { message: "Missing initializer in const declaration", line: d.span.line }
+                        }
+                        validate_lazy_bind_pat(arena, d.pat, mut ctx)?
+                        validate_lazy_expr(arena, d.init, mut ctx)?
+                        if is_lex {
+                            let dnames: Vec<str> = []
+                            collect_pat_names(arena, d.pat, mut dnames)
+                            for k in 0..dnames.len() {
+                                if str_vec_contains(head_names, dnames[k]) {
+                                    ctx.depth -= 1
+                                    fail CompileErr { message: "Identifier '${dnames[k]}' has already been declared", line: d.span.line }
+                                }
+                                head_names.push(dnames[k].clone())
+                            }
+                        }
+                    }
+                    if is_lex && head_names.len() > 0 {
+                        let body_vars: Vec<str> = []
+                        collect_hoisted_vars_stmt(arena, body, mut body_vars)
+                        for k in 0..head_names.len() {
+                            if str_vec_contains(body_vars, head_names[k]) {
+                                ctx.depth -= 1
+                                fail CompileErr { message: "Identifier '${head_names[k]}' has already been declared", line: span.line }
+                            }
+                        }
+                    }
+                }
+            }
+            validate_lazy_expr(arena, cond, mut ctx)?
+            validate_lazy_expr(arena, update, mut ctx)?
+            ctx.in_loop += 1
+            validate_lazy_stmt(arena, body, mut ctx)?
+            ctx.in_loop -= 1
+        }
+        .ForIn { left, right, body, span } | .ForOf { left, right, body, span, .. } => {
+            validate_lazy_expr(arena, right, mut ctx)?
+            match left {
+                .Var { kind, pat } => {
+                    validate_lazy_bind_pat(arena, pat, mut ctx)?
+                    if kind == VarKind.Let || kind == VarKind.Const {
+                        let head_names: Vec<str> = []
+                        let pnames: Vec<str> = []
+                        collect_pat_names(arena, pat, mut pnames)
+                        for k in 0..pnames.len() {
+                            if str_vec_contains(head_names, pnames[k]) {
+                                ctx.depth -= 1
+                                fail CompileErr { message: "Identifier '${pnames[k]}' has already been declared", line: span.line }
+                            }
+                            head_names.push(pnames[k].clone())
+                        }
+                        if head_names.len() > 0 {
+                            let body_vars: Vec<str> = []
+                            collect_hoisted_vars_stmt(arena, body, mut body_vars)
+                            for k in 0..head_names.len() {
+                                if str_vec_contains(body_vars, head_names[k]) {
+                                    ctx.depth -= 1
+                                    fail CompileErr { message: "Identifier '${head_names[k]}' has already been declared", line: span.line }
+                                }
+                            }
+                        }
+                    }
+                }
+                .Pat { pat } => {
+                    validate_lazy_assign_pat(arena, pat, mut ctx)?
+                }
+            }
+            ctx.in_loop += 1
+            validate_lazy_stmt(arena, body, mut ctx)?
+            ctx.in_loop -= 1
+        }
+        .Return { arg, .. } | .Throw { arg, .. } => {
+            validate_lazy_expr(arena, arg, mut ctx)?
+        }
+        .Break { label, span } => {
+            if label.len() == 0 {
+                if ctx.in_loop == 0 && ctx.in_switch == 0 {
+                    ctx.depth -= 1
+                    fail CompileErr { message: "Illegal break statement", line: span.line }
+                }
+            } else if !str_vec_contains(ctx.label_names, label) {
+                ctx.depth -= 1
+                fail CompileErr { message: "Illegal break statement", line: span.line }
+            }
+        }
+        .Continue { label, span } => {
+            if label.len() == 0 {
+                if ctx.in_loop == 0 {
+                    ctx.depth -= 1
+                    fail CompileErr { message: "Illegal continue statement: no surrounding iteration statement", line: span.line }
+                }
+            } else {
+                let found_loop = false
+                let found_non_loop = false
+                let li = ctx.label_names.len()
+                while li > 0 {
+                    li -= 1
+                    if ctx.label_names[li] == label {
+                        if ctx.label_is_loop[li] {
+                            found_loop = true
+                            break
+                        }
+                        found_non_loop = true
+                    }
+                }
+                if !found_loop {
+                    ctx.depth -= 1
+                    let cmsg = if found_non_loop {
+                        "Illegal continue statement: '${label}' does not denote an iteration statement"
+                    } else {
+                        "Undefined label '${label}'"
+                    }
+                    fail CompileErr { message: cmsg, line: span.line }
+                }
+            }
+        }
+        .Labeled { label, body, .. } => {
+            let is_lp = validate_lazy_is_loop_stmt(arena, body)
+            ctx.label_names.push(label.clone())
+            ctx.label_is_loop.push(is_lp)
+            validate_lazy_stmt(arena, body, mut ctx)?
+            let _ = ctx.label_names.pop() catch { std.NotFound => "" }
+            let _ = ctx.label_is_loop.pop() catch { std.NotFound => false }
+        }
+        .Switch { discriminant, cases, .. } => {
+            validate_lazy_expr(arena, discriminant, mut ctx)?
+            ctx.in_switch += 1
+            let all_stmts: Vec<StmtId> = []
+            for i in 0..cases.len() {
+                validate_lazy_expr(arena, cases[i].cond, mut ctx)?
+                for j in 0..cases[i].consequent.len() {
+                    all_stmts.push(cases[i].consequent[j])
+                }
+            }
+            validate_lazy_block_stmts(arena, all_stmts.view_of(), [], false, mut ctx)?
+            ctx.in_switch -= 1
+        }
+        .Try { block, has_catch, catch_param, catch_body, has_finally, finally_body, span } => {
+            validate_lazy_block_stmts(arena, block.view_of(), [], false, mut ctx)?
+            if has_catch {
+                let cnames: Vec<str> = []
+                let is_simple_catch = false
+                if PatId.is_some(catch_param) {
+                    validate_lazy_bind_pat(arena, catch_param, mut ctx)?
+                    is_simple_catch = match arena.pat(catch_param) { .Ident { .. } => true, _ => false }
+                    let raw_c: Vec<str> = []
+                    collect_pat_names(arena, catch_param, mut raw_c)
+                    for k in 0..raw_c.len() {
+                        if str_vec_contains(cnames, raw_c[k]) {
+                            ctx.depth -= 1
+                            fail CompileErr { message: "Identifier '${raw_c[k]}' has already been declared", line: span.line }
+                        }
+                        cnames.push(raw_c[k].clone())
+                    }
+                }
+                validate_lazy_block_stmts(arena, catch_body.view_of(), cnames.view_of(), !is_simple_catch, mut ctx)?
+            }
+            if has_finally {
+                validate_lazy_block_stmts(arena, finally_body.view_of(), [], false, mut ctx)?
+            }
+        }
+        .With { span, .. } => {
+            ctx.depth -= 1
+            fail CompileErr { message: "Strict mode code may not include a with statement", line: span.line }
+        }
+    }
+    ctx.depth -= 1
+}
+
+priv fn validate_lazy_func_early(
+    arena: AstArena,
+    func: FuncData,
+    allow_super: bool,
+    is_top_lazy: bool,
+    depth: u32,
+) fails { CompileErr } {
+    if depth > 256 {
+        fail CompileErr { message: "Maximum call stack size exceeded", line: func.span.line }
+    }
+    let ctx = LazyEarlyCtx {
+        in_loop: 0
+        in_switch: 0
+        allow_super
+        label_names: []
+        label_is_loop: []
+        depth: depth + 1
+    }
+    if !is_top_lazy {
+        if func.name.len() > 0 {
+            validate_lazy_strict_bind_name(func.name, func.span.line)?
+        }
+        let is_simple_p = true
+        for i in 0..func.params.len() {
+            match arena.pat(func.params[i]) {
+                .Ident { .. } => {}
+                _ => { is_simple_p = false; break }
+            }
+        }
+        if !is_simple_p && has_use_strict(arena, func.body_stmts) {
+            fail CompileErr { message: "Illegal 'use strict' directive in function with non-simple parameter list", line: func.span.line }
+        }
+    }
+    let param_names: Vec<str> = []
+    for i in 0..func.params.len() {
+        validate_lazy_bind_pat(arena, func.params[i], mut ctx)?
+        if !is_top_lazy || func.body_stmts.len() > 0 {
+            let pns: Vec<str> = []
+            collect_pat_names(arena, func.params[i], mut pns)
+            for k in 0..pns.len() {
+                if !is_top_lazy && str_vec_contains(param_names, pns[k]) {
+                    fail CompileErr { message: "Duplicate parameter name not allowed in this context", line: func.span.line }
+                }
+                param_names.push(pns[k].clone())
+            }
+        }
+    }
+    if ExprId.is_some(func.body_expr) {
+        validate_lazy_expr(arena, func.body_expr, mut ctx)?
+        return
+    }
+    let slen = func.body_stmts.len()
+    if slen == 0 { return }
+    let lex_names: Vec<str> = []
+    let lex_lines: Vec<u32> = []
+    let top_fn_names: Vec<str> = []
+    for i in 0..slen {
+        match arena.stmt(func.body_stmts[i]) {
+            .VarDecl { kind, decls, span } => {
+                if kind == VarKind.Let || kind == VarKind.Const {
+                    for j in 0..decls.len() {
+                        let dnames: Vec<str> = []
+                        collect_pat_names(arena, decls[j].pat, mut dnames)
+                        for k in 0..dnames.len() {
+                            if str_vec_contains(lex_names, dnames[k]) || str_vec_contains(param_names, dnames[k]) {
+                                fail CompileErr { message: "Identifier '${dnames[k]}' has already been declared", line: span.line }
+                            }
+                            lex_names.push(dnames[k].clone())
+                            lex_lines.push(span.line)
+                        }
+                    }
+                }
+            }
+            .ClassDecl { data, span } => {
+                if data.name.len() > 0 {
+                    if str_vec_contains(lex_names, data.name) || str_vec_contains(param_names, data.name) {
+                        fail CompileErr { message: "Identifier '${data.name}' has already been declared", line: span.line }
+                    }
+                    lex_names.push(data.name.clone())
+                    lex_lines.push(span.line)
+                }
+            }
+            .FuncDecl { id, .. } => {
+                let fn_nm = arena.func(id).name
+                if fn_nm.len() > 0 {
+                    top_fn_names.push(fn_nm.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    if lex_names.len() > 0 {
+        for i in 0..lex_names.len() {
+            if str_vec_contains(top_fn_names, lex_names[i]) {
+                fail CompileErr { message: "Identifier '${lex_names[i]}' has already been declared", line: lex_lines[i] }
+            }
+        }
+        let body_vars: Vec<str> = []
+        for i in 0..slen {
+            collect_hoisted_vars_stmt(arena, func.body_stmts[i], mut body_vars)
+        }
+        if body_vars.len() > 0 {
+            for i in 0..lex_names.len() {
+                if str_vec_contains(body_vars, lex_names[i]) {
+                    fail CompileErr { message: "Identifier '${lex_names[i]}' has already been declared", line: lex_lines[i] }
+                }
+            }
+        }
+    }
+    for i in 0..slen {
+        validate_lazy_stmt(arena, func.body_stmts[i], mut ctx)?
+    }
+}
+
+/// Validates strict-mode body-level early `SyntaxError`s for a deferred (uncalled) lazy ES module function.
+priv fn validate_lazy_func_body_early_errors(arena: AstArena, func: FuncData) fails { CompileErr } {
+    validate_lazy_func_early(arena, func, false, true, 0)?
+}
+
+
 priv fn compile_func_data_named(
     mut c: Compiler,
     arena: AstArena,
@@ -2788,15 +3942,28 @@ priv fn compile_func_data_named_ex(
             }
             fail CompileErr { message: "Unexpected strict mode reserved word", line: func.span.line }
         }
-        for i in 0..func.params.len() {
-            let pnames: Vec<str> = []
-            collect_pat_names(arena, func.params[i], mut pnames)
-            for k in 0..pnames.len() {
-                if is_strict_forbidden_ident(pnames[k]) {
-                    if pnames[k] == "eval" || pnames[k] == "arguments" {
-                        fail CompileErr { message: "Unexpected eval or arguments in strict mode", line: func.span.line }
+        if is_simple_params {
+            for i in 0..func.params.len() {
+                if arena.pat(func.params[i]) is .Ident { name, .. } {
+                    if is_strict_forbidden_ident(name) {
+                        if name == "eval" || name == "arguments" {
+                            fail CompileErr { message: "Unexpected eval or arguments in strict mode", line: func.span.line }
+                        }
+                        fail CompileErr { message: "Unexpected strict mode reserved word", line: func.span.line }
                     }
-                    fail CompileErr { message: "Unexpected strict mode reserved word", line: func.span.line }
+                }
+            }
+        } else {
+            for i in 0..func.params.len() {
+                let pnames: Vec<str> = []
+                collect_pat_names(arena, func.params[i], mut pnames)
+                for k in 0..pnames.len() {
+                    if is_strict_forbidden_ident(pnames[k]) {
+                        if pnames[k] == "eval" || pnames[k] == "arguments" {
+                            fail CompileErr { message: "Unexpected eval or arguments in strict mode", line: func.span.line }
+                        }
+                        fail CompileErr { message: "Unexpected strict mode reserved word", line: func.span.line }
+                    }
                 }
             }
         }
@@ -2805,6 +3972,36 @@ priv fn compile_func_data_named_ex(
         fail CompileErr { message: "Illegal 'use strict' directive in function with non-simple parameter list", line: func.span.line }
     }
     let disallow_dup_params = fn_strict || func.is_arrow || !is_simple_params
+    // Validate duplicate parameter names before potentially deferring lazy compilation!
+    if disallow_dup_params && (func.params.len() > 1 || !is_simple_params) {
+        if is_simple_params && func.params.len() <= 8 {
+            for i in 0..func.params.len() {
+                if arena.pat(func.params[i]) is .Ident { name: ni, .. } {
+                    for j in (i + 1)..func.params.len() {
+                        if arena.pat(func.params[j]) is .Ident { name: nj, .. } {
+                            if ni == nj {
+                                fail CompileErr { message: "Duplicate parameter name not allowed in this context", line: func.span.line }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let seen_param_names: Map<u32, bool> = Map.new()
+            for i in 0..func.params.len() {
+                let pnames: Vec<str> = []
+                collect_pat_names(arena, func.params[i], mut pnames)
+                for k in 0..pnames.len() {
+                    let psid = pool.intern(pnames[k])
+                    if seen_param_names.lookup(psid) is .Some(_) {
+                        fail CompileErr { message: "Duplicate parameter name not allowed in this context", line: func.span.line }
+                    }
+                    seen_param_names.insert(psid, true)
+                }
+            }
+        }
+    }
+
     let func_idx = reserve_func_slot(mut c)
     let eff_name = if func.name != "" { func.name } else { name_override }
     let name_id = pool.intern(eff_name)
@@ -2816,6 +4013,53 @@ priv fn compile_func_data_named_ex(
             .Rest { .. } | .Assign { .. } => { break }
             _ => { fixed_params += 1 }
         }
+    }
+
+    // Fast path: defer bytecode compilation of top-level ES module functions until first call!
+    if c.lazy_mod_enabled
+        && c.stack.len() == 2
+        && current_scope_depth(c) == 0
+        && c.stack[1].loops.len() == 0
+        && !is_derived_ctor
+        && !allow_super
+        && esm_is_lazy_eligible_func(arena.source, func)
+    {
+        validate_lazy_func_body_early_errors(arena, func)?
+        c.funcs[func_idx.to_u64()] = BytecodeFunc {
+            name: name_id,
+            source_text: "",
+            source_start: func.span.start,
+            source_end: func.span.end,
+            param_count: fixed_params,
+            reg_count: 0,
+            is_strict: fn_strict,
+            is_arrow: func.is_arrow,
+            is_async: func.is_async,
+            is_generator: false,
+            code: [],
+            consts: [],
+            ic_keys: [],
+            upval_descs: [],
+            handlers: [],
+            call_count: 0,
+            backedge_count: 0,
+            jit_entry: 0,
+            jit_failed: false,
+        }
+        c.func_debugs[func_idx.to_u64()] = CompiledFuncDebug {
+            enclosing_offset: func.span.start,
+            inferred_name: "",
+            pc_offsets: [],
+        }
+        c.lazy_stubs.push(LazyFuncStub {
+            local_func_idx: func_idx,
+            source_start: func.span.start,
+            source_end: func.span.end,
+            is_strict: fn_strict,
+            bind_self_name,
+            name_override: name_override.clone(),
+        })
+        return func_idx
     }
 
     let wrap_gen_params = func.is_generator && !func.is_async && !is_simple_params
@@ -2837,22 +4081,6 @@ priv fn compile_func_data_named_ex(
         c.stack[top_idx(c)].allow_super = true
     } else if allow_super {
         c.stack[top_idx(c)].allow_super = true
-    }
-
-    // Validate duplicate parameter names when forbidden.
-    let seen_param_names: Map<u32, bool> = Map.new()
-    if disallow_dup_params {
-        for i in 0..func.params.len() {
-            let pnames: Vec<str> = []
-            collect_pat_names(arena, func.params[i], mut pnames)
-            for k in 0..pnames.len() {
-                let psid = pool.intern(pnames[k])
-                if seen_param_names.lookup(psid) is .Some(_) {
-                    fail CompileErr { message: "Duplicate parameter name not allowed in this context", line: func.span.line }
-                }
-                seen_param_names.insert(psid, true)
-            }
-        }
     }
 
     // Check nested arrow needs across params + body so default-param arrows capture lexical bindings too.
@@ -2938,7 +4166,7 @@ priv fn compile_func_data_named_ex(
     // - Non-simple params: allocate separate `@eval_vars_p_<id>` before Pass 2 (if params have eval)
     //   and body `@eval_vars_<id>` AFTER Pass 2 so param closures (`f = () => x`) never see body `eval("var x")`!
     let need_body_eval_vars = false
-    if !fn_strict && func_has_own_direct_eval(arena, func) {
+    if !fn_strict && c.has_any_args_or_eval && func_has_own_direct_eval(arena, func) {
         if is_simple_params {
             let ev_name = "@eval_vars_${func_idx}"
             let r_ev = add_local(mut c, move ev_name, true, false, true, false, func.span.line)?
@@ -2985,7 +4213,7 @@ priv fn compile_func_data_named_ex(
         }
         // ECMA-262 10.4.4.7 CreateMappedArgumentsObject: in sloppy simple-param functions referencing
         // `arguments` (or `eval`), map each distinct parameter's last occurrence live onto `arguments[i]`!
-        if !fn_strict && !func.is_arrow && func.params.len() > 0 && !has_param_named_args && func_mentions_args_or_eval(arena, func) {
+        if !fn_strict && !func.is_arrow && func.params.len() > 0 && !has_param_named_args && c.has_any_args_or_eval && func_mentions_args_or_eval(arena, func) {
             let s_ma = save_reg(c)
             let r_args = alloc_reg(mut c, func.span.line)?
             let r_len = alloc_reg(mut c, func.span.line)?
@@ -3053,7 +4281,7 @@ priv fn compile_func_data_named_ex(
             restore_reg(mut c, s_ma)
         }
         // Strict mode simple-param functions: install canonical non-configurable %ThrowTypeError% on arguments.callee.
-        if fn_strict && !func.is_arrow && !has_param_named_args && func_mentions_args_or_eval(arena, func) {
+        if fn_strict && !func.is_arrow && !has_param_named_args && c.has_any_args_or_eval && func_mentions_args_or_eval(arena, func) {
             let s_sa = save_reg(c)
             let r_args = alloc_reg(mut c, func.span.line)?
             emit(mut c, Instr.abc(OP_LOAD_ARGUMENTS, r_args, 0, 0))
@@ -3064,7 +4292,7 @@ priv fn compile_func_data_named_ex(
     } else {
         // ECMA-262 10.2.11: non-simple parameter lists (and strict functions) always use an unmapped arguments
         // object whose `callee` property is a non-configurable %ThrowTypeError% accessor!
-        if !func.is_arrow && !has_param_named_args && func_mentions_args_or_eval(arena, func) {
+        if !func.is_arrow && !has_param_named_args && c.has_any_args_or_eval && func_mentions_args_or_eval(arena, func) {
             let s_ua = save_reg(c)
             let r_args = if raw_args_reg is .Some(ra) {
                 ra
@@ -3311,6 +4539,20 @@ priv fn compile_func_data_named_ex(
         emit_async_return(mut c, mut pool, async_err_reg, true, func.span.line)?
     }
 
+    if c.lazy_mod_enabled && c.stack.len() == 2 && c.lazy_stubs.len() > 0 {
+        let top = top_idx(c)
+        let lcnt = c.stack[top].locals.len()
+        for li in 0..lcnt {
+            if c.stack[top].locals[li].scope_depth == 0 {
+                c.stack[top].locals[li].is_captured = true
+                c.lazy_mod_names.push(c.stack[top].locals[li].name.clone())
+                c.lazy_mod_is_const.push(c.stack[top].locals[li].is_const)
+                c.lazy_mod_is_lexical.push(c.stack[top].locals[li].is_lexical)
+                c.lazy_mod_regs.push(c.stack[top].locals[li].reg)
+            }
+        }
+    }
+
     let done_idx = pop_and_finish_func(mut c)
     c.funcs[done_idx.to_u64()].source_start = func.span.start
     c.funcs[done_idx.to_u64()].source_end = func.span.end
@@ -3552,17 +4794,32 @@ priv fn collect_intervening_eval_containers(c: Compiler, stop_depth: i64) -> Vec
 /// Finds the `(frame_depth, scope_depth)` owning `name`, or `(-1, 0)` if `name` is global.
 priv fn find_var_owner_loc(c: Compiler, name: str) -> (i64, u32) {
     let top = top_idx(c)
-    let h = hash_ident_name(name)
+    let h_computed = false
+    let h: u64 = 0
     let d: i64 = top.to_i64()
     while d >= 0 {
         let du = d.to_u64()
-        let cur: i64 = c.stack[du].local_heads.lookup(h) ?? -1
-        while cur >= 0 {
-            let idx = cur.to_u64()
-            if c.stack[du].locals[idx].name == name {
-                return (d, c.stack[du].locals[idx].scope_depth)
+        if !c.stack[du].use_local_map {
+            let i = c.stack[du].locals.len()
+            while i > 0 {
+                i -= 1
+                if c.stack[du].locals[i].name == name {
+                    return (d, c.stack[du].locals[i].scope_depth)
+                }
             }
-            cur = c.stack[du].locals[idx].prev_same_hash
+        } else {
+            if !h_computed {
+                h = hash_ident_name(name)
+                h_computed = true
+            }
+            let cur: i64 = c.stack[du].local_heads.lookup(h) ?? -1
+            while cur >= 0 {
+                let idx = cur.to_u64()
+                if c.stack[du].locals[idx].name == name {
+                    return (d, c.stack[du].locals[idx].scope_depth)
+                }
+                cur = c.stack[du].locals[idx].prev_same_hash
+            }
         }
         d -= 1
     }
@@ -3828,6 +5085,17 @@ priv fn emit_store_ident(
             let found_idx: Option<u64> = find_local_in_scope(c, name, depth)
             let target_idx: Option<u64> = if found_idx is .Some(idx) {
                 .Some(idx)
+            } else if !c.stack[top].use_local_map {
+                let res: Option<u64> = .None
+                let i = c.stack[top].locals.len()
+                while i > 0 {
+                    i -= 1
+                    if c.stack[top].locals[i].name == name {
+                        res = .Some(i)
+                        break
+                    }
+                }
+                res
             } else {
                 let h = hash_ident_name(name)
                 let cur: i64 = c.stack[top].local_heads.lookup(h) ?? -1
@@ -8679,6 +9947,17 @@ priv fn expr_is_pure_concat_tail(c: Compiler, arena: AstArena, eid: ExprId) -> b
             let top = top_idx(c)
             let fc = c.stack[top]
             if fc.has_eval_vars || fc.has_param_eval_vars || fc.has_strict_eval_vars || fc.has_eval_env_cap || fc.with_depth > 0 {
+                return false
+            }
+            if !fc.use_local_map {
+                let i = fc.locals.len()
+                while i > 0 {
+                    i -= 1
+                    let lv = fc.locals[i]
+                    if lv.name == name {
+                        return lv.initialized && !lv.is_captured
+                    }
+                }
                 return false
             }
             let h = hash_ident_name(name)
