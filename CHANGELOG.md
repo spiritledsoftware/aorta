@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/spiritledsoftware/aorta/compare/v0.1.0...v0.2.0) (2026-12-27)
+
+
+### Features
+
+* **pm:** add 100% pure-Blood drop-in pnpm package manager ([#12](https://github.com/spiritledsoftware/aorta/issues/12)) ([8f8e30f](https://github.com/spiritledsoftware/aorta/commit/8f8e30febe852bc4c39bca4ebb954f1174abce37))
+
 ## 0.1.0 (2026-12-26)
 
 
