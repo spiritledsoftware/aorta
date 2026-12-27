@@ -96,6 +96,8 @@ pub struct ShapeTable {
     pub transitions: Map<ShapeTransKey, u32>
     pub fast_trans: Vec<FastTrans>
     pub root_fast_trans: Vec<RootFastTrans>
+    priv linear_lookups: Vec<u16>
+    priv dict_free_slots: Map<u32, Vec<u32>>
 }
 
 /// Monomorphic inline cache entry for fast property lookup.
@@ -214,6 +216,40 @@ pub fn ShapeTable.new() -> ShapeTable {
         transitions: Map.new()
         fast_trans: move fast_trans
         root_fast_trans: move root_fast_trans
+        linear_lookups: []
+        dict_free_slots: Map.new()
+    }
+}
+
+/// Records a freed entry index on a dictionary-mode shape for O(1) reuse in `heap_dict_add`.
+pub fn ShapeTable.push_dict_free_slot(mut st: ShapeTable, shape_id: u32, entry_idx: u32) {
+    let list: Vec<u32> = st.dict_free_slots.remove(shape_id) ?? []
+    list.push(entry_idx)
+    st.dict_free_slots.insert(shape_id, move list)
+}
+
+/// Pops a recycled entry index for a dictionary-mode shape, if available.
+pub fn ShapeTable.pop_dict_free_slot(mut st: ShapeTable, shape_id: u32) -> Option<u32> {
+    if st.dict_free_slots.len() == 0 {
+        return .None
+    }
+    let .Some(list) = st.dict_free_slots.remove(shape_id) else {
+        return .None
+    }
+    let out: Option<u32> = match try list.pop() {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+    if list.len() > 0 {
+        st.dict_free_slots.insert(shape_id, move list)
+    }
+    out
+}
+
+/// Clears any tracked free entry indices for a dictionary-mode shape (on compaction or GC sweep).
+pub fn ShapeTable.clear_dict_free_slots(mut st: ShapeTable, shape_id: u32) {
+    if st.dict_free_slots.len() > 0 {
+        let _ = st.dict_free_slots.remove(shape_id)
     }
 }
 
@@ -239,22 +275,9 @@ pub fn ShapeTable.try_fast_transition(st: ShapeTable, shape_id: u32, key: u64, a
     .None
 }
 
-priv fn shape_reserve_compact(mut shapes: Vec<Shape>) {
-    let n = shapes.len()
-    if n == shapes.cap() && n >= 2048 && n < 16384 {
-        let next_cap = n + 1024
-        let grown: Vec<Shape> = Vec.with_capacity<Shape>(next_cap)
-        for i in 0..n {
-            grown.push(std.mem.replace(mut shapes[i], Shape { id: 0, parent: NO_SHAPE, prop_count: 0, entries: [], index_map: Map.new() }))
-        }
-        shapes = move grown
-    }
-}
-
 /// Allocates ONE immutable `Shape` for a complete property list in O(N) with zero intermediate
 /// shapes and at most one `index_map`.
 pub fn ShapeTable.create_bulk_shape(mut st: ShapeTable, move entries: Vec<PropEntry>) -> u32 {
-    shape_reserve_compact(mut st.shapes)
     let new_id: u32 = st.shapes.len().to_u32()
     let prop_count: u32 = entries.len().to_u32()
     let index_map: Map<u64, u32> = build_index_map(entries.view_of())
@@ -297,6 +320,50 @@ pub fn ShapeTable.find(st: ShapeTable, shape_id: u32, key: u64) -> Option<PropEn
     .None
 }
 
+/// Looks up `key` in `shape_id`, lazily rebuilding `index_map` after 4 linear scans
+/// on shapes whose `index_map` was previously transferred to a child transition.
+@overflow(wrap)
+pub fn ShapeTable.find_mut(mut st: ShapeTable, shape_id: u32, key: u64) -> Option<PropEntry> {
+    if shape_id == SHAPE_EMPTY {
+        return .None
+    }
+    let sidx: u64 = shape_id.to_u64()
+    if sidx >= st.shapes.len() {
+        return .None
+    }
+    if st.shapes[sidx].index_map.len() > 0 {
+        if st.shapes[sidx].index_map.lookup(key) is .Some(idx) {
+            return .Some(st.shapes[sidx].entries[idx.to_u64()])
+        }
+        return .None
+    }
+    let n: u64 = st.shapes[sidx].entries.len()
+    if n > INDEX_MAP_THRESHOLD {
+        while st.linear_lookups.len() <= sidx {
+            st.linear_lookups.push(0)
+        }
+        let cnt: u16 = st.linear_lookups[sidx] + 1
+        st.linear_lookups[sidx] = cnt
+        if cnt >= 4 {
+            let rebuilt: Map<u64, u32> = build_index_map(st.shapes[sidx].entries.view_of())
+            st.shapes[sidx].index_map = move rebuilt
+            if st.shapes[sidx].index_map.lookup(key) is .Some(idx) {
+                return .Some(st.shapes[sidx].entries[idx.to_u64()])
+            }
+            return .None
+        }
+    }
+    let entries = st.shapes[sidx].entries.view_of()
+    let i: u64 = 0
+    while i < n {
+        if entries[i].key == key {
+            return .Some(entries[i])
+        }
+        i += 1
+    }
+    .None
+}
+
 /// Transitions `shape_id` by adding property `(key, attrs)`.
 /// Returns `(new_shape_id, slot)`.
 ///
@@ -309,7 +376,7 @@ pub fn ShapeTable.transition_add(mut st: ShapeTable, shape_id: u32, key: u64, at
     }
 
     if shape_id != SHAPE_EMPTY {
-        if st.find(shape_id, key) is .Some(existing) {
+        if st.find_mut(shape_id, key) is .Some(existing) {
             if existing.attrs == attrs {
                 return (shape_id, existing.slot)
             }
@@ -326,29 +393,31 @@ pub fn ShapeTable.transition_add(mut st: ShapeTable, shape_id: u32, key: u64, at
         return (target_id, slot)
     }
 
-    let old_len: u64 = st.shapes[shape_id.to_u64()].entries.len()
+    let p_idx: u64 = shape_id.to_u64()
+    let old_len: u64 = st.shapes[p_idx].entries.len()
     let new_entries: Vec<PropEntry> = Vec.with_capacity<PropEntry>(old_len + 1)
     for i in 0..old_len {
-        new_entries.push(st.shapes[shape_id.to_u64()].entries[i])
+        new_entries.push(st.shapes[p_idx].entries[i])
     }
     let slot: u32 = next_free_slot(new_entries.view_of())
     new_entries.push(PropEntry { key, slot, attrs })
 
     let new_id: u32 = st.shapes.len().to_u32()
     let prop_count: u32 = new_entries.len().to_u32()
+    // Only transfer parent's `index_map` along unbranched linear transition chains where the
+    // parent has no prior outgoing transition and has not been queried repeatedly.
+    let parent_has_branch: bool = p_idx < st.fast_trans.len() && st.fast_trans[p_idx].t0 != NO_SHAPE
+    let parent_hot: bool = p_idx < st.linear_lookups.len() && st.linear_lookups[p_idx] >= 4
     let index_map: Map<u64, u32> = if new_entries.len() <= INDEX_MAP_THRESHOLD {
         Map.new()
-    } else if st.shapes[shape_id.to_u64()].index_map.len() > 0 {
-        // Transfer parent's index_map along linear transition chains to avoid O(N) duplicate Maps!
-        // Any later lookup on the parent shape falls back cleanly to linear scan of `entries`.
-        let stolen: Map<u64, u32> = std.mem.replace(mut st.shapes[shape_id.to_u64()].index_map, Map.new())
+    } else if st.shapes[p_idx].index_map.len() > 0 && !parent_has_branch && !parent_hot {
+        let stolen: Map<u64, u32> = std.mem.replace(mut st.shapes[p_idx].index_map, Map.new())
         stolen.insert(key, old_len.to_u32())
         move stolen
     } else {
         build_index_map(new_entries.view_of())
     }
 
-    shape_reserve_compact(mut st.shapes)
     st.shapes.push(Shape {
         id: new_id
         parent: shape_id
@@ -387,7 +456,6 @@ pub fn ShapeTable.transition_attrs(mut st: ShapeTable, shape_id: u32, key: u64, 
     let prop_count: u32 = new_entries.len().to_u32()
     let index_map: Map<u64, u32> = build_index_map(new_entries.view_of())
 
-    shape_reserve_compact(mut st.shapes)
     st.shapes.push(Shape {
         id: new_id
         parent: shape_id
@@ -418,7 +486,6 @@ pub fn ShapeTable.transition_delete(mut st: ShapeTable, shape_id: u32, key: u64)
     let prop_count: u32 = new_entries.len().to_u32()
     let index_map: Map<u64, u32> = build_index_map(new_entries.view_of())
 
-    shape_reserve_compact(mut st.shapes)
     st.shapes.push(Shape {
         id: new_id
         parent: shape_id

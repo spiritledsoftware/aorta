@@ -2711,3 +2711,415 @@ test "track3 review fixes: regexp >64B, yield/await for-of, abandoned iter GC, a
         }
     }
 }
+
+test "track 1 rope strings and ephemeral string gc" {
+    provide { std.sys.Host } {
+    let vm = Vm.new()
+    init_builtins(mut vm)
+
+    // 1. 100k += Rope chains on local, closure upvalue, and object property + equality, indexing, Map hashing
+    let r1 = try vm.eval_script("
+        const N = 100000;
+        let localStr = '';
+        for (let i = 0; i < N; i++) localStr += 'ab';
+
+        let upvalStr = '';
+        function appendUpval(s) { upvalStr += s; }
+        for (let i = 0; i < N; i++) appendUpval('ab');
+
+        const holder = { out: '' };
+        for (let i = 0; i < N; i++) holder.out += 'ab';
+
+        const m = new Map();
+        m.set(upvalStr, 777);
+        const eq1 = upvalStr === localStr;
+        const eq2 = holder.out === upvalStr;
+        const mapHit = m.get(holder.out);
+        const c0 = upvalStr.charCodeAt(0);
+        const cLast = holder.out.charCodeAt(holder.out.length - 1);
+        const idx = upvalStr.indexOf('baba', 50000);
+        [localStr.length, upvalStr.length, holder.out.length, eq1, eq2, mapHit, c0, cLast, idx].join('|');
+    ")
+    match r1 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "200000|200000|200000|true|true|777|97|98|50001"
+        .Err(_) => assert false
+    }
+
+    // 2. Mixed ASCII + non-ASCII + boundary surrogate pair ropes in closure upvalue
+    let r2 = try vm.eval_script("
+        let u = '';
+        function w(s) { u += s; }
+        for (let i = 0; i < 20; i++) w('0123456789');
+        w('\\uD83D');
+        w('\\uDE00');
+        w('café');
+        [u.length, u.codePointAt(200), u.slice(200), u === ('0123456789'.repeat(20) + '😀café')].join('|');
+    ")
+    match r2 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "206|128512|😀café|true"
+        .Err(_) => assert false
+    }
+
+    // 3. Previously-pinned dynamic string producers (replace, Date, JSON non-ASCII, Object.keys, RegExp) are GC-reclaimable
+    // Warm up lazy Date/JSON/RegExp/Object.keys builtins once before measuring pinned count.
+    let _ = try vm.eval_script("
+        new Date(1700000000000).toISOString();
+        JSON.parse('{\"v\":\"café\"}');
+        'hello_1_world'.replace(/([a-z]+)_(\\d+)/g, (_, a, b) => a + ':' + b);
+        /world/.exec('hello world');
+        Object.keys([1, 2]);
+    ")
+    vm.collect_garbage()
+    let pinned_before = vm.heap.strings.items.len() - vm.heap.strings.ephemeral_count - vm.heap.strings.free_count()
+    let r3 = try vm.eval_script("
+        const arr = new Array(1000);
+        for (let i = 0; i < 1000; i++) arr[i] = i;
+        let total = 0;
+        for (let i = 1000; i < 2000; i++) {
+            const rep = ('hello_' + i + '_world').replace(/([a-z]+)_(\\d+)/g, (_, a, b) => a + ':' + b);
+            const iso = new Date(1700000000000 + i * 1000).toISOString();
+            const j = JSON.parse('{\"v\":\"café_' + i + '\"}');
+            const m = /world/.exec(rep);
+            total += rep.length + iso.length + j.v.length + (m ? m.index : 0);
+        }
+        total += Object.keys(arr).length;
+        total;
+    ")
+    match r3 {
+        .Ok(v) => assert v.as_int32() > 0
+        .Err(_) => assert false
+    }
+    vm.collect_garbage()
+    let pinned_after = vm.heap.strings.items.len() - vm.heap.strings.ephemeral_count - vm.heap.strings.free_count()
+    // Without Track 1 fixes this pinned >4,500 strings; with fixes only script literals (~20) are interned.
+    assert pinned_after < pinned_before + 40
+
+    // 4. Cycle 1 regression: rope child immutability against append_in_place (OP_STR_CONCAT & OP_ADD param dst)
+    let r4 = try vm.eval_script("
+        // Case A: OP_STR_CONCAT embedding uniquely-tracked local in a Rope
+        let a = 'x'.repeat(40);
+        for (let i = 0; i < 4; i++) a += '0123456789012345678901234567890123456789';
+        let b = 'y'.repeat(100);
+        let t = `$${a}$${b}`;
+        a += 'BOOM!';
+        const idx1 = t.indexOf('z');
+        const ok1 = t.length === 300 && t.indexOf('BOOM') === -1 && a.length === 205;
+
+        // Case B: main-loop OP_ADD with param dst + self-concat a + a
+        function f(out) {
+            let s = '01234567890123456789' + '01234567890123456789';
+            out = s + s;
+            s += 'Z';
+            return out.length === 80 && out.indexOf('Z') === -1 && s.length === 41;
+        }
+        [idx1, ok1, f('')].join('|');
+    ")
+    match r4 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "-1|true|true"
+        .Err(_) => assert false
+    }
+
+    // 5. Cycle 1 regression: String.prototype.concat doubling MAX_JS_STRING_LEN throws RangeError cleanly
+    let r5 = try vm.eval_script("
+        let caught = '';
+        try {
+            let s = 'a'.repeat(64);
+            for (let i = 0; i < 25; i++) s = s.concat(s);
+        } catch (e) {
+            caught = e.name;
+        }
+        caught;
+    ")
+    match r5 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "RangeError"
+        .Err(_) => assert false
+    }
+
+    // 6. Cycle 1 regression: own_keys GC survival across setter GC + Proxy ownKeys invariant on ephemeral indices
+    let r6 = try vm.eval_script("
+        const src = new Array(2000).fill(7);
+        const dst = {};
+        Object.defineProperty(dst, '0', {
+            set(v) {
+                let junk = '';
+                for (let i = 0; i < 400; i++) junk = ('leaked_' + i).repeat(500);
+            },
+            enumerable: true, configurable: true,
+        });
+        Object.assign(dst, src);
+        let sum = 0;
+        for (let i = 1; i < 2000; i++) sum += dst[i];
+
+        const ta = new Uint8Array(500);
+        const p = new Proxy(ta, { ownKeys: (t) => Reflect.ownKeys(t) });
+        const pks = Reflect.ownKeys(p);
+        [sum === 1999 * 7, pks.length === 500, pks[499] === '499'].join('|');
+    ")
+    match r6 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "true|true|true"
+        .Err(_) => assert false
+    }
+
+    // 7. Cycle 1 regression: Map/Set compaction after for..of break & abandoned iterator + live cursor preservation
+    let r7 = try vm.eval_script("
+        const m = new Map();
+        m.set(-1, 'keep1');
+        m.set(-2, 'keep2');
+        for (const [k] of m) break;
+        const liveIt = m.keys();
+        const firstK = liveIt.next().value;
+        for (let i = 0; i < 400; i++) { m.set(i, i); m.delete(i); }
+        const secondK = liveIt.next().value;
+        const doneAfter = liveIt.next().done;
+
+        const st = new Set();
+        st.add(-1);
+        st.add(-2);
+        for (const x of st) break;
+        const sIt = st.values();
+        const sf1 = sIt.next().value;
+        for (let i = 0; i < 400; i++) { st.add(i); st.delete(i); }
+        const sf2 = sIt.next().value;
+        const sDone = sIt.next().done;
+        globalThis.__t1_m = m;
+        globalThis.__t1_s = st;
+        [firstK, secondK, doneAfter, sf1, sf2, sDone].join('|');
+    ")
+    match r7 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "-1|-2|true|-1|-2|true"
+        .Err(_) => assert false
+    }
+    let m_key = prop_key_str(vm.heap.strings.intern("__t1_m"))
+    let s_key = prop_key_str(vm.heap.strings.intern("__t1_s"))
+    assert vm.heap.get_prop_raw(vm.heap.global_obj, m_key) is .Some((_, _, mv)) && vm.heap.maps[vm.heap.objects[mv.as_id().to_u64()].extra_id.to_u64()].entries.len() <= 64
+    assert vm.heap.get_prop_raw(vm.heap.global_obj, s_key) is .Some((_, _, sv)) && vm.heap.sets[vm.heap.objects[sv.as_id().to_u64()].extra_id.to_u64()].entries.len() <= 64
+
+    // 8. Cycle 1 regression: read-side ShapeTable lazy index_map rebuild on parent shape
+    let r8 = try vm.eval_script("
+        function makeParent() {
+            return { k0:0, k1:1, k2:2, k3:3, k4:4, k5:5, k6:6, k7:7, k8:8, k9:9 };
+        }
+        const p1 = makeParent();
+        const c1 = makeParent();
+        c1.k10 = 10; // steals parent index_map
+        // Only READ properties on p1 (no writes)
+        let s = 0;
+        for (let i = 0; i < 10; i++) s += p1.k5 + p1['k' + (i % 10)];
+        globalThis.__t1_parent = p1;
+        s;
+    ")
+    match r8 {
+        .Ok(v) => assert v.as_int32() == 95
+        .Err(_) => assert false
+    }
+    let p_key = prop_key_str(vm.heap.strings.intern("__t1_parent"))
+    assert vm.heap.get_prop_raw(vm.heap.global_obj, p_key) is .Some((_, _, pv))
+        && vm.heap.shapes.shapes[vm.heap.objects[pv.as_id().to_u64()].shape_id.to_u64()].index_map.len() == 10
+
+    // 9. Cycle 1 regression: BI_ERR_STACK_GET ephemeral reclamation (does not pin stacks)
+    let _ = try vm.eval_script("new Error('warm').stack;")
+    vm.collect_garbage()
+    let pin_err_before = vm.heap.strings.items.len() - vm.heap.strings.ephemeral_count - vm.heap.strings.free_count()
+    let r9 = try vm.eval_script("
+        let total = 0;
+        for (let i = 0; i < 200; i++) {
+            const e = new Error('err_msg_' + i);
+            total += e.stack.length;
+        }
+        total;
+    ")
+    match r9 {
+        .Ok(v) => assert v.as_int32() > 0
+        .Err(_) => assert false
+    }
+    vm.collect_garbage()
+    let pin_err_after = vm.heap.strings.items.len() - vm.heap.strings.ephemeral_count - vm.heap.strings.free_count()
+    assert pin_err_after < pin_err_before + 20
+
+    // 10. Cycle 2 regression: ES2024 chronological property order preserved on dict delete + re-add
+    let r10 = try vm.eval_script("
+        const o = {};
+        for (let i = 0; i < 45; i++) o['k' + i] = i;
+        delete o.k0;
+        o.brandNew = 1;
+        for (let r = 0; r < 100; r++) {
+            o['tmp_' + r] = r;
+            delete o['tmp_' + r];
+        }
+        o.veryLast = 2;
+        const ks = Object.keys(o);
+        const js = JSON.stringify({ first: ks[0], prevLast: ks[ks.length - 2], last: ks[ks.length - 1], len: ks.length });
+        js;
+    ")
+    match r10 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "{\"first\":\"k1\",\"prevLast\":\"brandNew\",\"last\":\"veryLast\",\"len\":46}"
+        .Err(_) => assert false
+    }
+
+    // 11. Cycle 2 regression: dict_ic_watched invalidates proto-chain ICs & OSR across OP_SET_PROTO, setPrototypeOf, and accessor redef
+    let r11 = try vm.eval_script("
+        // 11a. { __proto__: dictProto }
+        const p1 = {};
+        for (let i = 0; i < 65; i++) p1['k' + i] = i;
+        p1.target = 'OLD';
+        const c1 = { __proto__: p1 };
+        function read1(x) { return x.target; }
+        const a0 = read1(c1);
+        const a1 = read1(c1);
+        delete p1.target;
+        p1.other = 'CORRUPTED';
+        const a2 = read1(c1);
+
+        // 11b. Object.setPrototypeOf(child, dictProto) + getter redefinition
+        const p2 = {};
+        for (let i = 0; i < 65; i++) p2['k' + i] = i;
+        p2.x = 123;
+        const c2 = {};
+        Object.setPrototypeOf(c2, p2);
+        function read2(x) { return x.x; }
+        const b0 = read2(c2);
+        const b1 = read2(c2);
+        Object.defineProperty(p2, 'x', { get() { return 999; }, configurable: true });
+        const b2 = read2(c2);
+
+        // 11c. NativeOsrLoop / hot loop reading dict prototype property
+        const p3 = {};
+        for (let i = 0; i < 65; i++) p3['k' + i] = i;
+        p3.v = 10;
+        const c3 = { __proto__: p3 };
+        function sumV(o) {
+            let s = 0;
+            for (let i = 0; i < 100; i++) s += o.v;
+            return s;
+        }
+        const s1 = sumV(c3);
+        delete p3.v;
+        p3.other = 99;
+        const s2 = sumV(c3);
+
+        [a0, a1, String(a2), b0, b1, b2, s1, String(s2)].join('|');
+    ")
+    match r11 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "OLD|OLD|undefined|123|123|999|1000|NaN"
+        .Err(_) => assert false
+    }
+
+    // 12. Cycle 2 regression: own_keys GC survival in sparse Array.prototype.join, JSON.parse reviver, and Proxy ownKeys trap
+    let r12 = try vm.eval_script("
+        // 12a. Sparse Array.prototype.join with toString triggering ephemeral GC
+        const a = new Array(2000).fill('x');
+        a.length = 5000;
+        a[0] = {
+            toString() {
+                let junk = '';
+                for (let i = 0; i < 400; i++) junk = ('leaked_' + i).repeat(500);
+                return 'A';
+            }
+        };
+        const joined = a.join('');
+        const okJoin = joined.length === 2000 && joined[0] === 'A' && joined[1999] === 'x';
+
+        // 12b. JSON.parse reviver triggering GC mid-object
+        const parsed = JSON.parse('{\"0\":1,\"1\":2,\"2\":3}', function(k, v) {
+            if (k === '0') {
+                let junk = '';
+                for (let i = 0; i < 300; i++) junk = ('rev_' + i).repeat(500);
+            }
+            return typeof v === 'number' ? v * 10 : v;
+        });
+        const okRev = parsed['0'] === 10 && parsed['1'] === 20 && parsed['2'] === 30;
+
+        // 12c. Proxy ownKeys trap returning getter array triggering GC mid-trap-read
+        const tgt = {};
+        const arr = [];
+        for (let i = 0; i < 50; i++) {
+            const idx = i;
+            Object.defineProperty(arr, idx, {
+                get() {
+                    if (idx === 10) {
+                        let junk = '';
+                        for (let j = 0; j < 300; j++) junk = ('prx_' + j).repeat(500);
+                    }
+                    return 'ephem_key_' + idx + '_tail';
+                },
+                enumerable: true, configurable: true,
+            });
+        }
+        const prx = new Proxy(tgt, { ownKeys() { return arr; } });
+        const pks = Reflect.ownKeys(prx);
+        const okPrx = pks.length === 50 && pks[0] === 'ephem_key_0_tail' && pks[49] === 'ephem_key_49_tail';
+        [okJoin, okRev, okPrx].join('|');
+    ")
+    match r12 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "true|true|true"
+        .Err(_) => assert false
+    }
+
+    // 13. Cycle 2 regression: padStart/padEnd and inner-loop str + i32 past MAX_JS_STRING_LEN throw RangeError (never '')
+    let r13 = try vm.eval_script("
+        // Build exact 268435438-char rope in O(1) without flattening: 67108859 * 4 + 2 = 268435438
+        const q = 'a'.repeat(67108859);
+        const big = q.concat(q).concat(q).concat(q).concat('aa');
+        let ePadS = '', ePadE = '', eAdd = '';
+        try { big.padStart(268435445, 'x'); } catch (e) { ePadS = e.name; }
+        try { big.padEnd(268435445, 'x'); } catch (e) { ePadE = e.name; }
+        try {
+            let out = '';
+            for (let i = 0; i < 2; i++) out = big + 123456;
+            eAdd = 'NO_THROW:' + out.length;
+        } catch (e) {
+            eAdd = e.name;
+        }
+        [big.length, ePadS, ePadE, eAdd].join('|');
+    ")
+    match r13 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "268435438|RangeError|RangeError|RangeError"
+        .Err(_) => assert false
+    }
+
+    // 14. Post-PR-#29 rebase regression: unflattened ASCII & non-ASCII ropes through PR #29 fast paths
+    let r14 = try vm.eval_script("
+        function makeRope(prefix, suffix) {
+            const p = prefix.repeat(8);
+            const s = suffix.repeat(8);
+            return p.concat(s);
+        }
+        // ASCII rope -> toLowerCase / toUpperCase
+        const rCase = makeRope('AbCdEfGh', 'IjKlMnOp');
+        const loOk = rCase.toLowerCase() === 'abcdefgh'.repeat(8) + 'ijklmnop'.repeat(8);
+        const upOk = makeRope('AbCdEfGh', 'IjKlMnOp').toUpperCase() === 'ABCDEFGH'.repeat(8) + 'IJKLMNOP'.repeat(8);
+
+        // ASCII rope -> RegExp.test / String.search / String.split / String.replace (with rope replacement)
+        const rSubj = makeRope('aa11bb22', 'cc33dd44');
+        const tOk = /cc33/.test(rSubj);
+        const sOk = makeRope('aa11bb22', 'cc33dd44').search(/cc33/) === 64;
+        const spOk = makeRope('a,b,c,d,', 'e,f,g,h,').split(/,/).length === 65;
+        const rRepl = makeRope('X$$1Y----', 'Z$$2W----');
+        const repOut = makeRope('foo=1234', 'bar=5678').replace(/([a-z]+)=(\\d+)/g, rRepl);
+        const repOk = repOut.startsWith('XfooY----') && repOut.indexOf('Z5678W----') > 0;
+
+        // Non-ASCII surrogate-pair rope -> /u RegExp.test with lastIndex inside surrogate pair
+        const uRope = 'a'.repeat(64).concat('😀').concat('b'.repeat(64));
+        const uRe = /😀/gu;
+        uRe.lastIndex = 65; // low surrogate of 😀
+        const uOk = uRe.test(uRope) && uRe.lastIndex === 66;
+
+        // Unflattened ropes in inlined Map.has / Set.add / Set.has + Array.sort
+        const rm = new Map();
+        const rs = new Set();
+        const rk1 = makeRope('key_aaa_', 'key_bbb_');
+        const rk2 = makeRope('key_aaa_', 'key_bbb_');
+        rm.set(rk1, 42);
+        rs.add(rk1);
+        const collOk = rm.has(rk2) && rs.has(rk2);
+        const sorted = [makeRope('zzzzzzzz', '11111111'), makeRope('aaaaaaaa', '22222222')].sort();
+        const sortOk = sorted[0].startsWith('aaaaaaaa') && sorted[1].startsWith('zzzzzzzz');
+
+        [loOk, upOk, tOk, sOk, spOk, repOk, uOk, collOk, sortOk].join('|');
+    ")
+    match r14 {
+        .Ok(v) => assert vmt_val_str(mut vm, v) == "true|true|true|true|true|true|true|true|true"
+        .Err(_) => assert false
+    }
+    }
+}
