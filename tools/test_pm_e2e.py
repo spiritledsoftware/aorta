@@ -1908,6 +1908,274 @@ def build_tests(offline_only: bool) -> list[tuple[str, str, Callable[[TestCtx], 
         st = ctx.aorta(["store", "status", "--json"], projs[0], env)
         assert json.loads(st.stdout)["corruptEntries"] == 0, f"P1-7: concurrent installs corrupted store: {st.stdout}"
 
+    def _parse_json_no_dups(text: str):
+        def _hook(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise AssertionError(f"Duplicate JSON object key: {k!r}")
+                obj[k] = v
+            return obj
+        return json.loads(text, object_pairs_hook=_hook)
+
+    def _strip_jsonc(text: str) -> str:
+        # Remove trailing commas before } or ] (simple test helper for bun.lock)
+        import re
+        return re.sub(r",(\s*[}\]])", r"\1", text)
+
+    def _make_proj(ctx: TestCtx, label: str, pkg_data: dict) -> tuple[Path, dict[str, str]]:
+        proj, _, env = ctx.make_sandbox(label)
+        ctx.write_npmrc(proj)
+        ctx.write_pkg(proj, pkg_data)
+        return proj, env
+
+    def _write_json(path: Path, data: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    def t_reg_c1_b1_verify_json_issues(ctx: TestCtx) -> None:
+        proj, env = _make_proj(ctx, "reg_c1_b1", {"name": "c1-b1", "version": "1.0.0", "dependencies": {"mid-pkg": "^1.0.0"}})
+        ctx.aorta(["install"], proj, env)
+        ok_res = ctx.aorta(["verify", "--json"], proj, env)
+        ok_data = _parse_json_no_dups(ok_res.stdout)
+        assert ok_data["ok"] is True, ok_data
+        assert ok_data["issues"] == [], f"B1: clean verify --json must emit 0 issues, got: {ok_data}"
+
+        # Tamper transitive leaf-a file -> verify --json must report ONLY the real defect (no 'ok' entries)
+        mid_real = (proj / "node_modules" / "mid-pkg").resolve()
+        leaf_a_idx = (mid_real.parent / "leaf-a").resolve() / "index.js"
+        orig = leaf_a_idx.read_text(encoding="utf-8")
+        try:
+            leaf_a_idx.write_text("module.exports = { tampered: true };\n", encoding="utf-8")
+            bad_json = ctx.aorta(["verify", "--json"], proj, env, check=False)
+            assert bad_json.returncode == 1, bad_json.stdout
+            bad_data = _parse_json_no_dups(bad_json.stdout)
+            assert bad_data["ok"] is False, bad_data
+            assert len(bad_data["issues"]) == 1, f"B1: expected 1 defect, got: {bad_data}"
+            assert bad_data["issues"][0]["status"] == "integrity_mismatch", bad_data
+
+            bad_txt = ctx.aorta(["verify"], proj, env, check=False)
+            assert bad_txt.returncode == 1
+            assert "1 issue(s)" in bad_txt.stderr, bad_txt.stderr
+            assert "] ok" not in bad_txt.stderr, bad_txt.stderr
+        finally:
+            leaf_a_idx.write_text(orig, encoding="utf-8")
+
+    def t_reg_c1_b2_add_prod_dev_preserves_deps(ctx: TestCtx) -> None:
+        proj, env = _make_proj(ctx, "reg_c1_b2", {
+            "name": "c1-b2",
+            "version": "1.0.0",
+            "dependencies": {"leaf-a": "1.0.0"},
+            "devDependencies": {"leaf-b": "2.0.0"},
+        })
+        ctx.aorta(["install"], proj, env)
+
+        # `add -D` must save to devDependencies and preserve existing prod dependencies
+        ctx.aorta(["add", "-D", "updatable-pkg@1.0.0"], proj, env)
+        pj = json.loads((proj / "package.json").read_text(encoding="utf-8"))
+        assert "updatable-pkg" in pj["devDependencies"], pj
+        assert (proj / "node_modules" / "leaf-a").exists(), "B2: add -D wiped prod dep leaf-a"
+        assert (proj / "node_modules" / "leaf-b").exists(), "B2: add -D wiped dev dep leaf-b"
+        assert (proj / "node_modules" / "updatable-pkg").exists()
+
+        # `add -P` / `add --save-prod` must save to dependencies and preserve existing devDependencies
+        ctx.aorta(["add", "-P", "cooldown-pkg@1.0.0"], proj, env)
+        pj = json.loads((proj / "package.json").read_text(encoding="utf-8"))
+        assert "cooldown-pkg" in pj["dependencies"], pj
+        assert (proj / "node_modules" / "leaf-b").exists(), "B2: add -P wiped dev dep leaf-b"
+        assert (proj / "node_modules" / "updatable-pkg").exists(), "B2: add -P wiped dev dep updatable-pkg"
+        assert (proj / "node_modules" / "cooldown-pkg").exists()
+
+        # Leading `-D add` must also NOT wipe prod dependencies
+        ctx.aorta(["-D", "add", "@acme/greeter@1.0.0"], proj, env)
+        pj = json.loads((proj / "package.json").read_text(encoding="utf-8"))
+        assert "@acme/greeter" in pj["devDependencies"], pj
+        assert (proj / "node_modules" / "leaf-a").exists(), "B2: -D add wiped prod dep leaf-a"
+        assert (proj / "node_modules" / "cooldown-pkg").exists(), "B2: -D add wiped prod dep cooldown-pkg"
+
+    def t_reg_c1_b3_remove_workspace_root_guard(ctx: TestCtx) -> None:
+        proj, env = _make_proj(ctx, "reg_c1_b3", {
+            "name": "ws-root",
+            "version": "1.0.0",
+            "private": True,
+            "dependencies": {"leaf-a": "^1.0.0"},
+        })
+        (proj / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n", encoding="utf-8")
+        _write_json(proj / "packages" / "pkg-a" / "package.json", {"name": "@ws/a", "version": "1.0.0"})
+        ctx.aorta(["install"], proj, env)
+
+        # remove at workspace root WITHOUT -w must fail and leave root package.json intact
+        bad = ctx.aorta(["remove", "leaf-a"], proj, env, check=False)
+        assert bad.returncode != 0, f"B3: remove at workspace root without -w should fail"
+        assert "ERR_PNPM_REMOVING_FROM_ROOT" in bad.stderr or "-w" in bad.stderr, bad.stderr
+        pj = json.loads((proj / "package.json").read_text(encoding="utf-8"))
+        assert "leaf-a" in pj.get("dependencies", {}), "B3: failed remove mutated package.json"
+
+        # remove WITH -w succeeds
+        ctx.aorta(["remove", "-w", "leaf-a"], proj, env)
+        pj2 = json.loads((proj / "package.json").read_text(encoding="utf-8"))
+        assert "leaf-a" not in pj2.get("dependencies", {}), pj2
+
+    def t_reg_c1_b4_multi_lockfile_bun_and_dedup(ctx: TestCtx) -> None:
+        # 1. bun.lock workspace with relative link:../core AND multi-version phost (1.0.0 + 2.0.0)
+        proj, env = _make_proj(ctx, "reg_c1_b4_bun", {
+            "name": "bun-mono-root",
+            "version": "3.1.4",
+            "private": True,
+        })
+        (proj / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n", encoding="utf-8")
+        _write_json(proj / "packages" / "core" / "package.json", {
+            "name": "@ws/core", "version": "1.0.0", "main": "index.js",
+        })
+        (proj / "packages" / "core" / "index.js").write_text("module.exports = 'CORE_OK';\n", encoding="utf-8")
+        _write_json(proj / "packages" / "app" / "package.json", {
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "dependencies": {
+                "@ws/core": "workspace:*",
+                "wrap-1": "1.0.0",
+                "wrap-2": "1.0.0",
+            },
+        })
+        ctx.aorta(["install", "--lockfile-format", "bun"], proj, env)
+        bun_txt = (proj / "bun.lock").read_text(encoding="utf-8")
+        bun_data = _parse_json_no_dups(_strip_jsonc(bun_txt))
+        assert bun_data["workspaces"][""]["name"] == "bun-mono-root", bun_data["workspaces"]
+        assert "@ws/core" in bun_data["packages"], bun_data["packages"]
+
+        # Remove node_modules and reinstall frozen purely from bun.lock -> importer-relative link must work!
+        shutil.rmtree(proj / "packages" / "app" / "node_modules", ignore_errors=True)
+        shutil.rmtree(proj / "node_modules", ignore_errors=True)
+        ctx.aorta(["install", "--frozen-lockfile"], proj, env)
+        ctx.assert_node_and_aorta_eval(
+            "console.log(require('@ws/core') + ':' + require('wrap-1') + ':' + require('wrap-2'));",
+            "CORE_OK:1.0.0:2.0.0",
+            proj / "packages" / "app",
+            env,
+        )
+
+        # 2. package-lock.json preserves real root name/version & zero duplicate JSON keys on multi-version deps
+        proj_npm, env_npm = _make_proj(ctx, "reg_c1_b4_npm", {
+            "name": "real-npm-app",
+            "version": "4.2.0",
+            "dependencies": {"wrap-1": "1.0.0", "wrap-2": "1.0.0"},
+        })
+        ctx.aorta(["install", "--lockfile-format", "npm"], proj_npm, env_npm)
+        npm_data = _parse_json_no_dups((proj_npm / "package-lock.json").read_text(encoding="utf-8"))
+        assert npm_data["name"] == "real-npm-app" and npm_data["version"] == "4.2.0", npm_data
+
+    def t_reg_c1_b5_why_outdated_filter_and_json_dedup(ctx: TestCtx) -> None:
+        proj, env = _make_proj(ctx, "reg_c1_b5", {"name": "b5-root", "version": "1.0.0", "private": True})
+        (proj / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n", encoding="utf-8")
+        _write_json(proj / "packages" / "a" / "package.json", {
+            "name": "@ws/a",
+            "version": "1.0.0",
+            "dependencies": {"updatable-pkg": "1.0.0", "leaf-b": "2.0.0"},
+        })
+        _write_json(proj / "packages" / "b" / "package.json", {
+            "name": "@ws/b",
+            "version": "1.0.0",
+            "dependencies": {"updatable-pkg": "1.0.0"},
+        })
+        ctx.aorta(["install"], proj, env)
+
+        # why -F @ws/a only returns packages/a
+        why_a = _parse_json_no_dups(ctx.aorta(["why", "updatable-pkg", "-F", "@ws/a", "--json"], proj, env).stdout)
+        assert len(why_a) == 1 and why_a[0]["importer"] == "packages/a", why_a
+
+        # why -r returns both packages/a and packages/b
+        why_all = _parse_json_no_dups(ctx.aorta(["why", "updatable-pkg", "-r", "--json"], proj, env).stdout)
+        assert {c["importer"] for c in why_all} == {"packages/a", "packages/b"}, why_all
+
+        # outdated -F @ws/a scopes to @ws/a only
+        out_a_res = ctx.aorta(["outdated", "-F", "@ws/a", "--json"], proj, env, check=False)
+        out_a = _parse_json_no_dups(out_a_res.stdout)
+        assert "updatable-pkg" in out_a and len(out_a["updatable-pkg"]["dependentPackages"]) == 1, out_a
+        assert out_a["updatable-pkg"]["dependentPackages"][0]["importer"] == "packages/a", out_a
+
+        # outdated -r --json emits ZERO duplicate keys even though both packages depend on updatable-pkg
+        out_all_res = ctx.aorta(["outdated", "-r", "--json"], proj, env, check=False)
+        out_all = _parse_json_no_dups(out_all_res.stdout)
+        assert "updatable-pkg" in out_all, out_all
+        dep_imps = {d["importer"] for d in out_all["updatable-pkg"]["dependentPackages"]}
+        assert dep_imps == {"packages/a", "packages/b"}, out_all
+
+    def t_reg_c1_b6_workspace_concurrency_topo_order(ctx: TestCtx) -> None:
+        proj, env = _make_proj(ctx, "reg_c1_b6", {"name": "b6-root", "version": "1.0.0", "private": True})
+        (proj / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n", encoding="utf-8")
+        order_log = proj / "order.log"
+        # core sleeps longest, mid sleeps medium, app sleeps 0 -> if run in parallel, app finishes first!
+        _write_json(proj / "packages" / "core" / "package.json", {
+            "name": "@ws/core",
+            "version": "1.0.0",
+            "scripts": {"build": f"sleep 0.15 && echo core >> {order_log}"},
+        })
+        _write_json(proj / "packages" / "mid" / "package.json", {
+            "name": "@ws/mid",
+            "version": "1.0.0",
+            "dependencies": {"@ws/core": "workspace:*"},
+            "scripts": {"build": f"sleep 0.05 && echo mid >> {order_log}"},
+        })
+        _write_json(proj / "packages" / "app" / "package.json", {
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "dependencies": {"@ws/mid": "workspace:*"},
+            "scripts": {"build": f"echo app >> {order_log}"},
+        })
+        ctx.aorta(["-r", "--workspace-concurrency", "3", "run", "build"], proj, env)
+        lines = [ln.strip() for ln in order_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert lines == ["core", "mid", "app"], f"B6: --workspace-concurrency violated topo order: {lines}"
+
+    def t_reg_c1_b7_no_cache_hoist_and_peer_rules(ctx: TestCtx) -> None:
+        # 1. hoistPattern & publicHoistPattern in pnpm-workspace.yaml
+        proj, env = _make_proj(ctx, "reg_c1_b7_hoist", {
+            "name": "b7-hoist",
+            "version": "1.0.0",
+            "dependencies": {"mid-pkg": "^1.0.0"},
+        })
+        (proj / "pnpm-workspace.yaml").write_text(
+            "hoistPattern:\n  - 'leaf-a'\npublicHoistPattern:\n  - 'leaf-b'\n",
+            encoding="utf-8",
+        )
+        ctx.aorta(["install", "--node-linker", "isolated"], proj, env)
+        pnpm_nm = proj / "node_modules" / ".pnpm" / "node_modules"
+        assert (pnpm_nm / "leaf-a").exists(), "B7: hoistPattern did not hoist leaf-a into .pnpm/node_modules"
+        assert not (pnpm_nm / "leaf-b").exists(), "B7: hoistPattern should NOT hoist leaf-b into .pnpm/node_modules"
+        assert (proj / "node_modules" / "leaf-b").exists(), "B7: publicHoistPattern did not hoist leaf-b into root node_modules"
+        assert not (proj / "node_modules" / "leaf-a").exists(), "B7: leaf-a should not be publicly hoisted"
+        mods_yaml = (proj / "node_modules" / ".modules.yaml").read_text(encoding="utf-8")
+        assert "leaf-a" in mods_yaml and "publicHoistPattern:" in mods_yaml and "leaf-b" in mods_yaml, mods_yaml
+
+        # 2. --no-cache bypasses both `.ablock` (existing lockfile) and disk metadata cache (fresh HTTP 200, no ETag)
+        ablock_dir = Path(env["AORTA_CACHE_DIR"]) / "ablock"
+        if ablock_dir.exists():
+            for ab in ablock_dir.glob("*.ablock"):
+                ab.write_bytes(b"CORRUPT_ABLOCK")
+        ctx.aorta(["install", "--no-cache", "--node-linker", "isolated"], proj, env)
+
+        (proj / "pnpm-lock.yaml").unlink()
+        ctx.registry.clear_requests()
+        ctx.aorta(["install", "--no-cache", "--node-linker", "isolated"], proj, env)
+        reqs = [r for r in ctx.registry.get_requests() if r.path == "/mid-pkg"]
+        assert len(reqs) >= 1 and reqs[0].status == 200 and reqs[0].if_none_match == "", (
+            f"B7: --no-cache did not bypass disk metadata cache: {reqs}"
+        )
+
+        # 3. peerDependencyRules.ignoreMissing prevents auto-installing ignored missing peers
+        proj_p, env_p = _make_proj(ctx, "reg_c1_b7_peer", {
+            "name": "b7-peer",
+            "version": "1.0.0",
+            "dependencies": {"peer-plugin": "1.0.0"},
+            "pnpm": {
+                "peerDependencyRules": {
+                    "ignoreMissing": ["peer-host"],
+                },
+            },
+        })
+        ctx.aorta(["install"], proj_p, env_p)
+        lock_txt = (proj_p / "pnpm-lock.yaml").read_text(encoding="utf-8")
+        assert "peer-host@" not in lock_txt, f"B7: peerDependencyRules.ignoreMissing still auto-installed peer-host:\n{lock_txt}"
+
     add("regression", "p0_2_filtered_packument_override", t_reg_p0_2_filtered_packument_override)
     add("regression", "p0_3_verify_transitive_all_linkers", t_reg_p0_3_verify_transitive_all_linkers)
     add("regression", "p0_4_state_security_invalidation", t_reg_p0_4_state_security_invalidation)
@@ -1918,6 +2186,13 @@ def build_tests(offline_only: bool) -> list[tuple[str, str, Callable[[TestCtx], 
     add("regression", "p1_4_gvs_package_json_edit_prune", t_reg_p1_4_gvs_package_json_edit_prune)
     add("regression", "p1_6_transitive_allowed_scripts_gvs", t_reg_p1_6_transitive_allowed_scripts_gvs)
     add("regression", "p1_7_concurrent_installs", t_reg_p1_7_concurrent_installs)
+    add("regression", "c1_b1_verify_json_issues", t_reg_c1_b1_verify_json_issues)
+    add("regression", "c1_b2_add_prod_dev_preserves_deps", t_reg_c1_b2_add_prod_dev_preserves_deps)
+    add("regression", "c1_b3_remove_workspace_root_guard", t_reg_c1_b3_remove_workspace_root_guard)
+    add("regression", "c1_b4_multi_lockfile_bun_and_dedup", t_reg_c1_b4_multi_lockfile_bun_and_dedup)
+    add("regression", "c1_b5_why_outdated_filter_and_json_dedup", t_reg_c1_b5_why_outdated_filter_and_json_dedup)
+    add("regression", "c1_b6_workspace_concurrency_topo_order", t_reg_c1_b6_workspace_concurrency_topo_order)
+    add("regression", "c1_b7_no_cache_hoist_and_peer_rules", t_reg_c1_b7_no_cache_hoist_and_peer_rules)
 
     return tests
 
