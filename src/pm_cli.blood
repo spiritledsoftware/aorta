@@ -2302,6 +2302,7 @@ priv fn pm_cli_collect_input_paths(
 ) -> Vec<str> {
     let paths: Vec<str> = []
     pm_cli_vec_push_unique_str(mut paths, pm_cli_path_join(cfg.workspace_root, "package.json"))
+    pm_cli_vec_push_unique_str(mut paths, pm_cli_path_join(cfg.workspace_root, ".npmrc"))
     if lock_path_opt is .Some(lp) {
         pm_cli_vec_push_unique_str(mut paths, lp.clone())
     }
@@ -2329,7 +2330,7 @@ priv fn pm_cli_save_ablock(cfg: PmConfig, input_paths: [str], lock: Lockfile) ne
     let existing = pm_cli_existing_paths_only(input_paths)
     let fps: Vec<AblockFingerprint> = []
     for i in 0..existing.len() {
-        if pm_fingerprint_file(existing[i], false) is .Ok(fp) {
+        if pm_fingerprint_file(existing[i], true) is .Ok(fp) {
             fps.push(fp)
         }
     }
@@ -2495,10 +2496,14 @@ priv fn pm_cli_install_core_with_packs(
     }
 
     // Fast path for single-package no-op install: avoid full workspace discovery if not a workspace!
+    // Never bypass when `--min-release-age` is active so release cooldown is always enforced (P0-4).
     let manifests: Vec<Manifest> = []
     let manifests_loaded = false
-    if !inv.force && !clean_node_modules && !force_resolve && !cfg.lockfile_only && !cfg.is_workspace {
-        let fast_inputs: Vec<str> = [pm_cli_path_join(cfg.workspace_root, "package.json")]
+    if !inv.force && !clean_node_modules && !force_resolve && !cfg.lockfile_only && !cfg.is_workspace && cfg.min_release_age_sec == 0u64 {
+        let fast_inputs: Vec<str> = [
+            pm_cli_path_join(cfg.workspace_root, "package.json"),
+            pm_cli_path_join(cfg.workspace_root, ".npmrc"),
+        ]
         if lock_path_opt is .Some(lp) {
             fast_inputs.push(lp.clone())
         }
@@ -2517,7 +2522,7 @@ priv fn pm_cli_install_core_with_packs(
     let input_paths = pm_cli_collect_input_paths(cfg, lock_path_opt, manifests.view_of())
 
     // Workspace no-op fast path (<4ms)
-    if !inv.force && !clean_node_modules && !force_resolve && !cfg.lockfile_only {
+    if !inv.force && !clean_node_modules && !force_resolve && !cfg.lockfile_only && cfg.min_release_age_sec == 0u64 {
         if pm_state_is_fresh(cfg, input_paths.view_of(), include_prod, include_dev, include_optional) {
             return .Ok(0u8)
         }
@@ -2671,8 +2676,30 @@ priv fn pm_cli_install_core_with_packs(
         return .Ok(0u8)
     }
 
-    // Clean node_modules if requested (e.g., `ci`, `prune`, `remove`)
-    if clean_node_modules {
+    // Clean node_modules if requested (`ci`, `prune`, `remove`), OR if linker/shamefully-hoist/dep-filter
+    // changed since the previous install (P1-4), OR if lockfile changed under non-GVS / shamefully-hoist!
+    let need_clean_nm = clean_node_modules
+    if !need_clean_nm {
+        if pm_state_read_header_flags(cfg) is .Some((prev_linker, prev_shameful, prev_prod, prev_dev, prev_opt)) {
+            let cur_linker: u8 = match cfg.node_linker {
+                .Gvs => 0u8,
+                .Isolated => 1u8,
+                .Hoisted => 2u8,
+            }
+            if prev_linker != cur_linker
+                || prev_shameful != cfg.shamefully_hoist
+                || (prev_prod && !include_prod)
+                || (prev_dev && !include_dev)
+                || (prev_opt && !include_optional)
+            {
+                need_clean_nm = true
+            }
+        }
+        if lock_changed && (cfg.node_linker != NodeLinker.Gvs || cfg.shamefully_hoist) {
+            need_clean_nm = true
+        }
+    }
+    if need_clean_nm {
         for i in 0..manifests.len() {
             let nm = pm_cli_path_join(manifests[i].dir, "node_modules")
             let _ = try std.sys.Fs.remove_tree(nm)
@@ -3538,16 +3565,68 @@ priv fn pm_cli_remove_fast_from_lockfile(
     }
 
     if cfg.node_linker == NodeLinker.Gvs && !cfg.shamefully_hoist {
+        let gvs_index = pm_gvs_index_load(cfg.gvs_dir)
         for ti in 0..target_dirs.len {
             let nm = pm_cli_path_join(target_dirs[ti], "node_modules")
             for ri in 0..removed_names.len {
-                let lp_rm = pm_cli_path_join(nm, removed_names[ri])
+                let rname = removed_names[ri]
+                let lp_rm = pm_cli_path_join(nm, rname)
                 let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(lp_rm)
                 if st_opt is .Some(st) {
                     if st.kind == std.sys.FileKind.Dir {
                         let _ = try std.sys.Fs.remove_tree(lp_rm)
                     } else {
                         let _ = try std.sys.Fs.remove(lp_rm)
+                    }
+                }
+                // Remove now-empty `@scope` directory if removing a scoped package
+                if rname.len() > 1u64 && rname.byte(0u64) == '@' {
+                    for si in 1..rname.len() {
+                        if rname.byte(si) == '/' {
+                            let scope_dir = pm_cli_path_join(nm, pm_cli_slice(rname, 0u64, si))
+                            if (try std.sys.Fs.list(scope_dir)) is .Ok(rem) && rem.len() == 0u64 {
+                                let _ = try std.sys.Fs.remove(scope_dir)
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            // Prune dangling `.bin` shims belonging to removed packages (P1-4)
+            let bin_dir = pm_cli_path_join(nm, ".bin")
+            if (try std.sys.Fs.list(bin_dir)) is .Ok(bin_entries) {
+                // Collect live bin names from remaining direct edges of this importer
+                let live_bins: Vec<str> = []
+                for ii in 0..graph.importers.len() {
+                    let gimp = graph.importers[ii]
+                    let gdir = if gimp.abs_dir.len() > 0u64 {
+                        gimp.abs_dir.clone()
+                    } else if gimp.rel_dir == "." {
+                        cfg.workspace_root.clone()
+                    } else {
+                        pm_cli_path_join(cfg.workspace_root, gimp.rel_dir)
+                    }
+                    if gdir != target_dirs[ti] { continue }
+                    for ei in 0..gimp.edges.len() {
+                        let tidx = gimp.edges[ei].target_node_idx
+                        if tidx >= graph.nodes.len() { continue }
+                        let nd = graph.nodes[tidx]
+                        if pm_gvs_index_lookup(gvs_index, nd.gvs_hash64) is .Some(idx_pos) {
+                            let bvec = gvs_index.entries[idx_pos].bins
+                            for bi in 0..bvec.len() {
+                                pm_cli_vec_push_unique_str(mut live_bins, bvec[bi].name.clone())
+                            }
+                        } else {
+                            for bi in 0..nd.bins.len() {
+                                pm_cli_vec_push_unique_str(mut live_bins, nd.bins[bi].name.clone())
+                            }
+                        }
+                    }
+                }
+                for bi in 0..bin_entries.len() {
+                    let bname = bin_entries[bi].name
+                    if !pm_cli_vec_contains_str(live_bins.view_of(), bname) {
+                        let _ = try std.sys.Fs.remove(pm_cli_path_join(bin_dir, bname))
                     }
                 }
             }
@@ -3717,16 +3796,26 @@ priv fn pm_cli_cmd_dlx(inv: PmCliInvocation, orig_cwd: str) -> Result<u8, PmErro
         bin_name = pm_cli_unscoped_name(nm)
     }
 
-    // Compute deterministic cache key under `<cfg.dlx_dir>/<hex16>`
+    // Compute deterministic cache key under `<cfg.dlx_dir>/<hex16>` (includes min_release_age_sec)
     let key_buf = std.bytes.Bytes.new()
     for i in 0..specs.len() {
         key_buf.push_str(specs[i])
         key_buf.push_byte(0u8)
     }
     key_buf.push_str(cfg.registry)
+    key_buf.push_byte(0u8)
+    key_buf.push_str("${cfg.min_release_age_sec}")
     let key_hex = pm_cli_u64_to_hex16(std.hash.wyhash(key_buf.view_of(), PM_CLI_DLX_SEED))
     let dlx_pkg_dir = pm_cli_path_join(cfg.dlx_dir, key_hex)
     let dlx_state = pm_cli_path_join(pm_cli_path_join(dlx_pkg_dir, "node_modules"), ".aorta-state")
+
+    // Validate package names up front before writing synthetic package.json (P2-5)
+    for i in 0..specs.len() {
+        let (nm, _) = pm_cli_parse_pkg_spec(specs[i])
+        if pm_validate_package_name(nm) is .Err(e) {
+            return .Err(e)
+        }
+    }
 
     // Reuse cached dlx install if within 24h TTL and not forced
     let need_install = true

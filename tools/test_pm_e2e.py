@@ -585,6 +585,69 @@ def populate_standard_mock_registry(reg: MockRegistry) -> None:
             {"index.js": "const h = require('peer-host'); module.exports = { pluginHost: h.host };\n"},
         ),
     ))
+    # Wave 5B regression fixtures:
+    # P0-2: multi@1.0.0 -> leaf-b@^2.0.0, multi@2.0.0 -> leaf-a@^1.0.0; parent-a & parent-b -> multi@^2.0.0
+    m1_pj = {"name": "multi", "version": "1.0.0", "main": "index.js", "dependencies": {"leaf-b": "^2.0.0"}}
+    reg.add_version(MockPkgVersion(
+        name="multi", version="1.0.0", pkg_json=m1_pj,
+        tarball=make_pkg_tarball(m1_pj, {"index.js": "module.exports = { ver: '1.0.0', dep: require('leaf-b')(5) };\n"}),
+    ))
+    m2_pj = {"name": "multi", "version": "2.0.0", "main": "index.js", "dependencies": {"leaf-a": "^1.0.0"}}
+    reg.add_version(MockPkgVersion(
+        name="multi", version="2.0.0", pkg_json=m2_pj,
+        tarball=make_pkg_tarball(m2_pj, {"index.js": "module.exports = { ver: '2.0.0', dep: require('leaf-a').val };\n"}),
+    ))
+    for pname in ("parent-a", "parent-b"):
+        ppj = {"name": pname, "version": "1.0.0", "main": "index.js", "dependencies": {"multi": "^2.0.0"}}
+        reg.add_version(MockPkgVersion(
+            name=pname, version="1.0.0", pkg_json=ppj,
+            tarball=make_pkg_tarball(ppj, {"index.js": "module.exports = require('multi');\n"}),
+        ))
+    # P0-5: aaa-plugin declared BEFORE zzz-host
+    zh_pj = {"name": "zzz-host", "version": "3.0.0", "main": "index.js"}
+    reg.add_version(MockPkgVersion(
+        name="zzz-host", version="3.0.0", pkg_json=zh_pj,
+        tarball=make_pkg_tarball(zh_pj, {"index.js": "module.exports = { z: 99 };\n"}),
+    ))
+    ap_pj = {"name": "aaa-plugin", "version": "1.0.0", "main": "index.js", "peerDependencies": {"zzz-host": "^3.0.0"}}
+    reg.add_version(MockPkgVersion(
+        name="aaa-plugin", version="1.0.0", pkg_json=ap_pj,
+        tarball=make_pkg_tarball(ap_pj, {"index.js": "module.exports = { z: require('zzz-host').z };\n"}),
+    ))
+    # P1-1: peer-split shared-pl under two phost versions (wrap-1 & wrap-2)
+    for pv in ("1.0.0", "2.0.0"):
+        phpj = {"name": "phost", "version": pv, "main": "index.js"}
+        reg.add_version(MockPkgVersion(
+            name="phost", version=pv, pkg_json=phpj,
+            tarball=make_pkg_tarball(phpj, {"index.js": f"module.exports = '{pv}';\n"}),
+        ))
+    spl_pj = {"name": "shared-pl", "version": "1.0.0", "main": "index.js", "peerDependencies": {"phost": "*"}}
+    reg.add_version(MockPkgVersion(
+        name="shared-pl", version="1.0.0", pkg_json=spl_pj,
+        tarball=make_pkg_tarball(spl_pj, {"index.js": "module.exports = require('phost');\n"}),
+    ))
+    for wname, pver in (("wrap-1", "1.0.0"), ("wrap-2", "2.0.0")):
+        wpj = {"name": wname, "version": "1.0.0", "main": "index.js", "dependencies": {"phost": pver, "shared-pl": "1.0.0"}}
+        reg.add_version(MockPkgVersion(
+            name=wname, version="1.0.0", pkg_json=wpj,
+            tarball=make_pkg_tarball(wpj, {"index.js": "module.exports = require('shared-pl');\n"}),
+        ))
+    # P1-6: transitive allowed lifecycle script in GVS (parent-of-built -> built-child)
+    bc_pj = {
+        "name": "built-child",
+        "version": "1.0.0",
+        "main": "index.js",
+        "scripts": {"postinstall": "node -e \"require('fs').writeFileSync('generated.js', 'module.exports = 777;\\n')\""},
+    }
+    reg.add_version(MockPkgVersion(
+        name="built-child", version="1.0.0", pkg_json=bc_pj,
+        tarball=make_pkg_tarball(bc_pj, {"index.js": "module.exports = require('./generated.js');\n"}),
+    ))
+    pob_pj = {"name": "parent-of-built", "version": "1.0.0", "main": "index.js", "dependencies": {"built-child": "^1.0.0"}}
+    reg.add_version(MockPkgVersion(
+        name="parent-of-built", version="1.0.0", pkg_json=pob_pj,
+        tarball=make_pkg_tarball(pob_pj, {"index.js": "module.exports = { built: require('built-child') };\n"}),
+    ))
     # Optional deps with os/cpu filtering
     opt_good_json = {
         "name": "opt-match",
@@ -1595,6 +1658,220 @@ def build_tests(offline_only: bool) -> list[tuple[str, str, Callable[[TestCtx], 
 
         add("live_npm", "single_cjs_esm_and_bin", t_live_npm_single_and_esm)
         add("live_npm", "pnpm_lock_v9_roundtrip", t_live_npm_pnpm_roundtrip)
+
+    # ------------------------------------------------------------------
+    # Wave 5B Adversarial P0/P1 Regression Tests
+    # ------------------------------------------------------------------
+    def t_reg_p0_2_filtered_packument_override(ctx: TestCtx) -> None:
+        proj, _, env = ctx.make_sandbox("reg_p0_2")
+        ctx.write_npmrc(proj)
+        ctx.write_pkg(proj, {
+            "name": "reg-p0-2",
+            "version": "1.0.0",
+            "dependencies": {"parent-a": "^1.0.0", "parent-b": "^1.0.0"},
+            "pnpm": {"overrides": {"parent-b>multi": "1.0.0"}},
+        })
+        ctx.aorta(["install"], proj, env)
+        ctx.assert_node_and_aorta_eval(
+            "const a = require('parent-a'); const b = require('parent-b'); console.log(a.ver + ':' + a.dep + '|' + b.ver + ':' + b.dep);",
+            "2.0.0:42|1.0.0:10",
+            proj,
+            env,
+        )
+
+    def t_reg_p0_3_verify_transitive_all_linkers(ctx: TestCtx) -> None:
+        for linker in ("gvs", "isolated", "hoisted"):
+            proj, _, env = ctx.make_sandbox(f"reg_p0_3_{linker}")
+            ctx.write_npmrc(proj)
+            ctx.write_pkg(proj, {
+                "name": f"reg-p0-3-{linker}",
+                "version": "1.0.0",
+                "dependencies": {"mid-pkg": "^1.0.0"},
+            })
+            ctx.aorta(["install", "--node-linker", linker], proj, env)
+            ctx.aorta(["verify", "--node-linker", linker], proj, env)
+
+            # Locate transitive leaf-a/index.js via Node require.resolve!
+            r_path = ctx.run_cmd(
+                [ctx.node_bin, "-e", "const midDir = require('path').dirname(require.resolve('mid-pkg/package.json')); console.log(require.resolve('leaf-a/index.js', { paths: [midDir] }));"],
+                proj, env, check=True,
+            ).stdout.strip()
+            leaf_index = Path(r_path)
+            orig_bytes = leaf_index.read_bytes()
+
+            # 1. Tamper transitive leaf-a/index.js -> verify MUST fail!
+            leaf_index.write_text("module.exports = { tampered: true };\n", encoding="utf-8")
+            bad_res = ctx.aorta(["verify", "--node-linker", linker], proj, env, check=False)
+            assert bad_res.returncode != 0, f"P0-3 ({linker}): verify missed transitive tamper at {leaf_index}"
+
+            # 2. Restore original, then inject unexpected extra file -> verify MUST fail!
+            leaf_index.write_bytes(orig_bytes)
+            extra = leaf_index.parent / "injected-evil.js"
+            extra.write_text("console.log('evil');\n", encoding="utf-8")
+            extra_res = ctx.aorta(["verify", "--node-linker", linker], proj, env, check=False)
+            assert extra_res.returncode != 0, f"P0-3 ({linker}): verify missed injected file {extra}"
+            extra.unlink()
+
+            # 3. Clean again -> verify MUST pass!
+            ctx.aorta(["verify", "--node-linker", linker], proj, env)
+
+    def t_reg_p0_4_state_security_invalidation(ctx: TestCtx) -> None:
+        proj, _, env = ctx.make_sandbox("reg_p0_4")
+        ctx.write_npmrc(proj)
+        ctx.write_pkg(proj, {
+            "name": "reg-p0-4",
+            "version": "1.0.0",
+            "dependencies": {"cooldown-pkg": "^1.0.0", "evil-postinstall": "^1.0.0"},
+        })
+        # 1. Default install: installs 1.1.0, blocks evil-postinstall
+        ctx.aorta(["install"], proj, env)
+        ctx.assert_node_and_aorta_eval("console.log(require('cooldown-pkg'));", "1.1.0", proj, env)
+        markers_before = list(proj.rglob("postinstall.marker"))
+        assert len(markers_before) == 0, f"unexpected marker before --allow-scripts: {markers_before}"
+
+        # 2. Re-run with --allow-scripts: MUST invalidate .aorta-state and run postinstall!
+        ctx.aorta(["install", "--allow-scripts"], proj, env)
+        markers_after = list(proj.rglob("postinstall.marker"))
+        assert len(markers_after) >= 1, "P0-4: --allow-scripts hit stale .aorta-state and skipped postinstall!"
+
+        # 3. Re-run with --min-release-age 7d: MUST invalidate .aorta-state and downgrade cooldown-pkg to 1.0.0!
+        ctx.aorta(["install", "--min-release-age", "7d"], proj, env)
+        ctx.assert_node_and_aorta_eval("console.log(require('cooldown-pkg'));", "1.0.0", proj, env)
+
+    def t_reg_p0_5_peer_declaration_order(ctx: TestCtx) -> None:
+        proj, _, env = ctx.make_sandbox("reg_p0_5")
+        ctx.write_npmrc(proj)
+        # aaa-plugin declared BEFORE zzz-host!
+        ctx.write_pkg(proj, {
+            "name": "reg-p0-5",
+            "version": "1.0.0",
+            "dependencies": {"aaa-plugin": "^1.0.0", "zzz-host": "^3.0.0"},
+        })
+        ctx.aorta(["install"], proj, env)
+        ctx.assert_node_and_aorta_eval("console.log(require('aaa-plugin').z);", "99", proj, env)
+
+    def t_reg_p1_1_stage_prune_integrity(ctx: TestCtx) -> None:
+        proj, _, env = ctx.make_sandbox("reg_p1_1")
+        ctx.write_npmrc(proj)
+        ctx.write_pkg(proj, {
+            "name": "reg-p1-1",
+            "version": "1.0.0",
+            "dependencies": {"wrap-1": "^1.0.0", "wrap-2": "^1.0.0"},
+        })
+        ctx.aorta(["install", "--node-linker", "gvs"], proj, env)
+        ctx.assert_node_and_aorta_eval(
+            "console.log(require('wrap-1') + ':' + require('wrap-2'));",
+            "1.0.0:2.0.0",
+            proj,
+            env,
+        )
+        st1 = ctx.aorta(["store", "status", "--json"], proj, env)
+        assert json.loads(st1.stdout)["corruptEntries"] == 0, st1.stdout
+        ctx.aorta(["store", "prune"], proj, env)
+        st2 = ctx.aorta(["store", "status", "--json"], proj, env)
+        assert json.loads(st2.stdout)["corruptEntries"] == 0, f"P1-1: store prune corrupted store: {st2.stdout}"
+        ctx.aorta(["verify"], proj, env)
+
+    def t_reg_p1_2_offline_meta_cache(ctx: TestCtx) -> None:
+        proj, home, env = ctx.make_sandbox("reg_p1_2")
+        ctx.write_npmrc(proj)
+        ctx.write_pkg(proj, {
+            "name": "reg-p1-2",
+            "version": "1.0.0",
+            "dependencies": {"mid-pkg": "^1.0.0"},
+        })
+        ctx.aorta(["install"], proj, env)
+        meta_dir = home / ".aorta" / "cache" / "meta"
+        meta_files = list(meta_dir.glob("*.meta")) if meta_dir.exists() else []
+        assert len(meta_files) >= 3, f"P1-2: expected cached packuments in {meta_dir}, got {meta_files}"
+
+        # Delete lockfile & node_modules, then install --offline!
+        (proj / "pnpm-lock.yaml").unlink()
+        shutil.rmtree(proj / "node_modules")
+        ctx.aorta(["install", "--offline"], proj, env)
+        ctx.assert_node_and_aorta_eval("console.log(require('mid-pkg').sum);", "44", proj, env)
+
+    def t_reg_p1_4_stale_nm_and_bin_shims(ctx: TestCtx) -> None:
+        proj, _, env = ctx.make_sandbox("reg_p1_4")
+        ctx.write_npmrc(proj)
+        ctx.write_pkg(proj, {
+            "name": "reg-p1-4",
+            "version": "1.0.0",
+            "dependencies": {"leaf-a": "^1.0.0", "my-cli": "^1.0.0"},
+            "devDependencies": {"leaf-b": "^2.0.0"},
+        })
+        # 1. Isolated install -> switch to GVS -> .pnpm/ must be pruned
+        ctx.aorta(["install", "--node-linker", "isolated"], proj, env)
+        assert (proj / "node_modules" / ".pnpm").exists()
+        ctx.aorta(["install", "--node-linker", "gvs"], proj, env)
+        assert not (proj / "node_modules" / ".pnpm").exists(), "P1-4: stale .pnpm/ remained after switching to gvs"
+
+        # 2. --prod install -> devDependency leaf-b must be pruned from node_modules
+        ctx.aorta(["install", "--prod"], proj, env)
+        assert not (proj / "node_modules" / "leaf-b").exists(), "P1-4: stale devDependency leaf-b remained after --prod"
+        assert (proj / "node_modules" / ".bin" / "my-cli").exists()
+
+        # 3. remove my-cli -> .bin/my-cli shim must be pruned!
+        ctx.aorta(["remove", "my-cli"], proj, env)
+        assert not (proj / "node_modules" / "my-cli").exists()
+        assert not (proj / "node_modules" / ".bin" / "my-cli").exists(), "P1-4: dangling .bin/my-cli remained after remove"
+
+    def t_reg_p1_6_transitive_allowed_scripts_gvs(ctx: TestCtx) -> None:
+        proj, _, env = ctx.make_sandbox("reg_p1_6")
+        ctx.write_npmrc(proj)
+        ctx.write_pkg(proj, {
+            "name": "reg-p1-6",
+            "version": "1.0.0",
+            "dependencies": {"parent-of-built": "^1.0.0"},
+        })
+        ctx.aorta(["install", "--node-linker", "gvs", "--allow-build=built-child"], proj, env)
+        ctx.assert_node_and_aorta_eval("console.log(require('parent-of-built').built);", "777", proj, env)
+
+    def t_reg_p1_7_concurrent_installs(ctx: TestCtx) -> None:
+        root_shared, home, env = ctx.make_sandbox("reg_p1_7_shared")
+        projs = []
+        dep_sets = [
+            {"mid-pkg": "^1.0.0", "wrap-1": "^1.0.0"},
+            {"mid-pkg": "^1.0.0", "wrap-2": "^1.0.0"},
+            {"leaf-a": "^1.0.0", "aaa-plugin": "^1.0.0", "zzz-host": "^3.0.0"},
+        ]
+        for idx, deps in enumerate(dep_sets):
+            p = root_shared.parent / f"conc_{idx}"
+            p.mkdir(parents=True, exist_ok=True)
+            ctx.write_npmrc(p)
+            ctx.write_pkg(p, {"name": f"conc-{idx}", "version": "1.0.0", "dependencies": deps})
+            projs.append(p)
+
+        procs = [
+            subprocess.Popen(
+                [ctx.aorta_bin, "install", "--node-linker", "gvs"],
+                cwd=str(p),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for p in projs
+        ]
+        for idx, pr in enumerate(procs):
+            out, err = pr.communicate(timeout=ctx.timeout)
+            assert pr.returncode == 0, f"P1-7: concurrent install {idx} failed (rc={pr.returncode}): {err}"
+
+        ctx.assert_node_and_aorta_eval("console.log(require('mid-pkg').sum + ':' + require('wrap-1'));", "44:1.0.0", projs[0], env)
+        ctx.assert_node_and_aorta_eval("console.log(require('mid-pkg').sum + ':' + require('wrap-2'));", "44:2.0.0", projs[1], env)
+        ctx.assert_node_and_aorta_eval("console.log(require('aaa-plugin').z);", "99", projs[2], env)
+        st = ctx.aorta(["store", "status", "--json"], projs[0], env)
+        assert json.loads(st.stdout)["corruptEntries"] == 0, f"P1-7: concurrent installs corrupted store: {st.stdout}"
+
+    add("regression", "p0_2_filtered_packument_override", t_reg_p0_2_filtered_packument_override)
+    add("regression", "p0_3_verify_transitive_all_linkers", t_reg_p0_3_verify_transitive_all_linkers)
+    add("regression", "p0_4_state_security_invalidation", t_reg_p0_4_state_security_invalidation)
+    add("regression", "p0_5_peer_declaration_order", t_reg_p0_5_peer_declaration_order)
+    add("regression", "p1_1_stage_prune_integrity", t_reg_p1_1_stage_prune_integrity)
+    add("regression", "p1_2_offline_meta_cache", t_reg_p1_2_offline_meta_cache)
+    add("regression", "p1_4_stale_nm_and_bin_shims", t_reg_p1_4_stale_nm_and_bin_shims)
+    add("regression", "p1_6_transitive_allowed_scripts_gvs", t_reg_p1_6_transitive_allowed_scripts_gvs)
+    add("regression", "p1_7_concurrent_installs", t_reg_p1_7_concurrent_installs)
 
     return tests
 

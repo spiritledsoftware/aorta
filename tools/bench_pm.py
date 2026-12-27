@@ -197,10 +197,9 @@ def run_measured_cwd(
         )
         perf_wall_ms = (time.perf_counter() - t0) * 1000.0
         try:
-            real_ms, user_ms, sys_ms, rss_mib, fp_mib = parse_time_l(proc.stderr)
-            # Prefer perf_counter wall clock for sub-10ms precision while keeping
-            # /usr/bin/time -l's exact child maximum resident set size & CPU.
-            wall_ms = perf_wall_ms if real_ms <= 20.0 else real_ms
+            _real_ms, user_ms, sys_ms, rss_mib, fp_mib = parse_time_l(proc.stderr)
+            # Always use high-precision perf_counter() consistently for every sample (no 20ms clock switch!)
+            wall_ms = perf_wall_ms
         except ValueError:
             wall_ms, user_ms, sys_ms, rss_mib, fp_mib = perf_wall_ms, 0.0, 0.0, 0.0, 0.0
         return Sample(wall_ms, user_ms, sys_ms, rss_mib, fp_mib, proc.returncode), proc.stdout, proc.stderr
@@ -637,12 +636,12 @@ def build_tool_variants(aorta_bin: str | None, requested_tools: list[str]) -> li
             name="aube_gvs",
             family="aube",
             binary=aube_bin,
-            install_args=["install", "--silent"],
-            frozen_args=["install", "--silent", "--frozen-lockfile"],
+            install_args=["install", "--silent", "--enable-global-virtual-store"],
+            frozen_args=["install", "--silent", "--frozen-lockfile", "--enable-global-virtual-store"],
             run_args=["run", "-s"],
             mono_run_args=["-r", "run", "-s"],
-            add_args=["add", "--silent"],
-            rm_args=["remove", "--silent"],
+            add_args=["add", "--silent", "--enable-global-virtual-store"],
+            rm_args=["remove", "--silent", "--enable-global-virtual-store"],
             lockfile_names=("aube-lock.yaml", "pnpm-lock.yaml"),
         )
         catalog["aube_local"] = ToolVariant(
@@ -828,6 +827,37 @@ def setup_monorepo_fixture(proj: Path, tool: ToolVariant, registry_url: str | No
     )
 
 
+def verify_gvs_active(tool: ToolVariant, proj: Path) -> tuple[bool, str]:
+    """Verify GVS tools actually symlink packages to an external global virtual store."""
+    if not tool.name.endswith("_gvs"):
+        return True, ""
+    nm = proj / "node_modules"
+    if not nm.exists():
+        return False, "node_modules missing"
+    proj_real = os.path.realpath(str(proj))
+    found_external = False
+    for root_dir in (nm, proj / "packages" / "app" / "node_modules", proj / "packages" / "core" / "node_modules"):
+        if not root_dir.exists():
+            continue
+        for entry in root_dir.iterdir():
+            if entry.name.startswith("."):
+                continue
+            candidates = list(entry.iterdir()) if entry.name.startswith("@") and entry.is_dir() else [entry]
+            for c in candidates:
+                if c.is_symlink():
+                    resolved = os.path.realpath(str(c))
+                    if not resolved.startswith(proj_real + os.sep):
+                        found_external = True
+                        break
+            if found_external:
+                break
+        if found_external:
+            break
+    if not found_external:
+        return False, f"{tool.name} did not link packages to an external global virtual store"
+    return True, ""
+
+
 def clear_dir_contents(path: Path) -> None:
     if path.exists():
         shutil.rmtree(path, ignore_errors=True)
@@ -895,6 +925,8 @@ def run_suites(
                         shutil.rmtree(root, ignore_errors=True)
                         break
                     ok, v_err = verify_node_modules(node_bin, v_expr, proj, env)
+                    if ok:
+                        ok, v_err = verify_gvs_active(tool, proj)
                     if not ok:
                         status = "VERIFY_FAILED"
                         note = v_err
@@ -939,6 +971,8 @@ def run_suites(
                         shutil.rmtree(root, ignore_errors=True)
                         break
                     ok, v_err = verify_node_modules(node_bin, v_expr, proj, env)
+                    if ok:
+                        ok, v_err = verify_gvs_active(tool, proj)
                     if not ok:
                         status = "VERIFY_FAILED"
                         note = v_err
@@ -1002,23 +1036,43 @@ def run_suites(
 
                 if "warm" in suites:
                     samples = []
+                    ok_w = True
+                    v_w = ""
+                    warm_disk_kb = disk_kb
                     for i in range(warmup + runs):
                         remove_node_modules(proj)
                         s, _, _ = run_measured_cwd([tool.binary, *tool.frozen_args], proj, env, timer_mode)
-                        if i >= warmup and s.exit_code == 0:
+                        if s.exit_code != 0:
+                            ok_w = False
+                            v_w = f"exit={s.exit_code}"
+                            break
+                        ok_r, err_r = verify_node_modules(node_bin, v_expr, proj, env)
+                        if ok_r:
+                            ok_r, err_r = verify_gvs_active(tool, proj)
+                        if not ok_r:
+                            ok_w = False
+                            v_w = err_r
+                            break
+                        warm_disk_kb = dir_disk_usage_kb(proj / "node_modules")
+                        if i >= warmup:
                             samples.append(s)
-                    ok_w, v_w = verify_node_modules(node_bin, v_expr, proj, env)
-                    res = summarize("warm", sz, tool.name, samples, disk_kb, ok_w, "OK" if ok_w and len(samples) == runs else "VERIFY_FAILED", v_w)
+                    res = summarize("warm", sz, tool.name, samples, warm_disk_kb, ok_w, "OK" if ok_w and len(samples) == runs else "VERIFY_FAILED", v_w)
                     results.append(res)
                     log(f"  [warm/{sz}] {tool.name:<15s} {res.status:<13s} med={res.wall_median_ms:7.2f} ms  cpu={res.cpu_median_ms:7.2f} ms  rss={res.rss_median_mib:6.2f} MiB  disk={res.disk_kb:7.0f} KB")
 
                 if "noop" in suites:
                     samples = []
+                    ok_n = True
+                    v_n = ""
                     for i in range(warmup + runs):
                         s, _, _ = run_measured_cwd([tool.binary, *tool.frozen_args], proj, env, timer_mode)
                         if i >= warmup and s.exit_code == 0:
                             samples.append(s)
-                    res = summarize("noop", sz, tool.name, samples, disk_kb, True, "OK" if len(samples) == runs else "FAILED")
+                    if len(samples) == runs:
+                        ok_n, v_n = verify_node_modules(node_bin, v_expr, proj, env)
+                    else:
+                        ok_n = False
+                    res = summarize("noop", sz, tool.name, samples, disk_kb, ok_n, "OK" if ok_n and len(samples) == runs else "VERIFY_FAILED", v_n)
                     results.append(res)
                     log(f"  [noop/{sz}] {tool.name:<15s} {res.status:<13s} med={res.wall_median_ms:7.2f} ms  cpu={res.cpu_median_ms:7.2f} ms  rss={res.rss_median_mib:6.2f} MiB")
 
@@ -1045,14 +1099,17 @@ def run_suites(
             ("node_echo", [node_bin, "-e", "console.log(1)"]),
         ):
             samples = []
+            ok_b = True
             for i in range(warmup + runs):
-                s, _, _ = run_measured_cwd(cmd, proj, base_env, timer_mode)
-                if i >= warmup and s.exit_code == 0:
+                s, out_s, _ = run_measured_cwd(cmd, proj, base_env, timer_mode)
+                if wl == "node_echo" and out_s.strip() != "1":
+                    ok_b = False
+                if i >= warmup and s.exit_code == 0 and ok_b:
                     samples.append(s)
             baseline_name = "bare_sh" if wl == "true" else "bare_node"
-            res = summarize("run", wl, baseline_name, samples, 0.0, True)
+            res = summarize("run", wl, baseline_name, samples, 0.0, ok_b and len(samples) == runs, "OK" if ok_b and len(samples) == runs else "VERIFY_FAILED")
             results.append(res)
-            log(f"  [run/{wl}] {baseline_name:<15s} OK            med={res.wall_median_ms:7.2f} ms  cpu={res.cpu_median_ms:7.2f} ms  rss={res.rss_median_mib:6.2f} MiB")
+            log(f"  [run/{wl}] {baseline_name:<15s} {res.status:<13s} med={res.wall_median_ms:7.2f} ms  cpu={res.cpu_median_ms:7.2f} ms  rss={res.rss_median_mib:6.2f} MiB")
 
         run_tools = [t for t in tools if t.name in ("aorta_gvs", "pnpm", "bun", "aube_gvs", "aubr")]
         if not run_tools:
@@ -1062,12 +1119,22 @@ def run_suites(
                 env = tool.isolated_env(home, base_path)
                 cmd = [tool.binary, *tool.run_args, script_name]
                 samples = []
+                ok_r = True
+                err_r = ""
                 for i in range(warmup + runs):
-                    s, _, _ = run_measured_cwd(cmd, proj, env, timer_mode)
-                    if i >= warmup and s.exit_code == 0:
+                    s, out_s, _ = run_measured_cwd(cmd, proj, env, timer_mode)
+                    if s.exit_code != 0:
+                        ok_r = False
+                        err_r = f"exit={s.exit_code}"
+                        break
+                    if script_wl == "node_echo" and out_s.strip() != "1":
+                        ok_r = False
+                        err_r = f"unexpected stdout={out_s.strip()!r}"
+                        break
+                    if i >= warmup:
                         samples.append(s)
-                status = "OK" if len(samples) == runs else "FAILED"
-                res = summarize("run", script_wl, tool.name, samples, 0.0, status == "OK", status)
+                status = "OK" if ok_r and len(samples) == runs else "VERIFY_FAILED"
+                res = summarize("run", script_wl, tool.name, samples, 0.0, status == "OK", status, err_r)
                 results.append(res)
                 log(f"  [run/{script_wl}] {tool.name:<15s} {res.status:<13s} med={res.wall_median_ms:7.2f} ms  cpu={res.cpu_median_ms:7.2f} ms  rss={res.rss_median_mib:6.2f} MiB")
         shutil.rmtree(root, ignore_errors=True)
@@ -1089,24 +1156,51 @@ def run_suites(
                 shutil.rmtree(root, ignore_errors=True)
                 continue
             ok, v_err = verify_node_modules(node_bin, NPM_VERIFY_EXPR["monorepo"], proj, env)
+            if ok:
+                ok, v_err = verify_gvs_active(tool, proj)
             disk_kb = dir_disk_usage_kb(proj / "node_modules") + dir_disk_usage_kb(proj / "packages" / "app" / "node_modules") + dir_disk_usage_kb(proj / "packages" / "core" / "node_modules")
             samples = []
-            for i in range(warmup + runs):
-                remove_node_modules(proj)
-                s, _, _ = run_measured_cwd([tool.binary, *tool.frozen_args], proj, env, timer_mode)
-                if i >= warmup and s.exit_code == 0:
-                    samples.append(s)
-            res = summarize("monorepo", "warm", tool.name, samples, disk_kb, ok, "OK" if ok and len(samples) == runs else "VERIFY_FAILED", v_err)
+            ok_m = ok
+            err_m = v_err
+            if ok_m:
+                for i in range(warmup + runs):
+                    remove_node_modules(proj)
+                    s, _, _ = run_measured_cwd([tool.binary, *tool.frozen_args], proj, env, timer_mode)
+                    if s.exit_code != 0:
+                        ok_m = False
+                        err_m = f"exit={s.exit_code}"
+                        break
+                    ok_i, err_i = verify_node_modules(node_bin, NPM_VERIFY_EXPR["monorepo"], proj, env)
+                    if ok_i:
+                        ok_i, err_i = verify_gvs_active(tool, proj)
+                    if not ok_i:
+                        ok_m = False
+                        err_m = err_i
+                        break
+                    disk_kb = dir_disk_usage_kb(proj / "node_modules") + dir_disk_usage_kb(proj / "packages" / "app" / "node_modules") + dir_disk_usage_kb(proj / "packages" / "core" / "node_modules")
+                    if i >= warmup:
+                        samples.append(s)
+            res = summarize("monorepo", "warm", tool.name, samples, disk_kb, ok_m, "OK" if ok_m and len(samples) == runs else "VERIFY_FAILED", err_m)
             results.append(res)
             log(f"  [monorepo/warm] {tool.name:<15s} {res.status:<13s} med={res.wall_median_ms:7.2f} ms  cpu={res.cpu_median_ms:7.2f} ms  rss={res.rss_median_mib:6.2f} MiB  disk={res.disk_kb:7.0f} KB")
 
             r_samples = []
+            ok_rr = True
+            err_rr = ""
             for i in range(warmup + runs):
-                s, _, _ = run_measured_cwd([tool.binary, *tool.mono_run_args, "ping"], proj, env, timer_mode)
-                if i >= warmup and s.exit_code == 0:
+                s, out_rr, _ = run_measured_cwd([tool.binary, *tool.mono_run_args, "ping"], proj, env, timer_mode)
+                if s.exit_code != 0:
+                    ok_rr = False
+                    err_rr = f"exit={s.exit_code}"
+                    break
+                if ("core" not in out_rr) or ("app" not in out_rr):
+                    ok_rr = False
+                    err_rr = f"missing core/app in stdout={out_rr.strip()!r}"
+                    break
+                if i >= warmup:
                     r_samples.append(s)
-            r_status = "OK" if len(r_samples) == runs else "FAILED"
-            r_res = summarize("monorepo", "r_run", tool.name, r_samples, 0.0, r_status == "OK", r_status)
+            r_status = "OK" if ok_rr and len(r_samples) == runs else "VERIFY_FAILED"
+            r_res = summarize("monorepo", "r_run", tool.name, r_samples, 0.0, r_status == "OK", r_status, err_rr)
             results.append(r_res)
             log(f"  [monorepo/r_run] {tool.name:<14s} {r_res.status:<13s} med={r_res.wall_median_ms:7.2f} ms  cpu={r_res.cpu_median_ms:7.2f} ms  rss={r_res.rss_median_mib:6.2f} MiB")
             shutil.rmtree(root, ignore_errors=True)
@@ -1139,25 +1233,44 @@ def run_suites(
             add_samples: list[Sample] = []
             rm_samples: list[Sample] = []
             ok_add = True
+            ok_rm = True
+            err_add = ""
+            err_rm = ""
             for i in range(warmup + runs):
                 sa, _, _ = run_measured_cwd([tool.binary, *tool.add_args, target_pkg], proj, env, timer_mode)
                 if sa.exit_code != 0:
                     ok_add = False
+                    err_add = f"exit={sa.exit_code}"
                     break
-                if i == 0:
-                    ok_v, _ = verify_node_modules(node_bin, f"require('{target_pkg}'); require('{base_pkg}');", proj, env)
-                    if not ok_v:
-                        ok_add = False
-                        break
+                ok_v, err_v = verify_node_modules(node_bin, f"require('{target_pkg}'); require('{base_pkg}');", proj, env)
+                if not ok_v:
+                    ok_add = False
+                    err_add = err_v
+                    break
                 sr, _, _ = run_measured_cwd([tool.binary, *tool.rm_args, target_pkg], proj, env, timer_mode)
                 if sr.exit_code != 0:
-                    ok_add = False
+                    ok_rm = False
+                    err_rm = f"exit={sr.exit_code}"
+                    break
+                if (proj / "node_modules" / target_pkg).exists() or (proj / "node_modules" / target_pkg).is_symlink():
+                    ok_rm = False
+                    err_rm = f"stale node_modules/{target_pkg} remained after remove"
+                    break
+                ok_vr, err_vr = verify_node_modules(
+                    node_bin,
+                    f"require('{base_pkg}'); let gone = false; try {{ require('{target_pkg}'); }} catch (e) {{ gone = true; }} if (!gone) process.exit(1);",
+                    proj,
+                    env,
+                )
+                if not ok_vr:
+                    ok_rm = False
+                    err_rm = err_vr
                     break
                 if i >= warmup:
                     add_samples.append(sa)
                     rm_samples.append(sr)
-            add_res = summarize("add_rm", "add", tool.name, add_samples, 0.0, ok_add, "OK" if ok_add else "FAILED")
-            rm_res = summarize("add_rm", "rm", tool.name, rm_samples, 0.0, ok_add, "OK" if ok_add else "FAILED")
+            add_res = summarize("add_rm", "add", tool.name, add_samples, 0.0, ok_add, "OK" if ok_add and len(add_samples) == runs else "VERIFY_FAILED", err_add)
+            rm_res = summarize("add_rm", "rm", tool.name, rm_samples, 0.0, ok_rm, "OK" if ok_rm and len(rm_samples) == runs else "VERIFY_FAILED", err_rm)
             results.extend([add_res, rm_res])
             log(f"  [add_rm/add] {tool.name:<18s} {add_res.status:<13s} med={add_res.wall_median_ms:7.2f} ms  cpu={add_res.cpu_median_ms:7.2f} ms  rss={add_res.rss_median_mib:6.2f} MiB")
             log(f"  [add_rm/rm]  {tool.name:<18s} {rm_res.status:<13s} med={rm_res.wall_median_ms:7.2f} ms  cpu={rm_res.cpu_median_ms:7.2f} ms  rss={rm_res.rss_median_mib:6.2f} MiB")
@@ -1297,7 +1410,10 @@ def main(argv: list[str] | None = None) -> int:
 
     timer_mode = args.timer
     if timer_mode == "auto":
-        timer_mode = "time-l" if sys.platform == "darwin" and os.path.isfile("/usr/bin/time") else "wait4"
+        # Use os.wait4() + time.perf_counter() consistently across all platforms/tools:
+        # sub-microsecond wall clock, microsecond CPU (user+sys), and exact kernel ru_maxrss
+        # without /usr/bin/time -l's 10ms CPU/real quantization or mixed-clock bias.
+        timer_mode = "wait4"
 
     aorta_bin = os.path.abspath(args.binary) if args.binary else None
     requested_tools = [t.strip() for t in args.tools.split(",") if t.strip()]

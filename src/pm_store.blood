@@ -458,6 +458,33 @@ priv fn pm_st_write_atomic(path: str, bytes: [u8]) -> Result<(), PmError> needs 
     }
 }
 
+priv fn pm_st_lock_acquire(lock_path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let parent = pm_st_parent_dir(lock_path)
+    if parent.len() > 0u64 {
+        let _ = pm_st_ensure_dir(parent)
+    }
+    let fd_res = try std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)
+    let .Ok(fd) = move fd_res else {
+        return .None
+    }
+    let lk_res = try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)
+    if lk_res is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}
+
+priv fn pm_st_lock_release(move lock_fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move lock_fd {
+        .Some(fd) => {
+            let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .None => {},
+    }
+}
+
 priv fn pm_st_chmod(path: str, mode: u32) -> Result<(), PmError> needs { std.sys.Fs } {
     let masked = mode & 0o777u32
     let r: Result<(), str> = try {
@@ -903,20 +930,31 @@ pub fn pm_cas_bin_index_merge_save(
     new_entries: Map<str, CasPackageIndex>,
     store_was_empty: bool,
 ) -> Result<(), PmError> needs { std.sys.Fs } {
+    let _ = store_was_empty
     if new_entries.len() == 0u64 {
         return .Ok(())
     }
-    let merged = if store_was_empty {
-        new_entries.clone()
-    } else {
-        let cur = pm_cas_bin_index_load(store_dir)
-        new_entries.for_each { k, v =>
-            cur.insert(k.clone(), v.clone())
-        }
-        cur
+    let lock_fd = pm_st_lock_acquire(pm_st_path_join(store_dir, "cas_index.lock"))
+    // Always load current on-disk index under lock so concurrent processes never overwrite each other
+    let cur = pm_cas_bin_index_load(store_dir)
+    new_entries.for_each { k, v =>
+        cur.insert(k.clone(), v.clone())
     }
-    let encoded = pm_st_cas_bin_encode(merged)
-    pm_st_write_atomic(pm_cas_bin_index_path(store_dir), encoded.view_of())
+    let encoded = pm_st_cas_bin_encode(cur)
+    let res = pm_st_write_atomic(pm_cas_bin_index_path(store_dir), encoded.view_of())
+    pm_st_lock_release(move lock_fd)
+    res
+}
+
+priv fn pm_cas_bin_index_replace_locked(
+    store_dir: str,
+    entries: Map<str, CasPackageIndex>,
+) -> Result<(), PmError> needs { std.sys.Fs } {
+    let lock_fd = pm_st_lock_acquire(pm_st_path_join(store_dir, "cas_index.lock"))
+    let encoded = pm_st_cas_bin_encode(entries)
+    let res = pm_st_write_atomic(pm_cas_bin_index_path(store_dir), encoded.view_of())
+    pm_st_lock_release(move lock_fd)
+    res
 }
 
 pub fn pm_cas_has_package(store_dir: str, integrity: str) -> bool needs { std.sys.Fs } {
@@ -1276,7 +1314,8 @@ pub fn pm_cas_extract_direct(
     let short_hex = if full_hex.len() >= 24u64 { pm_st_slice(full_hex, 0u64, 24u64) } else { full_hex }
     let final_dir = pm_st_path_join(stage_root, short_hex)
     let now_ns = std.sys.Clock.now()
-    let tmp_dir = pm_st_path_join(stage_root, ".t-${short_hex}-${pm_st_u64_to_hex16(now_ns ^ pm_st_sri_hash64(pkg_key))}")
+    let (pid, nonce) = std.sys.Fs.temp_seed("extract")
+    let tmp_dir = pm_st_path_join(stage_root, ".t-${short_hex}-${pid}-${pm_st_u64_to_hex16(now_ns ^ nonce ^ pm_st_sri_hash64(pkg_key))}")
 
     let mk_r: Result<(), bool> = try { std.sys.Fs.create_dir(tmp_dir)?; .Ok(()) } catch {
         e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
@@ -1408,7 +1447,8 @@ pub fn pm_st_stream_extract_begin(
     let short_hex = if full_hex.len() >= 24u64 { pm_st_slice(full_hex, 0u64, 24u64) } else { full_hex }
     let final_dir = if integrity_hint.len() > 0u64 { pm_st_path_join(stage_root, short_hex) } else { "" }
     let now_ns = std.sys.Clock.now()
-    let tmp_dir = pm_st_path_join(stage_root, ".t-${short_hex}-${pm_st_u64_to_hex16(now_ns ^ pm_st_sri_hash64(pkg_key))}")
+    let (pid, nonce) = std.sys.Fs.temp_seed("extract")
+    let tmp_dir = pm_st_path_join(stage_root, ".t-${short_hex}-${pid}-${pm_st_u64_to_hex16(now_ns ^ nonce ^ pm_st_sri_hash64(pkg_key))}")
 
     let mk_r: Result<(), bool> = try { std.sys.Fs.create_dir(tmp_dir)?; .Ok(()) } catch {
         e => if e.kind == std.sys.IoKind.Exists { .Ok(()) } else { .Err(false) }
@@ -2043,8 +2083,27 @@ pub fn pm_gvs_index_save(gvs_dir: str, idx: GvsIndex) -> Result<(), PmError> nee
     if pm_st_ensure_dir(gvs_dir) is .Err(e) {
         return .Err(e)
     }
+    let lock_fd = pm_st_lock_acquire(pm_st_path_join(gvs_dir, "index.lock"))
+    // Reload & merge under exclusive flock so concurrent installs never drop each other's GVS entries
+    let merged = pm_gvs_index_load(gvs_dir)
+    for i in 0..idx.entries.len() {
+        pm_gvs_index_upsert(mut merged, idx.entries[i])
+    }
+    let encoded = pm_st_gvs_index_encode(merged)
+    let res = pm_st_write_atomic(pm_gvs_index_path(gvs_dir), encoded.view_of())
+    pm_st_lock_release(move lock_fd)
+    res
+}
+
+priv fn pm_gvs_index_replace_locked(gvs_dir: str, idx: GvsIndex) -> Result<(), PmError> needs { std.sys.Fs } {
+    if pm_st_ensure_dir(gvs_dir) is .Err(e) {
+        return .Err(e)
+    }
+    let lock_fd = pm_st_lock_acquire(pm_st_path_join(gvs_dir, "index.lock"))
     let encoded = pm_st_gvs_index_encode(idx)
-    pm_st_write_atomic(pm_gvs_index_path(gvs_dir), encoded.view_of())
+    let res = pm_st_write_atomic(pm_gvs_index_path(gvs_dir), encoded.view_of())
+    pm_st_lock_release(move lock_fd)
+    res
 }
 
 // ============================================================================
@@ -2392,7 +2451,8 @@ pub fn pm_st_build_one_gvs_dir(
 
     // Build in a unique temporary sibling directory then atomically rename into place
     let now_ns = std.sys.Clock.now()
-    let tmp_name = ".tmp-${spec.gvs_dir_name}-${pm_st_u64_to_hex16(now_ns ^ spec.gvs_hash64)}"
+    let (pid, nonce) = std.sys.Fs.temp_seed("gvs")
+    let tmp_name = ".tmp-${spec.gvs_dir_name}-${pid}-${pm_st_u64_to_hex16(now_ns ^ nonce ^ spec.gvs_hash64)}"
     let tmp_dir = pm_st_path_join(gvs_dir, tmp_name)
     let tmp_nm = pm_st_path_join(tmp_dir, "node_modules")
 
@@ -2868,9 +2928,57 @@ priv fn pm_st_materialize_gvs(
             }
         }
 
-        // Wire sibling dependency symlinks inside each project-local allowed-script package
-        for si in 0..local_script_nodes.len() {
-            let ni = local_script_nodes[si]
+        // Transitive allowed lifecycle scripts in GVS (P1-6):
+        // If any localized script node is depended on by ancestor packages, localize its entire
+        // ancestor chain under `<root_nm>/.aorta/` so parents resolve to the project-local built
+        // copy rather than the unbuilt global GVS copy!
+        let all_local_nodes: Vec<u64> = local_script_nodes.clone()
+        if local_script_nodes.len() > 0u64 {
+            let is_local: Vec<bool> = []
+            let rev_edges: Vec<Vec<u64>> = []
+            for _ in 0..n {
+                is_local.push(false)
+                rev_edges.push([])
+            }
+            for si in 0..local_script_nodes.len() {
+                is_local[local_script_nodes[si]] = true
+            }
+            for u in 0..n {
+                let edges = work_graph.nodes[u].edges
+                for ei in 0..edges.len() {
+                    let v = edges[ei].target_node_idx
+                    if v < n && v != u {
+                        rev_edges[v].push(u)
+                    }
+                }
+            }
+            let q_head: u64 = 0u64
+            while q_head < all_local_nodes.len() {
+                let cur = all_local_nodes[q_head]
+                q_head += 1u64
+                let parents = rev_edges[cur]
+                for pi in 0..parents.len() {
+                    let anc = parents[pi]
+                    if !is_local[anc] {
+                        is_local[anc] = true
+                        let anc_node = work_graph.nodes[anc]
+                        let anc_local_root = pm_st_path_join(pm_st_path_join(root_nm, ".aorta"), anc_node.gvs_dir_name)
+                        let anc_local_nm = pm_st_path_join(anc_local_root, "node_modules")
+                        let anc_local_pkg = pm_st_path_join(anc_local_nm, anc_node.name)
+                        if pm_st_materialize_pkg_files_from_cas(cfg.store_dir, anc_node.integrity, anc_local_pkg, cfg.import_method) is .Err(e) {
+                            return .Err(e)
+                        }
+                        node_nm_dirs[anc] = anc_local_nm
+                        node_pkg_dirs[anc] = anc_local_pkg
+                        all_local_nodes.push(anc)
+                    }
+                }
+            }
+        }
+
+        // Wire sibling dependency symlinks inside EVERY project-local node (script nodes + localized ancestors)
+        for si in 0..all_local_nodes.len() {
+            let ni = all_local_nodes[si]
             let node = work_graph.nodes[ni]
             let local_nm = node_nm_dirs[ni]
             for ei in 0..node.edges.len() {
@@ -2898,12 +3006,17 @@ priv fn pm_st_materialize_gvs(
             pm_st_path_join(cfg.workspace_root, imp.rel_dir)
         }
         let nm_dir = pm_st_path_join(imp_dir, "node_modules")
+        let nm_existed = std.sys.Fs.exists(nm_dir) ?? false
         if pm_st_ensure_dir(nm_dir) is .Err(e) {
             return .Err(e)
         }
 
+        let imp_direct_names: Vec<str> = []
+        let imp_bin_names: Vec<str> = []
+
         for ei in 0..imp.edges.len() {
             let edge = imp.edges[ei]
+            pm_st_push_unique_str(mut imp_direct_names, edge.alias_name.clone())
             if imp.rel_dir == "." {
                 pm_st_push_unique_str(mut root_direct_names, edge.alias_name.clone())
             }
@@ -2935,11 +3048,59 @@ priv fn pm_st_materialize_gvs(
                     if bins.len() == 0u64 && node.bins.len() > 0u64 {
                         bins = node.bins.clone()
                     }
+                    for bi in 0..bins.len() {
+                        pm_st_push_unique_str(mut imp_bin_names, bins[bi].name.clone())
+                    }
                     let node_path_dir = node_nm_dirs[edge.target_node_idx]
                     if pm_st_write_direct_bins(nm_dir, edge.alias_name, bins.view_of(), node_path_dir, mut stats.bin_shims) is .Err(e) {
                         return .Err(e)
                     }
                 },
+            }
+        }
+
+        // Prune stale direct entries & stale `.bin` shims when updating an existing `node_modules` (P1-4).
+        // Zero extra syscalls on fresh cold/warm installs since `nm_existed == false`!
+        if nm_existed && !cfg.shamefully_hoist {
+            if (try std.sys.Fs.list(nm_dir)) is .Ok(nm_entries) {
+                for ne_i in 0..nm_entries.len() {
+                    let ename = nm_entries[ne_i].name
+                    if ename == ".bin" || ename == ".aorta" || ename == ".aorta-state" || ename == ".modules.yaml" {
+                        continue
+                    }
+                    if ename == ".pnpm" {
+                        let _ = try std.sys.Fs.remove_tree(pm_st_path_join(nm_dir, ename))
+                        continue
+                    }
+                    if ename.len() > 1u64 && ename.byte(0u64) == '@' && nm_entries[ne_i].kind == std.sys.FileKind.Dir {
+                        let scope_dir = pm_st_path_join(nm_dir, ename)
+                        let kept_any = false
+                        if (try std.sys.Fs.list(scope_dir)) is .Ok(sc_entries) {
+                            for se_i in 0..sc_entries.len() {
+                                let full_sc = "${ename}/${sc_entries[se_i].name}"
+                                if pm_st_vec_contains_str(imp_direct_names.view_of(), full_sc) {
+                                    kept_any = true
+                                } else {
+                                    pm_st_remove_entry(pm_st_path_join(scope_dir, sc_entries[se_i].name))
+                                }
+                            }
+                        }
+                        if !kept_any {
+                            let _ = try std.sys.Fs.remove_tree(scope_dir)
+                        }
+                    } else if !pm_st_vec_contains_str(imp_direct_names.view_of(), ename) {
+                        pm_st_remove_entry(pm_st_path_join(nm_dir, ename))
+                    }
+                }
+            }
+            let bin_dir = pm_st_path_join(nm_dir, ".bin")
+            if (try std.sys.Fs.list(bin_dir)) is .Ok(bin_entries) {
+                for be_i in 0..bin_entries.len() {
+                    let bname = bin_entries[be_i].name
+                    if !pm_st_vec_contains_str(imp_bin_names.view_of(), bname) {
+                        pm_st_remove_entry(pm_st_path_join(bin_dir, bname))
+                    }
+                }
             }
         }
 
@@ -3824,17 +3985,59 @@ priv fn pm_st_compute_config_hash(
     include_dev: bool,
     include_optional: bool,
 ) -> u64 {
-    let buf = std.bytes.Bytes.with_capacity(128u64)
+    let buf = std.bytes.Bytes.with_capacity(256u64)
     buf.push_byte(pm_st_linker_tag(cfg.node_linker))
     buf.push_byte(if cfg.shamefully_hoist { 1u8 } else { 0u8 })
     buf.push_byte(if include_prod { 1u8 } else { 0u8 })
     buf.push_byte(if include_dev { 1u8 } else { 0u8 })
     buf.push_byte(if include_optional { 1u8 } else { 0u8 })
+    buf.push_byte(if cfg.ignore_scripts { 1u8 } else { 0u8 })
+    buf.push_byte(if cfg.allow_all_scripts { 1u8 } else { 0u8 })
+    buf.push_byte(if cfg.auto_install_peers { 1u8 } else { 0u8 })
+    pm_st_put_u64_le(mut buf, cfg.min_release_age_sec)
     buf.push_byte(0u8)
     buf.push_str(cfg.store_dir)
     buf.push_byte(0u8)
     buf.push_str(cfg.gvs_dir)
+    buf.push_byte(0u8)
+    buf.push_str(cfg.registry)
+    buf.push_byte(0u8)
+    pm_st_put_u32_le(mut buf, cfg.min_release_age_excludes.len().to_u32())
+    for i in 0..cfg.min_release_age_excludes.len() {
+        buf.push_str(cfg.min_release_age_excludes[i])
+        buf.push_byte(0u8)
+    }
+    pm_st_put_u32_le(mut buf, cfg.allow_build_pkgs.len().to_u32())
+    for i in 0..cfg.allow_build_pkgs.len() {
+        buf.push_str(cfg.allow_build_pkgs[i])
+        buf.push_byte(0u8)
+    }
+    pm_st_put_u32_le(mut buf, cfg.deny_build_pkgs.len().to_u32())
+    for i in 0..cfg.deny_build_pkgs.len() {
+        buf.push_str(cfg.deny_build_pkgs[i])
+        buf.push_byte(0u8)
+    }
+    pm_st_put_u32_le(mut buf, cfg.scoped_registries.len().to_u32())
+    for i in 0..cfg.scoped_registries.len() {
+        let (sc, u) = cfg.scoped_registries[i]
+        buf.push_str(sc)
+        buf.push_byte('=')
+        buf.push_str(u)
+        buf.push_byte(0u8)
+    }
     std.hash.wyhash(buf.view_of(), PM_ST_CFG_SEED)
+}
+
+// Reads `(linker_tag, shamefully_hoist, inc_prod, inc_dev, inc_opt)` from existing `.aorta-state`.
+pub fn pm_state_read_header_flags(cfg: PmConfig) -> Option<(u8, bool, bool, bool, bool)> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try std.sys.Fs.read(pm_st_state_path(cfg))
+    let .Some(raw) = raw_opt else { return .None }
+    let buf = raw.view_of()
+    if buf.len < 64u64 { return .None }
+    for i in 0..8u64 {
+        if buf[i] != PM_ST_STATE_MAGIC.byte(i) { return .None }
+    }
+    .Some((buf[12u64], buf[13u64] != 0u8, buf[14u64] != 0u8, buf[15u64] != 0u8, buf[16u64] != 0u8))
 }
 
 priv fn pm_st_state_path(cfg: PmConfig) -> str {
@@ -4215,9 +4418,128 @@ priv fn pm_st_read_state_dep_flags(cfg: PmConfig) -> (bool, bool, bool) needs { 
     (buf[14u64] != 0u8, buf[15u64] != 0u8, buf[16u64] != 0u8)
 }
 
-// Walks installed `node_modules` and CAS `.apkg` manifests to verify every materialized file
-// exists and matches its recorded SHA-512 hash (catching tampered or missing files in addition
-// to symlink escape and CAS integrity checks performed by `pm_verify_project`).
+priv fn pm_st_snapshot_key_for_dep(alias_name: str, dep_ver: str) -> str {
+    let paren_idx = dep_ver.len()
+    for i in 0..dep_ver.len() {
+        if dep_ver.byte(i) == '(' {
+            paren_idx = i
+            break
+        }
+    }
+    for i in 1..paren_idx {
+        if dep_ver.byte(i) == '@' {
+            return dep_ver.clone()
+        }
+    }
+    "${alias_name}@${dep_ver}"
+}
+
+priv fn pm_st_pkg_key_from_snap_key(snap_key: str) -> str {
+    for i in 0..snap_key.len() {
+        if snap_key.byte(i) == '(' {
+            return pm_st_slice(snap_key, 0u64, i)
+        }
+    }
+    snap_key.clone()
+}
+
+priv fn pm_st_pkg_name_from_pkg_key(pkg_key: str) -> str {
+    let n = pkg_key.len()
+    if n == 0u64 { return "" }
+    let i = n
+    while i > 1u64 {
+        i -= 1u64
+        if pkg_key.byte(i) == '@' {
+            return pm_st_slice(pkg_key, 0u64, i)
+        }
+    }
+    pkg_key.clone()
+}
+
+// Locates a dependency entry directory/symlink from `pkg_root` across GVS, isolated, and hoisted layouts.
+priv fn pm_st_find_dep_entry_from(
+    pkg_root: str,
+    pkg_name: str,
+    dep_alias: str,
+    workspace_root: str,
+) -> Option<str> needs { std.sys.Fs } {
+    // 1. Nested `<pkg_root>/node_modules/<dep_alias>` (hoisted conflict nesting)
+    let nested = pm_st_path_join(pm_st_path_join(pkg_root, "node_modules"), dep_alias)
+    if (try std.sys.Fs.lstat(nested)) is .Ok(_) {
+        return .Some(nested)
+    }
+    // 2. Sibling in enclosing `node_modules` (GVS & isolated hit immediately here!)
+    let enc_nm = if pm_st_count_slashes(pkg_name) > 0u64 {
+        pm_st_parent_dir(pm_st_parent_dir(pkg_root))
+    } else {
+        pm_st_parent_dir(pkg_root)
+    }
+    if enc_nm.len() > 0u64 {
+        let sib = pm_st_path_join(enc_nm, dep_alias)
+        if (try std.sys.Fs.lstat(sib)) is .Ok(_) {
+            return .Some(sib)
+        }
+    }
+    // 3. Walk up ancestor directories up to `workspace_root` (hoisted layout)
+    let cur = pm_st_parent_dir(pkg_root)
+    let ws_clean = pm_st_strip_trailing_slash(workspace_root)
+    for _ in 0..16u64 {
+        if cur.len() == 0u64 || cur == "/" { break }
+        let cand = pm_st_path_join(pm_st_path_join(cur, "node_modules"), dep_alias)
+        if (try std.sys.Fs.lstat(cand)) is .Ok(_) {
+            return .Some(cand)
+        }
+        if pm_st_strip_trailing_slash(cur) == ws_clean {
+            break
+        }
+        let next = pm_st_parent_dir(cur)
+        if next == cur { break }
+        cur = next
+    }
+    .None
+}
+
+// Walks `cur_dir` inside an installed package (skipping nested `node_modules/`) and flags any
+// unexpected/injected extra files not present in `expected_files`.
+priv fn pm_st_check_unexpected_files(
+    pkg_key: str,
+    cur_dir: str,
+    rel_prefix: str,
+    expected_files: Map<str, bool>,
+    depth: u64,
+    mut report: VerifyReport,
+) needs { std.sys.Fs } {
+    if depth > 24u64 { return }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(cur_dir)
+    let .Some(entries) = entries_opt else { return }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let child_abs = pm_st_path_join(cur_dir, e.name)
+        let child_rel = if rel_prefix.len() == 0u64 { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        if e.kind == std.sys.FileKind.Dir {
+            if e.name == "node_modules" { continue }
+            pm_st_check_unexpected_files(pkg_key, child_abs, child_rel, expected_files, depth + 1u64, mut report)
+        } else {
+            if !expected_files.contains(child_rel) {
+                report.ok = false
+                report.items.push(VerifyItem {
+                    pkg_key: pkg_key.clone(),
+                    status: VerifyStatus.UnexpectedFile,
+                    detail: "unexpected extra file '${child_abs}' in '${pkg_key}'",
+                })
+            }
+        }
+    }
+}
+
+priv struct PmStVerifyNode {
+    pub snap_key: str,
+    pub pkg_root: str,
+}
+
+// Walks the FULL installed dependency graph (direct + transitive + npm-aliased across GVS, isolated,
+// and hoisted layouts) and verifies every materialized file against its CAS SHA-512 manifest,
+// rejecting missing CAS manifests, missing/tampered files, symlink escapes, and unexpected extra files.
 pub fn pm_verify_installed(cfg: PmConfig, lock: Lockfile) -> Result<VerifyReport, PmError> needs { std.sys.Fs } {
     let report = match pm_verify_project(cfg, lock) {
         .Ok(r) => r,
@@ -4225,8 +4547,55 @@ pub fn pm_verify_installed(cfg: PmConfig, lock: Lockfile) -> Result<VerifyReport
     }
     let (inc_prod, inc_dev, inc_opt) = pm_st_read_state_dep_flags(cfg)
     let bin_cas = pm_cas_bin_index_load(cfg.store_dir)
+    let allowed_roots: Vec<str> = [
+        cfg.workspace_root.clone(),
+        cfg.gvs_dir.clone(),
+        cfg.store_dir.clone(),
+    ]
+    if (try std.sys.Fs.resolve(cfg.workspace_root)) is .Ok(rw) { pm_st_push_unique_str(mut allowed_roots, rw) }
+    if (try std.sys.Fs.resolve(cfg.gvs_dir)) is .Ok(rg) { pm_st_push_unique_str(mut allowed_roots, rg) }
+    if (try std.sys.Fs.resolve(cfg.store_dir)) is .Ok(rs) { pm_st_push_unique_str(mut allowed_roots, rs) }
 
-    // Verify every materialized file inside each importer's installed package directory against its CAS index
+    let root_m = match pm_manifest_read(cfg.workspace_root, cfg.workspace_root) {
+        .Ok(m) => m,
+        .Err(_) => Manifest {
+            dir: cfg.workspace_root.clone(),
+            rel_dir: ".",
+            name: "",
+            version: "",
+            is_private: true,
+            deps: [],
+            scripts: [],
+            bins: [],
+            engines_node: .None,
+            os_list: [],
+            cpu_list: [],
+            trusted_deps: [],
+            pnpm_only_built: [],
+            pnpm_never_built: [],
+            pnpm_overrides: [],
+            workspaces_globs: [],
+            workspaces_catalog: [],
+            workspaces_catalogs: [],
+            raw_json: "{}",
+        },
+    }
+    let policy = pm_script_policy_build(cfg, root_m)
+
+    // Index snapshots and packages for O(1) BFS lookup
+    let snap_map: Map<str, u64> = Map.new()
+    for si in 0..lock.snapshots.len() {
+        snap_map.insert(lock.snapshots[si].key.clone(), si)
+    }
+    let pkg_map: Map<str, u64> = Map.new()
+    for pi in 0..lock.packages.len() {
+        pkg_map.insert(lock.packages[pi].key.clone(), pi)
+    }
+
+    let queue: Vec<PmStVerifyNode> = []
+    let visited: Map<str, bool> = Map.new()
+
+    // 1. Seed BFS queue with all included direct dependencies of every importer
     for ii in 0..lock.importers.len() {
         let imp = lock.importers[ii]
         let imp_dir = if imp.rel_dir == "." {
@@ -4243,10 +4612,6 @@ pub fn pm_verify_installed(cfg: PmConfig, lock: Lockfile) -> Result<VerifyReport
             if dep.kind == DepKind.Optional && !inc_opt { continue }
             if dep.kind == DepKind.Peer || dep.kind == DepKind.PeerOptional { continue }
             if pm_st_starts_with(dep.version, "link:") { continue }
-            let .Some((pkg_key, integrity)) = pm_st_find_lock_pkg_integrity(lock, dep.name, dep.version) else {
-                continue
-            }
-            if integrity.len() == 0u64 { continue }
 
             let entry_path = pm_st_path_join(nm_dir, dep.name)
             if !(std.sys.Fs.exists(entry_path) ?? false) {
@@ -4256,37 +4621,179 @@ pub fn pm_verify_installed(cfg: PmConfig, lock: Lockfile) -> Result<VerifyReport
             let .Some(pkg_root) = resolved_opt else {
                 continue // Missing/dangling already recorded by pm_verify_project
             }
+            let skey = pm_st_snapshot_key_for_dep(dep.name, dep.version)
+            let vkey = "${skey}|${pkg_root}"
+            if !visited.contains(vkey) {
+                visited.insert(vkey, true)
+                queue.push(PmStVerifyNode { snap_key: skey, pkg_root: pkg_root })
+            }
+        }
+    }
 
-            let cidx = match (try bin_cas.get(integrity)) {
-                .Ok(c) => c,
+    // 2. BFS traverse every direct AND transitive package
+    let q_head: u64 = 0u64
+    while q_head < queue.len() {
+        let item = queue[q_head].clone()
+        q_head += 1u64
+        let skey = item.snap_key
+        let pkg_root = item.pkg_root
+
+        let snap_idx_opt: Option<u64> = try snap_map.get(skey)
+        let pkg_key = match snap_idx_opt {
+            .Some(si) => if lock.snapshots[si].pkg_key.len() > 0u64 {
+                lock.snapshots[si].pkg_key.clone()
+            } else {
+                pm_st_pkg_key_from_snap_key(skey)
+            },
+            .None => pm_st_pkg_key_from_snap_key(skey),
+        }
+        let pkg_name = pm_st_pkg_name_from_pkg_key(pkg_key)
+        let integrity = ""
+        if (try pkg_map.get(pkg_key)) is .Ok(pi) {
+            integrity = lock.packages[pi].integrity.clone()
+            if lock.packages[pi].name.len() > 0u64 {
+                pkg_name = lock.packages[pi].name.clone()
+            }
+        }
+
+        if integrity.len() > 0u64 {
+            let cidx_opt: Option<CasPackageIndex> = match (try bin_cas.get(integrity)) {
+                .Ok(c) => .Some(c),
                 .Err(_) => match pm_cas_read_pkg_index(cfg.store_dir, integrity) {
-                    .Ok(c) => c,
-                    .Err(_) => continue,
+                    .Ok(c) => .Some(c),
+                    .Err(_) => .None,
                 },
             }
-
-            for fi in 0..cidx.files.len() {
-                let fe = cidx.files[fi]
-                let fpath = pm_st_path_join(pkg_root, fe.rel_path)
-                let data_opt: Option<Vec<u8>> = try std.sys.Fs.read(fpath)
-                let .Some(data) = data_opt else {
+            match cidx_opt {
+                .None => {
                     report.ok = false
                     report.items.push(VerifyItem {
                         pkg_key: pkg_key.clone(),
                         status: VerifyStatus.Missing,
-                        detail: "missing installed file '${fpath}'",
+                        detail: "missing CAS manifest for '${pkg_key}' (${integrity}) in store",
+                    })
+                },
+                .Some(cidx) => {
+                    let expected_files: Map<str, bool> = Map.new()
+                    for fi in 0..cidx.files.len() {
+                        let fe = cidx.files[fi]
+                        expected_files.insert(fe.rel_path.clone(), true)
+                        let fpath = pm_st_path_join(pkg_root, fe.rel_path)
+                        let data_opt: Option<Vec<u8>> = try std.sys.Fs.read(fpath)
+                        let .Some(data) = data_opt else {
+                            report.ok = false
+                            report.items.push(VerifyItem {
+                                pkg_key: pkg_key.clone(),
+                                status: VerifyStatus.Missing,
+                                detail: "missing installed file '${fpath}'",
+                            })
+                            continue
+                        }
+                        report.checked_files += 1u64
+                        let actual_hex = pm_st_sha512_hex(data.view_of())
+                        if actual_hex != fe.sha512_hex {
+                            report.ok = false
+                            report.items.push(VerifyItem {
+                                pkg_key: pkg_key.clone(),
+                                status: VerifyStatus.IntegrityMismatch,
+                                detail: "installed file tampered: '${fpath}'",
+                            })
+                        }
+                    }
+                    // Detect injected/unexpected extra files unless package ran an explicitly allowed build script
+                    let allow_extra = cidx.has_install_script && pm_script_is_allowed(policy, pkg_name)
+                    if !allow_extra {
+                        pm_st_check_unexpected_files(pkg_key, pkg_root, "", expected_files, 0u64, mut report)
+                    }
+                },
+            }
+        }
+
+        // Enqueue transitive dependencies of this snapshot
+        if snap_idx_opt is .Some(si) {
+            let snap = lock.snapshots[si]
+            let all_children: Vec<(str, str, bool)> = []
+            for di in 0..snap.dependencies.len() {
+                let (dn, dv) = snap.dependencies[di]
+                all_children.push((dn.clone(), dv.clone(), false))
+            }
+            if inc_opt {
+                for di in 0..snap.optional_dependencies.len() {
+                    let (dn, dv) = snap.optional_dependencies[di]
+                    all_children.push((dn.clone(), dv.clone(), true))
+                }
+            }
+            for ci in 0..all_children.len() {
+                let (child_alias, child_ver, child_opt) = all_children[ci]
+                if pm_st_starts_with(child_ver, "link:") { continue }
+                let child_skey = pm_st_snapshot_key_for_dep(child_alias, child_ver)
+                let child_pkg_key = pm_st_pkg_key_from_snap_key(child_skey)
+                let is_pkg_opt = child_opt
+                if !is_pkg_opt {
+                    if (try pkg_map.get(child_pkg_key)) is .Ok(cpi) {
+                        if lock.packages[cpi].optional {
+                            is_pkg_opt = true
+                        }
+                    }
+                }
+                let entry_opt = pm_st_find_dep_entry_from(pkg_root, pkg_name, child_alias, cfg.workspace_root)
+                let .Some(child_entry) = entry_opt else {
+                    if !is_pkg_opt {
+                        report.ok = false
+                        report.items.push(VerifyItem {
+                            pkg_key: child_skey.clone(),
+                            status: VerifyStatus.Missing,
+                            detail: "missing transitive dependency '${child_alias}' (${child_skey}) required by '${skey}'",
+                        })
+                    }
+                    continue
+                }
+                let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(child_entry)
+                if st_opt is .Some(st) && st.kind == std.sys.FileKind.Symlink {
+                    let target_opt: Option<str> = try std.sys.Fs.read_link(child_entry)
+                    let .Some(target) = target_opt else {
+                        report.ok = false
+                        report.items.push(VerifyItem {
+                            pkg_key: child_skey.clone(),
+                            status: VerifyStatus.SymlinkEscape,
+                            detail: "unreadable transitive symlink '${child_entry}'",
+                        })
+                        continue
+                    }
+                    if !pm_sec_symlink_within_any(allowed_roots.view_of(), child_entry, target) {
+                        report.ok = false
+                        report.items.push(VerifyItem {
+                            pkg_key: child_skey.clone(),
+                            status: VerifyStatus.SymlinkEscape,
+                            detail: "transitive symlink '${child_entry}' -> '${target}' escapes workspace/store",
+                        })
+                        continue
+                    }
+                }
+                let child_res_opt: Option<str> = try std.sys.Fs.resolve(child_entry)
+                let .Some(child_root) = child_res_opt else {
+                    report.ok = false
+                    report.items.push(VerifyItem {
+                        pkg_key: child_skey.clone(),
+                        status: VerifyStatus.Missing,
+                        detail: "dangling transitive dependency '${child_entry}'",
                     })
                     continue
                 }
-                report.checked_files += 1u64
-                let actual_hex = pm_st_sha512_hex(data.view_of())
-                if actual_hex != fe.sha512_hex {
-                    report.ok = false
-                    report.items.push(VerifyItem {
-                        pkg_key: pkg_key.clone(),
-                        status: VerifyStatus.IntegrityMismatch,
-                        detail: "installed file tampered: '${fpath}'",
-                    })
+                let vkey = "${child_skey}|${child_root}"
+                if !visited.contains(vkey) {
+                    visited.insert(vkey, true)
+                    if pm_sec_verify_pkg_dir_symlinks(child_root, child_root, "", 0u64, mut report.checked_files) is .Some(esc_msg) {
+                        report.ok = false
+                        report.items.push(VerifyItem {
+                            pkg_key: child_skey.clone(),
+                            status: VerifyStatus.SymlinkEscape,
+                            detail: esc_msg,
+                        })
+                        continue
+                    }
+                    report.checked_packages += 1u64
+                    queue.push(PmStVerifyNode { snap_key: child_skey, pkg_root: child_root })
                 }
             }
         }
@@ -4456,13 +4963,17 @@ pub fn pm_store_prune(cfg: PmConfig) -> Result<StorePruneResult, PmError> needs 
         }
     }
 
-    // 1b. Scan `<store_dir>/cas_index.bin` -> keep valid direct-extracted entries & record their SRI hashes
+    // 1b. Scan `<store_dir>/cas_index.bin` -> keep valid direct-extracted entries & protect their live dirs
     let bin_cas = pm_cas_bin_index_load(cfg.store_dir)
     let kept_bin_cas: Map<str, CasPackageIndex> = Map.new()
+    let live_source_dirs: Vec<str> = []
     let bin_cas_changed = false
     bin_cas.for_each { k, cidx =>
         if cidx.source_dir.len() == 0u64 || (std.sys.Fs.exists(cidx.source_dir) ?? false) {
             live_sri_hashes.push(pm_st_sri_hash64(cidx.integrity))
+            if cidx.source_dir.len() > 0u64 {
+                pm_st_push_unique_str(mut live_source_dirs, cidx.source_dir.clone())
+            }
             kept_bin_cas.insert(k.clone(), cidx.clone())
         } else {
             bin_cas_changed = true
@@ -4470,8 +4981,34 @@ pub fn pm_store_prune(cfg: PmConfig) -> Result<StorePruneResult, PmError> needs 
         }
     }
     if bin_cas_changed {
-        let enc_bin = pm_st_cas_bin_encode(kept_bin_cas)
-        let _ = pm_st_write_atomic(pm_cas_bin_index_path(cfg.store_dir), enc_bin.view_of())
+        let _ = pm_cas_bin_index_replace_locked(cfg.store_dir, kept_bin_cas)
+    }
+
+    // 1c. Clean up leftover `.stage-*` / `.tmp-*` / `.t-*` directories under `<store_dir>/pkgs`
+    // while keeping all canonical `<hex24>` directories referenced by `cas_index.bin`!
+    let pkgs_root = pm_st_path_join(cfg.store_dir, "pkgs")
+    if (try std.sys.Fs.list(pkgs_root)) is .Ok(pk_entries) {
+        for pi in 0..pk_entries.len() {
+            let pe = pk_entries[pi]
+            let p_abs = pm_st_path_join(pkgs_root, pe.name)
+            if pm_st_starts_with(pe.name, ".stage") || pm_st_starts_with(pe.name, ".t-") || pm_st_starts_with(pe.name, ".tmp-") {
+                let referenced = false
+                for si in 0..live_source_dirs.len() {
+                    if pm_st_starts_with(live_source_dirs[si], p_abs) {
+                        referenced = true
+                        break
+                    }
+                }
+                if !referenced {
+                    if pe.kind == std.sys.FileKind.Dir {
+                        freed_bytes += pm_st_dir_size_recursive(p_abs, 0u64)
+                        let _ = try std.sys.Fs.remove_tree(p_abs)
+                    } else {
+                        let _ = try std.sys.Fs.remove(p_abs)
+                    }
+                }
+            }
+        }
     }
 
     // 2. Prune unreferenced orphan blobs from `<store_dir>/files/<shard>/*`
@@ -4528,14 +5065,23 @@ pub fn pm_store_prune(cfg: PmConfig) -> Result<StorePruneResult, PmError> needs 
         }
     }
 
-    // Remove any unindexed or `.tmp-*` directories directly under `cfg.gvs_dir`
+    // Remove any unindexed or `.tmp-*` directories directly under `cfg.gvs_dir`,
+    // never deleting `index.bin`, `index.lock`, or any directory backing a live `cas_index.bin` `source_dir`!
     let gvs_list_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(cfg.gvs_dir)
     if gvs_list_opt is .Some(gentries) {
         for i in 0..gentries.len() {
             let e = gentries[i]
-            if e.name == "index.bin" { continue }
+            if e.name == "index.bin" || e.name == "index.lock" { continue }
             if !pm_st_vec_contains_str(kept_dir_names.view_of(), e.name) {
                 let p = pm_st_path_join(cfg.gvs_dir, e.name)
+                let used_by_cas = false
+                for si in 0..live_source_dirs.len() {
+                    if pm_st_starts_with(live_source_dirs[si], p) {
+                        used_by_cas = true
+                        break
+                    }
+                }
+                if used_by_cas { continue }
                 if e.kind == std.sys.FileKind.Dir {
                     freed_bytes += pm_st_dir_size_recursive(p, 0u64)
                     let _ = try std.sys.Fs.remove_tree(p)
@@ -4551,7 +5097,7 @@ pub fn pm_store_prune(cfg: PmConfig) -> Result<StorePruneResult, PmError> needs 
 
     if index_changed && (std.sys.Fs.exists(cfg.gvs_dir) ?? false) {
         let new_idx = GvsIndex { entries: kept_entries, dirty: false }
-        let _ = pm_gvs_index_save(cfg.gvs_dir, new_idx)
+        let _ = pm_gvs_index_replace_locked(cfg.gvs_dir, new_idx)
     }
 
     .Ok(StorePruneResult {

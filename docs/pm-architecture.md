@@ -1346,7 +1346,13 @@ Aorta is **secure by default** without sacrificing `pnpm` ergonomics:
 5. **Hardened `.bin` Shims:**
    - POSIX shims resolve `basedir` using `command -p dirname` / `command -p readlink` (matching `pnpm 12.30.1`) so a malicious file in `node_modules/.bin` cannot hijack shell resolution.
 6. **Integrity Auditing (`aorta verify`):**
-   - Walks every package in `lockfile` -> verifies `.apkg` manifest, re-hashes CAS blobs against stored SHA-512, verifies `node_modules` & GVS symlinks stay within expected store/workspace roots, and detects unexpected/modified files. Exits `0` if clean, `1` with structured report (`--json` supported) on any defect.
+   - Walks the **full dependency graph** (direct, transitive, and `npm:`-aliased packages across GVS, isolated, and hoisted layouts) -> verifies every file's SHA-512 against its `cas_index.bin`/`.apkg` manifest (failing closed if a manifest is missing), verifies `node_modules` & GVS symlinks stay within expected store/workspace roots, and detects unexpected/injected extra files. Exits `0` if clean, `1` with structured report (`--json` supported) on any defect.
+7. **TLS 1.3 OS Distrust Enforcement & HTTPS Downgrade Protection:**
+   - Always loads OS trust roots **and** OS-distrusted certificates (`denied_der`) via `std.sys.TlsRoots.system_roots()` (never bypassing macOS Keychain distrust settings), binds `TlsVerifiedChain` cache hits to a SHA-256 digest of `(ca_der, denied_der, allow_partial_chain)` plus the full chain validity window, and rejects `https://` -> `http://` redirect downgrades.
+8. **State Invalidation & Concurrency Safety:**
+   - `.aorta-state` hashes all security & resolution flags (`--min-release-age`, `--allow-scripts`/`--allow-build`/`--ignore-scripts`, `auto_install_peers`, registries, `.npmrc`), and bypasses the no-op fast path whenever `--min-release-age > 0`.
+   - Cold streaming extraction stages into per-process unique `<store_dir>/pkgs/.stage-<pid>-<nonce>/` (promoting unclaimed multi-node packages to immutable `<store_dir>/pkgs/<hex24>` and cleaning staging dirs on all exit paths), while `cas_index.bin` and `gvs/index.bin` read-merge-write cycles are serialized via POSIX `flock` (`cas_index.lock` / `gvs/index.lock`) + atomic rename.
+   - Transitive packages with permitted lifecycle scripts in GVS mode localize both the built package and its ancestor chain under `node_modules/.aorta/` so dependents resolve to the project-local built copy.
 
 ---
 

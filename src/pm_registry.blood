@@ -179,22 +179,10 @@ pub fn pm_tls_roots_load() -> Result<TlsRootCache, PmError> needs { std.sys.TlsR
     }
 }
 
-// Fast root CA loader: on macOS reads Apple's `/etc/ssl/cert.pem` (~1ms, <1 MiB RSS) instead of
-// invoking Keychain Security.framework (~150ms, ~16 MiB RSS). `pm_reg_conn_ensure` automatically
-// falls back to macOS Keychain (`pm_tls_roots_load`) if a custom/enterprise CA fails verification.
+// Always load OS system trust roots AND OS-distrusted certificates (`denied_der`) via
+// `std.sys.TlsRoots.system_roots()` (never bypass macOS Keychain `denied_der`!).
+// Loaded once per process and shared across worker threads via `Shared<Mutex<PmSharedNetState>>`.
 pub fn pm_tls_roots_load_fast() -> Result<TlsRootCache, PmError> needs { std.sys.Fs, std.sys.TlsRoots } {
-    if std.os.macos() {
-        let pem_opt: Option<Vec<u8>> = try std.sys.Fs.read("/etc/ssl/cert.pem")
-        if pem_opt is .Some(pem) && pem.len() > 0u64 {
-            let certs = aorta.tls13.tls_parse_pem_certs(pem.view_of())
-            if certs.len() > 0u64 {
-                return .Ok(TlsRootCache {
-                    roots_der: certs,
-                    denied_der: [],
-                })
-            }
-        }
-    }
     pm_tls_roots_load()
 }
 
@@ -495,7 +483,7 @@ priv fn pm_reg_dns_parse_a_addrs(buf: [u8], expected_txid: u16, port: u16) -> Op
 // `CoreFoundation`, etc.) adding ~15 MiB RSS & ~90ms sys CPU; direct UDP DNS resolves in <1ms & 0 MiB!
 @overflow(wrap)
 priv fn pm_reg_resolve_addrs_udp(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     if host.len() == 0u64 || pm_reg_ends_with_ci(host, ".local") {
         return .None
@@ -510,7 +498,14 @@ priv fn pm_reg_resolve_addrs_udp(host: str, port: u16) -> Option<Vec<std.sys.Soc
     let nameservers = pm_reg_read_resolv_nameservers()
     if nameservers.len() == 0u64 { return .None }
 
-    let txid = ((std.sys.Clock.now() ^ 0xA057u64) & 0xFFFFu64).to_u16()
+    let txid: u16 = match (try std.sys.Random.bytes(2u64)) {
+        .Ok(rb) => if rb.len() >= 2u64 {
+            ((rb[0].to_u16() << 8u16) | rb[1].to_u16())
+        } else {
+            ((std.sys.Clock.now() ^ 0xA057u64) & 0xFFFFu64).to_u16()
+        },
+        .Err(_) => ((std.sys.Clock.now() ^ 0xA057u64) & 0xFFFFu64).to_u16(),
+    }
     let .Some(qbuf) = pm_reg_dns_build_query(host, txid, 1u16) else { return .None }
 
     let max_ns = if nameservers.len() < 2u64 { nameservers.len() } else { 2u64 }
@@ -541,7 +536,7 @@ priv fn pm_reg_resolve_addrs_udp(host: str, port: u16) -> Option<Vec<std.sys.Soc
                 let fd2 = std.os.from_raw(raw_fd)
                 let rr = try std.sys.Net.recv_from(fd2, mut rbuf, 512u64)
                 let _ = std.os.into_raw(move fd2)
-                if rr is .Ok(info) && info.len >= 12u64 {
+                if rr is .Ok(info) && info.len >= 12u64 && info.addr == ns {
                     result = pm_reg_dns_parse_a_addrs(rbuf.view_of(), txid, port)
                 }
             }
@@ -583,7 +578,7 @@ priv fn pm_reg_resolve_addrs(host: str, port: u16) -> Result<Vec<std.sys.SocketA
 }
 
 pub fn pm_reg_resolve_addrs_pub(host: str, port: u16) -> Result<Vec<std.sys.SocketAddr>, PmError>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
 {
     let ip_res = try std.sys.SocketAddr.parse_ip(host, port)
     if ip_res is .Ok(sa) {
@@ -639,13 +634,12 @@ priv fn pm_reg_conn_ensure_send(
     }
 
     if scheme == "https" {
-        let has_cached_vc = pm_reg_has_verified_for_host(conn.verified_chains.view_of(), host)
         let tls_cfg = aorta.tls13.TlsConfig {
             server_name: host.clone(),
             alpn: ["http/1.1"],
             verify_cert: true,
-            ca_der: if has_cached_vc { [] } else { roots.roots_der.clone() },
-            denied_der: if has_cached_vc { [] } else { roots.denied_der.clone() },
+            ca_der: roots.roots_der.clone(),
+            denied_der: roots.denied_der.clone(),
             cert_der: [],
             key_ed25519: [],
         }
@@ -674,44 +668,6 @@ priv fn pm_reg_conn_ensure_send(
                 return .Ok((false, initial_app_data.len() > 0u64))
             },
             .Err(e) => {
-                // Only fall back to OS Keychain when certificate verification failed against fast `/etc/ssl/cert.pem`
-                let is_cert_err = e is aorta.tls13.TlsErr.CertVerifyFailed(_)
-                if is_cert_err && !conn.fallback_roots_loaded && roots.denied_der.len() == 0u64 {
-                    conn.fallback_roots_loaded = true
-                    if pm_tls_roots_load() is .Ok(full_roots) {
-                        let retry_cfg = aorta.tls13.TlsConfig {
-                            server_name: host.clone(),
-                            alpn: ["http/1.1"],
-                            verify_cert: true,
-                            ca_der: full_roots.roots_der,
-                            denied_der: full_roots.denied_der,
-                            cert_der: [],
-                            key_ed25519: [],
-                        }
-                        if (try aorta.tls13.tls_connect_tcp_addrs_cached_send(
-                            conn.cached_addrs.view_of(),
-                            host,
-                            port,
-                            move retry_cfg,
-                            conn.verified_chains.view_of(),
-                            initial_app_data,
-                        )) is .Ok((fd2, cli2, newly_vc2)) {
-                            if newly_vc2 is .Some(vc2) {
-                                conn.verified_chains.push(vc2)
-                            }
-                            conn.scheme = "https"
-                            conn.host = host.clone()
-                            conn.port = port
-                            conn.raw_fd = fd2
-                            conn.has_tls = true
-                            conn.tls = cli2
-                            conn.rx_buf.clear()
-                            conn.rx_off = 0u64
-                            conn.connected = true
-                            return .Ok((false, initial_app_data.len() > 0u64))
-                        }
-                    }
-                }
                 return .Err(PmError.new(.Tls, "ERR_PM_TLS_CONNECT", "TLS connect to ${host}:${port} failed: ${e}"))
             },
         }
@@ -1345,7 +1301,12 @@ priv fn pm_reg_http_get_buffered(
             if hop >= PM_REG_MAX_REDIRECTS {
                 return .Err(PmError.new(.Network, "ERR_PM_TOO_MANY_REDIRECTS", "exceeded ${PM_REG_MAX_REDIRECTS} redirects for '${url}'"))
             }
-            cur_url = nnc_resolve_redirect_url(cur_url, head.location)
+            let next_url = nnc_resolve_redirect_url(cur_url, head.location)
+            let (next_scheme, _, _, _) = nnc_parse_http_url(next_url)
+            if scheme == "https" && next_scheme == "http" {
+                return .Err(PmError.new(.Tls, "ERR_PM_HTTPS_DOWNGRADE", "refusing HTTPS-to-HTTP redirect downgrade to '${next_url}'"))
+            }
+            cur_url = next_url
             continue
         }
         return .Ok((head, body))
@@ -1406,14 +1367,16 @@ priv fn pm_reg_meta_cache_write(cache_dir: str, path: str, etag: str, json_bytes
         }
         dir_ready = true
     }
-    // Zero-copy write: write tiny header then `json_bytes` directly (avoids cloning 1MB+ packuments!)
+    // Zero-copy atomic write: write header + `json_bytes` to a PID+nonce unique sibling temp file, then rename!
     let hdr = std.bytes.Bytes.with_capacity(6u64 + etag.len())
     hdr.push_str("etag:")
     hdr.push_str(etag)
     hdr.push_byte('\n')
-    let path_os = std.path.OsPath.from_str(path)
+    let (pid, nonce) = std.sys.Fs.temp_seed("meta")
+    let tmp_path = "${path}.tmp-${pid}-${pm_reg_u64_to_hex16(nonce)}"
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
     let wr: Result<(), bool> = try {
-        let fd = std.sys.Fs.open_mode_os(path_os, std.sys.OpenHow.ReadWriteCreateTrunc, 0o644u32)?
+        let fd = std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.ReadWriteCreateTrunc, 0o644u32)?
         let r2: Result<(), bool> = try {
             std.sys.Fs.write_all(fd, hdr.view_of())?
             std.sys.Fs.write_all(fd, json_bytes)?
@@ -1422,9 +1385,18 @@ priv fn pm_reg_meta_cache_write(cache_dir: str, path: str, etag: str, json_bytes
             _ => .Err(false)
         }
         std.sys.Fs.close_quiet(move fd)
-        r2
+        if r2 is .Ok(()) {
+            std.sys.Fs.rename(tmp_path, path)?
+            .Ok(())
+        } else {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            .Err(false)
+        }
     } catch {
-        _ => .Err(false)
+        _ => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            .Err(false)
+        }
     }
     let _ = wr
 }
@@ -2265,7 +2237,12 @@ pub fn pm_registry_stream_tarball_verified(
             if hop >= PM_REG_MAX_REDIRECTS {
                 return .Err(PmError.new(.Network, "ERR_PM_TOO_MANY_REDIRECTS", "too many redirects downloading '${spec.pkg_key}'"))
             }
-            cur_url = nnc_resolve_redirect_url(cur_url, head.location)
+            let next_url = nnc_resolve_redirect_url(cur_url, head.location)
+            let (next_scheme, _, _, _) = nnc_parse_http_url(next_url)
+            if scheme == "https" && next_scheme == "http" {
+                return .Err(PmError.new(.Tls, "ERR_PM_HTTPS_DOWNGRADE", "refusing HTTPS-to-HTTP redirect downgrade downloading '${spec.pkg_key}'"))
+            }
+            cur_url = next_url
             continue
         }
         resp_head_opt = .Some(head)
@@ -2544,7 +2521,12 @@ pub fn pm_registry_stream_tarball_to_dir(
             if hop >= PM_REG_MAX_REDIRECTS {
                 return .Err(PmError.new(.Network, "ERR_PM_TOO_MANY_REDIRECTS", "too many redirects downloading '${spec.pkg_key}'"))
             }
-            cur_url = nnc_resolve_redirect_url(cur_url, head.location)
+            let next_url = nnc_resolve_redirect_url(cur_url, head.location)
+            let (next_scheme, _, _, _) = nnc_parse_http_url(next_url)
+            if scheme == "https" && next_scheme == "http" {
+                return .Err(PmError.new(.Tls, "ERR_PM_HTTPS_DOWNGRADE", "refusing HTTPS-to-HTTP redirect downgrade downloading '${spec.pkg_key}'"))
+            }
+            cur_url = next_url
             continue
         }
         resp_head_opt = .Some(head)
