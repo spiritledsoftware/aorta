@@ -2521,7 +2521,7 @@ priv fn nosr_find_or_add_promo_lex(mut slots: Vec<u32>, slot: u32) -> Option<u32
 
 @overflow(wrap)
 priv fn vm_compile_native_osr_loop(
-    vm: Vm,
+    mut vm: Vm,
     func_idx: u64,
     base: u64,
     header_pc: u32,
@@ -3211,6 +3211,35 @@ priv fn vm_compile_native_osr_loop(
     }
 
     let _ = single_use_const_op
+    // Mark every object guarded by this OSR plan as `dict_ic_watched` so any dictionary-mode
+    // mutation on a guarded receiver or prototype chain bumps `dict_epoch` and invalidates OSR.
+    for gi in 0..obj_guards.len() {
+        let og = obj_guards[gi]
+        if og.obj_id != NO_OBJ && og.obj_id.to_u64() < vm.heap.objects.len() {
+            vm.heap.objects[og.obj_id.to_u64()].dict_ic_watched = true
+        }
+        if og.expected_proto != NO_OBJ && og.expected_proto.to_u64() < vm.heap.objects.len() {
+            vm.heap.objects[og.expected_proto.to_u64()].dict_ic_watched = true
+        }
+        if og.holder_obj != NO_OBJ && og.holder_obj.to_u64() < vm.heap.objects.len() {
+            vm.heap.objects[og.holder_obj.to_u64()].dict_ic_watched = true
+        }
+    }
+    for pi in 0..proto_guards.len() {
+        let pg = proto_guards[pi]
+        if pg.holder_obj != NO_OBJ && pg.holder_obj.to_u64() < vm.heap.objects.len() {
+            vm.heap.objects[pg.holder_obj.to_u64()].dict_ic_watched = true
+        }
+        if pg.has_proto_chain {
+            let d = pg.proto_chain.depth.to_u64()
+            for ci in 0..d {
+                let co = pg.proto_chain.objs[ci]
+                if co != NO_OBJ && co.to_u64() < vm.heap.objects.len() {
+                    vm.heap.objects[co.to_u64()].dict_ic_watched = true
+                }
+            }
+        }
+    }
     .Some(NativeOsrLoop {
         header_pc
         backedge_pc
@@ -3985,7 +4014,7 @@ priv fn vm_try_native_osr_backedge(
     let plan_idx: i32 = if vm.native_osr_index.lookup(osr_key) is .Some(idx) {
         idx
     } else {
-        if vm_compile_native_osr_loop(vm, func_idx, base, header_pc, backedge_pc) is .Some(compiled) {
+        if vm_compile_native_osr_loop(mut vm, func_idx, base, header_pc, backedge_pc) is .Some(compiled) {
             let new_idx = vm.native_osr_loops.len().to_i32()
             vm.native_osr_loops.push(move compiled)
             vm.native_osr_index.insert(osr_key, new_idx)
@@ -12099,6 +12128,35 @@ pub fn Vm.gc_collect_vm(mut vm: Vm) {
             _ => {}
         }
     }
+    // Prune completed `.Done` iterators from active Map/Set iterator lists so read-only loops stay bounded.
+    if vm.active_map_iters.len() > 0 {
+        let wm: u64 = 0
+        for i in 0..vm.active_map_iters.len() {
+            let iid = vm.active_map_iters[i]
+            let ii = iid.to_u64()
+            if ii < vm.iter_states.len() && vm.iter_states[ii] is .Map { .. } {
+                vm.active_map_iters[wm] = iid
+                wm += 1
+            }
+        }
+        while vm.active_map_iters.len() > wm {
+            let _ = vm.active_map_iters.pop() catch { std.NotFound => break }
+        }
+    }
+    if vm.active_set_iters.len() > 0 {
+        let ws: u64 = 0
+        for i in 0..vm.active_set_iters.len() {
+            let iid = vm.active_set_iters[i]
+            let ii = iid.to_u64()
+            if ii < vm.iter_states.len() && vm.iter_states[ii] is .Set { .. } {
+                vm.active_set_iters[ws] = iid
+                ws += 1
+            }
+        }
+        while vm.active_set_iters.len() > ws {
+            let _ = vm.active_set_iters.pop() catch { std.NotFound => break }
+        }
+    }
     for i in 0..vm.data_views.len() {
         roots.push(Val.object(vm.data_views[i].buffer_obj))
     }
@@ -16615,18 +16673,26 @@ priv fn vm_json_revive(mut vm: Vm, holder: Val, name_sid: u32, reviver: Val, dep
             }
         } else {
             let keys = vm.heap.own_keys(oid, false, false)
+            let saved_roots = vm.heap.push_temp_key_roots(keys.view_of())
             for i in 0..keys.len() {
                 let k = keys[i]
                 if !prop_key_is_sym(k) {
                     let ksid = prop_key_id(k)
-                    let new_elem = vm_json_revive(mut vm, val, ksid, reviver, depth + 1)?
+                    let new_elem = match try vm_json_revive(mut vm, val, ksid, reviver, depth + 1) {
+                        .Ok(ne) => ne
+                        .Err(e) => { vm.heap.pop_temp_roots(saved_roots); fail e }
+                    }
                     if new_elem.is_undefined() {
-                        let _ = vm_del_prop(mut vm, val, Val.string(ksid), false)?
+                        if (try vm_del_prop(mut vm, val, Val.string(ksid), false)) is .Err(e) {
+                            vm.heap.pop_temp_roots(saved_roots)
+                            fail e
+                        }
                     } else {
                         let _ = vm.heap.define_own_data_prop(oid, k, new_elem, ATTR_DEFAULT)
                     }
                 }
             }
+            vm.heap.pop_temp_roots(saved_roots)
         }
     }
     vm.call_val(reviver, holder, [Val.string(name_sid), val])?
@@ -16871,6 +16937,7 @@ priv fn vm_proxy_own_keys(mut vm: Vm, obj_id: u32) -> Vec<Val> needs { std.sys.H
         vm_ensure_obj_full(mut vm, obj_id)
     }
     let keys = vm.heap.own_keys(obj_id, true, true)
+    let _ = vm.heap.push_temp_key_roots(keys.view_of())
     let out: Vec<Val> = Vec.with_capacity<Val>(keys.len())
     for i in 0..keys.len() {
         let k = keys[i]
@@ -16883,9 +16950,11 @@ priv fn vm_dispatch_vm_hook(mut vm: Vm, fn_id: u32, this_val: Val, args: [Val]) 
     if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
         fail vm.throw_error(vm.heap.range_error_proto, "RangeError", "Maximum call stack size exceeded")
     }
+    let saved_temp_roots = vm.heap.gc_temp_roots.len()
     vm.native_depth += 1
     let res = try vm_dispatch_vm_hook_inner(mut vm, fn_id, this_val, args)
     vm.native_depth -= 1
+    vm.heap.pop_temp_roots(saved_temp_roots)
     match res { .Ok(v) => v, .Err(e) => fail e }
 }
 
@@ -18307,6 +18376,7 @@ priv fn vm_call_native_from_regs(
     if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
         fail vm.throw_error(vm.heap.range_error_proto, "RangeError", "Maximum call stack size exceeded")
     }
+    let saved_temp_roots = vm.heap.gc_temp_roots.len()
     let a64 = argc.to_u64()
     vm.native_depth += 1
     let res: Result<Val, JsThrow> = if !is_new && fn_id >= 0xFFFF_0000 {
@@ -18447,6 +18517,7 @@ priv fn vm_call_native_from_regs(
         d_res
     }
     vm.native_depth -= 1
+    vm.heap.pop_temp_roots(saved_temp_roots)
     match res {
         .Ok(v) => v
         .Err(e) => fail e
@@ -19395,7 +19466,7 @@ priv fn vm_call_v8_intrinsic(mut vm: Vm, name_sid: u32, args: [Val]) -> Val need
                         if f0.len() == f1.len() {
                             let same = true
                             for ki in 0..f0.len() {
-                                if f0[ki] != f1[ki] { same = false; break }
+                                if !prop_key_eq(vm.heap.strings, f0[ki], f1[ki]) { same = false; break }
                             }
                             if same { return Val.bool(true) }
                         }
@@ -20437,6 +20508,26 @@ priv fn vm_suspend_agen_frame(
 @overflow(wrap)
 /// Cold-path `str + i32` with 3-part `str + i32 + str` lookahead fusion (kept out of `vm_run_frames_core`
 /// so the register-resident inner dispatch loop stays tiny and register-hot).
+/// Returns the exact decimal string length of `n` (1..=11) for `MAX_JS_STRING_LEN` checks.
+@inline
+@overflow(wrap)
+priv fn vm_i32_dec_len(n: i32) -> u64 {
+    let v: i64 = n.to_i64()
+    let len: u64 = 1
+    let mag: u64 = if v < 0 {
+        len = 2
+        (0 - v).to_u64()
+    } else {
+        v.to_u64()
+    }
+    let m = mag
+    while m >= 10 {
+        m = m / 10
+        len += 1
+    }
+    len
+}
+
 priv fn vm_str_add_i32_slow(
     mut vm: Vm,
     func_idx: u64,
@@ -20447,6 +20538,7 @@ priv fn vm_str_add_i32_slow(
     lhs_sid: u32,
     n: i32,
 ) -> (u64, u16, u32) {
+    let base_len = vm.heap.strings.utf16_len(lhs_sid) + vm_i32_dec_len(n)
     if pc + 2 < code_len {
         let ins1 = vm.funcs[func_idx].code[pc + 1]
         let ins2 = vm.funcs[func_idx].code[pc + 2]
@@ -20454,7 +20546,7 @@ priv fn vm_str_add_i32_slow(
             let rk = ins1.a()
             if rk != ra && ins2.b() == ra && ins2.c() == rk {
                 let kval = vm.funcs[func_idx].consts[ins1.imm_u32().to_u64()]
-                if kval.is_string() {
+                if kval.is_string() && base_len + vm.heap.strings.utf16_len(kval.as_id()) <= MAX_JS_STRING_LEN {
                     let ra2 = ins2.a()
                     let can_fuse = if ra2 == ra {
                         true
@@ -20476,7 +20568,7 @@ priv fn vm_str_add_i32_slow(
         let ins1 = vm.funcs[func_idx].code[pc + 1]
         if ins1.op() == OP_ADD && ins1.b() == ra && ins1.c() != ra {
             let rhs2 = vm.regs[base + ins1.c().to_u64()]
-            if rhs2.is_string() {
+            if rhs2.is_string() && base_len + vm.heap.strings.utf16_len(rhs2.as_id()) <= MAX_JS_STRING_LEN {
                 let ra2 = ins1.a()
                 let can_fuse = if ra2 == ra {
                     true
@@ -20823,6 +20915,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         } else if lhs.is_string() && rhs.is_int32() {
                             let lhs_sid = lhs.as_id()
                             let n = rhs.as_int32()
+                            if vm.heap.strings.utf16_len(lhs_sid) + vm_i32_dec_len(n) > MAX_JS_STRING_LEN {
+                                break
+                            }
                             if rb == inner_uniq_reg && lhs_sid == inner_uniq_id && rc != inner_uniq_reg {
                                 let can_reuse = if ra == rb {
                                     true
@@ -22769,7 +22864,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                         d += 1
                                     }
                                     if ok_fast && cur == NO_OBJ {
-                                        vm.heap.objects[o_idx].proto = new_p
+                                        vm.heap.set_proto(o_id, new_p)
                                         if ins.a() == inner_uniq_reg { inner_uniq_reg = NO_REG }
                                         vm.regs[base + ins.a().to_u64()] = ov
                                         pc += 1
@@ -23642,11 +23737,6 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                     }
                     let lu = lhs_sid.to_u64()
                     let ru = rhs_sid.to_u64()
-                    if vm.heap.strings.utf16_len(lhs_sid) + vm.heap.strings.utf16_len(rhs_sid) > MAX_JS_STRING_LEN {
-                        let e = vm.throw_error(vm.heap.range_error_proto, "RangeError", "Invalid string length")
-                        if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
-                        continue
-                    }
                     let flen = vm.heap.strings.flags.len()
                     if lu < flen && ru < flen && vm.heap.strings.flags[lu] == 3 && vm.heap.strings.flags[ru] == 3 {
                         let li = vm.heap.strings.items[lu]
@@ -23790,7 +23880,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                             }
                         }
                     }
-                    if vm.heap.strings.utf16_len(lhs_sid) + 12 > MAX_JS_STRING_LEN {
+                    if vm.heap.strings.utf16_len(lhs_sid) + vm_i32_dec_len(n) > MAX_JS_STRING_LEN {
                         let e = vm.throw_error(vm.heap.range_error_proto, "RangeError", "Invalid string length")
                         if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
                         continue
@@ -23927,7 +24017,7 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                         }
                         acc_val = Val.string(vm.heap.strings.concat(ls, rs))
                     } else if acc_val.is_string() && rhs_v.is_int32() {
-                        if vm.heap.strings.utf16_len(acc_val.as_id()) + 12 > MAX_JS_STRING_LEN {
+                        if vm.heap.strings.utf16_len(acc_val.as_id()) + vm_i32_dec_len(rhs_v.as_int32()) > MAX_JS_STRING_LEN {
                             let e = vm.throw_error(vm.heap.range_error_proto, "RangeError", "Invalid string length")
                             if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
                             ok = false
@@ -24250,6 +24340,9 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                                 if pe.slot.to_u64() < vm.heap.objects[cidx].slots.len() {
                                     if !vm_shape_cacheable(vm.heap, shape_id) {
                                         vm.heap.objects[oidx].dict_ic_watched = true
+                                    }
+                                    for wk in 0..depth {
+                                        vm.heap.objects[ch_objs[wk].to_u64()].dict_ic_watched = true
                                     }
                                     let proto_ic_epoch = if all_cacheable { NO_SHAPE } else { vm.heap.dict_epoch }
                                     if (pe.attrs & ATTR_ACCESSOR) == 0 {
@@ -26332,11 +26425,10 @@ priv fn vm_run_frames_core(mut vm: Vm, entry_frame_depth: u64, allow_jit: bool) 
                 let obj_val = vm.regs[base + ins.a().to_u64()]
                 let proto_val = vm.regs[base + ins.b().to_u64()]
                 if obj_val.is_object() {
-                    let oidx = obj_val.as_id().to_u64()
                     if proto_val.is_null() {
-                        vm.heap.objects[oidx].proto = NO_OBJ
+                        vm.heap.set_proto(obj_val.as_id(), NO_OBJ)
                     } else if proto_val.is_object() {
-                        vm.heap.objects[oidx].proto = proto_val.as_id()
+                        vm.heap.set_proto(obj_val.as_id(), proto_val.as_id())
                     }
                 }
             }
