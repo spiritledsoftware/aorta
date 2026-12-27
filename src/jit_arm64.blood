@@ -98,23 +98,22 @@ priv fn fp_commit_d(mut asm: aorta.arm64.Arm64Asm, loc: RegLoc, reg: u32) {
     }
 }
 
-/// Emit `is_int32(x_val)` check; branches to `bailout` if `(x_val >> 48) != 0xFFF9`.
+/// Emit zero-preload `is_int32(x_val)` check (`ASR #48; CMN #7; B.NE`), fusing on Apple Silicon M1-M4.
 priv fn emit_guard_int32(mut asm: aorta.arm64.Arm64Asm, x_val: u32, bailout: aorta.arm64.Label) {
-    asm.lsr_x_imm(GP_S0, x_val, 48)
-    asm.movz_x(GP_S1, 0xFFF9, 0)
-    asm.cmp_x(GP_S0, GP_S1)
+    asm.asr_x_imm(GP_S0, x_val, 48)
+    asm.cmn_x_imm(GP_S0, 7)
     asm.b_cond(.Ne, bailout)
 }
 
-/// Fast `is_int32(x_val)` check using preloaded `x_tag_reg == 0xFFF9` (3 insns / 2 uops).
+/// Fast zero-preload `is_int32(x_val)` check (`ASR #48; CMN #7; B.NE`, 2 fused ALU ops).
 priv fn emit_guard_int32_fast(
     mut asm: aorta.arm64.Arm64Asm,
     x_val: u32,
-    x_tag_reg: u32,
+    _x_tag_reg: u32,
     bailout: aorta.arm64.Label,
 ) {
-    asm.lsr_x_imm(GP_S1, x_val, 48)
-    asm.cmp_x(GP_S1, x_tag_reg)
+    asm.asr_x_imm(GP_S1, x_val, 48)
+    asm.cmn_x_imm(GP_S1, 7)
     asm.b_cond(.Ne, bailout)
 }
 
@@ -2347,6 +2346,22 @@ priv fn fp_leaf_hw_reg(idx: u64) -> u32 {
     }
 }
 
+priv fn fp_callee_first_hw_reg(idx: u64) -> u32 {
+    // 8 callee-saved (D8..D15) FIRST so libm calls need zero FP spills for small loops,
+    // then 18 caller-saved (D6, D7, D16..D31).
+    if idx < 8 {
+        aorta.arm64.D8 + idx.to_u32()
+    } else if idx < 10 {
+        aorta.arm64.D6 + (idx - 8).to_u32()
+    } else {
+        aorta.arm64.D16 + (idx - 10).to_u32()
+    }
+}
+
+priv fn fp_is_callee_saved(reg: u32) -> bool {
+    reg >= aorta.arm64.D8 && reg <= aorta.arm64.D15
+}
+
 pub struct FpHoistedConst {
     pub bits: u64
     pub hw_reg: u32
@@ -3322,7 +3337,7 @@ priv fn compile_float64_pure(
     func: aorta.BytecodeFunc,
     info: AnalysisInfo,
     has_jscvt: bool,
-) -> aorta.arm64.Arm64Asm {
+) -> aorta.arm64.Arm64Asm needs { aorta.jit_ffi.JitMem } {
     // Fast path: 2-lane NEON 2D auto-vectorized escape-time FP grid kernel (e.g. `mandelbrot`).
     if detect_escape_2d_kernel(func, info) is .Some(esc_params) {
         return emit_neon_escape_2d(esc_params)
@@ -3331,6 +3346,7 @@ priv fn compile_float64_pure(
     let asm: aorta.arm64.Arm64Asm = aorta.arm64.Arm64Asm.with_capacity(func.code.len() * 5 + 64)
     let rc: u64 = func.reg_count.to_u64()
     let n: u64 = func.code.len()
+    let has_libm: bool = (info.math_ops_mask & JIT_MATH_LIBM_MASK) != 0
 
     let fp_callee_used: u32 = 0
     let num_spills: u32 = 0
@@ -3373,13 +3389,13 @@ priv fn compile_float64_pure(
             }
         }
     } else {
-        // Leaf FP: allocate up to 26 hardware FP regs (D6, D7, D16..D31 caller-saved FIRST, then D8..D15).
-        // Any remaining free hardware FP regs (up to 8) hold hoisted hot loop constants!
+        // Leaf FP (or libm-calling FP): allocate callee-saved D8..D15 first when calling libm.
         let next_idx: u64 = 0
         let spill_idx: Vec<u32> = Vec.filled<u32>(rc, 0)
         for r in 0..rc {
             if next_idx < 26 {
-                locs[r] = RegLoc { is_hw: true, hw_reg: fp_leaf_hw_reg(next_idx), spill_off: 0 }
+                let hr: u32 = if has_libm { fp_callee_first_hw_reg(next_idx) } else { fp_leaf_hw_reg(next_idx) }
+                locs[r] = RegLoc { is_hw: true, hw_reg: hr, spill_off: 0 }
                 next_idx += 1
             } else {
                 spill_idx[r] = num_spills
@@ -3390,26 +3406,48 @@ priv fn compile_float64_pure(
         let want_hoist: u64 = if free_slots > 8 { 8 } else { free_slots }
         let hot_consts: Vec<u64> = collect_hot_fp_consts(func, info, want_hoist)
         for i in 0..hot_consts.len() {
-            let hr: u32 = fp_leaf_hw_reg(next_idx)
+            let hr: u32 = if has_libm { fp_callee_first_hw_reg(next_idx) } else { fp_leaf_hw_reg(next_idx) }
             hoisted.push(FpHoistedConst { bits: hot_consts[i], hw_reg: hr })
             next_idx += 1
         }
-        if next_idx > 18 {
+        if has_libm {
+            fp_callee_used = if next_idx > 8 { 8 } else { next_idx.to_u32() }
+        } else if next_idx > 18 {
             fp_callee_used = (next_idx - 18).to_u32()
         }
+        let gp_save_bytes_tmp: u32 = if has_libm { 16 } else { 0 }
         let fp_save_bytes_tmp: u32 = ((fp_callee_used + 1) / 2) * 16
         for r in 0..rc {
             if !locs[r].is_hw {
-                locs[r] = RegLoc { is_hw: false, hw_reg: 0, spill_off: fp_save_bytes_tmp + spill_idx[r] * 8 }
+                locs[r] = RegLoc { is_hw: false, hw_reg: 0, spill_off: gp_save_bytes_tmp + fp_save_bytes_tmp + spill_idx[r] * 8 }
             }
         }
     }
 
-    let save_fp_lr: bool = info.has_self_call
+    let save_fp_lr: bool = info.has_self_call || has_libm
     let gp_save_bytes: u32 = if save_fp_lr { 16 } else { 0 }
     let fp_save_bytes: u32 = ((fp_callee_used + 1) / 2) * 16
     let spill_bytes: u32 = ((num_spills + 1) / 2) * 16
     let frame_size: u32 = gp_save_bytes + fp_save_bytes + spill_bytes
+
+    // Caller-saved registers that must be preserved across C libm calls.
+    let libm_save_gp: Vec<u32> = []
+    let libm_save_fp: Vec<u32> = []
+    if has_libm {
+        if info.has_self_call {
+            libm_save_gp.push(aorta.arm64.X15)
+        }
+        for r in 0..rc {
+            if locs[r].is_hw && !fp_is_callee_saved(locs[r].hw_reg) {
+                libm_save_fp.push(locs[r].hw_reg)
+            }
+        }
+        for hi in 0..hoisted.len() {
+            if !fp_is_callee_saved(hoisted[hi].hw_reg) {
+                libm_save_fp.push(hoisted[hi].hw_reg)
+            }
+        }
+    }
 
     let entry_raw: aorta.arm64.Label = asm.new_label()
     let epilogue: aorta.arm64.Label = asm.new_label()
@@ -3593,7 +3631,7 @@ priv fn compile_float64_pure(
             def.before_write(mut asm, locs.view_of(), h_view, out_m, info.has_exact_liveness, a)
             let loc_a: RegLoc = locs[a.to_u64()]
             let dd: u32 = fp_dst_d(loc_a, FP_DST)
-            emit_arm64_math_f64(mut asm, mop, d_a0, d_a1, dd, has_jscvt, bailout)
+            emit_arm64_math_f64(mut asm, mop, d_a0, d_a1, dd, has_jscvt, libm_save_gp.view_of(), libm_save_fp.view_of(), bailout)
             fp_commit_d(mut asm, loc_a, dd)
         } else if op == aorta.OP_LOAD_INT {
             if is_reg_live_after(info, pc, a) {
@@ -4131,6 +4169,76 @@ priv fn emit_arm64_math_int32(
     }
 }
 
+/// Emits a direct AAPCS64 C-ABI call to `aorta_jit_math_{sin,cos,tan,exp,log,pow}`,
+/// preserving all live caller-saved GP and FP registers across the `BLR`.
+@overflow(wrap)
+priv fn emit_arm64_libm_call(
+    mut asm: aorta.arm64.Arm64Asm,
+    mop: JitMathOp,
+    d_a0: u32,
+    d_a1: u32,
+    dd: u32,
+    save_gp: [u32],
+    save_fp: [u32],
+    bail_lbl: aorta.arm64.Label,
+) needs { aorta.jit_ffi.JitMem } {
+    let fn_addr: u64 = aorta.jit_ffi.JitMem.math_fn_addr(mop.tag().to_u32())
+    if fn_addr == 0 {
+        asm.b(bail_lbl)
+        return
+    }
+    let gp_bytes: u32 = (((save_gp.len().to_u32()) + 1) / 2) * 16
+    let fp_bytes: u32 = (((save_fp.len().to_u32()) + 1) / 2) * 16
+    let save_bytes: u32 = gp_bytes + fp_bytes
+
+    if mop.arity() == 2 {
+        if d_a1 == aorta.arm64.D0 {
+            asm.fmov_d(FP_S2, d_a1)
+            if d_a0 != aorta.arm64.D0 {
+                asm.fmov_d(aorta.arm64.D0, d_a0)
+            }
+            asm.fmov_d(aorta.arm64.D1, FP_S2)
+        } else {
+            if d_a0 != aorta.arm64.D0 {
+                asm.fmov_d(aorta.arm64.D0, d_a0)
+            }
+            if d_a1 != aorta.arm64.D1 {
+                asm.fmov_d(aorta.arm64.D1, d_a1)
+            }
+        }
+    } else if d_a0 != aorta.arm64.D0 {
+        asm.fmov_d(aorta.arm64.D0, d_a0)
+    }
+
+    if save_bytes > 0 {
+        asm.sub_sp(save_bytes)
+        for i in 0..save_gp.len() {
+            asm.str_x(save_gp[i], aorta.arm64.SP, (i * 8).to_u32())
+        }
+        for j in 0..save_fp.len() {
+            asm.str_d(save_fp[j], aorta.arm64.SP, gp_bytes + (j * 8).to_u32())
+        }
+    }
+
+    asm.mov_imm64(GP_S1, fn_addr)
+    asm.blr(GP_S1)
+
+    if save_bytes > 0 {
+        for i in 0..save_gp.len() {
+            asm.ldr_x(save_gp[i], aorta.arm64.SP, (i * 8).to_u32())
+        }
+        for j in 0..save_fp.len() {
+            if save_fp[j] != dd {
+                asm.ldr_d(save_fp[j], aorta.arm64.SP, gp_bytes + (j * 8).to_u32())
+            }
+        }
+        asm.add_sp(save_bytes)
+    }
+    if dd != aorta.arm64.D0 {
+        asm.fmov_d(dd, aorta.arm64.D0)
+    }
+}
+
 /// Emits native ARM64 `Math.*` intrinsic in `Float64Pure` / `Float64Loop` tier with full ES2024
 /// `NaN`, `Infinity`, `-0.0`, and `Math.round(-0.5) === -0.0` semantics.
 @overflow(wrap)
@@ -4141,8 +4249,14 @@ priv fn emit_arm64_math_f64(
     d_a1: u32,
     dd: u32,
     has_jscvt: bool,
+    save_gp: [u32],
+    save_fp: [u32],
     bail_lbl: aorta.arm64.Label,
-) {
+) needs { aorta.jit_ffi.JitMem } {
+    if mop.is_libm_call() {
+        emit_arm64_libm_call(mut asm, mop, d_a0, d_a1, dd, save_gp, save_fp, bail_lbl)
+        return
+    }
     match mop {
         .Abs => {
             asm.fabs_d(dd, d_a0)
@@ -5493,10 +5607,11 @@ pub fn jit_compile_loop_osr_fp_ext_with_math(
     let end_excl: u64 = b_u64 + 1
     let is_obj_arr: bool = osr.arr_kind == .DenseObjArray
     let elem_stride_k: u32 = osr.elem_slot_ids.len().to_u32()
+    let has_libm: bool = (osr.math_ops_mask & JIT_MATH_LIBM_MASK) != 0
 
     let asm: aorta.arm64.Arm64Asm = aorta.arm64.Arm64Asm.with_capacity((b_u64 - h_u64 + 1) * 6 + 64)
 
-    // Hardware FP register allocation for numeric vregs (D6, D7, D16..D31, D8..D15)
+    // Hardware FP register allocation for numeric vregs (D8..D15 first when calling libm, else D6,D7,D16..D31,D8..D15)
     // and caller-saved GP allocation (X9..X15) for `RS_ELEM_OBJ` index regs.
     let locs: Vec<RegLoc> = Vec.filled<RegLoc>(rc, RegLoc { is_hw: false, hw_reg: 0, spill_off: 0 })
     let elem_locs: Vec<RegLoc> = Vec.filled<RegLoc>(rc, RegLoc { is_hw: false, hw_reg: 0, spill_off: 0 })
@@ -5515,7 +5630,8 @@ pub fn jit_compile_loop_osr_fp_ext_with_math(
         if assigned[r] { continue }
         assigned[r] = true
         if next_idx < 26 {
-            locs[r] = RegLoc { is_hw: true, hw_reg: fp_leaf_hw_reg(next_idx), spill_off: 0 }
+            let hr: u32 = if has_libm { fp_callee_first_hw_reg(next_idx) } else { fp_leaf_hw_reg(next_idx) }
+            locs[r] = RegLoc { is_hw: true, hw_reg: hr, spill_off: 0 }
             next_idx += 1
         } else {
             spill_idx[r] = num_spills
@@ -5527,7 +5643,8 @@ pub fn jit_compile_loop_osr_fp_ext_with_math(
         if assigned[r] { continue }
         assigned[r] = true
         if next_idx < 26 {
-            locs[r] = RegLoc { is_hw: true, hw_reg: fp_leaf_hw_reg(next_idx), spill_off: 0 }
+            let hr: u32 = if has_libm { fp_callee_first_hw_reg(next_idx) } else { fp_leaf_hw_reg(next_idx) }
+            locs[r] = RegLoc { is_hw: true, hw_reg: hr, spill_off: 0 }
             next_idx += 1
         } else {
             spill_idx[r] = num_spills
@@ -5540,20 +5657,57 @@ pub fn jit_compile_loop_osr_fp_ext_with_math(
     let want_hoist: u64 = if free_slots > 8 { 8 } else { free_slots }
     let hot_consts: Vec<u64> = collect_osr_hot_fp_consts(func, osr, want_hoist)
     for i in 0..hot_consts.len() {
-        let hr: u32 = fp_leaf_hw_reg(next_idx)
+        let hr: u32 = if has_libm { fp_callee_first_hw_reg(next_idx) } else { fp_leaf_hw_reg(next_idx) }
         hoisted.push(FpHoistedConst { bits: hot_consts[i], hw_reg: hr })
         next_idx += 1
     }
 
-    let fp_callee_used: u32 = if next_idx > 18 { (next_idx - 18).to_u32() } else { 0 }
+    let fp_callee_used: u32 = if has_libm {
+        if next_idx > 8 { 8 } else { next_idx.to_u32() }
+    } else if next_idx > 18 {
+        (next_idx - 18).to_u32()
+    } else {
+        0
+    }
+    let gp_save_bytes: u32 = if has_libm { 16 } else { 0 }
     let fp_save_bytes: u32 = ((fp_callee_used + 1) / 2) * 16
     let spill_bytes: u32 = ((num_spills + 1) / 2) * 16
-    let frame_size: u32 = fp_save_bytes + spill_bytes
+    let frame_size: u32 = gp_save_bytes + fp_save_bytes + spill_bytes
 
     for i in 0..osr.used_regs.len() {
         let r: u64 = osr.used_regs[i].to_u64()
         if !locs[r].is_hw {
-            locs[r] = RegLoc { is_hw: false, hw_reg: 0, spill_off: fp_save_bytes + spill_idx[r] * 8 }
+            locs[r] = RegLoc { is_hw: false, hw_reg: 0, spill_off: gp_save_bytes + fp_save_bytes + spill_idx[r] * 8 }
+        }
+    }
+
+    let libm_save_gp: Vec<u32> = []
+    let libm_save_fp: Vec<u32> = []
+    if has_libm {
+        libm_save_gp.push(OSR_REGS_PTR)
+        if osr.has_arr_access || osr.for_of.is_some() {
+            libm_save_gp.push(OSR_ARR_PTR)
+            libm_save_gp.push(OSR_ARR_LEN)
+        }
+        if osr.for_of.is_some() || is_obj_arr {
+            libm_save_gp.push(OSR_SLOTS_PTR)
+        }
+        if osr.for_of.is_some() {
+            libm_save_gp.push(aorta.arm64.X15)
+        }
+        for i in 0..osr.elem_obj_regs.len() {
+            libm_save_gp.push(aorta.arm64.X9 + i.to_u32())
+        }
+        for i in 0..osr.used_regs.len() {
+            let r: u64 = osr.used_regs[i].to_u64()
+            if locs[r].is_hw && !fp_is_callee_saved(locs[r].hw_reg) {
+                libm_save_fp.push(locs[r].hw_reg)
+            }
+        }
+        for hi in 0..hoisted.len() {
+            if !fp_is_callee_saved(hoisted[hi].hw_reg) {
+                libm_save_fp.push(hoisted[hi].hw_reg)
+            }
         }
     }
 
@@ -5607,8 +5761,11 @@ pub fn jit_compile_loop_osr_fp_ext_with_math(
 
     if frame_size > 0 {
         asm.sub_sp(frame_size)
+        if has_libm {
+            asm.stp_x(aorta.arm64.FP, aorta.arm64.LR, aorta.arm64.SP, 0)
+        }
         for fi in 0..fp_callee_used {
-            asm.str_d(aorta.arm64.D8 + fi, aorta.arm64.SP, fi * 8)
+            asm.str_d(aorta.arm64.D8 + fi, aorta.arm64.SP, gp_save_bytes + fi * 8)
         }
     }
 
@@ -5661,7 +5818,10 @@ pub fn jit_compile_loop_osr_fp_ext_with_math(
     let pc: u64 = start_pc_u64
     while pc <= b_u64 {
         if !osr.visited[pc] {
-            asm.bind(pc_labels[pc])
+            if pc == h_u64 {
+            asm.align_32()
+        }
+        asm.bind(pc_labels[pc])
             def.clear_all()
             pc += 1
             continue
@@ -5671,6 +5831,9 @@ pub fn jit_compile_loop_osr_fp_ext_with_math(
                 def.flush_live(mut asm, locs_view, h_view, osr.live_in[pc], true)
             }
             def.clear_all()
+        }
+        if pc == h_u64 {
+            asm.align_32()
         }
         asm.bind(pc_labels[pc])
 
@@ -5763,7 +5926,7 @@ pub fn jit_compile_loop_osr_fp_ext_with_math(
             }
             let d_a0: u32 = def.read_d(mut asm, locs_view, h_view, c, FP_LOAD0)
             let d_a1: u32 = if mop.arity() == 2 { def.read_d(mut asm, locs_view, h_view, c + 1, FP_LOAD1) } else { d_a0 }
-            emit_arm64_math_f64(mut asm, mop, d_a0, d_a1, FP_DST, has_jscvt, bail_lbl)
+            emit_arm64_math_f64(mut asm, mop, d_a0, d_a1, FP_DST, has_jscvt, libm_save_gp.view_of(), libm_save_fp.view_of(), bail_lbl)
             def.before_write(mut asm, locs_view, h_view, lm, true, dst_r)
             fp_commit_d(mut asm, locs[dst_r.to_u64()], FP_DST)
             pc = last_pc + 1
@@ -6103,7 +6266,10 @@ pub fn jit_compile_loop_osr_fp_ext_with_math(
     asm.bind(restore_and_ret)
     if frame_size > 0 {
         for fi in 0..fp_callee_used {
-            asm.ldr_d(aorta.arm64.D8 + fi, aorta.arm64.SP, fi * 8)
+            asm.ldr_d(aorta.arm64.D8 + fi, aorta.arm64.SP, gp_save_bytes + fi * 8)
+        }
+        if has_libm {
+            asm.ldp_x(aorta.arm64.FP, aorta.arm64.LR, aorta.arm64.SP, 0)
         }
         asm.add_sp(frame_size)
     }
@@ -7944,7 +8110,10 @@ priv fn jit_compile_loop_osr_full(
     let pc: u64 = start_pc_u64
     while pc <= b_u64 {
         if !osr.visited[pc] {
-            asm.bind(pc_labels[pc])
+            if pc == h_u64 {
+            asm.align_32()
+        }
+        asm.bind(pc_labels[pc])
             def.clear_all()
             pc += 1
             continue
@@ -7954,6 +8123,9 @@ priv fn jit_compile_loop_osr_full(
                 def.flush_live(mut asm, locs_view, osr.live_in[pc], true)
             }
             def.clear_all()
+        }
+        if pc == h_u64 {
+            asm.align_32()
         }
         asm.bind(pc_labels[pc])
 
@@ -9119,6 +9291,7 @@ pub fn jit_compile_func_with_math(
         .Int32Pure => compile_int32_pure(func, info)
         .Float64Pure => compile_float64_pure(func, info, has_jscvt)
         .ArrayIntLoop => compile_array_int_loop(func, info)
+        .BaselineVal => return .None
     }
 
     let bytes: Vec<u8> = asm.finalize() catch {

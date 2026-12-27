@@ -24,6 +24,8 @@ pub enum JitTier {
     Float64Pure
     /// Tight integer loops over a dense packed `Val` array and/or inline-cached object slots.
     ArrayIntLoop
+    /// Tier-0 Sparkplug/Deegen-style NaN-boxed register-frame JIT with yield-and-resume & OSR.
+    BaselineVal
 }
 
 /// Arch-neutral `Math.*` intrinsic operations lowered natively on ARM64 and x86_64.
@@ -40,7 +42,15 @@ pub enum JitMathOp {
     Max
     Imul
     Clz32
+    Sin
+    Cos
+    Tan
+    Exp
+    Log
+    Pow
 }
+
+pub const JIT_MATH_LIBM_MASK: u32 = (1u32 << 10) | (1u32 << 11) | (1u32 << 12) | (1u32 << 13) | (1u32 << 14) | (1u32 << 15)
 
 @overflow(wrap)
 pub fn JitMathOp.bit(op: JitMathOp) -> u32 {
@@ -56,6 +66,12 @@ pub fn JitMathOp.bit(op: JitMathOp) -> u32 {
         .Max => 1u32 << 7
         .Imul => 1u32 << 8
         .Clz32 => 1u32 << 9
+        .Sin => 1u32 << 10
+        .Cos => 1u32 << 11
+        .Tan => 1u32 << 12
+        .Exp => 1u32 << 13
+        .Log => 1u32 << 14
+        .Pow => 1u32 << 15
     }
 }
 
@@ -72,6 +88,12 @@ pub fn JitMathOp.tag(op: JitMathOp) -> u8 {
         .Max => 8
         .Imul => 9
         .Clz32 => 10
+        .Sin => 11
+        .Cos => 12
+        .Tan => 13
+        .Exp => 14
+        .Log => 15
+        .Pow => 16
     }
 }
 
@@ -87,6 +109,12 @@ pub fn jit_math_op_from_tag(tag: u8) -> JitMathOp {
         8 => .Max
         9 => .Imul
         10 => .Clz32
+        11 => .Sin
+        12 => .Cos
+        13 => .Tan
+        14 => .Exp
+        15 => .Log
+        16 => .Pow
         _ => .None
     }
 }
@@ -94,13 +122,17 @@ pub fn jit_math_op_from_tag(tag: u8) -> JitMathOp {
 pub fn JitMathOp.arity(op: JitMathOp) -> u16 {
     match op {
         .None => 0
-        .Min | .Max | .Imul => 2
+        .Min | .Max | .Imul | .Pow => 2
         _ => 1
     }
 }
 
 pub fn JitMathOp.needs_fp(op: JitMathOp) -> bool {
-    op == .Sqrt
+    op == .Sqrt || op == .Sin || op == .Cos || op == .Tan || op == .Exp || op == .Log || op == .Pow
+}
+
+pub fn JitMathOp.is_libm_call(op: JitMathOp) -> bool {
+    op == .Sin || op == .Cos || op == .Tan || op == .Exp || op == .Log || op == .Pow
 }
 
 /// Interned string IDs for global `Math` and supported `Math.*` intrinsic method names.
@@ -117,6 +149,12 @@ pub struct JitMathIds {
     pub max_id: u32
     pub imul_id: u32
     pub clz32_id: u32
+    pub sin_id: u32
+    pub cos_id: u32
+    pub tan_id: u32
+    pub exp_id: u32
+    pub log_id: u32
+    pub pow_id: u32
 }
 
 pub fn JitMathIds.empty() -> JitMathIds {
@@ -132,6 +170,12 @@ pub fn JitMathIds.empty() -> JitMathIds {
         max_id: aorta.STR_EMPTY
         imul_id: aorta.STR_EMPTY
         clz32_id: aorta.STR_EMPTY
+        sin_id: aorta.STR_EMPTY
+        cos_id: aorta.STR_EMPTY
+        tan_id: aorta.STR_EMPTY
+        exp_id: aorta.STR_EMPTY
+        log_id: aorta.STR_EMPTY
+        pow_id: aorta.STR_EMPTY
     }
 }
 
@@ -147,6 +191,12 @@ pub fn JitMathIds.match_method(ids: JitMathIds, key_id: u32) -> JitMathOp {
     if key_id == ids.max_id { return .Max }
     if key_id == ids.imul_id { return .Imul }
     if key_id == ids.clz32_id { return .Clz32 }
+    if key_id == ids.sin_id { return .Sin }
+    if key_id == ids.cos_id { return .Cos }
+    if key_id == ids.tan_id { return .Tan }
+    if key_id == ids.exp_id { return .Exp }
+    if key_id == ids.log_id { return .Log }
+    if key_id == ids.pow_id { return .Pow }
     .None
 }
 
@@ -174,6 +224,197 @@ pub struct OsrForOfHeader {
     pub closed_reg: u16
     pub body_start_pc: u32
     pub exit_pc: u32
+}
+
+/// Handle to a compiled native `BaselineVal` function (shared for BOTH method-entry & OSR loop-entry).
+pub struct CompiledBaselineFn {
+    pub entry_addr: u64
+    pub code_size: u32
+    pub pc_offsets: Vec<u32>
+    pub pics: Vec<aorta.jit_ffi.JitPic4>
+    pub param_count: u16
+    pub reg_count: u16
+    pub is_strict: bool
+    pub is_arrow: bool
+    pub is_direct_leaf: bool
+    pub has_call_op: bool
+}
+
+/// Returns true if `func` is eligible for Tier-0 `BaselineVal` compilation.
+/// Filters out tiny wrappers and functions dominated by always-yield ops (e.g. `OP_DEFINE_PROP`).
+pub fn jit_baseline_eligible(func: aorta.BytecodeFunc) -> bool {
+    let n: u64 = func.code.len()
+    if n < 4
+        || n > 2048
+        || func.reg_count == 0
+        || func.reg_count > MAX_JIT_REGS
+        || func.upval_descs.len() > 128
+        || func.is_generator
+        || func.is_async
+    {
+        return false
+    }
+    let yield_ops: u64 = 0
+    let has_backedge: bool = false
+    for pc in 0..n {
+        let op: u8 = func.code[pc].op()
+        if op == aorta.OP_LOOP_BACKEDGE {
+            has_backedge = true
+        } else if op == aorta.OP_DEFINE_PROP
+            || op == aorta.OP_NEW
+            || op == aorta.OP_NEW_SPREAD
+            || op == aorta.OP_DEL_PROP
+            || op == aorta.OP_COPY_DATA_PROPS
+            || op == aorta.OP_FOR_IN_INIT
+            || op == aorta.OP_FOR_IN_NEXT
+            || op == aorta.OP_GET_ITERATOR
+            || op == aorta.OP_ITER_NEXT
+            || op == aorta.OP_PUSH_WITH
+            || op == aorta.OP_POP_WITH
+            || op == aorta.OP_LOAD_SUPER
+            || op == aorta.OP_NEW_CLASS
+        {
+            yield_ops += 1
+        }
+    }
+    if !has_backedge && yield_ops * 4 > n {
+        return false
+    }
+    true
+}
+
+/// Returns true if the specific loop `[header_pc..=backedge_pc]` is profitable for Tier-0 `BaselineVal` OSR.
+/// Rejects loops containing heavy always-yield allocation/constructor/iterator ops (e.g. `new Foo()` setup loops)
+/// so another hot loop in the same function (e.g. `06_poly_shapes_class` loop 2) still compiles cleanly!
+pub fn jit_baseline_osr_loop_eligible(
+    func: aorta.BytecodeFunc,
+    header_pc: u32,
+    backedge_pc: u32,
+) -> bool {
+    if !jit_baseline_eligible(func) {
+        return false
+    }
+    let h: u64 = header_pc.to_u64()
+    let b: u64 = backedge_pc.to_u64()
+    if h >= b || b >= func.code.len() || (b - h) > 512 {
+        return false
+    }
+    for pc in h..=b {
+        let op: u8 = func.code[pc].op()
+        if op == aorta.OP_NEW
+            || op == aorta.OP_NEW_SPREAD
+            || op == aorta.OP_NEW_CLASS
+            || op == aorta.OP_DEFINE_PROP
+            || op == aorta.OP_FOR_IN_INIT
+            || op == aorta.OP_FOR_IN_NEXT
+            || op == aorta.OP_GET_ITERATOR
+            || op == aorta.OP_ITER_NEXT
+            || op == aorta.OP_PUSH_WITH
+            || op == aorta.OP_POP_WITH
+            || op == aorta.OP_AWAIT
+            || op == aorta.OP_YIELD
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if `func` is a side-effect-free leaf eligible for zero-frame direct native `BLR`/`CALL`.
+/// A direct leaf never mutates objects, arrays, upvalues, or globals, never allocates, never loops,
+/// and never throws without yielding cleanly before any side effects.
+pub fn jit_baseline_is_direct_leaf(func: aorta.BytecodeFunc) -> bool {
+    let n: u64 = func.code.len()
+    if !jit_baseline_eligible(func)
+        || n > 256
+        || func.reg_count > 32
+        || func.param_count > 8
+        || func.upval_descs.len() > 0
+        || func.handlers.len() > 0
+    {
+        return false
+    }
+    for pc in 0..n {
+        let op: u8 = func.code[pc].op()
+        if op == aorta.OP_NOP
+            || op == aorta.OP_MOV
+            || op == aorta.OP_LOAD_CONST
+            || op == aorta.OP_LOAD_INT
+            || op == aorta.OP_LOAD_UNDEF
+            || op == aorta.OP_LOAD_NULL
+            || op == aorta.OP_LOAD_TRUE
+            || op == aorta.OP_LOAD_FALSE
+            || op == aorta.OP_LOAD_HOLE
+            || op == aorta.OP_LOAD_THIS
+            || op == aorta.OP_CHECK_TDZ
+            || op == aorta.OP_ADD
+            || op == aorta.OP_SUB
+            || op == aorta.OP_MUL
+            || op == aorta.OP_BIT_AND
+            || op == aorta.OP_BIT_OR
+            || op == aorta.OP_BIT_XOR
+            || op == aorta.OP_SHL
+            || op == aorta.OP_SHR
+            || op == aorta.OP_USHR
+            || op == aorta.OP_INC
+            || op == aorta.OP_DEC
+            || op == aorta.OP_ADD_INT_IMM
+            || op == aorta.OP_SUB_INT_IMM
+            || op == aorta.OP_EQ
+            || op == aorta.OP_STRICT_EQ
+            || op == aorta.OP_STRICT_NE
+            || op == aorta.OP_LT
+            || op == aorta.OP_LE
+            || op == aorta.OP_GT
+            || op == aorta.OP_GE
+            || op == aorta.OP_TYPEOF
+            || op == aorta.OP_NOT
+            || op == aorta.OP_TO_NUMBER
+            || op == aorta.OP_JMP
+            || op == aorta.OP_JMP_FALSE
+            || op == aorta.OP_JMP_TRUE
+            || op == aorta.OP_JMP_NULLISH
+            || op == aorta.OP_JMP_NOT_NULLISH
+            || op == aorta.OP_LT_JMP_FALSE
+            || op == aorta.OP_GET_UPVAL
+            || op == aorta.OP_GET_PROP
+            || op == aorta.OP_GET_ELEM
+            || op == aorta.OP_RETURN
+            || op == aorta.OP_RETURN_UNDEF
+        {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// Inserts or updates a 4-way zero-SMC `JitPic4` entry for `OP_GET_PROP` / `OP_SET_PROP`.
+pub fn jit_pic4_insert(
+    pic_in: aorta.jit_ffi.JitPic4,
+    shape_id: u32,
+    packed_val: u32,
+    aux_holder_shape: u32,
+    meta_holder_obj: u32,
+) -> aorta.jit_ffi.JitPic4 {
+    let pic: aorta.jit_ffi.JitPic4 = pic_in
+    if pic.s0 == shape_id || pic.s0 == aorta.NO_SHAPE {
+        pic.s0 = shape_id; pic.v0 = packed_val; pic.a0 = aux_holder_shape; pic.m0 = meta_holder_obj
+        return pic
+    }
+    if pic.s1 == shape_id || pic.s1 == aorta.NO_SHAPE {
+        pic.s1 = shape_id; pic.v1 = packed_val; pic.a1 = aux_holder_shape; pic.m1 = meta_holder_obj
+        return pic
+    }
+    if pic.s2 == shape_id || pic.s2 == aorta.NO_SHAPE {
+        pic.s2 = shape_id; pic.v2 = packed_val; pic.a2 = aux_holder_shape; pic.m2 = meta_holder_obj
+        return pic
+    }
+    if pic.s3 == shape_id || pic.s3 == aorta.NO_SHAPE {
+        pic.s3 = shape_id; pic.v3 = packed_val; pic.a3 = aux_holder_shape; pic.m3 = meta_holder_obj
+        return pic
+    }
+    pic
 }
 
 /// Handle to a compiled native function installed in `JitPool`.
@@ -2513,7 +2754,7 @@ pub fn analyze_osr_loop(
 ) -> Option<OsrAnalysis> {
     let n: u64 = func.code.len()
     let rc: u64 = func.reg_count.to_u64()
-    if rc == 0 || rc > 64 || n == 0 || header_pc >= backedge_pc || backedge_pc.to_u64() >= n {
+    if rc == 0 || rc > 64 || n == 0 || n > 2048 || header_pc >= backedge_pc || backedge_pc.to_u64() >= n || (backedge_pc - header_pc) > 256 {
         return .None
     }
     if arr_kind_hint is .TypedArray(_) && !osr_arr_kind_is_int_ta(arr_kind_hint) {
@@ -3598,7 +3839,7 @@ pub fn analyze_osr_float64_loop(
 ) -> Option<OsrFpAnalysis> {
     let n: u64 = func.code.len()
     let rc: u64 = func.reg_count.to_u64()
-    if rc == 0 || rc > 64 || n == 0 || header_pc >= backedge_pc || backedge_pc.to_u64() >= n {
+    if rc == 0 || rc > 64 || n == 0 || n > 2048 || header_pc >= backedge_pc || backedge_pc.to_u64() >= n || (backedge_pc - header_pc) > 256 {
         return .None
     }
     if arr_kind_hint is .TypedArray(_) && !osr_arr_kind_is_num_ta(arr_kind_hint) {

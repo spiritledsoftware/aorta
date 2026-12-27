@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <math.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -199,4 +200,53 @@ uint64_t aorta_jit_call_osr_bytes(
         buf_ptr, (size_t)elem_len,
         slots, slots_len
     );
+}
+
+// ES2024-compliant libm wrappers callable directly from ARM64 & x86_64 JIT code.
+static double aorta_jit_math_sin(double x) { return sin(x); }
+static double aorta_jit_math_cos(double x) { return cos(x); }
+static double aorta_jit_math_tan(double x) { return tan(x); }
+static double aorta_jit_math_exp(double x) { return exp(x); }
+static double aorta_jit_math_log(double x) { return log(x); }
+static double aorta_jit_math_pow(double a, double b) {
+    if (isnan(b)) return (double)NAN;
+    if (b == 0.0) return 1.0;
+    if (isnan(a)) return (double)NAN;
+    if (fabs(a) == 1.0 && isinf(b)) return (double)NAN;
+    return pow(a, b);
+}
+
+uint64_t aorta_jit_math_fn_addr(uint32_t tag) {
+    switch (tag) {
+        case 11: return (uint64_t)(uintptr_t)&aorta_jit_math_sin;
+        case 12: return (uint64_t)(uintptr_t)&aorta_jit_math_cos;
+        case 13: return (uint64_t)(uintptr_t)&aorta_jit_math_tan;
+        case 14: return (uint64_t)(uintptr_t)&aorta_jit_math_exp;
+        case 15: return (uint64_t)(uintptr_t)&aorta_jit_math_log;
+        case 16: return (uint64_t)(uintptr_t)&aorta_jit_math_pow;
+        default: return 0;
+    }
+}
+
+// ============================================================================
+// BaselineVal Tier-0 JIT: Safe Flat-Slice Pointers & Trampoline
+// ============================================================================
+
+uint64_t aorta_jit_val_slice_ptr(const uint64_t *ptr, size_t len) {
+    (void)len;
+    return (uint64_t)(uintptr_t)ptr;
+}
+
+uint64_t aorta_jit_raw_slice_ptr(const void *ptr, size_t len) {
+    (void)len;
+    return (uint64_t)(uintptr_t)ptr;
+}
+
+typedef uint64_t (*bjs_baseline_fn_t)(void *ctx);
+
+uint64_t aorta_jit_call_baseline(uint64_t fn_addr, void *ctx, size_t ctx_len) {
+    if (fn_addr == 0 || ctx == NULL || ctx_len < 1) {
+        return 1ULL;
+    }
+    return ((bjs_baseline_fn_t)(uintptr_t)fn_addr)(ctx);
 }
