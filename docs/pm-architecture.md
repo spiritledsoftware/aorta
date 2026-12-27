@@ -1,6 +1,6 @@
 # Aorta Pure-Blood JavaScript/Node.js Package Manager — Architecture & Module Contracts
 
-**Status:** Implemented, Verified & Ready for Merge (100% Pure-Blood; all Wave 5 adversarial P0/P1 findings resolved)  
+**Status:** Implemented, Verified & Ready for Merge (100% Pure-Blood; Wave 6B `PASS WITH NITS`, 0 `P0` / 0 `P1`, 16/16 benchmark sweep @ `cdf63d2`)  
 **Implementation:** 10 Core PM Modules + 10 Unit Test Suites in `namespace aorta`, plus TLS 1.3 hardening & E2E/Bench harnesses  
 **Blood Compiler Baseline:** `0.0.23` (`package.blood` & `csrc/` unchanged — zero new C/FFI)  
 **Verified Inputs:**
@@ -1347,8 +1347,9 @@ Aorta is **secure by default** without sacrificing `pnpm` ergonomics:
    - POSIX shims resolve `basedir` using `command -p dirname` / `command -p readlink` (matching `pnpm 12.30.1`) so a malicious file in `node_modules/.bin` cannot hijack shell resolution.
 6. **Integrity Auditing (`aorta verify`):**
    - Walks the **full dependency graph** (direct, transitive, and `npm:`-aliased packages across GVS, isolated, and hoisted layouts) -> verifies every file's SHA-512 against its `cas_index.bin`/`.apkg` manifest (failing closed if a manifest is missing), verifies `node_modules` & GVS symlinks stay within expected store/workspace roots, and detects unexpected/injected extra files. Exits `0` if clean, `1` with structured report (`--json` supported) on any defect.
-7. **TLS 1.3 OS Distrust Enforcement & HTTPS Downgrade Protection:**
-   - Always loads OS trust roots **and** OS-distrusted certificates (`denied_der`) via `std.sys.TlsRoots.system_roots()` (never bypassing macOS Keychain distrust settings), binds `TlsVerifiedChain` cache hits to a SHA-256 digest of `(ca_der, denied_der, allow_partial_chain)` plus the full chain validity window, and rejects `https://` -> `http://` redirect downgrades.
+7. **TLS 1.3 OS Distrust Enforcement, Fail-Closed macOS Fast-Path & HTTPS Downgrade Protection:**
+   - `tls_load_system_roots_fast()` (`src/tls13.blood`) uses `/etc/ssl/cert.pem` **only** on macOS when `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `NODE_EXTRA_CA_CERTS` are unset, `HOME` is non-empty, and `tls_mac_trust_settings_empty("/Library/Security/Trust Settings", "$HOME/Library/Security/Trust Settings")` finds no `.plist` files (case-insensitive) and no non-`NotFound` errors — failing closed to `std.sys.TlsRoots.system_roots()` otherwise so OS-distrusted certificates (`denied_der`) and admin/user CAs are never bypassed.
+   - Binds cross-thread `TlsVerifiedChain` cache hits to `(server_name, chain_sha256, trust_sha256, full-chain validity)` while still enforcing live TLS 1.3 `CertificateVerify`, `Finished` MAC, SNI hostname, Name Constraints, expiry, and SPKI blocklist on every handshake, and rejects `https://` -> `http://` redirect downgrades.
 8. **State Invalidation & Concurrency Safety:**
    - `.aorta-state` hashes all security & resolution flags (`--min-release-age`, `--allow-scripts`/`--allow-build`/`--ignore-scripts`, `auto_install_peers`, registries, `.npmrc`), and bypasses the no-op fast path whenever `--min-release-age > 0`.
    - Cold streaming extraction stages into per-process unique `<store_dir>/pkgs/.stage-<pid>-<nonce>/` (promoting unclaimed multi-node packages to immutable `<store_dir>/pkgs/<hex24>` and cleaning staging dirs on all exit paths), while `cas_index.bin` and `gvs/index.bin` read-merge-write cycles are serialized via POSIX `flock` (`cas_index.lock` / `gvs/index.lock`) + atomic rename.
@@ -1398,31 +1399,35 @@ Runs locally on Apple Silicon (release build `BLOOD_JOBS=2 BLOOD_CPU=native bloo
 
 ## 7. Verified Benchmarks & Final Status
 
-Measured on Apple Silicon (`macOS-27.2.1-arm64`, 8 CPUs, `BLOOD_CPU=native blood build --opt 3 --lto thin`) using fair sequential `os.wait4()` timing across 5 runs (1 warmup), full dataset in `/Users/ianpascoe/src/hq/ops/reports/aorta-pm-bench-final.md` (126/126 rows `OK` and post-run verified):
+Measured on Apple Silicon (`macOS-27.2.1-arm64`, 8 CPUs, `BLOOD_CPU=native blood build --opt 3 --lto thin` at `cdf63d2`) using fair sequential `os.wait4()` timing across 5 runs (1 warmup), full dataset in `/Users/ianpascoe/src/hq/ops/reports/aorta-pm-bench-final.md` (124/124 rows `OK` and post-run verified; `aube_gvs` run with `--enable-global-virtual-store` and `verify_gvs_active()` enforced).
 
-| Workload | `aorta_gvs` Wall (ms) | `aorta_gvs` CPU (ms) | `aorta_gvs` RSS (MiB) | Fastest Competitor Wall (ms) | Speedup vs Fastest |
-| --- | ---: | ---: | ---: | --- | ---: |
-| `warm/small` (5 pkgs) | **5.15** *(5.03 post-P1-4)* | **3.64** | **4.50** | `bun` (13.76 ms / 9.27 MiB) | **2.67x** |
-| `warm/medium` (86 pkgs) | **5.31** *(5.22 post-P1-4)* | **3.84** | **5.12** | `bun` (32.19 ms / 9.22 MiB) | **6.06x** |
-| `warm/large` (270 pkgs) | **6.72** *(6.61 post-P1-4)* | **5.19** | **5.92** | `pnpm_gvs` (76.73 ms), `aube_gvs` (85.11 ms) | **11.42x** |
-| `noop/small` | **3.62** *(3.71 post-P1-4)* | **2.45** | **3.78** | `bun` (13.21 ms / 9.12 MiB) | **3.65x** |
-| `noop/medium` | **3.61** *(3.63 post-P1-4)* | **2.47** | **3.81** | `bun` (12.76 ms / 9.20 MiB) | **3.53x** |
-| `noop/large` | **3.70** *(3.82 post-P1-4)* | **2.49** | **3.78** | `bun` (17.19 ms / 9.22 MiB) | **4.65x** |
-| `cold_mock/medium_100` | **55.07** | **157.57** | **9.34** | `bun` (59.20 ms / 13.27 MiB) | **1.07x** |
-| `cold_mock/large_300` | **156.15** | **466.79** | **12.27** | `bun` (150.03 ms / 14.08 MiB) | 0.96x (lowest RSS) |
-| `cold_npm/small` | 311.40* | 127.15 | 26.12 | `bun` (136.42 ms), `pnpm` (216.20 ms) | *Keychain `denied_der` floor (~170 ms) |
-| `cold_npm/medium` | 622.22* | 449.31 | 42.59 | `bun` (494.10 ms), `aube_local` (608.95 ms) | Beats `pnpm` (670 ms) & `aube_gvs` (651 ms) |
-| `run/true` | **5.85** | **4.17** | **1.62** | `pnpm` (18.44 ms), `bun` (19.89 ms), `aubr` (20.76 ms) | **3.15x** |
-| `run/node_echo` | **36.59** | **33.28** | **50.81** | `pnpm` (50.12 ms), `aubr` (51.03 ms), `bun` (52.28 ms) | **1.37x** |
-| `monorepo/warm` | **5.88** | **4.31** | **4.91** | `bun` (14.64 ms), `aube_gvs` (39.68 ms) | **2.49x** |
-| `monorepo/r_run` | **69.00** | **65.71** | **52.00** | `aube_gvs` (95.35 ms), `bun` (98.85 ms), `pnpm` (110.52 ms) | **1.38x** |
-| `add_rm/add` | **8.35** | **5.16** | **6.64** | `bun` (11.87 ms), `aube_local` (49.50 ms), `pnpm` (60.45 ms) | **1.42x** |
-| `add_rm/rm` | **5.53** | **3.99** | **5.05** | `bun` (12.67 ms), `aube_local` (38.53 ms), `pnpm` (60.06 ms) | **2.29x** |
+### Wave 6 Highlights (`cdf63d2` — 16/16 Undefeated Sweep)
+- **Parallel `isolated` & `hoisted` linking (`fclonefileat`/hardlinks):** `pm_st_materialize_hoisted` (O(N) deterministic primary selection with pre-created `@scope` dirs) and `pm_st_materialize_isolated` (per-worker unique `snap_dir` under pre-created `node_modules/.pnpm`) use macOS `std.sys.FsSys.fclonefileat` via `pm_st_try_clone_dir` (clean fallback on `EEXIST`/unsupported FS), joining all workers before sequential conflict nesting, symlinks, and `.bin` shims. On `warm/large` (270 pkgs), `aorta_hoisted` (**111.70 ms**, down from 809.14 ms) and `aorta_isolated` (**122.10 ms**, down from 715.83 ms) both beat `bun` (`134.16 ms`), `pnpm` (`227.09 ms`), and `aube_local` (`349.51 ms`) even without GVS.
+- **Zero-compromise macOS Trust Settings fast-path:** `tls_load_system_roots_fast()` + fail-closed `tls_mac_trust_settings_empty` cut `cold_npm/medium` to **358.24 ms** (beating `bun` `435.97 ms` by 77.73 ms!) and `cold_npm/small` to **134.83 ms `isolated` / 136.29 ms `gvs`** (matching/edging `bun` `134.84 ms` in 100% pure-Blood TLS 1.3!).
 
-*Note on `cold_npm`: Aorta's cold HTTPS installs load both OS trust anchors and OS-distrusted certificates (`denied_der`) via macOS `Security.framework` (`SecTrustCopyAnchorCertificates` / `SecTrustSettings`), incurring ~170 ms of one-time cold Keychain overhead to enforce OS certificate distrust strictly (see `P0-1`).
+| Workload | Best Aorta Variant | Aorta Wall (ms) | CPU (ms) | Peak RSS (MiB) | `node_modules` (KB) | Fastest Competitor Wall (ms) | Speedup vs Fastest |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
+| `cold_mock/medium_100` | `aorta_hoisted` (`gvs`: 46.59) | **44.48** | 129.26 | 9.34 (`gvs`: 9.14) | 2824 (`gvs`: **8**) | `bun` (53.88 ms / 13.27 MiB) | **1.21x** |
+| `cold_mock/large_300` | `aorta_hoisted` (`gvs`: 127.75) | **119.99** | 380.19 | 12.70 (`gvs`: 12.31) | 8456 (`gvs`: **8**) | `bun` (141.53 ms / 14.03 MiB) | **1.18x** |
+| `cold_npm/small` | `aorta_isolated` (`gvs`: 136.29) | **134.83** | 45.02 | 13.20 (`gvs`: 13.12) | 692 (`gvs`: **13**) | `bun` (134.84 ms / 14.06 MiB) | **1.00x (#1)** |
+| `cold_npm/medium` | `aorta_gvs` | **358.24** | 322.08 | 28.95 | **9** | `bun` (435.97 ms / 27.48 MiB) | **1.22x (-77.7 ms)** |
+| `warm/small` (5 pkgs) | `aorta_gvs` | **5.34** | **3.67** | **4.55** | **13** | `bun` (14.55 ms / 9.12 MiB) | **2.72x** |
+| `noop/small` | `aorta_isolated` (`gvs`: 3.80) | **3.77** | **2.53** | **3.75** | 692 (`gvs`: **13**) | `bun` (12.69 ms / 9.28 MiB) | **3.37x** |
+| `warm/medium` (86 pkgs) | `aorta_gvs` | **5.28** | **3.80** | **5.14** | **9** | `bun` (27.70 ms / 9.22 MiB) | **5.25x** |
+| `noop/medium` | `aorta_gvs` | **3.67** | **2.47** | **3.78** | **9** | `bun` (12.15 ms / 9.20 MiB) | **3.31x** |
+| `warm/large` (270 pkgs) | `aorta_gvs` | **6.73** | **5.21** | **5.98** | **30** | `pnpm_gvs` (69.90 ms), `aube_gvs` (78.76 ms) | **10.39x** |
+| `noop/large` | `aorta_hoisted` (`gvs`: 3.81) | **3.81** | **2.53** | **3.75** | 86556 (`gvs`: **30**) | `bun` (17.22 ms / 9.20 MiB) | **4.52x** |
+| `run/true` | `aorta_gvs` | **5.86** | **4.16** | **1.62** | — | `pnpm` (18.89 ms), `bun` (19.98 ms), `aubr` (20.16 ms) | **3.22x** |
+| `run/node_echo` | `aorta_gvs` | **35.74** | **32.50** | 50.92 | — | `pnpm` (50.23 ms), `aubr` (51.13 ms), `bun` (52.18 ms) | **1.41x** |
+| `monorepo/warm` | `aorta_gvs` | **5.84** | **4.27** | **4.95** | **21** | `bun` (13.59 ms), `aube_gvs` (38.93 ms) | **2.33x** |
+| `monorepo/r_run` | `aorta_hoisted` (`gvs`: 68.03) | **67.81** | **64.47** | 51.98 | — | `aube_local` (93.57 ms), `aube_gvs` (94.54 ms), `bun` (96.22 ms), `pnpm` (105.94 ms) | **1.38x** |
+| `add_rm/add` | `aorta_gvs` | **7.83** | **4.93** | **6.64** | — | `bun` (11.83 ms), `aube_gvs` (47.97 ms), `pnpm` (61.28 ms) | **1.51x** |
+| `add_rm/rm` | `aorta_gvs` | **5.52** | **3.91** | **5.11** | — | `bun` (12.43 ms), `aube_gvs` (38.73 ms), `pnpm` (58.58 ms) | **2.25x** |
+
+*Non-PM bare baselines: `bare_sh` (`5.42 ms` / `2.85 ms` CPU / `2.05 MiB`) and `bare_node` (`32.63 ms` / `29.80 ms` CPU / `50.84 MiB`).*
 
 **Final Verification Status:**
-- **Pure-Blood Compliance:** `git diff main -- package.blood csrc/` is empty; zero new FFI/extern symbols or non-Blood runtime dependencies.
-- **Unit Tests (Daytona):** `blood check` passes; all 25/25 unit suites (332+ tests, including all 10 `src/pm_*_tests.blood` and `src/tls13_tests.blood`) pass.
-- **End-to-End Suite (Apple Silicon `--opt 3 --lto thin`):** **41/41 PASS** (`0 failed`, `0 skipped`) covering all package shapes, all 3 linkers + `--shamefully-hoist`, full CLI parity, security defenses, live `registry.npmjs.org` + `pnpm 12.30.1` v9.0 round-trip, and all Wave 5 adversarial regressions.
-- **Adversarial Review:** All **5 `P0`** and **7 `P1`** findings (including `P1-4` GVS fast-path stale pruning on direct `package.json` edits) are resolved and regression-tested.
+- **Pure-Blood Compliance:** `git diff main..cdf63d2 -- package.blood csrc/` is empty; zero new FFI/extern symbols or non-Blood runtime dependencies.
+- **Unit Tests (Daytona):** `blood check` PASS; 25/25 unit suites (333+ tests, 0 failures; all 11 PM+TLS suites **76/76 PASS**).
+- **End-to-End Suite (Apple Silicon `--opt 3 --lto thin`):** **41/41 PASS** (`0 failed`, `0 skipped`); root checkout `/Users/ianpascoe/src/aorta/target/aorta` rebuilt.
+- **Independent Adversarial Reviews:** Wave 5C resolved all 5/5 `P0` and 6/7 `P1` (`P1-4` resolved in `1a63585`). **Wave 6B (`cdf63d2`):** **`PASS WITH NITS`** — **0 `P0` / 0 `P1` / 2 `P2` nits**, Pure-Blood `PASS`, Benchmark Fairness `PASS` (124/124 `OK`).
