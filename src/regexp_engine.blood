@@ -134,11 +134,17 @@ pub struct CompiledRegExp {
     pub flags: RegExpFlags
     pub capture_count: u32
     pub named_groups: Vec<(str, u32)>
+    pub named_backref_groups: Vec<Vec<u32>>
     pub source: str
     pub char_classes: Vec<CharClass>
     pub loop_count: u32
     pub anchored_start: bool
     pub prefix_char: i32
+    pub prefix_literal: Vec<u8>
+    pub required_literal: Vec<u8>
+    pub is_exact_literal: bool
+    pub has_backref: bool
+    pub has_bounded_loop: bool
     pub has_prefix_mask: bool
     pub prefix_mask_lo: u64
     pub prefix_mask_hi: u64
@@ -150,6 +156,15 @@ pub struct CompiledRegExp {
 /// Checked regular expression execution result (distinguishing runtime size/stack errors).
 pub enum ReExecResult {
     Match { m: ReMatch }
+    NoMatch
+    TooLarge { msg: str }
+    StackOverflow
+}
+
+/// Zero-allocation span result for `RegExp.prototype.test()`, `String.prototype.search()`,
+/// and captureless `String.prototype.split()`.
+pub enum ReSpanResult {
+    Match { start: u64, end: u64 }
     NoMatch
     TooLarge { msg: str }
     StackOverflow
@@ -2893,12 +2908,166 @@ priv fn ast_ascii_prefix_mask(nodes: Vec<AstNode>, node_id: u32, flags: RegExpFl
     }
 }
 
+/// Collects a required leading exact ASCII byte prefix (when `!flags.ignore_case`)
+/// into `out` (up to 64 bytes). Returns `true` if the node was consumed in full as pure
+/// exact ASCII literals (so callers can continue appending subsequent `Seq` items).
+priv fn ast_collect_ascii_prefix_lit(
+    nodes: Vec<AstNode>,
+    char_classes: Vec<CharClass>,
+    node_id: u32,
+    mut out: Vec<u8>,
+    depth: u32,
+) -> bool {
+    if depth > 32 || out.len() >= 64 {
+        return false
+    }
+    match nodes[node_id.to_u64()] {
+        AstNode.Empty => true
+        AstNode.Literal { ch } => {
+            if ch < 128 {
+                out.push(ch.to_u8())
+                true
+            } else {
+                false
+            }
+        }
+        AstNode.Class { idx } => {
+            let cc = char_classes[idx.to_u64()]
+            if !cc.negated && cc.shorthands == 0 && cc.ranges.len() == 1 && cc.ranges[0].lo == cc.ranges[0].hi && cc.ranges[0].lo < 128 {
+                out.push(cc.ranges[0].lo.to_u8())
+                true
+            } else {
+                false
+            }
+        }
+        AstNode.Group { child, .. } => ast_collect_ascii_prefix_lit(nodes, char_classes, child, mut out, depth + 1)
+        AstNode.Repeat { child, min, max, .. } => {
+            if min == 0 {
+                return false
+            }
+            let cap = if min > 8 { 8u32 } else { min }
+            for _ in 0..cap {
+                if !ast_collect_ascii_prefix_lit(nodes, char_classes, child, mut out, depth + 1) {
+                    return false
+                }
+                if out.len() >= 64 {
+                    return false
+                }
+            }
+            min == max && min <= 8
+        }
+        AstNode.Seq { items } => {
+            for i in 0..items.len() {
+                let item_id = items[i]
+                if out.len() == 0 {
+                    match nodes[item_id.to_u64()] {
+                        AstNode.Empty | AstNode.AnchorStart | AstNode.BufferStart | AstNode.WordBoundary { .. } => continue
+                        _ => {}
+                    }
+                }
+                if !ast_collect_ascii_prefix_lit(nodes, char_classes, item_id, mut out, depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Checks if the entire AST is purely a sequence of exact ASCII literals (no anchors,
+/// no captures, no flags/modifiers, no lookarounds, no quantifiers) so matching reduces
+/// directly to `std.bytes.find`.
+priv fn ast_is_pure_ascii_literal(nodes: Vec<AstNode>, node_id: u32, depth: u32) -> bool {
+    if depth > 32 { return false }
+    match nodes[node_id.to_u64()] {
+        AstNode.Empty => true
+        AstNode.Literal { ch } => ch < 128
+        AstNode.Group { child, capture_idx } => capture_idx == 0 && ast_is_pure_ascii_literal(nodes, child, depth + 1)
+        AstNode.Seq { items } => {
+            for i in 0..items.len() {
+                if !ast_is_pure_ascii_literal(nodes, items[i], depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Extracts the longest contiguous required exact ASCII literal substring anywhere inside
+/// a mandatory top-level sequence (for `std.bytes.find` prefiltering on unanchored patterns
+/// like `/[a-z]+@example\.com/` or `/([a-z]+)=(\d+)/`).
+priv fn ast_find_required_ascii_lit(
+    nodes: Vec<AstNode>,
+    char_classes: Vec<CharClass>,
+    node_id: u32,
+    mut cur: Vec<u8>,
+    mut best: Vec<u8>,
+    depth: u32,
+) {
+    if depth > 32 {
+        cur.clear()
+        return
+    }
+    match nodes[node_id.to_u64()] {
+        AstNode.Empty => {}
+        AstNode.Literal { ch } => {
+            if ch < 128 && cur.len() < 64 {
+                cur.push(ch.to_u8())
+                if cur.len() > best.len() {
+                    best.clear()
+                    for i in 0..cur.len() { best.push(cur[i]) }
+                }
+            } else {
+                cur.clear()
+            }
+        }
+        AstNode.Class { idx } => {
+            let cc = char_classes[idx.to_u64()]
+            if !cc.negated && cc.shorthands == 0 && cc.ranges.len() == 1 && cc.ranges[0].lo == cc.ranges[0].hi && cc.ranges[0].lo < 128 && cur.len() < 64 {
+                cur.push(cc.ranges[0].lo.to_u8())
+                if cur.len() > best.len() {
+                    best.clear()
+                    for i in 0..cur.len() { best.push(cur[i]) }
+                }
+            } else {
+                cur.clear()
+            }
+        }
+        AstNode.Group { child, .. } => {
+            ast_find_required_ascii_lit(nodes, char_classes, child, mut cur, mut best, depth + 1)
+        }
+        AstNode.Repeat { child, min, .. } => {
+            if min >= 1 {
+                cur.clear()
+                ast_find_required_ascii_lit(nodes, char_classes, child, mut cur, mut best, depth + 1)
+                cur.clear()
+            } else {
+                cur.clear()
+            }
+        }
+        AstNode.Seq { items } => {
+            for i in 0..items.len() {
+                ast_find_required_ascii_lit(nodes, char_classes, items[i], mut cur, mut best, depth + 1)
+            }
+        }
+        _ => {
+            cur.clear()
+        }
+    }
+}
+
 priv struct ReCompiler {
     ops: Vec<ReOp>
     flags: RegExpFlags
     capture_count: u32
     named_groups: Vec<(str, u32)>
+    named_backref_groups: Vec<Vec<u32>>
     loop_count: u32
+    has_backref: bool
+    has_bounded_loop: bool
 }
 
 priv fn re_emit(mut c: ReCompiler, op: ReOp) -> u32 {
@@ -2998,6 +3167,7 @@ priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backw
         }
         AstNode.BackrefNum { num } => {
             if num <= c.capture_count {
+                c.has_backref = true
                 if backward {
                     let _ = re_emit(mut c, ReOp.BackrefBack { group: num, ignore_case: c.flags.ignore_case })
                 } else {
@@ -3029,27 +3199,24 @@ priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backw
             }
         }
         AstNode.BackrefName { name } => {
-            let first_idx: Option<u32> = .None
-            let match_count: u32 = 0
-            let first_group: u32 = 0
+            let group_ids: Vec<u32> = []
             for i in 0..c.named_groups.len() {
                 if c.named_groups[i].0 == name {
-                    if first_idx.is_none() {
-                        first_idx = .Some(i.to_u32())
-                        first_group = c.named_groups[i].1
-                    }
-                    match_count += 1
+                    group_ids.push(c.named_groups[i].1)
                 }
             }
-            let .Some(nidx) = first_idx else {
+            if group_ids.len() == 0 {
                 fail RegExpErr { message: "invalid named capture reference" }
             }
-            if match_count > 1 {
-                let _ = re_emit(mut c, ReOp.NamedBackref { name_idx: nidx, ignore_case: c.flags.ignore_case, backward })
+            c.has_backref = true
+            if group_ids.len() > 1 {
+                let ref_idx = c.named_backref_groups.len().to_u32()
+                c.named_backref_groups.push(move group_ids)
+                let _ = re_emit(mut c, ReOp.NamedBackref { name_idx: ref_idx, ignore_case: c.flags.ignore_case, backward })
             } else if backward {
-                let _ = re_emit(mut c, ReOp.BackrefBack { group: first_group, ignore_case: c.flags.ignore_case })
+                let _ = re_emit(mut c, ReOp.BackrefBack { group: group_ids[0], ignore_case: c.flags.ignore_case })
             } else {
-                let _ = re_emit(mut c, ReOp.Backref { group: first_group, ignore_case: c.flags.ignore_case })
+                let _ = re_emit(mut c, ReOp.Backref { group: group_ids[0], ignore_case: c.flags.ignore_case })
             }
         }
         AstNode.Seq { items } => {
@@ -3127,6 +3294,9 @@ priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backw
             if min == 1 && max == 1 {
                 compile_node(mut c, nodes, child, backward)?
                 return
+            }
+            if min > 1 || max != RE_MAX_UNBOUNDED {
+                c.has_bounded_loop = true
             }
             let slot = c.loop_count
             c.loop_count += 1
@@ -3422,11 +3592,17 @@ priv fn make_too_large_regexp(parsed_flags: RegExpFlags, source: str, kind: u8) 
         flags: parsed_flags
         capture_count: 0
         named_groups: []
+        named_backref_groups: []
         source: source.clone()
         char_classes: []
         loop_count: 0
         anchored_start: false
         prefix_char: -1
+        prefix_literal: []
+        required_literal: []
+        is_exact_literal: false
+        has_backref: false
+        has_bounded_loop: false
         has_prefix_mask: false
         prefix_mask_lo: 0
         prefix_mask_hi: 0
@@ -3665,11 +3841,17 @@ pub fn compile_regexp_utf16(pat_units_in: [u16], flags: str) -> CompiledRegExp f
             flags: parsed_flags
             capture_count: 0
             named_groups: []
+            named_backref_groups: []
             source: escaped_src
             char_classes: []
             loop_count: 0
             anchored_start: false
             prefix_char: -1
+            prefix_literal: []
+            required_literal: []
+            is_exact_literal: false
+            has_backref: false
+            has_bounded_loop: false
             has_prefix_mask: false
             prefix_mask_lo: 0
             prefix_mask_hi: 0
@@ -3680,13 +3862,28 @@ pub fn compile_regexp_utf16(pat_units_in: [u16], flags: str) -> CompiledRegExp f
     }
     let anchored_start = ast_is_anchored_start(parser.nodes, root, parsed_flags.multiline)
     let prefix_char = ast_ascii_prefix(parser.nodes, parser.char_classes, root, parsed_flags)
+    let prefix_literal: Vec<u8> = []
+    let required_literal: Vec<u8> = []
+    let is_exact_literal = false
+    if !parsed_flags.ignore_case {
+        let _ = ast_collect_ascii_prefix_lit(parser.nodes, parser.char_classes, root, mut prefix_literal, 0)
+        if prefix_literal.len() > 0 && parser.capture_count == 0 && ast_is_pure_ascii_literal(parser.nodes, root, 0) {
+            is_exact_literal = true
+        } else if prefix_literal.len() < 2 {
+            let cur_lit: Vec<u8> = []
+            ast_find_required_ascii_lit(parser.nodes, parser.char_classes, root, mut cur_lit, mut required_literal, 0)
+        }
+    }
     let pm = if prefix_char < 0 { ast_ascii_prefix_mask(parser.nodes, root, parsed_flags, 0) } else { (false, 0u64, 0u64) }
     let comp = ReCompiler {
         ops: []
         flags: parsed_flags
         capture_count: parser.capture_count
         named_groups: parser.named_groups
+        named_backref_groups: []
         loop_count: 0
+        has_backref: false
+        has_bounded_loop: false
     }
     let comp_res = try compile_node(mut comp, parser.nodes, root, false)
     match comp_res {
@@ -3715,11 +3912,17 @@ pub fn compile_regexp_utf16(pat_units_in: [u16], flags: str) -> CompiledRegExp f
         flags: parsed_flags
         capture_count: parser.capture_count
         named_groups: comp.named_groups
+        named_backref_groups: comp.named_backref_groups
         source: escaped_src
         char_classes: parser.char_classes
         loop_count: comp.loop_count
         anchored_start
         prefix_char
+        prefix_literal: move prefix_literal
+        required_literal: move required_literal
+        is_exact_literal
+        has_backref: comp.has_backref
+        has_bounded_loop: comp.has_bounded_loop
         has_prefix_mask: pm.0
         prefix_mask_lo: pm.1
         prefix_mask_hi: pm.2
@@ -3753,7 +3956,7 @@ priv struct ChoicePoint {
 }
 
 pub struct RegExpVmState {
-    priv captures: Vec<i64>
+    pub captures: Vec<i64>
     priv loop_marks: Vec<u64>
     priv loop_counters: Vec<u32>
     priv trail: Vec<TrailEntry>
@@ -4187,17 +4390,35 @@ priv fn run_vm(
                         }
                     }
                 }
-                // Lazy O(N) memoization for captureless unbounded loops to eliminate quadratic/exponential backtracking.
-                if re.capture_count == 0 && !is_sub_assert && min == 0 && max == RE_MAX_UNBOUNDED && st.steps > 4096 && pos < 0xFFFF_FFFF {
-                    let mkey = (pc.to_u64() << 32) | pos
-                    if st.memo.contains(mkey) {
-                        failed = true
+                let cnt = st.loop_counters[slot.to_u64()]
+                // Lazy O(N) memoization for non-backreference unbounded loops (including `min >= 1`
+                // and capture groups) once `cnt >= min`, preserving exact ES capture semantics
+                // because revisited states only occur after full backtracking failure.
+                if !re.has_backref && !is_sub_assert && max == RE_MAX_UNBOUNDED && cnt >= min && st.steps > 1024 && pos < 0xFFFF_FFFF {
+                    let can_memo = if slot == 0 {
+                        true
+                    } else if !re.has_bounded_loop {
+                        let ok = true
+                        for s in 0..slot.to_u64() {
+                            if st.loop_marks[s] == pos {
+                                ok = false
+                                break
+                            }
+                        }
+                        ok
                     } else {
-                        let _ = st.memo.insert(mkey)
+                        false
+                    }
+                    if can_memo {
+                        let mkey = (pc.to_u64() << 32) | pos
+                        if st.memo.contains(mkey) {
+                            failed = true
+                        } else {
+                            let _ = st.memo.insert(mkey)
+                        }
                     }
                 }
                 if !failed {
-                    let cnt = st.loop_counters[slot.to_u64()]
                     if cnt < min {
                         pc += 1
                     } else if cnt >= max {
@@ -4275,19 +4496,17 @@ priv fn run_vm(
                 }
             }
             ReOp.NamedBackref { name_idx, ignore_case, backward } => {
-                let target_name = re.named_groups[name_idx.to_u64()].0
+                let groups = re.named_backref_groups[name_idx.to_u64()]
                 let cs: i64 = -1
                 let ce: i64 = -1
-                for ni in 0..re.named_groups.len() {
-                    if re.named_groups[ni].0 == target_name {
-                        let g = re.named_groups[ni].1
-                        let gcs = st.captures[(g * 2).to_u64()]
-                        let gce = st.captures[(g * 2 + 1).to_u64()]
-                        if gcs >= 0 && gce >= 0 {
-                            cs = gcs
-                            ce = gce
-                            break
-                        }
+                for ni in 0..groups.len() {
+                    let g = groups[ni]
+                    let gcs = st.captures[(g * 2).to_u64()]
+                    let gce = st.captures[(g * 2 + 1).to_u64()]
+                    if gcs >= 0 && gce >= 0 {
+                        cs = gcs
+                        ce = gce
+                        break
                     }
                 }
                 if cs < 0 || ce < 0 {
@@ -4376,19 +4595,21 @@ priv fn matches_ascii_prefix(unit: u16, prefix_char: i32, ignore_case: bool, uni
     c.to_i32() == prefix_char
 }
 
-priv fn exec_regexp_core(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: [u16], start_idx: u64, mut st: RegExpVmState) -> ReExecResult {
+/// Core zero-allocation RegExp execution returning match span `(start, end)` while
+/// leaving capture slots `2..cap_slots` populated inside `st.captures`.
+priv fn exec_regexp_raw(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: [u16], start_idx: u64, mut st: RegExpVmState) -> ReSpanResult {
     if re.too_large == 1 {
-        return ReExecResult.TooLarge { msg: "Regular expression too large" }
+        return ReSpanResult.TooLarge { msg: "Regular expression too large" }
     }
     if re.too_large == 2 {
-        return ReExecResult.TooLarge { msg: "Stack overflow" }
+        return ReSpanResult.TooLarge { msg: "Stack overflow" }
     }
     if re.too_large == 3 {
-        return ReExecResult.StackOverflow
+        return ReSpanResult.StackOverflow
     }
     let input_len = re_len(is_ascii, ascii, input)
     if start_idx > input_len {
-        return ReExecResult.NoMatch
+        return ReSpanResult.NoMatch
     }
     // ECMA-262 22.2.5.2.2: In unicode mode, if start_idx points to a trailing surrogate of a pair,
     // step back to the leading surrogate of that code point.
@@ -4399,15 +4620,44 @@ priv fn exec_regexp_core(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input:
         eff_start -= 1
     }
     if !re.flags.sticky && re.anchored_start && eff_start > 0 {
-        return ReExecResult.NoMatch
+        return ReSpanResult.NoMatch
     }
     if is_ascii && !re.can_match_ascii {
-        return ReExecResult.NoMatch
+        return ReSpanResult.NoMatch
+    }
+    // Direct SIMD-backed exact ASCII literal fast path (zero VM entry).
+    if re.is_exact_literal && is_ascii && !re.flags.ignore_case {
+        let plen = re.prefix_literal.len()
+        if eff_start + plen > input_len {
+            return ReSpanResult.NoMatch
+        }
+        if re.flags.sticky {
+            let matched = true
+            for k in 0..plen {
+                if ascii[eff_start + k] != re.prefix_literal[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                return ReSpanResult.Match { start: eff_start, end: eff_start + plen }
+            }
+            return ReSpanResult.NoMatch
+        }
+        let found = if plen == 1 {
+            std.bytes.find_byte(ascii, eff_start, input_len, re.prefix_literal[0])
+        } else {
+            std.bytes.find(ascii, eff_start, input_len, re.prefix_literal.view_of())
+        }
+        if found < input_len {
+            return ReSpanResult.Match { start: found, end: found + plen }
+        }
+        return ReSpanResult.NoMatch
     }
     // O(n) fast-path for large 2-unit literal alternations (e.g. `(?:a\u0080|...|aa)`).
     if re.pair_set.len() > 0 {
         if input_len < 2 || eff_start + 2 > input_len {
-            return ReExecResult.NoMatch
+            return ReSpanResult.NoMatch
         }
         let pmax = if re.flags.sticky { eff_start } else { input_len - 2 }
         let ic = re.flags.ignore_case
@@ -4418,65 +4668,97 @@ priv fn exec_regexp_core(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input:
             let k0 = if ic { canonicalize_char(u0, false) } else { u0 }
             let k1 = if ic { canonicalize_char(u1, false) } else { u1 }
             if re.pair_set.contains((k0 << 16) | k1) {
-                let end_p = p + 2
-                return ReExecResult.Match {
-                    m: ReMatch {
-                        start: p
-                        end: end_p
-                        captures: [(p.to_i64(), end_p.to_i64())]
-                    }
-                }
+                return ReSpanResult.Match { start: p, end: p + 2 }
             }
             p += 1
         }
-        return ReExecResult.NoMatch
+        return ReSpanResult.NoMatch
+    }
+    // Required-substring ASCII prefilter (`std.bytes.find`) for unanchored patterns without a multi-byte prefix.
+    let use_req_lit = is_ascii && !re.flags.ignore_case && !re.flags.sticky && re.required_literal.len() > 0
+    let req_lit_pos: u64 = 0
+    if use_req_lit {
+        let rlen = re.required_literal.len()
+        req_lit_pos = if rlen == 1 {
+            std.bytes.find_byte(ascii, eff_start, input_len, re.required_literal[0])
+        } else {
+            std.bytes.find(ascii, eff_start, input_len, re.required_literal.view_of())
+        }
+        if req_lit_pos >= input_len {
+            return ReSpanResult.NoMatch
+        }
     }
 
     let cap_slots = (re.capture_count.to_u64() + 1) * 2
     let loop_slots = re.loop_count.to_u64()
-    if st.captures.len() < cap_slots {
+    if re.capture_count > 0 && st.captures.len() < cap_slots {
         st.captures.reserve(cap_slots - st.captures.len())
         while st.captures.len() < cap_slots { st.captures.push(-1i64) }
     }
-    if st.loop_marks.len() < loop_slots {
-        st.loop_marks.reserve(loop_slots - st.loop_marks.len())
-        while st.loop_marks.len() < loop_slots { st.loop_marks.push(0u64) }
+    if loop_slots > 0 {
+        if st.loop_marks.len() < loop_slots {
+            st.loop_marks.reserve(loop_slots - st.loop_marks.len())
+            while st.loop_marks.len() < loop_slots { st.loop_marks.push(0u64) }
+        }
+        if st.loop_counters.len() < loop_slots {
+            st.loop_counters.reserve(loop_slots - st.loop_counters.len())
+            while st.loop_counters.len() < loop_slots { st.loop_counters.push(0u32) }
+        }
     }
-    if st.loop_counters.len() < loop_slots {
-        st.loop_counters.reserve(loop_slots - st.loop_counters.len())
-        while st.loop_counters.len() < loop_slots { st.loop_counters.push(0u32) }
-    }
-    st.trail.clear()
-    st.choices.clear()
+    if st.trail.len() > 0 { st.trail.clear() }
+    if st.choices.len() > 0 { st.choices.clear() }
     st.steps = 0
     st.step_limit_hit = false
     st.stack_overflow = false
     if st.memo.len() > 0 { st.memo.clear() }
 
+    let has_caps = re.capture_count > 0
+    let use_prefix_lit = is_ascii && !re.flags.ignore_case && !re.flags.sticky && re.prefix_literal.len() >= 2
     let max_pos = if re.flags.sticky || re.anchored_start { eff_start } else { input_len }
     let pos = eff_start
     while pos <= max_pos {
-        // Fast literal prefix skip or 128-bit ASCII prefix bitmask skip (when not sticky)
-        if re.prefix_char >= 0 && !re.flags.sticky {
+        if use_req_lit && pos > req_lit_pos {
+            let rlen = re.required_literal.len()
+            req_lit_pos = if rlen == 1 {
+                std.bytes.find_byte(ascii, pos, input_len, re.required_literal[0])
+            } else {
+                std.bytes.find(ascii, pos, input_len, re.required_literal.view_of())
+            }
+            if req_lit_pos >= input_len {
+                return ReSpanResult.NoMatch
+            }
+        }
+        // Multi-byte SIMD literal prefix skip, single-byte SIMD prefix skip, or 128-bit ASCII prefix bitmask skip.
+        if use_prefix_lit {
+            let found = std.bytes.find(ascii, pos, input_len, re.prefix_literal.view_of())
+            if found >= input_len || found > max_pos {
+                return ReSpanResult.NoMatch
+            }
+            pos = found
+        } else if re.prefix_char >= 0 && !re.flags.sticky {
             if !re.flags.ignore_case {
                 if is_ascii {
-                    let tb = re.prefix_char.to_u8()
-                    while pos <= max_pos && pos < input_len && ascii[pos] != tb {
-                        pos += 1
+                    let found = std.bytes.find_byte(ascii, pos, input_len, re.prefix_char.to_u8())
+                    if found >= input_len || found > max_pos {
+                        return ReSpanResult.NoMatch
                     }
+                    pos = found
                 } else {
                     let tu = re.prefix_char.to_u16()
                     while pos <= max_pos && pos < input_len && input[pos] != tu {
                         pos += 1
+                    }
+                    if pos >= input_len || pos > max_pos {
+                        return ReSpanResult.NoMatch
                     }
                 }
             } else {
                 while pos <= max_pos && pos < input_len && !matches_ascii_prefix(re_unit(is_ascii, ascii, input, pos), re.prefix_char, true, is_unicode_mode(re.flags)) {
                     pos += 1
                 }
-            }
-            if pos >= input_len || pos > max_pos {
-                return ReExecResult.NoMatch
+                if pos >= input_len || pos > max_pos {
+                    return ReSpanResult.NoMatch
+                }
             }
         } else if re.has_prefix_mask && !re.flags.sticky {
             while pos <= max_pos && pos < input_len {
@@ -4489,39 +4771,26 @@ priv fn exec_regexp_core(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input:
                 pos += 1
             }
             if pos >= input_len || pos > max_pos {
-                return ReExecResult.NoMatch
+                return ReSpanResult.NoMatch
             }
         }
 
-        // Reset VM state for this start position
-        for i in 0..cap_slots { st.captures[i] = -1 }
-        for i in 0..loop_slots {
-            st.loop_marks[i] = 0
-            st.loop_counters[i] = 0
+        // Only reset capture slots 2..cap_slots when captures exist; CounterInit/LoopMark always
+        // initialize loop_counters/loop_marks before reading them.
+        if has_caps {
+            for i in 2..cap_slots { st.captures[i] = -1 }
         }
-        st.trail.clear()
+        if st.trail.len() > 0 { st.trail.clear() }
 
         let res = run_vm(re, is_ascii, ascii, input, 0, pos, false, mut st)
         if res is .Some(end_pos) {
-            let group_total = re.capture_count.to_u64() + 1
-            let captures: Vec<(i64, i64)> = Vec.with_capacity(group_total)
-            captures.push((pos.to_i64(), end_pos.to_i64()))
-            for g in 1..group_total {
-                captures.push((st.captures[g * 2], st.captures[g * 2 + 1]))
-            }
-            return ReExecResult.Match {
-                m: ReMatch {
-                    start: pos
-                    end: end_pos
-                    captures
-                }
-            }
+            return ReSpanResult.Match { start: pos, end: end_pos }
         }
         if st.stack_overflow {
-            return ReExecResult.StackOverflow
+            return ReSpanResult.StackOverflow
         }
         if st.step_limit_hit {
-            return ReExecResult.NoMatch
+            return ReSpanResult.NoMatch
         }
 
         // Advance start position (respecting surrogate pairs in unicode mode)
@@ -4531,7 +4800,38 @@ priv fn exec_regexp_core(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input:
             pos += 1
         }
     }
-    ReExecResult.NoMatch
+    ReSpanResult.NoMatch
+}
+
+priv fn exec_regexp_core(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: [u16], start_idx: u64, mut st: RegExpVmState) -> ReExecResult {
+    match exec_regexp_raw(re, is_ascii, ascii, input, start_idx, mut st) {
+        .Match { start, end } => {
+            let group_total = re.capture_count.to_u64() + 1
+            let captures: Vec<(i64, i64)> = Vec.with_capacity(group_total)
+            captures.push((start.to_i64(), end.to_i64()))
+            for g in 1..group_total {
+                captures.push((st.captures[g * 2], st.captures[g * 2 + 1]))
+            }
+            ReExecResult.Match {
+                m: ReMatch { start, end, captures }
+            }
+        }
+        .NoMatch => ReExecResult.NoMatch
+        .TooLarge { msg } => ReExecResult.TooLarge { msg }
+        .StackOverflow => ReExecResult.StackOverflow
+    }
+}
+
+/// Zero-captures-alloc execution returning only the match span `(start, end)`.
+pub fn exec_regexp_span_ascii_checked_with(re: CompiledRegExp, ascii: [u8], start_idx: u64, mut st: RegExpVmState) -> ReSpanResult {
+    let empty_u16: Vec<u16> = []
+    exec_regexp_raw(re, true, ascii, empty_u16.view_of(), start_idx, mut st)
+}
+
+/// Zero-captures-alloc execution against a UTF-16 slice returning only the match span `(start, end)`.
+pub fn exec_regexp_span_utf16_checked_with(re: CompiledRegExp, input: [u16], start_idx: u64, mut st: RegExpVmState) -> ReSpanResult {
+    let empty_u8: Vec<u8> = []
+    exec_regexp_raw(re, false, empty_u8.view_of(), input, start_idx, mut st)
 }
 
 /// Execute a compiled regular expression against an ASCII byte slice reusing caller-owned scratch state.
