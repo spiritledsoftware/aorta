@@ -82,6 +82,26 @@ Scripts starting with a `#!` shebang have the shebang line stripped automaticall
 | `--permission`, `--experimental-permission` | Enable the Node.js permission model |
 | `--allow-fs-read`, `--allow-fs-write`, `--allow-child-process`, `--allow-env` | Grant specific permission scopes when permission mode is enabled |
 
+## Package Manager & Forced Aorta Runtime (`--aorta`)
+
+When running package scripts or binaries via `aorta run`, `aorta exec`, `aorta dlx` / `aorta x`, workspace `-r run`, or `aorta install` lifecycle scripts, pass `--aorta` to force `node` and `#!/usr/bin/env node` (or `#!/usr/bin/node`) scripts — including nested `node` subprocesses — to execute on Aorta instead of Node.js or Bun:
+
+```text
+aorta --aorta run <script> [-- ARGS...]
+aorta run --aorta <script> [-- ARGS...]
+aorta --aorta exec <cmd> [ARGS...]
+aorta exec --aorta <cmd> [ARGS...]
+aorta --aorta dlx <pkg> [ARGS...]
+aorta dlx --aorta <pkg> [ARGS...]
+aorta x --aorta <pkg> [ARGS...]
+```
+
+- **Disable / override:** Pass `--no-aorta` (globally or before the script/command name) to disable forced Aorta runtime even when enabled via environment variable or config.
+- **Passthrough boundaries:** `--aorta` / `--no-aorta` appearing after `--` or after the executed command/package name in `exec`, `dlx`, or `x` are passed through unmodified to the target tool.
+- **Environment variable:** Set `AORTA_FORCE_RUNTIME=1` to enable by default (`AORTA_FORCE_RUNTIME=0` disables).
+- **Config toggle:** Run `aorta config set runtime aorta` (add `--location=project` for project `.npmrc`), and `aorta config set runtime default` (or `aorta config delete runtime`) to disable.
+- **Precedence:** CLI flag (`--aorta` / `--no-aorta`) > `AORTA_FORCE_RUNTIME` > `runtime` config > default (off).
+
 ## `NODE_OPTIONS`
 
 Aorta parses `NODE_OPTIONS` before CLI arguments using shell-style quote splitting. Supported flags include `--require`/`-r`, `--import`, `--env-file`, `--conditions`/`-C`, `--input-type`, `--disable-warning`, `--no-warnings`, `--expose-gc`, `--permission`, `--allow-child-process`, `--allow-fs-read`, `--enable-source-maps`, and `--trace-promises`.

@@ -118,10 +118,12 @@ pub struct PmCliInvocation {
     pub output_path: Option<str> = .None,
     pub dry_run: bool = false,
     pub remove_old: bool = false,
+    pub force_aorta: Option<bool> = .None,
 }
 
 pub const PM_CLI_VERSION: str = "0.3.0" // x-release-please-version
 priv const PM_CLI_DLX_SEED: u64 = 0xA0B7_D140_55AA_3311u64
+priv const PM_CLI_SHIM_SEED: u64 = 0xA0B7_541A_9933_7721u64
 priv const PM_CLI_DLX_TTL_NS: i64 = 86_400_000_000_000i64
 
 // ============================================================================
@@ -516,6 +518,16 @@ priv fn pm_cli_split_flag_eq(arg: str) -> (str, Option<str>) {
 // 2. `argv[0]` Detection & Subcommand Dispatch Precedence
 // ============================================================================
 
+pub fn pm_is_node_argv0(argv0: str) -> bool {
+    let base = pm_cli_to_lower(pm_cli_basename(argv0))
+    let clean = if pm_cli_ends_with(base, ".exe") || pm_cli_ends_with(base, ".cmd") {
+        pm_cli_slice(base, 0, base.len() - 4)
+    } else {
+        base
+    }
+    clean == "node" || clean == "nodejs"
+}
+
 pub fn pm_detect_invoke_mode(argv0: str) -> PmInvokeMode {
     let base = pm_cli_to_lower(pm_cli_basename(argv0))
     let clean = if pm_cli_ends_with(base, ".exe") {
@@ -572,6 +584,7 @@ priv fn pm_cli_is_prefix_flag_no_val(tok: str) -> bool {
         || tok == "-w" || tok == "--workspace-root"
         || tok == "-s" || tok == "--silent"
         || tok == "-q" || tok == "--quiet"
+        || tok == "--aorta" || tok == "--no-aorta"
         || tok == "--parallel" || tok == "--stream"
         || tok == "--frozen-lockfile" || tok == "--no-frozen-lockfile"
         || tok == "--prefer-frozen-lockfile" || tok == "--lockfile-only"
@@ -622,18 +635,29 @@ pub fn pm_cli_should_dispatch_aorta(args: [str], cwd: str) -> Option<(PmInvokeMo
     }
 
     // 2. Leading flag: only dispatch if prefix PM/workspace flags lead directly to a built-in PM command
+    //    (or a package.json script shorthand when `--aorta` / `--no-aorta` is explicitly given).
     if first.len() > 0 && first.byte(0) == '-' {
         let idx: u64 = 0
+        let saw_aorta_flag = false
+        let probe_dir = cwd.clone()
         while idx < args.len {
             let tok = args[idx]
             if tok == "--" {
                 return .None
             }
             if pm_cli_is_prefix_flag_with_val(tok) {
+                if (tok == "-C" || tok == "--dir") && idx + 1 < args.len {
+                    probe_dir = args[idx + 1].clone()
+                }
                 idx += 2
                 continue
             }
             if pm_cli_is_prefix_flag_no_val(tok) {
+                if tok == "--aorta" || tok == "--no-aorta" {
+                    saw_aorta_flag = true
+                } else if pm_cli_starts_with(tok, "--dir=") {
+                    probe_dir = pm_cli_slice(tok, 6, tok.len())
+                }
                 idx += 1
                 continue
             }
@@ -656,6 +680,25 @@ pub fn pm_cli_should_dispatch_aorta(args: [str], cwd: str) -> Option<(PmInvokeMo
                     forwarded.push(args[k].clone())
                 }
                 return .Some((PmInvokeMode.Aorta, forwarded))
+            }
+            if saw_aorta_flag && !pm_cli_contains_path_sep(tok) && !pm_cli_has_runtime_ext(tok) {
+                let probe_path = if probe_dir == "." { tok.clone() } else { pm_cli_path_join(probe_dir, tok) }
+                if !(std.sys.Fs.exists(probe_path) ?? false) {
+                    let pkg_json = if probe_dir == "." { "package.json" } else { pm_cli_path_join(probe_dir, "package.json") }
+                    if (std.sys.Fs.exists(pkg_json) ?? false) {
+                        if pm_manifest_read_script_fast(probe_dir, tok) is .Ok(.Some(_)) {
+                            let forwarded: Vec<str> = []
+                            for k in 0..idx {
+                                forwarded.push(args[k].clone())
+                            }
+                            forwarded.push("run")
+                            for k in idx..args.len {
+                                forwarded.push(args[k].clone())
+                            }
+                            return .Some((PmInvokeMode.Aorta, forwarded))
+                        }
+                    }
+                }
             }
             return .None
         }
@@ -758,6 +801,7 @@ priv fn pm_cli_default_invocation(mode: PmInvokeMode) -> PmCliInvocation {
         output_path: .None,
         dry_run: false,
         remove_old: false,
+        force_aorta: .None,
     }
 }
 
@@ -1230,6 +1274,14 @@ priv fn pm_cli_apply_common_flag(
     }
     if flag == "--remove-old" || flag == "--delete-old" {
         inv.remove_old = true
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--aorta" {
+        inv.force_aorta = .Some(true)
+        return .Ok(.Some(1u64))
+    }
+    if flag == "--no-aorta" {
+        inv.force_aorta = .Some(false)
         return .Ok(.Some(1u64))
     }
 
@@ -1766,11 +1818,536 @@ pub fn pm_filter_workspace(manifests: [Manifest], selectors: [FilterSelector]) -
 }
 
 // ============================================================================
-// 5. Fast Script & Binary Execution (`pm_exec_script`, `pm_exec_bin`)
+// 5. Force-Runtime Shim, Shebang Fast Path, and Script/Binary Execution
 // ============================================================================
 
-priv fn pm_cli_build_path_env(pkg_dir: str, workspace_root: str, old_path: str) -> str needs { std.sys.Fs } {
+priv fn pm_cli_path_sep() -> u8 {
+    if std.os.windows() { ';' } else { ':' }
+}
+
+priv fn pm_cli_home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "/tmp")
+}
+
+priv fn pm_cli_current_exe() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let raw_opt: Option<str> = try std.sys.Process.self_path()
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let resolved = std.sys.Fs.resolve(raw) ?? raw.clone()
+    .Some(resolved)
+}
+
+// Formats a Windows `node.cmd` fallback wrapper for `exe_path`, rejecting `"`, `\r`, `\n`, `\0`
+// and safely escaping `%` -> `%%` with `DisableDelayedExpansion` for `!`.
+pub fn pm_format_windows_node_cmd(exe_path: str) -> Result<str, PmError> {
+    if exe_path.len() == 0u64 {
+        return .Err(PmError.new(.InvalidArg, "ERR_PM_SHIM_PATH", "empty executable path for node.cmd shim"))
+    }
+    let escaped = std.bytes.Bytes.with_capacity(exe_path.len() + 8u64)
+    for i in 0..exe_path.len() {
+        let c = exe_path.byte(i)
+        if c == '"' || c == '\r' || c == '\n' || c == 0u8 {
+            return .Err(PmError.new(.InvalidArg, "ERR_PM_SHIM_PATH", "illegal character in executable path for node.cmd shim"))
+        }
+        if c == '%' {
+            escaped.push_byte('%')
+            escaped.push_byte('%')
+        } else {
+            escaped.push_byte(c)
+        }
+    }
+    .Ok("@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"${escaped.into_str_lossy()}\" %*\r\n")
+}
+
+@overflow(wrap)
+priv fn pm_cli_shim_key(exe_path: str, is_windows: bool, win_ver_tag: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(exe_path.len() + win_ver_tag.len() + 12u64)
+    buf.push_str(if is_windows { "win" } else { "posix" })
+    buf.push_byte(0u8)
+    buf.push_str(exe_path)
+    if win_ver_tag.len() > 0u64 {
+        buf.push_byte(0u8)
+        buf.push_str(win_ver_tag)
+    }
+    pm_cli_u64_to_hex16(std.hash.wyhash(buf.view_of(), PM_CLI_SHIM_SEED))
+}
+
+priv fn pm_cli_win_exe_ver_tag(exe_path: str) -> (str, Option<u64>) needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe_path))
+    match st_opt {
+        .Some(st) => {
+            if st.kind == std.sys.FileKind.File {
+                ("${st.len}:${st.modified.ns}", .Some(st.len))
+            } else {
+                ("", .None)
+            }
+        },
+        .None => ("", .None),
+    }
+}
+
+priv fn pm_cli_link_or_copy_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))) is .Ok(_) {
+        return true
+    }
+    let copts = std.sys.CopyOptions {
+        overwrite: std.sys.CopyOverwrite.Replace,
+        mode: std.sys.CopyMode.Preserve,
+    }
+    (try std.sys.Fs.copy_file_with(src, dst, copts)) is .Ok(_)
+}
+
+priv fn pm_cli_verify_shim_dir(
+    final_dir: str,
+    exe_path: str,
+    is_windows: bool,
+    exe_size_opt: Option<u64>,
+) -> bool needs { std.sys.Fs } {
+    if is_windows {
+        if exe_size_opt is .Some(expected_sz) {
+            let exe_shim = pm_cli_path_join(final_dir, "node.exe")
+            let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(exe_shim))
+            if st_opt is .Some(st) && st.kind == std.sys.FileKind.File && st.len == expected_sz {
+                return true
+            }
+        }
+        let cmd_path = pm_cli_path_join(final_dir, "node.cmd")
+        if pm_format_windows_node_cmd(exe_path) is .Ok(expected) {
+            let txt_opt: Option<str> = try std.sys.Fs.read_text(cmd_path)
+            if txt_opt is .Some(t) && t == expected {
+                return exe_size_opt is .None
+            }
+        }
+        return false
+    }
+    let link_path = pm_cli_path_join(final_dir, "node")
+    let existing: Option<str> = try std.sys.Fs.read_link(link_path)
+    match existing {
+        .Some(t) => t == exe_path,
+        .None => false,
+    }
+}
+
+pub fn pm_shim_node_exe_path(shim_dir: str, is_windows: bool) -> str needs { std.sys.Fs } {
+    if is_windows {
+        let exe_p = pm_cli_path_join(shim_dir, "node.exe")
+        if (std.sys.Fs.exists(exe_p) ?? false) {
+            return exe_p
+        }
+        return pm_cli_path_join(shim_dir, "node.cmd")
+    }
+    pm_cli_path_join(shim_dir, "node")
+}
+
+// Materializes a concurrency-safe, content/path-keyed `node` shim directory under
+// `<cache_dir>/shims/<key>/` via exclusive staging directory + atomic rename.
+// - POSIX: `node` symlink to resolved `exe_path`.
+// - Windows: `node.exe` hardlink/copy of `exe_path` (so both CreateProcessW and cmd.exe resolve
+//   `node.exe` with `argv[0]=node.exe`), falling back to `node.cmd` only if `exe_path` cannot be linked/copied.
+pub fn pm_ensure_node_shim_dir_for(
+    cache_dir: str,
+    exe_path: str,
+    is_windows: bool,
+) -> Result<str, PmError> needs { std.sys.Fs, std.sys.Process } {
+    if exe_path.len() == 0u64 {
+        return .Err(PmError.new(.Io, "ERR_PM_SHIM_EXE", "cannot determine current aorta executable path"))
+    }
+    let (win_ver_tag, exe_size_opt): (str, Option<u64>) = if is_windows {
+        pm_cli_win_exe_ver_tag(exe_path)
+    } else {
+        ("", .None)
+    }
+    let shims_root = pm_cli_path_join(cache_dir, "shims")
+    let key_hex = pm_cli_shim_key(exe_path, is_windows, win_ver_tag)
+    let final_dir = pm_cli_path_join(shims_root, key_hex)
+
+    // Fast path: 1 syscall on warm runs.
+    if pm_cli_verify_shim_dir(final_dir, exe_path, is_windows, exe_size_opt) {
+        return .Ok(final_dir)
+    }
+
+    let _ = try std.sys.Fs.make_dir_all(shims_root)
+
+    // Claim an exclusive staging directory (pid + retry counter handles both multi-process and multi-thread races).
+    let pid = std.sys.Process.pid()
+    let tmp_dir = ""
+    for attempt in 0..64u64 {
+        let cand = pm_cli_path_join(shims_root, ".tmp-${key_hex}-${pid}-${attempt}")
+        if (try std.sys.Fs.create_dir_mode(cand, 0o755u32)) is .Ok(_) {
+            tmp_dir = cand
+            break
+        }
+    }
+    if tmp_dir.len() == 0u64 {
+        return .Err(PmError.new(.Io, "ERR_PM_SHIM_TMP", "failed to create staging directory for node shim"))
+    }
+
+    let populate_res: Result<(), PmError> = if is_windows {
+        let exe_dst = pm_cli_path_join(tmp_dir, "node.exe")
+        if exe_size_opt is .Some(_) && pm_cli_link_or_copy_file(exe_path, exe_dst) {
+            .Ok(())
+        } else {
+            match pm_format_windows_node_cmd(exe_path) {
+                .Ok(cmd_body) => {
+                    let cmd_path = pm_cli_path_join(tmp_dir, "node.cmd")
+                    if (try std.sys.Fs.write_atomic(cmd_path, std.bytes.of_str(cmd_body).view_of())) is .Ok(_) {
+                        .Ok(())
+                    } else {
+                        .Err(PmError.new(.Io, "ERR_PM_SHIM_WRITE", "failed to create node.cmd shim in '${tmp_dir}'"))
+                    }
+                },
+                .Err(e) => .Err(e),
+            }
+        }
+    } else {
+        let link_path = pm_cli_path_join(tmp_dir, "node")
+        if (try std.sys.Fs.symlink(exe_path, link_path)) is .Ok(_) {
+            .Ok(())
+        } else {
+            .Err(PmError.new(.Io, "ERR_PM_SHIM_WRITE", "failed to create node shim in '${tmp_dir}'"))
+        }
+    }
+    if populate_res is .Err(e) {
+        let _ = try std.sys.Fs.remove_tree(tmp_dir)
+        return .Err(e)
+    }
+
+    // Atomically publish `<shims_root>/<key>`
+    if (try std.sys.Fs.rename(tmp_dir, final_dir)) is .Ok(_) {
+        return .Ok(final_dir)
+    }
+
+    // Another concurrent invocation won the race or `final_dir` already existed: always clean up `tmp_dir`.
+    let _ = try std.sys.Fs.remove_tree(tmp_dir)
+
+    if pm_cli_verify_shim_dir(final_dir, exe_path, is_windows, exe_size_opt) {
+        return .Ok(final_dir)
+    }
+
+    // Self-heal if `final_dir` exists with stale/missing content (using unique temp file + atomic rename).
+    if is_windows {
+        if exe_size_opt is .Some(_) {
+            for attempt in 0..64u64 {
+                let tmp_exe = pm_cli_path_join(final_dir, ".node.exe.tmp-${pid}-${attempt}")
+                if (std.sys.Fs.exists(tmp_exe) ?? false) {
+                    continue
+                }
+                if pm_cli_link_or_copy_file(exe_path, tmp_exe) {
+                    let exe_dst = pm_cli_path_join(final_dir, "node.exe")
+                    if (try std.sys.Fs.rename(tmp_exe, exe_dst)) is .Ok(_) {
+                        return .Ok(final_dir)
+                    }
+                    let _ = try std.sys.Fs.remove(tmp_exe)
+                    break
+                }
+                let _ = try std.sys.Fs.remove(tmp_exe)
+            }
+            if pm_cli_verify_shim_dir(final_dir, exe_path, true, exe_size_opt) {
+                return .Ok(final_dir)
+            }
+        } else {
+            if pm_format_windows_node_cmd(exe_path) is .Ok(cmd_body) {
+                let cmd_path = pm_cli_path_join(final_dir, "node.cmd")
+                if (try std.sys.Fs.write_atomic(cmd_path, std.bytes.of_str(cmd_body).view_of())) is .Ok(_) {
+                    return .Ok(final_dir)
+                }
+            }
+        }
+    } else {
+        for attempt in 0..64u64 {
+            let tmp_link = pm_cli_path_join(final_dir, ".node.tmp-${pid}-${attempt}")
+            if (try std.sys.Fs.symlink(exe_path, tmp_link)) is .Ok(_) {
+                let link_path = pm_cli_path_join(final_dir, "node")
+                if (try std.sys.Fs.rename(tmp_link, link_path)) is .Ok(_) {
+                    return .Ok(final_dir)
+                }
+                let _ = try std.sys.Fs.remove(tmp_link)
+                break
+            }
+        }
+        if pm_cli_verify_shim_dir(final_dir, exe_path, false, .None) {
+            return .Ok(final_dir)
+        }
+    }
+
+    .Err(PmError.new(.Io, "ERR_PM_SHIM_PUBLISH", "failed to publish node shim at '${final_dir}'"))
+}
+
+pub fn pm_ensure_node_shim_dir(cache_dir: str) -> Result<str, PmError> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(exe_path) = pm_cli_current_exe() else {
+        return .Err(PmError.new(.Io, "ERR_PM_SHIM_EXE", "cannot determine current aorta executable path"))
+    }
+    pm_ensure_node_shim_dir_for(cache_dir, exe_path, std.os.windows())
+}
+
+// Prepares `(shim_dir, shim_node_exe, strip_cache_dir)` consistently across all execution paths,
+// propagating shim creation errors when `force_aorta` is active.
+pub fn pm_cli_prepare_runtime_shim(
+    force_aorta: bool,
+    explicit_disable: bool,
+    cache_dir: str,
+) -> Result<(Option<str>, Option<str>, Option<str>), PmError> needs { std.sys.Fs, std.sys.Process } {
+    if force_aorta {
+        let sd = match pm_ensure_node_shim_dir(cache_dir) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let node_exe = pm_shim_node_exe_path(sd, std.os.windows())
+        return .Ok((.Some(sd), .Some(node_exe), .None))
+    }
+    if explicit_disable {
+        return .Ok((.None, .None, .Some(cache_dir.clone())))
+    }
+    .Ok((.None, .None, .None))
+}
+
+// Parses a `#!` line and returns extra node flags if it safely targets `node`
+// (`#!/usr/bin/env node`, `#!/usr/bin/env -S node ...`, or `#!/usr/bin/node ...`).
+// Returns `.None` for non-node shebangs or complex/quoted/commented `env` invocations (which fall back to PATH shim).
+pub fn pm_parse_node_shebang_line(first_line: str) -> Option<Vec<str>> {
+    let line = first_line.clone()
+    while line.len() > 0u64 && (line.byte(line.len() - 1u64) == '\r' || line.byte(line.len() - 1u64) == '\n') {
+        line = pm_cli_slice(line, 0u64, line.len() - 1u64)
+    }
+    if !pm_cli_starts_with(line, "#!") {
+        return .None
+    }
+    let body = pm_cli_trim(pm_cli_slice(line, 2u64, line.len()))
+    if body.len() == 0u64 {
+        return .None
+    }
+    // Reject quotes, `#` comments (meaningful in `env -S`), or shell metacharacters so complex lines fall back safely.
+    for i in 0..body.len() {
+        let c = body.byte(i)
+        if c == '\'' || c == '"' || c == '`' || c == '$' || c == '\\' || c == ';' || c == '|' || c == '&' || c == '#' {
+            return .None
+        }
+    }
+
+    let toks: Vec<str> = []
+    let n = body.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (body.byte(i) == ' ' || body.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && body.byte(i) != ' ' && body.byte(i) != '\t' {
+            i += 1u64
+        }
+        toks.push(pm_cli_slice(body, start, i))
+    }
+    if toks.len() == 0u64 {
+        return .None
+    }
+
+    let interp = toks[0]
+    let interp_base = pm_cli_basename(interp)
+
+    // Direct `#!/usr/bin/node` (or `/usr/local/bin/node`, `/opt/homebrew/bin/node`, etc.)
+    if interp_base == "node" && pm_cli_contains_path_sep(interp) {
+        let flags: Vec<str> = []
+        for k in 1..toks.len() {
+            flags.push(toks[k].clone())
+        }
+        return .Some(flags)
+    }
+
+    // `#!/usr/bin/env node ...` or `#!/usr/bin/env -S node ...`
+    if interp == "/usr/bin/env" || interp == "/bin/env" {
+        if toks.len() < 2u64 {
+            return .None
+        }
+        if toks[1] == "node" {
+            let flags: Vec<str> = []
+            for k in 2..toks.len() {
+                flags.push(toks[k].clone())
+            }
+            return .Some(flags)
+        }
+        if toks[1] == "-S" && toks.len() >= 3u64 && toks[2] == "node" {
+            let flags: Vec<str> = []
+            for k in 3..toks.len() {
+                flags.push(toks[k].clone())
+            }
+            return .Some(flags)
+        }
+    }
+
+    .None
+}
+
+// Reads up to 512 bytes of `file_path` to check for a direct-executable `node` shebang.
+// Rejects truncated `>= 512B` shebang lines without a newline so long shebangs fall back safely.
+pub fn pm_detect_file_node_shebang(file_path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if file_path.len() == 0u64 {
+        return .None
+    }
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file_path))
+    if st_opt is .Some(st) {
+        if st.kind != std.sys.FileKind.File {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let fd_opt: Option<std.os.Fd> = try std.sys.Fs.open(file_path, std.sys.OpenHow.Read)
+    let .Some(fd) = fd_opt else {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    let _ = try std.sys.Fs.read_some_max(fd, mut buf, 512u64)
+    let _ = try std.sys.Fs.close(move fd)
+
+    let raw = buf.view_of()
+    if raw.len < 2u64 || raw[0u64] != '#' || raw[1u64] != '!' {
+        return .None
+    }
+    let end: u64 = 0u64
+    let saw_nl = false
+    while end < raw.len {
+        if raw[end] == '\n' {
+            saw_nl = true
+            break
+        }
+        end += 1u64
+    }
+    if !saw_nl && raw.len >= 512u64 {
+        return .None
+    }
+    let line_bytes = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        line_bytes.push_byte(raw[i])
+    }
+    let line_opt: Option<str> = try std.text.from_utf8_slice(line_bytes.view_of())
+    let .Some(line) = line_opt else {
+        return .None
+    }
+    pm_parse_node_shebang_line(line)
+}
+
+pub fn pm_cli_ensure_safe_script_path(p: str) -> str {
+    if p.len() > 0u64 && p.byte(0) == '-' {
+        return "./${p}"
+    }
+    if pm_cli_contains_path_sep(p) {
+        p.clone()
+    } else {
+        "./${p}"
+    }
+}
+
+priv fn pm_cli_rewrite_shebang_argv_str(
+    bin_path: str,
+    orig_args: [str],
+    shim_node_exe: str,
+) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Some(flags) = pm_detect_file_node_shebang(bin_path) else {
+        return .None
+    }
+    let out: Vec<str> = [shim_node_exe.clone()]
+    for fi in 0..flags.len() {
+        out.push(flags[fi].clone())
+    }
+    out.push(pm_cli_ensure_safe_script_path(bin_path))
+    for ai in 0..orig_args.len {
+        out.push(orig_args[ai].clone())
+    }
+    .Some(out)
+}
+
+priv fn pm_cli_rewrite_shebang_argv_bytes(
+    bin_path: str,
+    orig_args: [str],
+    shim_node_exe: str,
+) -> Option<Vec<std.bytes.Bytes>> needs { std.sys.Fs } {
+    let .Some(str_argv) = pm_cli_rewrite_shebang_argv_str(bin_path, orig_args, shim_node_exe) else {
+        return .None
+    }
+    let out: Vec<std.bytes.Bytes> = []
+    for i in 0..str_argv.len() {
+        out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(str_argv[i])))
+    }
+    .Some(out)
+}
+
+priv fn pm_cli_norm_path_for_cmp(p: str, case_insensitive: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(p.len())
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c == '\\' {
+            b.push_byte('/')
+        } else if case_insensitive && c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let s = b.into_str_lossy()
+    let hi = s.len()
+    while hi > 1u64 && s.byte(hi - 1u64) == '/' {
+        hi -= 1u64
+    }
+    pm_cli_slice(s, 0u64, hi)
+}
+
+pub fn pm_cli_strip_shim_from_path_with_sep(path_env: str, cache_dir: str, sep: u8) -> str {
+    if path_env.len() == 0u64 || cache_dir.len() == 0u64 {
+        return path_env.clone()
+    }
+    let is_win_cmp = (sep == ';') || std.os.windows()
+    let shims_root = pm_cli_norm_path_for_cmp(pm_cli_path_join(cache_dir, "shims"), is_win_cmp)
+    let pfx_slash = "${shims_root}/"
+    let out = std.bytes.Bytes.with_capacity(path_env.len())
+    let n = path_env.len()
+    let start: u64 = 0u64
+    let wrote_any = false
+    while start <= n {
+        let end = start
+        while end < n && path_env.byte(end) != sep {
+            end += 1u64
+        }
+        let ent = pm_cli_slice(path_env, start, end)
+        let norm_ent = pm_cli_norm_path_for_cmp(ent, is_win_cmp)
+        let is_shim = norm_ent == shims_root || pm_cli_starts_with(norm_ent, pfx_slash)
+        if !is_shim {
+            if wrote_any {
+                out.push_byte(sep)
+            }
+            out.push_str(ent)
+            wrote_any = true
+        }
+        if end >= n { break }
+        start = end + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn pm_cli_build_path_env_ext(
+    pkg_dir: str,
+    workspace_root: str,
+    old_path: str,
+    shim_dir: Option<str>,
+    strip_cache_dir: Option<str>,
+    extra_bin_dir: Option<str>,
+) -> str needs { std.sys.Fs } {
+    let sep = pm_cli_path_sep()
+    let base_path = match strip_cache_dir {
+        .Some(cd) => pm_cli_strip_shim_from_path_with_sep(old_path, cd, sep),
+        .None => old_path.clone(),
+    }
     let prefixes: Vec<str> = []
+    if shim_dir is .Some(sd) && sd.len() > 0u64 {
+        pm_cli_vec_push_unique_str(mut prefixes, sd)
+    }
+    if extra_bin_dir is .Some(eb) && eb.len() > 0u64 {
+        pm_cli_vec_push_unique_str(mut prefixes, eb)
+    }
     let cur = pkg_dir.clone()
     let depth: u64 = 0
     while depth < 32u64 {
@@ -1797,15 +2374,125 @@ priv fn pm_cli_build_path_env(pkg_dir: str, workspace_root: str, old_path: str) 
         }
     }
     if prefixes.len() == 0 {
-        return old_path.clone()
+        return base_path
     }
-    let out = std.bytes.Bytes.with_capacity(old_path.len() + prefixes.len() * 64u64)
+    let out = std.bytes.Bytes.with_capacity(base_path.len() + prefixes.len() * 64u64)
     for i in 0..prefixes.len() {
         out.push_str(prefixes[i])
-        out.push_byte(':')
+        out.push_byte(sep)
     }
-    out.push_str(old_path)
+    out.push_str(base_path)
     out.into_str_lossy()
+}
+
+priv fn pm_cli_build_path_env_with_shim(
+    pkg_dir: str,
+    workspace_root: str,
+    old_path: str,
+    shim_dir: Option<str>,
+    strip_cache_dir: Option<str>,
+) -> str needs { std.sys.Fs } {
+    pm_cli_build_path_env_ext(pkg_dir, workspace_root, old_path, shim_dir, strip_cache_dir, .None)
+}
+
+priv fn pm_cli_build_path_env(pkg_dir: str, workspace_root: str, old_path: str) -> str needs { std.sys.Fs } {
+    pm_cli_build_path_env_ext(pkg_dir, workspace_root, old_path, .None, .None, .None)
+}
+
+// Fast runtime-mode resolver for `run` and `exec` without full workspace/manifest loading.
+// Precedence via `pm_resolve_force_runtime`: CLI flag (`--aorta` / `--no-aorta`) > `--config.runtime` > `AORTA_FORCE_RUNTIME` > `npm_config_runtime` > `.npmrc`/`config.ini` > default (off).
+// Returns `(force_aorta, cache_dir, explicit_disable)`.
+priv fn pm_cli_resolve_force_aorta_fast(
+    inv: PmCliInvocation,
+    dir: str,
+    ws_root: str,
+) -> (bool, str, bool) needs { std.sys.Fs, std.sys.Env } {
+    let home = pm_cli_home_dir()
+    let default_cache = pm_cli_path_join(home, ".aorta/cache")
+    let cache_dir = match inv.cache_dir_override {
+        .Some(c) => c.clone(),
+        .None => match std.sys.Env.var("AORTA_CACHE_DIR") {
+            .Some(c) => if c.len() > 0u64 { c } else { default_cache.clone() },
+            .None => default_cache.clone(),
+        },
+    }
+
+    let cfg_override_rt: Option<PmRuntimeMode> = .None
+    for i in 0..inv.config_overrides.len() {
+        let (kr, vr) = inv.config_overrides[i]
+        let k = pm_cli_to_lower(kr)
+        if k == "runtime" || k == "force-runtime" {
+            if pm_cfg_parse_runtime(vr) is .Some(rt) {
+                cfg_override_rt = .Some(rt)
+            }
+        } else if k == "cache-dir" && vr.len() > 0u64 && inv.cache_dir_override is .None {
+            cache_dir = vr.clone()
+        }
+    }
+
+    let cli_effective: Option<bool> = match inv.force_aorta {
+        .Some(fa) => .Some(fa),
+        .None => match cfg_override_rt {
+            .Some(rt) => .Some(rt == PmRuntimeMode.Aorta),
+            .None => .None,
+        },
+    }
+    let env_raw = std.sys.Env.var("AORTA_FORCE_RUNTIME")
+    let env_parsed: Option<bool> = match env_raw {
+        .Some(ev) => pm_cfg_parse_force_runtime_env(ev),
+        .None => .None,
+    }
+
+    // Fast short-circuit: if CLI flag or `AORTA_FORCE_RUNTIME` already decides, skip disk reads.
+    if cli_effective is .Some(_) || env_parsed is .Some(_) {
+        let active = pm_resolve_force_runtime(cli_effective, env_raw, PmRuntimeMode.Default)
+        return (active, cache_dir, !active)
+    }
+
+    // `npm_config_runtime` / `NPM_CONFIG_RUNTIME` env var
+    let npm_rt_env: Option<str> = match std.sys.Env.var("npm_config_runtime") {
+        .Some(v) => .Some(v),
+        .None => std.sys.Env.var("NPM_CONFIG_RUNTIME"),
+    }
+    if npm_rt_env is .Some(nv) {
+        if pm_cfg_parse_runtime(nv) is .Some(rt) {
+            let active = pm_resolve_force_runtime(.None, .None, rt)
+            return (active, cache_dir, false)
+        }
+    }
+
+    // Lightweight config file scan matching `pm_config_load` precedence.
+    let rc_paths: Vec<str> = [
+        "/etc/npmrc",
+        pm_cli_path_join(home, ".npmrc"),
+        pm_cli_path_join(home, ".config/aorta/config.ini"),
+        pm_cli_path_join(ws_root, ".npmrc"),
+    ]
+    if dir != ws_root {
+        rc_paths.push(pm_cli_path_join(dir, ".npmrc"))
+    }
+    let resolved_rt = PmRuntimeMode.Default
+    let env_vars: Vec<(str, str)> = []
+    for ri in 0..rc_paths.len() {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(rc_paths[ri])
+        if txt_opt is .Some(txt) {
+            let pairs = pm_config_parse_npmrc(txt, env_vars.view_of())
+            for pi in 0..pairs.len() {
+                let (pk, pv) = pairs[pi]
+                let lk = pm_cli_to_lower(pk)
+                if lk == "runtime" || lk == "force-runtime" {
+                    if pm_cfg_parse_runtime(pv) is .Some(rt) {
+                        resolved_rt = rt
+                    }
+                } else if (lk == "cache-dir" || lk == "cachedir") && pv.len() > 0u64 && inv.cache_dir_override is .None {
+                    if std.sys.Env.var("AORTA_CACHE_DIR") is .None {
+                        cache_dir = pv.clone()
+                    }
+                }
+            }
+        }
+    }
+    (pm_resolve_force_runtime(.None, .None, resolved_rt), cache_dir, false)
 }
 
 priv fn pm_cli_exit_to_u8(ex: std.sys.Exit) -> u8 {
@@ -1874,7 +2561,7 @@ priv fn pm_cli_try_parse_simple_cmd(cmd: str) -> Option<Vec<str>> {
                 i += 1u64
                 while i < n && cmd.byte(i) != '"' {
                     let dc = cmd.byte(i)
-                    if dc == '$' || dc == '`' || dc == '\\' {
+                    if dc == '$' || dc == '`' || dc == '\\' || (std.os.windows() && dc == '%') {
                         return .None
                     }
                     tok.push_byte(dc)
@@ -1883,11 +2570,12 @@ priv fn pm_cli_try_parse_simple_cmd(cmd: str) -> Option<Vec<str>> {
                 if i >= n { return .None }
                 i += 1u64
             } else {
-                // Any shell metacharacter or env assignment (`FOO=1 cmd`) falls back to `/bin/sh -c`
+                // Any shell metacharacter or env assignment (`FOO=1 cmd`) falls back to `/bin/sh -c` / `cmd.exe /C`
                 if c == '|' || c == '&' || c == ';' || c == '<' || c == '>' || c == '$'
                     || c == '`' || c == '*' || c == '?' || c == '(' || c == ')' || c == '{'
                     || c == '}' || c == '\\' || c == '\n' || c == '\r' || c == '~'
                     || c == '#' || c == '[' || c == ']' || c == '!'
+                    || (std.os.windows() && (c == '%' || c == '^'))
                 {
                     return .None
                 }
@@ -1912,27 +2600,76 @@ priv fn pm_cli_try_parse_simple_cmd(cmd: str) -> Option<Vec<str>> {
     .Some(argv)
 }
 
-priv fn pm_cli_resolve_on_path(prog: str, path_env: str) -> Option<str> needs { std.sys.Fs } {
+priv fn pm_cli_is_exec_candidate(cand: str, is_win: bool, allow_shebang_no_ext: bool) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))
+    let .Some(st) = st_opt else {
+        return false
+    }
+    if st.kind != std.sys.FileKind.File {
+        return false
+    }
+    if !is_win {
+        return (st.mode & 0o111u16) != 0u16
+    }
+    if pm_cli_ends_with(pm_cli_to_lower(cand), ".exe") {
+        return true
+    }
+    allow_shebang_no_ext && (pm_detect_file_node_shebang(cand) is .Some(_))
+}
+
+priv fn pm_cli_resolve_on_path(
+    prog: str,
+    path_env: str,
+    base_dir: str,
+    allow_shebang_no_ext: bool,
+) -> Option<str> needs { std.sys.Fs } {
     if prog.len() == 0u64 { return .None }
+    let is_win = std.os.windows()
     if pm_cli_contains_path_sep(prog) {
-        if (std.sys.Fs.exists(prog) ?? false) {
-            return .Some(prog.clone())
+        let cand = if pm_cli_is_abs_path(prog) {
+            prog.clone()
+        } else {
+            let rel = prog.clone()
+            while pm_cli_starts_with(rel, "./") || (is_win && pm_cli_starts_with(rel, ".\\")) {
+                rel = pm_cli_slice(rel, 2u64, rel.len())
+            }
+            pm_cli_path_join(base_dir, rel)
+        }
+        if pm_cli_is_exec_candidate(cand, is_win, allow_shebang_no_ext) {
+            return .Some(cand)
+        }
+        if is_win && !pm_cli_ends_with(pm_cli_to_lower(cand), ".exe") {
+            let exe_cand = "${cand}.exe"
+            if pm_cli_is_exec_candidate(exe_cand, true, false) {
+                return .Some(exe_cand)
+            }
         }
         return .None
     }
+    let sep = pm_cli_path_sep()
     let n = path_env.len()
     let start: u64 = 0u64
     while start <= n {
         let end = start
-        while end < n && path_env.byte(end) != ':' {
+        while end < n && path_env.byte(end) != sep {
             end += 1u64
         }
         if end > start {
-            let dir = pm_cli_slice(path_env, start, end)
+            let dir_raw = pm_cli_slice(path_env, start, end)
+            let dir = if pm_cli_is_abs_path(dir_raw) {
+                dir_raw
+            } else {
+                pm_cli_path_join(base_dir, dir_raw)
+            }
             let cand = pm_cli_path_join(dir, prog)
-            let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))
-            if st_opt is .Some(st) && st.kind == std.sys.FileKind.File && (st.mode & 0o111u16) != 0u16 {
+            if pm_cli_is_exec_candidate(cand, is_win, allow_shebang_no_ext) {
                 return .Some(cand)
+            }
+            if is_win && !pm_cli_ends_with(pm_cli_to_lower(cand), ".exe") {
+                let exe_cand = "${cand}.exe"
+                if pm_cli_is_exec_candidate(exe_cand, true, false) {
+                    return .Some(exe_cand)
+                }
             }
         }
         if end >= n { break }
@@ -1941,7 +2678,7 @@ priv fn pm_cli_resolve_on_path(prog: str, path_env: str) -> Option<str> needs { 
     .None
 }
 
-pub fn pm_exec_script(
+pub fn pm_exec_script_with_runtime_ext(
     pkg_dir: str,
     workspace_root: str,
     script_name: str,
@@ -1949,21 +2686,57 @@ pub fn pm_exec_script(
     extra_args: [str],
     pkg_name: str,
     pkg_version: str,
+    force_aorta: bool,
+    shim_dir: Option<str>,
+    shim_node_exe: Option<str>,
+    strip_cache_dir: Option<str>,
+    extra_bin_dir: Option<str>,
 ) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let full_cmd = pm_cli_append_extra_args(script_cmd, extra_args)
     let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
-    let new_path = pm_cli_build_path_env(pkg_dir, workspace_root, old_path)
+    let new_path = pm_cli_build_path_env_ext(pkg_dir, workspace_root, old_path, shim_dir, strip_cache_dir, extra_bin_dir)
     let init_cwd = std.sys.Env.var("INIT_CWD") ?? pkg_dir.clone()
 
     let argv: Vec<std.bytes.Bytes> = []
     let used_direct = false
     if pm_cli_try_parse_simple_cmd(full_cmd) is .Some(simple_argv) {
-        if pm_cli_resolve_on_path(simple_argv[0], new_path) is .Some(bin_path) {
-            argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(bin_path)))
-            for ai in 1..simple_argv.len() {
-                argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(simple_argv[ai])))
+        let rest_args: Vec<str> = []
+        for ai in 1..simple_argv.len() {
+            rest_args.push(simple_argv[ai].clone())
+        }
+        if force_aorta && pm_is_node_argv0(simple_argv[0]) && !pm_cli_contains_path_sep(simple_argv[0]) {
+            if shim_node_exe is .Some(node_exe) {
+                if !std.os.windows() || pm_cli_ends_with(pm_cli_to_lower(node_exe), ".exe") {
+                    argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(node_exe)))
+                    for ai in 0..rest_args.len() {
+                        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(rest_args[ai])))
+                    }
+                    used_direct = true
+                }
             }
-            used_direct = true
+        }
+        if !used_direct {
+            if pm_cli_resolve_on_path(simple_argv[0], new_path, pkg_dir, force_aorta) is .Some(bin_path) {
+                if force_aorta {
+                    if shim_node_exe is .Some(node_exe) {
+                        if !std.os.windows() || pm_cli_ends_with(pm_cli_to_lower(node_exe), ".exe") {
+                            if pm_cli_rewrite_shebang_argv_bytes(bin_path, rest_args.view_of(), node_exe) is .Some(rewritten) {
+                                argv = move rewritten
+                                used_direct = true
+                            }
+                        }
+                    }
+                }
+                if !used_direct {
+                    if !std.os.windows() || pm_cli_ends_with(pm_cli_to_lower(bin_path), ".exe") {
+                        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(bin_path)))
+                        for ai in 0..rest_args.len() {
+                            argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(rest_args[ai])))
+                        }
+                        used_direct = true
+                    }
+                }
+            }
         }
     }
     if !used_direct {
@@ -2015,16 +2788,81 @@ pub fn pm_exec_script(
     }
 }
 
-priv fn pm_cli_resolve_local_bin(cwd: str, workspace_root: str, bin_name: str) -> Option<str> needs { std.sys.Fs } {
+pub fn pm_exec_script_with_runtime(
+    pkg_dir: str,
+    workspace_root: str,
+    script_name: str,
+    script_cmd: str,
+    extra_args: [str],
+    pkg_name: str,
+    pkg_version: str,
+    force_aorta: bool,
+    shim_dir: Option<str>,
+    shim_node_exe: Option<str>,
+    strip_cache_dir: Option<str>,
+) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    pm_exec_script_with_runtime_ext(
+        pkg_dir,
+        workspace_root,
+        script_name,
+        script_cmd,
+        extra_args,
+        pkg_name,
+        pkg_version,
+        force_aorta,
+        shim_dir,
+        shim_node_exe,
+        strip_cache_dir,
+        .None,
+    )
+}
+
+pub fn pm_exec_script(
+    pkg_dir: str,
+    workspace_root: str,
+    script_name: str,
+    script_cmd: str,
+    extra_args: [str],
+    pkg_name: str,
+    pkg_version: str,
+) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    pm_exec_script_with_runtime(
+        pkg_dir,
+        workspace_root,
+        script_name,
+        script_cmd,
+        extra_args,
+        pkg_name,
+        pkg_version,
+        false,
+        .None,
+        .None,
+        .None,
+    )
+}
+
+priv fn pm_cli_resolve_local_bin(
+    cwd: str,
+    workspace_root: str,
+    bin_name: str,
+    allow_shebang_no_ext: bool,
+) -> Option<str> needs { std.sys.Fs } {
     if pm_cli_contains_path_sep(bin_name) {
         return .None
     }
+    let is_win = std.os.windows()
     let cur = cwd.clone()
     let depth: u64 = 0
     while depth < 32u64 {
         let cand = pm_cli_path_join(pm_cli_path_join(pm_cli_path_join(cur, "node_modules"), ".bin"), bin_name)
-        if (std.sys.Fs.exists(cand) ?? false) {
+        if pm_cli_is_exec_candidate(cand, is_win, allow_shebang_no_ext) {
             return .Some(cand)
+        }
+        if is_win && !pm_cli_ends_with(pm_cli_to_lower(cand), ".exe") {
+            let exe_cand = "${cand}.exe"
+            if pm_cli_is_exec_candidate(exe_cand, true, false) {
+                return .Some(exe_cand)
+            }
         }
         if workspace_root.len() > 0 && cur == workspace_root {
             break
@@ -2040,26 +2878,75 @@ priv fn pm_cli_resolve_local_bin(cwd: str, workspace_root: str, bin_name: str) -
     }
     if workspace_root.len() > 0 {
         let ws_cand = pm_cli_path_join(pm_cli_path_join(pm_cli_path_join(workspace_root, "node_modules"), ".bin"), bin_name)
-        if (std.sys.Fs.exists(ws_cand) ?? false) {
+        if pm_cli_is_exec_candidate(ws_cand, is_win, allow_shebang_no_ext) {
             return .Some(ws_cand)
+        }
+        if is_win && !pm_cli_ends_with(pm_cli_to_lower(ws_cand), ".exe") {
+            let exe_cand = "${ws_cand}.exe"
+            if pm_cli_is_exec_candidate(exe_cand, true, false) {
+                return .Some(exe_cand)
+            }
         }
     }
     .None
 }
 
-pub fn pm_exec_bin(
+pub fn pm_exec_bin_with_runtime(
     cwd: str,
     workspace_root: str,
     bin_name: str,
     args: [str],
+    force_aorta: bool,
+    shim_dir: Option<str>,
+    shim_node_exe: Option<str>,
+    strip_cache_dir: Option<str>,
 ) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
-    let new_path = pm_cli_build_path_env(cwd, workspace_root, old_path)
-    let resolved_prog = pm_cli_resolve_local_bin(cwd, workspace_root, bin_name) ?? bin_name.clone()
+    let new_path = pm_cli_build_path_env_with_shim(cwd, workspace_root, old_path, shim_dir, strip_cache_dir)
 
-    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(resolved_prog))]
-    for i in 0..args.len {
-        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(args[i])))
+    // Resolution priority: shim_dir (when active) > local/workspace node_modules/.bin > PATH (or relative to cwd).
+    let resolved_opt: Option<str> = .None
+    if shim_dir is .Some(sd) && !pm_cli_contains_path_sep(bin_name) {
+        resolved_opt = pm_cli_resolve_on_path(bin_name, sd, cwd, false)
+    }
+    if resolved_opt is .None {
+        resolved_opt = pm_cli_resolve_local_bin(cwd, workspace_root, bin_name, force_aorta)
+    }
+    if resolved_opt is .None {
+        resolved_opt = pm_cli_resolve_on_path(bin_name, new_path, cwd, force_aorta)
+    }
+
+    let argv: Vec<std.bytes.Bytes> = []
+    let used_rewrite = false
+    if force_aorta {
+        if shim_node_exe is .Some(node_exe) {
+            if !pm_cli_contains_path_sep(bin_name) && pm_is_node_argv0(bin_name) {
+                if !std.os.windows() || pm_cli_ends_with(pm_cli_to_lower(node_exe), ".exe") {
+                    argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(node_exe)))
+                    for i in 0..args.len {
+                        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(args[i])))
+                    }
+                    used_rewrite = true
+                }
+            } else if resolved_opt is .Some(resolved_prog) {
+                if !std.os.windows() || pm_cli_ends_with(pm_cli_to_lower(node_exe), ".exe") {
+                    if pm_cli_rewrite_shebang_argv_bytes(resolved_prog, args, node_exe) is .Some(rewritten) {
+                        argv = move rewritten
+                        used_rewrite = true
+                    }
+                }
+            }
+        }
+    }
+    if !used_rewrite {
+        let prog = match resolved_opt {
+            .Some(rp) => rp,
+            .None => bin_name.clone(),
+        }
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(prog)))
+        for i in 0..args.len {
+            argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(args[i])))
+        }
     }
     let cmd = std.sys.RawCommand.new(move argv)
     std.sys.RawCommand.in_dir(mut cmd, cwd)
@@ -2095,6 +2982,15 @@ pub fn pm_exec_bin(
     }
 }
 
+pub fn pm_exec_bin(
+    cwd: str,
+    workspace_root: str,
+    bin_name: str,
+    args: [str],
+) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    pm_exec_bin_with_runtime(cwd, workspace_root, bin_name, args, false, .None, .None, .None)
+}
+
 // Parallel thread worker for `--parallel` / `--workspace-concurrency` workspace execution (shareable needs ONLY)
 priv struct PmCliParallelScriptJob {
     pub pkg_dir: str,
@@ -2108,6 +3004,10 @@ priv struct PmCliParallelScriptJob {
     pub extra_args: Vec<str>,
     pub base_env: Vec<(str, str)>,
     pub stream_prefix: bool,
+    pub force_aorta: bool,
+    pub shim_dir: Option<str>,
+    pub current_exe: Option<str>,
+    pub strip_cache_dir: Option<str>,
 }
 
 priv struct PmCliParallelScriptResult {
@@ -2125,6 +3025,10 @@ priv fn pm_cli_run_shell_with_env_pairs(
     pkg_name: str,
     pkg_version: str,
     base_env: [(str, str)],
+    force_aorta: bool,
+    shim_dir: Option<str>,
+    current_exe: Option<str>,
+    strip_cache_dir: Option<str>,
 ) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Process } {
     let full_cmd = pm_cli_append_extra_args(script_cmd, extra_args)
     let old_path = "/usr/bin:/bin"
@@ -2137,7 +3041,7 @@ priv fn pm_cli_run_shell_with_env_pairs(
             init_cwd = v.clone()
         }
     }
-    let new_path = pm_cli_build_path_env(pkg_dir, workspace_root, old_path)
+    let new_path = pm_cli_build_path_env_with_shim(pkg_dir, workspace_root, old_path, shim_dir, strip_cache_dir)
 
     let env_pairs: Vec<(str, str)> = []
     for i in 0..base_env.len {
@@ -2155,12 +3059,43 @@ priv fn pm_cli_run_shell_with_env_pairs(
     let argv: Vec<std.bytes.Bytes> = []
     let used_direct = false
     if pm_cli_try_parse_simple_cmd(full_cmd) is .Some(simple_argv) {
-        if pm_cli_resolve_on_path(simple_argv[0], new_path) is .Some(bin_path) {
-            argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(bin_path)))
-            for ai in 1..simple_argv.len() {
-                argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(simple_argv[ai])))
+        let rest_args: Vec<str> = []
+        for ai in 1..simple_argv.len() {
+            rest_args.push(simple_argv[ai].clone())
+        }
+        if force_aorta && pm_is_node_argv0(simple_argv[0]) && !pm_cli_contains_path_sep(simple_argv[0]) {
+            if current_exe is .Some(node_exe) {
+                if !std.os.windows() || pm_cli_ends_with(pm_cli_to_lower(node_exe), ".exe") {
+                    argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(node_exe)))
+                    for ai in 0..rest_args.len() {
+                        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(rest_args[ai])))
+                    }
+                    used_direct = true
+                }
             }
-            used_direct = true
+        }
+        if !used_direct {
+            if pm_cli_resolve_on_path(simple_argv[0], new_path, pkg_dir, force_aorta) is .Some(bin_path) {
+                if force_aorta {
+                    if current_exe is .Some(node_exe) {
+                        if !std.os.windows() || pm_cli_ends_with(pm_cli_to_lower(node_exe), ".exe") {
+                            if pm_cli_rewrite_shebang_argv_bytes(bin_path, rest_args.view_of(), node_exe) is .Some(rewritten) {
+                                argv = move rewritten
+                                used_direct = true
+                            }
+                        }
+                    }
+                }
+                if !used_direct {
+                    if !std.os.windows() || pm_cli_ends_with(pm_cli_to_lower(bin_path), ".exe") {
+                        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(bin_path)))
+                        for ai in 0..rest_args.len() {
+                            argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(rest_args[ai])))
+                        }
+                        used_direct = true
+                    }
+                }
+            }
         }
     }
     if !used_direct {
@@ -2218,6 +3153,10 @@ priv fn pm_cli_parallel_script_worker(move job: PmCliParallelScriptJob) -> PmCli
             job.pkg_name,
             job.pkg_version,
             job.base_env.view_of(),
+            job.force_aorta,
+            job.shim_dir,
+            job.current_exe,
+            job.strip_cache_dir,
         ) {
             .Ok(rc) => {
                 if rc != 0u8 {
@@ -2238,6 +3177,10 @@ priv fn pm_cli_parallel_script_worker(move job: PmCliParallelScriptJob) -> PmCli
         job.pkg_name,
         job.pkg_version,
         job.base_env.view_of(),
+        job.force_aorta,
+        job.shim_dir,
+        job.current_exe,
+        job.strip_cache_dir,
     ) {
         .Ok(rc) => rc,
         .Err(e) => {
@@ -2257,6 +3200,10 @@ priv fn pm_cli_parallel_script_worker(move job: PmCliParallelScriptJob) -> PmCli
             job.pkg_name,
             job.pkg_version,
             job.base_env.view_of(),
+            job.force_aorta,
+            job.shim_dir,
+            job.current_exe,
+            job.strip_cache_dir,
         ) {
             .Ok(rc) => {
                 return PmCliParallelScriptResult { pkg_name: job.pkg_name, exit_code: rc, error: .None }
@@ -2315,6 +3262,11 @@ priv fn pm_cli_apply_config_overrides(mut cfg: PmConfig, inv: PmCliInvocation) {
             if pm_cli_parse_bool(v) is .Some(b) { cfg.silent = b }
         } else if k == "network-concurrency" || k == "concurrency" {
             if pm_cli_parse_u64(v) is .Some(n) && n > 0 { cfg.concurrency = n }
+        } else if k == "runtime" || k == "force-runtime" {
+            if pm_cfg_parse_runtime(v) is .Some(rt) {
+                cfg.runtime = rt
+                cfg.runtime_explicit_disable = rt == PmRuntimeMode.Default
+            }
         }
     }
 
@@ -2375,6 +3327,10 @@ priv fn pm_cli_apply_config_overrides(mut cfg: PmConfig, inv: PmCliInvocation) {
     }
     if inv.lockfile_format is .Some(lf) {
         cfg.lockfile_format = .Some(lf)
+    }
+    if inv.force_aorta is .Some(fa) {
+        cfg.runtime = if fa { PmRuntimeMode.Aorta } else { PmRuntimeMode.Default }
+        cfg.runtime_explicit_disable = !fa
     }
 }
 
@@ -3111,8 +4067,13 @@ priv fn pm_cli_cmd_run_single_exec(inv: PmCliInvocation, dir: str) -> Result<u8,
                         depth += 1
                     }
                     let full_cmd = pm_cli_append_extra_args(main_cmd, inv.passthrough_args.view_of())
+                    let (force_aorta, cache_dir, explicit_disable) = pm_cli_resolve_force_aorta_fast(inv, dir, ws_root)
+                    let (shim_dir_opt, shim_node_exe_opt, strip_cd_opt) = match pm_cli_prepare_runtime_shim(force_aorta, explicit_disable, cache_dir) {
+                        .Ok(t) => t,
+                        .Err(e) => return .Err(e),
+                    }
                     let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
-                    let new_path = pm_cli_build_path_env(dir, ws_root, old_path)
+                    let new_path = pm_cli_build_path_env_with_shim(dir, ws_root, old_path, shim_dir_opt, strip_cd_opt)
                     let init_cwd = std.sys.Env.var("INIT_CWD") ?? dir.clone()
 
                     let raw_vars = std.sys.Env.vars()
@@ -3132,9 +4093,25 @@ priv fn pm_cli_cmd_run_single_exec(inv: PmCliInvocation, dir: str) -> Result<u8,
                     let exec_path = "/bin/sh"
                     let exec_argv: Vec<str> = ["/bin/sh", "-c", full_cmd.clone()]
                     if pm_cli_try_parse_simple_cmd(full_cmd) is .Some(simple_argv) {
-                        if pm_cli_resolve_on_path(simple_argv[0], new_path) is .Some(bin_path) {
-                            exec_path = bin_path
-                            exec_argv = simple_argv
+                        if pm_cli_resolve_on_path(simple_argv[0], new_path, dir, force_aorta) is .Some(bin_path) {
+                            let rewrote = false
+                            if force_aorta {
+                                if shim_node_exe_opt is .Some(node_exe) {
+                                    let rest_args: Vec<str> = []
+                                    for ai in 1..simple_argv.len() {
+                                        rest_args.push(simple_argv[ai].clone())
+                                    }
+                                    if pm_cli_rewrite_shebang_argv_str(bin_path, rest_args.view_of(), node_exe) is .Some(new_argv) {
+                                        exec_path = node_exe.clone()
+                                        exec_argv = new_argv
+                                        rewrote = true
+                                    }
+                                }
+                            }
+                            if !rewrote {
+                                exec_path = bin_path
+                                exec_argv = simple_argv
+                            }
                         }
                     }
                     let _ = try std.sys.ProcSys.execve(exec_path, exec_argv, envp)
@@ -3203,9 +4180,27 @@ priv fn pm_cli_cmd_run_single(inv: PmCliInvocation, dir: str) -> Result<u8, PmEr
         depth += 1
     }
 
+    let (force_aorta, cache_dir, explicit_disable) = pm_cli_resolve_force_aorta_fast(inv, dir, ws_root)
+    let (shim_dir_opt, current_exe_opt, strip_cd_opt) = match pm_cli_prepare_runtime_shim(force_aorta, explicit_disable, cache_dir) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+
     let empty_args: Vec<str> = []
     if info.pre_cmd is .Some(pre) {
-        let rc = match pm_exec_script(dir, ws_root, "pre${script_name}", pre, empty_args.view_of(), info.pkg_name, info.pkg_version) {
+        let rc = match pm_exec_script_with_runtime(
+            dir,
+            ws_root,
+            "pre${script_name}",
+            pre,
+            empty_args.view_of(),
+            info.pkg_name,
+            info.pkg_version,
+            force_aorta,
+            shim_dir_opt,
+            current_exe_opt,
+            strip_cd_opt,
+        ) {
             .Ok(c) => c,
             .Err(e) => return .Err(e),
         }
@@ -3214,7 +4209,7 @@ priv fn pm_cli_cmd_run_single(inv: PmCliInvocation, dir: str) -> Result<u8, PmEr
         }
     }
 
-    let main_rc = match pm_exec_script(
+    let main_rc = match pm_exec_script_with_runtime(
         dir,
         ws_root,
         script_name,
@@ -3222,6 +4217,10 @@ priv fn pm_cli_cmd_run_single(inv: PmCliInvocation, dir: str) -> Result<u8, PmEr
         inv.passthrough_args.view_of(),
         info.pkg_name,
         info.pkg_version,
+        force_aorta,
+        shim_dir_opt,
+        current_exe_opt,
+        strip_cd_opt,
     ) {
         .Ok(c) => c,
         .Err(e) => return .Err(e),
@@ -3231,7 +4230,19 @@ priv fn pm_cli_cmd_run_single(inv: PmCliInvocation, dir: str) -> Result<u8, PmEr
     }
 
     if info.post_cmd is .Some(post) {
-        return pm_exec_script(dir, ws_root, "post${script_name}", post, empty_args.view_of(), info.pkg_name, info.pkg_version)
+        return pm_exec_script_with_runtime(
+            dir,
+            ws_root,
+            "post${script_name}",
+            post,
+            empty_args.view_of(),
+            info.pkg_name,
+            info.pkg_version,
+            force_aorta,
+            shim_dir_opt,
+            current_exe_opt,
+            strip_cd_opt,
+        )
     }
     .Ok(0u8)
 }
@@ -3342,6 +4353,13 @@ priv fn pm_cli_cmd_run_workspace(inv: PmCliInvocation, dir: str) -> Result<u8, P
         return .Ok(0u8)
     }
 
+    // Materialize `node` shim once before spawning parallel/DAG workspace workers.
+    let force_aorta = cfg.runtime == PmRuntimeMode.Aorta
+    let (shim_dir_opt, current_exe_opt, strip_cd_opt) = match pm_cli_prepare_runtime_shim(force_aorta, cfg.runtime_explicit_disable, cfg.cache_dir) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+
     // Collect executable jobs for matched workspace packages
     let base_env = std.sys.Env.vars()
     let jobs: Vec<PmCliParallelScriptJob> = []
@@ -3377,6 +4395,10 @@ priv fn pm_cli_cmd_run_workspace(inv: PmCliInvocation, dir: str) -> Result<u8, P
                     extra_args: inv.passthrough_args.clone(),
                     base_env: base_env.clone(),
                     stream_prefix: inv.stream,
+                    force_aorta: force_aorta,
+                    shim_dir: shim_dir_opt.clone(),
+                    current_exe: current_exe_opt.clone(),
+                    strip_cache_dir: strip_cd_opt.clone(),
                 })
                 job_m_idxs.push(m_idx)
             },
@@ -3561,13 +4583,25 @@ priv fn pm_cli_cmd_run_workspace(inv: PmCliInvocation, dir: str) -> Result<u8, P
             pm_cli_println("${job.pkg_name} ${job.script_name}: ${job.main_cmd}")
         }
         if job.pre_cmd is .Some(pre) {
-            let rc = match pm_exec_script(job.pkg_dir, job.workspace_root, "pre${job.script_name}", pre, empty_args.view_of(), job.pkg_name, job.pkg_version) {
+            let rc = match pm_exec_script_with_runtime(
+                job.pkg_dir,
+                job.workspace_root,
+                "pre${job.script_name}",
+                pre,
+                empty_args.view_of(),
+                job.pkg_name,
+                job.pkg_version,
+                job.force_aorta,
+                job.shim_dir,
+                job.current_exe,
+                job.strip_cache_dir,
+            ) {
                 .Ok(c) => c,
                 .Err(e) => return .Err(e),
             }
             if rc != 0u8 { return .Ok(rc) }
         }
-        let rc = match pm_exec_script(
+        let rc = match pm_exec_script_with_runtime(
             job.pkg_dir,
             job.workspace_root,
             job.script_name,
@@ -3575,13 +4609,29 @@ priv fn pm_cli_cmd_run_workspace(inv: PmCliInvocation, dir: str) -> Result<u8, P
             job.extra_args.view_of(),
             job.pkg_name,
             job.pkg_version,
+            job.force_aorta,
+            job.shim_dir,
+            job.current_exe,
+            job.strip_cache_dir,
         ) {
             .Ok(c) => c,
             .Err(e) => return .Err(e),
         }
         if rc != 0u8 { return .Ok(rc) }
         if job.post_cmd is .Some(post) {
-            let prc = match pm_exec_script(job.pkg_dir, job.workspace_root, "post${job.script_name}", post, empty_args.view_of(), job.pkg_name, job.pkg_version) {
+            let prc = match pm_exec_script_with_runtime(
+                job.pkg_dir,
+                job.workspace_root,
+                "post${job.script_name}",
+                post,
+                empty_args.view_of(),
+                job.pkg_name,
+                job.pkg_version,
+                job.force_aorta,
+                job.shim_dir,
+                job.current_exe,
+                job.strip_cache_dir,
+            ) {
                 .Ok(c) => c,
                 .Err(e) => return .Err(e),
             }
@@ -4065,6 +5115,11 @@ priv fn pm_cli_cmd_exec(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
             .Err(e) => return .Err(e),
         }
         pm_cli_apply_config_overrides(mut cfg, inv)
+        let force_aorta = cfg.runtime == PmRuntimeMode.Aorta
+        let (shim_dir_opt, current_exe_opt, strip_cd_opt) = match pm_cli_prepare_runtime_shim(force_aorta, cfg.runtime_explicit_disable, cfg.cache_dir) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
         let manifests = match pm_workspace_discover_manifests(cfg) {
             .Ok(ms) => ms,
             .Err(e) => return .Err(e),
@@ -4072,7 +5127,16 @@ priv fn pm_cli_cmd_exec(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
         let order = pm_cli_select_workspace_order(manifests.view_of(), inv)
         for oi in 0..order.len() {
             let m = manifests[order[oi]]
-            let rc = match pm_exec_bin(m.dir, cfg.workspace_root, bin_name, inv.passthrough_args.view_of()) {
+            let rc = match pm_exec_bin_with_runtime(
+                m.dir,
+                cfg.workspace_root,
+                bin_name,
+                inv.passthrough_args.view_of(),
+                force_aorta,
+                shim_dir_opt,
+                current_exe_opt,
+                strip_cd_opt,
+            ) {
                 .Ok(c) => c,
                 .Err(e) => return .Err(e),
             }
@@ -4098,7 +5162,21 @@ priv fn pm_cli_cmd_exec(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
         probe = parent
         depth += 1
     }
-    pm_exec_bin(dir, ws_root, bin_name, inv.passthrough_args.view_of())
+    let (force_aorta, cache_dir, explicit_disable) = pm_cli_resolve_force_aorta_fast(inv, dir, ws_root)
+    let (shim_dir_opt, current_exe_opt, strip_cd_opt) = match pm_cli_prepare_runtime_shim(force_aorta, explicit_disable, cache_dir) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    pm_exec_bin_with_runtime(
+        dir,
+        ws_root,
+        bin_name,
+        inv.passthrough_args.view_of(),
+        force_aorta,
+        shim_dir_opt,
+        current_exe_opt,
+        strip_cd_opt,
+    )
 }
 
 @overflow(wrap)
@@ -4216,6 +5294,7 @@ priv fn pm_cli_cmd_dlx(inv: PmCliInvocation, orig_cwd: str) -> Result<u8, PmErro
         }
         let dlx_inv = pm_cli_default_invocation(inv.mode)
         dlx_inv.silent = true
+        dlx_inv.force_aorta = inv.force_aorta
         let empty_u: Vec<str> = []
         if pm_cli_install_core(dlx_cfg, dlx_inv, false, false, empty_u.view_of(), false) is .Err(e) {
             return .Err(e)
@@ -4234,13 +5313,65 @@ priv fn pm_cli_cmd_dlx(inv: PmCliInvocation, orig_cwd: str) -> Result<u8, PmErro
     }
 
     let dlx_prog = pm_cli_path_join(dlx_bin_dir, resolved_bin)
-    let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
-    let new_path = "${dlx_bin_dir}:${old_path}"
-    let prog = if (std.sys.Fs.exists(dlx_prog) ?? false) { dlx_prog } else { resolved_bin }
+    let force_aorta = cfg.runtime == PmRuntimeMode.Aorta
+    let sep = pm_cli_path_sep()
+    let sep_s = if std.os.windows() { ";" } else { ":" }
+    let (shim_dir_opt, shim_node_exe_opt, strip_cd_opt) = match pm_cli_prepare_runtime_shim(force_aorta, cfg.runtime_explicit_disable, cfg.cache_dir) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let old_path_raw = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let old_path = match strip_cd_opt {
+        .Some(cd) => pm_cli_strip_shim_from_path_with_sep(old_path_raw, cd, sep),
+        .None => old_path_raw,
+    }
+    let new_path = match shim_dir_opt {
+        .Some(sd) => "${sd}${sep_s}${dlx_bin_dir}${sep_s}${old_path}",
+        .None => "${dlx_bin_dir}${sep_s}${old_path}",
+    }
 
-    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(prog))]
-    for i in 0..inv.passthrough_args.len() {
-        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(inv.passthrough_args[i])))
+    let resolved_opt: Option<str> = .None
+    if shim_dir_opt is .Some(sd) && !pm_cli_contains_path_sep(resolved_bin) {
+        resolved_opt = pm_cli_resolve_on_path(resolved_bin, sd, orig_cwd, false)
+    }
+    if resolved_opt is .None {
+        resolved_opt = pm_cli_resolve_on_path(dlx_prog, new_path, orig_cwd, force_aorta)
+    }
+    if resolved_opt is .None {
+        resolved_opt = pm_cli_resolve_on_path(resolved_bin, new_path, orig_cwd, force_aorta)
+    }
+
+    let argv: Vec<std.bytes.Bytes> = []
+    let used_rewrite = false
+    if force_aorta {
+        if shim_node_exe_opt is .Some(node_exe) {
+            if !pm_cli_contains_path_sep(resolved_bin) && pm_is_node_argv0(resolved_bin) {
+                if !std.os.windows() || pm_cli_ends_with(pm_cli_to_lower(node_exe), ".exe") {
+                    argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(node_exe)))
+                    for i in 0..inv.passthrough_args.len() {
+                        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(inv.passthrough_args[i])))
+                    }
+                    used_rewrite = true
+                }
+            } else if resolved_opt is .Some(rp) {
+                if !std.os.windows() || pm_cli_ends_with(pm_cli_to_lower(node_exe), ".exe") {
+                    if pm_cli_rewrite_shebang_argv_bytes(rp, inv.passthrough_args.view_of(), node_exe) is .Some(rewritten) {
+                        argv = move rewritten
+                        used_rewrite = true
+                    }
+                }
+            }
+        }
+    }
+    if !used_rewrite {
+        let prog = match resolved_opt {
+            .Some(rp) => rp,
+            .None => resolved_bin.clone(),
+        }
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(prog)))
+        for i in 0..inv.passthrough_args.len() {
+            argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(inv.passthrough_args[i])))
+        }
     }
     let cmd = std.sys.RawCommand.new(move argv)
     std.sys.RawCommand.in_dir(mut cmd, orig_cwd)
@@ -4775,7 +5906,7 @@ priv fn pm_cli_cmd_config(inv: PmCliInvocation, dir: str) -> Result<u8, PmError>
     let target_rc = if inv.config_location == "project" {
         pm_cli_path_join(cfg.project_dir, ".npmrc")
     } else {
-        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let home = pm_cli_home_dir()
         pm_cli_path_join(home, ".npmrc")
     }
 
@@ -5954,6 +7085,8 @@ priv fn pm_cli_print_help(mode: PmInvokeMode) needs { std.sys.Stdio } {
     pm_cli_println("  --min-release-age <dur>       Supply-chain cooldown (e.g. 7d, 24h)")
     pm_cli_println("  --allow-build=<pkg>           Permit lifecycle scripts for <pkg>")
     pm_cli_println("  --allow-scripts / --ignore-scripts")
+    pm_cli_println("  --aorta / --no-aorta          Force `node` & `#!/usr/bin/env node` scripts to run on Aorta")
+    pm_cli_println("                                (also AORTA_FORCE_RUNTIME=1 or `config set runtime aorta`)")
 }
 
 // ============================================================================
@@ -6089,6 +7222,9 @@ pub fn pm_run_invocation(inv: PmCliInvocation) -> Result<u8, PmError>
 
 // Entry hook for `src/main.blood` BEFORE `Vm.new()` — enables zero-fork `execve` on `run`.
 pub fn pm_try_dispatch_exec(argv0: str, args: [str]) -> Option<u8> needs { std.sys.Host, std.sys.Threads, std.sys.ProcSys, std.sys.FsSys } {
+    if pm_is_node_argv0(argv0) {
+        return .None
+    }
     let mode = pm_detect_invoke_mode(argv0)
 
     let eff_mode = mode
@@ -6141,6 +7277,9 @@ pub fn pm_try_dispatch_exec(argv0: str, args: [str]) -> Option<u8> needs { std.s
 
 // Entry hook called from tests (never invokes `execve`).
 pub fn pm_try_dispatch(argv0: str, args: [str]) -> Option<u8> needs { std.sys.Host, std.sys.Threads, std.sys.FsSys } {
+    if pm_is_node_argv0(argv0) {
+        return .None
+    }
     let mode = pm_detect_invoke_mode(argv0)
 
     let eff_mode = mode
