@@ -1,0 +1,1016 @@
+namespace aorta
+
+// Pure-Blood streaming USTAR / PAX / GNU-LongName tar parser, security validator,
+// streaming gzip-to-tar extractor, and USTAR .tar.gz writer for `aorta pack`.
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TarEntryKind {
+    File,
+    Dir,
+    Symlink,
+    Hardlink,
+    Other,
+}
+
+pub struct TarEntry {
+    pub path: str,
+    pub kind: TarEntryKind,
+    pub mode: u32,
+    pub size: u64,
+    pub link_target: str,
+    pub data: Vec<u8>,
+}
+
+pub struct TarExtractLimits {
+    pub max_uncompressed_bytes: u64,
+    pub max_files: u64,
+    pub strip_components: u32,
+}
+
+pub fn TarExtractLimits.default() -> TarExtractLimits {
+    TarExtractLimits {
+        max_uncompressed_bytes: 268_435_456u64,
+        max_files: 50_000u64,
+        strip_components: 1u32,
+    }
+}
+
+pub struct TarStreamParser {
+    pub limits: TarExtractLimits,
+    pub header_buf: std.bytes.Bytes,
+    pub cur_data: std.bytes.Bytes,
+    pub cur_remaining: u64,
+    pub cur_pad: u64,
+    pub total_bytes: u64,
+    pub file_count: u64,
+    pub pax_path: Option<str>,
+    pub pax_linkpath: Option<str>,
+    pub pax_size: Option<u64>,
+    pub gnu_long_name: Option<str>,
+    pub gnu_long_link: Option<str>,
+    pub cur_entry_meta: Option<TarEntry>,
+    pub eof_zero_blocks: u8,
+    pub finished: bool,
+}
+
+pub struct TarPackFile {
+    pub rel_path: str,
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+priv const PM_TAR_BLOCK_SIZE: u64 = 512u64
+priv const PM_TAR_MAX_META_BYTES: u64 = 1_048_576u64
+
+pub fn pm_tar_parser_new(limits: TarExtractLimits) -> TarStreamParser {
+    TarStreamParser {
+        limits: limits.clone(),
+        header_buf: std.bytes.Bytes.with_capacity(512u64),
+        cur_data: std.bytes.Bytes.new(),
+        cur_remaining: 0u64,
+        cur_pad: 0u64,
+        total_bytes: 0u64,
+        file_count: 0u64,
+        pax_path: .None,
+        pax_linkpath: .None,
+        pax_size: .None,
+        gnu_long_name: .None,
+        gnu_long_link: .None,
+        cur_entry_meta: .None,
+        eof_zero_blocks: 0u8,
+        finished: false,
+    }
+}
+
+// --- Path & Link Target Security Validation ---
+
+priv fn pm_tar_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn pm_tar_slice_str(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let hi = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+pub fn pm_tar_validate_relpath(raw: str, strip_components: u32) -> Result<Option<str>, PmError> {
+    let n = raw.len()
+    if n == 0 {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_PATH", "empty tar entry path"))
+    }
+    for i in 0..n {
+        let c = raw.byte(i)
+        if c == 0u8 {
+            return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_PATH", "NUL byte in tar path"))
+        }
+        if c == '\\' {
+            return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_PATH", "backslash in tar path '${raw}'"))
+        }
+    }
+    if raw.byte(0) == '/' {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_PATH", "absolute path in tar: '${raw}'"))
+    }
+    if n >= 2 && pm_tar_is_ascii_alpha(raw.byte(0)) && raw.byte(1) == ':' {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_PATH", "drive prefix in tar path: '${raw}'"))
+    }
+
+    let segs: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || raw.byte(i) == '/' {
+            if i > start {
+                let seg = pm_tar_slice_str(raw, start, i)
+                if seg == ".." {
+                    return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_PATH", "path traversal '..' in tar path: '${raw}'"))
+                }
+                if seg != "." {
+                    segs.push(seg)
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+
+    let strip = strip_components.to_u64()
+    if segs.len() <= strip {
+        return .Ok(.None)
+    }
+    let out = std.bytes.Bytes.new()
+    for k in strip..segs.len() {
+        if k > strip { out.push_byte('/') }
+        out.push_str(segs[k])
+    }
+    .Ok(.Some(out.into_str_lossy()))
+}
+
+pub fn pm_tar_validate_link_target(entry_relpath: str, link_target: str) -> Result<(), PmError> {
+    let tn = link_target.len()
+    if tn == 0 {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_LINK", "empty link target for '${entry_relpath}'"))
+    }
+    for i in 0..tn {
+        let c = link_target.byte(i)
+        if c == 0u8 {
+            return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_LINK", "NUL byte in link target"))
+        }
+        if c == '\\' {
+            return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_LINK", "backslash in link target '${link_target}'"))
+        }
+    }
+    if link_target.byte(0) == '/' {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_LINK", "absolute link target '${link_target}'"))
+    }
+    if tn >= 2 && pm_tar_is_ascii_alpha(link_target.byte(0)) && link_target.byte(1) == ':' {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_LINK", "drive prefix in link target '${link_target}'"))
+    }
+
+    // Count parent directory depth of entry_relpath
+    let depth: u64 = 0
+    let en = entry_relpath.len()
+    let es: u64 = 0
+    let ei: u64 = 0
+    let entry_segs: u64 = 0
+    while ei <= en {
+        if ei == en || entry_relpath.byte(ei) == '/' {
+            if ei > es {
+                let seg = pm_tar_slice_str(entry_relpath, es, ei)
+                if seg == ".." {
+                    return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_LINK", "invalid entry path '${entry_relpath}'"))
+                }
+                if seg != "." {
+                    entry_segs += 1
+                }
+            }
+            es = ei + 1
+        }
+        ei += 1
+    }
+    if entry_segs > 0 {
+        depth = entry_segs - 1
+    }
+
+    // Walk link_target segments relative to entry parent directory
+    let ts: u64 = 0
+    let ti: u64 = 0
+    while ti <= tn {
+        if ti == tn || link_target.byte(ti) == '/' {
+            if ti > ts {
+                let seg = pm_tar_slice_str(link_target, ts, ti)
+                if seg == ".." {
+                    if depth == 0 {
+                        return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_LINK", "link target '${link_target}' escapes package root from '${entry_relpath}'"))
+                    }
+                    depth -= 1
+                } else if seg != "." {
+                    depth += 1
+                }
+            }
+            ts = ti + 1
+        }
+        ti += 1
+    }
+    .Ok(())
+}
+
+// --- Header Parsing Helpers ---
+
+priv fn pm_tar_is_zero_block(hdr: [u8]) -> bool {
+    for i in 0u64..PM_TAR_BLOCK_SIZE {
+        if hdr[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pm_tar_read_cstr(buf: [u8], off: u64, max_len: u64) -> str {
+    let end = off
+    let limit = off + max_len
+    while end < limit && buf[end] != 0u8 {
+        end += 1
+    }
+    if end == off {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(end - off)
+    for i in off..end {
+        b.push_byte(buf[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn pm_tar_parse_octal(buf: [u8], off: u64, len: u64) -> Result<u64, PmError> {
+    let end = off + len
+    let i = off
+    while i < end && (buf[i] == ' ' || buf[i] == 0u8) {
+        i += 1
+    }
+    let acc: u64 = 0
+    let saw = false
+    while i < end {
+        let c = buf[i]
+        if c == 0u8 || c == ' ' {
+            break
+        }
+        if c < '0' || c > '7' {
+            return .Err(PmError.new(.Parse, "ERR_TAR_OCTAL", "invalid octal digit in tar header"))
+        }
+        saw = true
+        let d = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 8u64 {
+            return .Err(PmError.new(.Parse, "ERR_TAR_OCTAL", "octal field overflow in tar header"))
+        }
+        acc = (acc << 3) | d
+        i += 1
+    }
+    if !saw {
+        return .Ok(0u64)
+    }
+    .Ok(acc)
+}
+
+@overflow(wrap)
+priv fn pm_tar_parse_size_field(hdr: [u8]) -> Result<u64, PmError> {
+    // Support GNU base-256 binary size extension if high bit set on byte 124
+    if (hdr[124] & 0x80u8) != 0u8 {
+        if hdr[124] == 0xFFu8 {
+            return .Err(PmError.new(.Parse, "ERR_TAR_SIZE", "negative base-256 size in tar header"))
+        }
+        // Only lower 8 bytes can fit in u64; upper bytes 124..128 (after masking 0x80) must be 0
+        if (hdr[124] & 0x7Fu8) != 0u8 || hdr[125] != 0u8 || hdr[126] != 0u8 || hdr[127] != 0u8 {
+            return .Err(PmError.new(.Parse, "ERR_TAR_SIZE", "base-256 size exceeds u64"))
+        }
+        let acc: u64 = 0
+        for i in 128u64..136u64 {
+            acc = (acc << 8) | hdr[i].to_u64()
+        }
+        return .Ok(acc)
+    }
+    pm_tar_parse_octal(hdr, 124u64, 12u64)
+}
+
+@overflow(wrap)
+priv fn pm_tar_verify_checksum(hdr: [u8]) -> Result<(), PmError> {
+    let expected = match pm_tar_parse_octal(hdr, 148u64, 8u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let unsigned_sum: u64 = 0
+    let signed_sum: i64 = 0
+    for i in 0u64..PM_TAR_BLOCK_SIZE {
+        if i >= 148u64 && i < 156u64 {
+            unsigned_sum += 32u64
+            signed_sum += 32i64
+        } else {
+            let b = hdr[i]
+            unsigned_sum += b.to_u64()
+            let sb: i64 = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+            signed_sum += sb
+        }
+    }
+    if unsigned_sum == expected {
+        return .Ok(())
+    }
+    if signed_sum >= 0 && signed_sum.to_u64() == expected {
+        return .Ok(())
+    }
+    .Err(PmError.new(.Parse, "ERR_TAR_CHECKSUM", "tar header checksum mismatch"))
+}
+
+priv fn pm_tar_has_ustar_magic(hdr: [u8]) -> bool {
+    hdr[257] == 'u' && hdr[258] == 's' && hdr[259] == 't' && hdr[260] == 'a' && hdr[261] == 'r'
+}
+
+priv fn pm_tar_parse_dec_u64(data: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let acc: u64 = 0
+    for i in start..end {
+        let c = data[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn pm_tar_bytes_to_str(data: [u8], start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(data[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn pm_tar_parse_pax_records(data: [u8], mut p: TarStreamParser) -> Result<(), PmError> {
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        // Find space separating length from key=value
+        let sp = pos
+        while sp < n && data[sp] != ' ' {
+            sp += 1
+        }
+        if sp >= n || sp == pos {
+            return .Err(PmError.new(.Parse, "ERR_TAR_PAX", "malformed PAX extended header length"))
+        }
+        let rec_len = match pm_tar_parse_dec_u64(data, pos, sp) {
+            .Some(v) => v,
+            .None => return .Err(PmError.new(.Parse, "ERR_TAR_PAX", "invalid PAX record length")),
+        }
+        if rec_len <= (sp - pos + 1) || pos + rec_len > n {
+            return .Err(PmError.new(.Parse, "ERR_TAR_PAX", "PAX record length out of bounds"))
+        }
+        let rec_end = pos + rec_len
+        let content_end = if data[rec_end - 1] == '\n' { rec_end - 1 } else { rec_end }
+        let eq = sp + 1
+        while eq < content_end && data[eq] != '=' {
+            eq += 1
+        }
+        if eq < content_end {
+            let key = pm_tar_bytes_to_str(data, sp + 1, eq)
+            if key == "path" {
+                p.pax_path = .Some(pm_tar_bytes_to_str(data, eq + 1, content_end))
+            } else if key == "linkpath" {
+                p.pax_linkpath = .Some(pm_tar_bytes_to_str(data, eq + 1, content_end))
+            } else if key == "size" {
+                if pm_tar_parse_dec_u64(data, eq + 1, content_end) is .Some(sz) {
+                    p.pax_size = .Some(sz)
+                }
+            }
+        }
+        pos = rec_end
+    }
+    .Ok(())
+}
+
+priv fn pm_tar_bytes_trim_nul_str(data: [u8]) -> str {
+    let end = data.len()
+    while end > 0 && data[end - 1] == 0u8 {
+        end -= 1
+    }
+    pm_tar_bytes_to_str(data, 0, end)
+}
+
+priv fn pm_tar_finalize_current(mut p: TarStreamParser, mut out_entries: Vec<TarEntry>) -> Result<(), PmError> {
+    let meta_opt = p.cur_entry_meta.clone()
+    let .Some(meta) = meta_opt else {
+        return .Ok(())
+    }
+    p.cur_entry_meta = .None
+    if meta.kind == TarEntryKind.Other {
+        if meta.path == "__gnu_L__" {
+            p.gnu_long_name = .Some(pm_tar_bytes_trim_nul_str(p.cur_data.view_of()))
+        } else if meta.path == "__gnu_K__" {
+            p.gnu_long_link = .Some(pm_tar_bytes_trim_nul_str(p.cur_data.view_of()))
+        } else if meta.path == "__pax_x__" {
+            match pm_tar_parse_pax_records(p.cur_data.view_of(), mut p) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    p.cur_data.clear()
+                    return .Err(e)
+                },
+            }
+        }
+        // "__pax_g__" and "__skip__" are intentionally discarded
+        p.cur_data.clear()
+        return .Ok(())
+    }
+    let finished_entry = TarEntry {
+        path: meta.path,
+        kind: meta.kind,
+        mode: meta.mode,
+        size: meta.size,
+        link_target: meta.link_target,
+        data: p.cur_data.into_vec(),
+    }
+    p.cur_data = std.bytes.Bytes.new()
+    out_entries.push(move finished_entry)
+    .Ok(())
+}
+
+priv fn pm_tar_pad_for(size: u64) -> u64 {
+    let rem = size % PM_TAR_BLOCK_SIZE
+    if rem == 0 { 0u64 } else { PM_TAR_BLOCK_SIZE - rem }
+}
+
+priv fn pm_tar_process_header(mut p: TarStreamParser, hdr: [u8], mut out_entries: Vec<TarEntry>) -> Result<(), PmError> {
+    if pm_tar_is_zero_block(hdr) {
+        p.eof_zero_blocks += 1u8
+        if p.eof_zero_blocks >= 2u8 {
+            p.finished = true
+        }
+        return .Ok(())
+    }
+    p.eof_zero_blocks = 0u8
+
+    match pm_tar_verify_checksum(hdr) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+
+    let raw_mode = match pm_tar_parse_octal(hdr, 100u64, 8u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let mode = (raw_mode & 0o777u64).to_u32()
+    let hdr_size = match pm_tar_parse_size_field(hdr) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let typeflag = hdr[156]
+
+    // Metadata extension headers (GNU L/K, PAX x/g/X)
+    if typeflag == 'L' || typeflag == 'K' || typeflag == 'x' || typeflag == 'X' || typeflag == 'g' {
+        if hdr_size > PM_TAR_MAX_META_BYTES {
+            return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_META_LIMIT", "tar metadata header exceeds size limit"))
+        }
+        let tag = if typeflag == 'L' {
+            "__gnu_L__"
+        } else if typeflag == 'K' {
+            "__gnu_K__"
+        } else if typeflag == 'g' {
+            "__pax_g__"
+        } else {
+            "__pax_x__"
+        }
+        if hdr_size == 0 {
+            return .Ok(())
+        }
+        p.cur_data = std.bytes.Bytes.with_capacity(hdr_size)
+        p.cur_remaining = hdr_size
+        p.cur_pad = pm_tar_pad_for(hdr_size)
+        p.cur_entry_meta = .Some(TarEntry {
+            path: tag,
+            kind: .Other,
+            mode: 0u32,
+            size: hdr_size,
+            link_target: "",
+            data: [],
+        })
+        return .Ok(())
+    }
+
+    // Reject device nodes and FIFOs
+    if typeflag == '3' || typeflag == '4' || typeflag == '6' {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_SPECIAL_FILE", "special file (device/FIFO) not permitted in tar archive"))
+    }
+
+    // Resolve path with precedence: PAX > GNU LongName > USTAR prefix/name > name
+    let hdr_name = pm_tar_read_cstr(hdr, 0u64, 100u64)
+    let ustar_name = if pm_tar_has_ustar_magic(hdr) {
+        let prefix = pm_tar_read_cstr(hdr, 345u64, 155u64)
+        if prefix.len() > 0 { "${prefix}/${hdr_name}" } else { hdr_name }
+    } else {
+        hdr_name
+    }
+    let raw_path = match p.pax_path {
+        .Some(pp) => pp.clone(),
+        .None => match p.gnu_long_name {
+            .Some(gn) => gn.clone(),
+            .None => ustar_name,
+        },
+    }
+    let raw_link = match p.pax_linkpath {
+        .Some(pl) => pl.clone(),
+        .None => match p.gnu_long_link {
+            .Some(gl) => gl.clone(),
+            .None => pm_tar_read_cstr(hdr, 157u64, 100u64),
+        },
+    }
+    let size = match p.pax_size {
+        .Some(ps) => ps,
+        .None => hdr_size,
+    }
+
+    // Consume pending per-entry extended metadata
+    p.pax_path = .None
+    p.pax_linkpath = .None
+    p.pax_size = .None
+    p.gnu_long_name = .None
+    p.gnu_long_link = .None
+
+    let kind = if typeflag == '0' || typeflag == 0u8 {
+        if raw_path.len() > 0 && raw_path.byte(raw_path.len() - 1) == '/' {
+            TarEntryKind.Dir
+        } else {
+            TarEntryKind.File
+        }
+    } else if typeflag == '5' {
+        TarEntryKind.Dir
+    } else if typeflag == '2' {
+        TarEntryKind.Symlink
+    } else if typeflag == '1' {
+        TarEntryKind.Hardlink
+    } else {
+        TarEntryKind.Other
+    }
+
+    let payload_size = if kind == TarEntryKind.File || kind == TarEntryKind.Other { size } else { 0u64 }
+
+    // Enforce file count and total uncompressed bytes limits
+    if p.file_count >= p.limits.max_files {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_MAX_FILES", "tar archive exceeds max_files limit"))
+    }
+    if payload_size > p.limits.max_uncompressed_bytes || p.total_bytes > p.limits.max_uncompressed_bytes - payload_size {
+        return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_MAX_BYTES", "tar archive exceeds max_uncompressed_bytes limit"))
+    }
+    p.file_count += 1u64
+    p.total_bytes += payload_size
+
+    // Validate & strip entry path
+    let norm_path_opt = match pm_tar_validate_relpath(raw_path, p.limits.strip_components) {
+        .Ok(opt) => opt,
+        .Err(e) => return .Err(e),
+    }
+
+    let .Some(norm_path) = norm_path_opt else {
+        // Stripped top-level container (e.g. "package/") — skip payload if any
+        if payload_size > 0 {
+            p.cur_data.clear()
+            p.cur_remaining = payload_size
+            p.cur_pad = pm_tar_pad_for(payload_size)
+            p.cur_entry_meta = .Some(TarEntry {
+                path: "__skip__",
+                kind: .Other,
+                mode: 0u32,
+                size: payload_size,
+                link_target: "",
+                data: [],
+            })
+        }
+        return .Ok(())
+    }
+
+    if kind == TarEntryKind.Other {
+        if payload_size > 0 {
+            p.cur_data.clear()
+            p.cur_remaining = payload_size
+            p.cur_pad = pm_tar_pad_for(payload_size)
+            p.cur_entry_meta = .Some(TarEntry {
+                path: "__skip__",
+                kind: .Other,
+                mode: 0u32,
+                size: payload_size,
+                link_target: "",
+                data: [],
+            })
+        }
+        return .Ok(())
+    }
+
+    let final_link = ""
+    if kind == TarEntryKind.Symlink {
+        match pm_tar_validate_link_target(norm_path, raw_link) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        final_link = raw_link
+    } else if kind == TarEntryKind.Hardlink {
+        let stripped_target = match pm_tar_validate_relpath(raw_link, p.limits.strip_components) {
+            .Ok(.Some(t)) => t,
+            .Ok(.None) => return .Err(PmError.new(.SecurityBlocked, "ERR_TAR_LINK", "hardlink target '${raw_link}' points outside stripped package root")),
+            .Err(e) => return .Err(e),
+        }
+        match pm_tar_validate_link_target(norm_path, stripped_target) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        final_link = stripped_target
+    }
+
+    if kind == TarEntryKind.File && payload_size > 0 {
+        let cap = if payload_size <= 4_194_304u64 { payload_size } else { 4_194_304u64 }
+        p.cur_data = std.bytes.Bytes.with_capacity(cap)
+        p.cur_remaining = payload_size
+        p.cur_pad = pm_tar_pad_for(payload_size)
+        p.cur_entry_meta = .Some(TarEntry {
+            path: norm_path,
+            kind: .File,
+            mode: mode,
+            size: payload_size,
+            link_target: "",
+            data: [],
+        })
+        return .Ok(())
+    }
+
+    // Zero-length file, Dir, Symlink, or Hardlink: emit immediately
+    out_entries.push(TarEntry {
+        path: norm_path,
+        kind: kind,
+        mode: mode,
+        size: 0u64,
+        link_target: final_link,
+        data: [],
+    })
+    .Ok(())
+}
+
+pub fn pm_tar_parser_feed(mut p: TarStreamParser, chunk: [u8], mut out_entries: Vec<TarEntry>) -> Result<(), PmError> {
+    let n = chunk.len()
+    let pos: u64 = 0
+    while pos < n {
+        if p.finished {
+            return .Ok(())
+        }
+        if p.cur_remaining > 0 {
+            let avail = n - pos
+            let take = if avail < p.cur_remaining { avail } else { p.cur_remaining }
+            let is_skip = match p.cur_entry_meta {
+                .Some(m) => m.kind == TarEntryKind.Other && m.path == "__skip__",
+                .None => true,
+            }
+            if !is_skip {
+                p.cur_data.push_bytes(chunk[pos..(pos + take)])
+            }
+            pos += take
+            p.cur_remaining -= take
+            if p.cur_remaining == 0 {
+                match pm_tar_finalize_current(mut p, mut out_entries) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+            }
+            continue
+        }
+        if p.cur_pad > 0 {
+            let avail = n - pos
+            let skip = if avail < p.cur_pad { avail } else { p.cur_pad }
+            pos += skip
+            p.cur_pad -= skip
+            continue
+        }
+        // Accumulate 512-byte header
+        if p.header_buf.len() == 0 && n - pos >= PM_TAR_BLOCK_SIZE {
+            // Zero-copy fast path directly from input chunk
+            let hdr_slice = chunk[pos..(pos + PM_TAR_BLOCK_SIZE)]
+            pos += PM_TAR_BLOCK_SIZE
+            match pm_tar_process_header(mut p, hdr_slice, mut out_entries) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            let need = PM_TAR_BLOCK_SIZE - p.header_buf.len()
+            let avail = n - pos
+            let take = if avail < need { avail } else { need }
+            p.header_buf.push_bytes(chunk[pos..(pos + take)])
+            pos += take
+            if p.header_buf.len() == PM_TAR_BLOCK_SIZE {
+                let hdr_copy = p.header_buf.into_vec()
+                p.header_buf = std.bytes.Bytes.with_capacity(PM_TAR_BLOCK_SIZE)
+                match pm_tar_process_header(mut p, hdr_copy.view_of(), mut out_entries) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn pm_tar_parser_finish(mut p: TarStreamParser, mut out_entries: Vec<TarEntry>) -> Result<(), PmError> {
+    if p.cur_remaining > 0 || p.cur_entry_meta is .Some(_) {
+        return .Err(PmError.new(.Parse, "ERR_TAR_TRUNCATED", "truncated tar entry payload"))
+    }
+    if p.header_buf.len() > 0 {
+        let hv = p.header_buf.view_of()
+        let all_zero = true
+        for i in 0..hv.len {
+            if hv[i] != 0u8 {
+                all_zero = false
+                break
+            }
+        }
+        if !all_zero {
+            return .Err(PmError.new(.Parse, "ERR_TAR_TRUNCATED", "truncated tar header block"))
+        }
+    }
+    p.finished = true
+    let _ = out_entries.len()
+    .Ok(())
+}
+
+// --- Streaming Gzip + Tar Extraction ---
+
+priv fn pm_tar_map_gzip_err(ge: std.compress.gzip.Error) -> PmError {
+    match ge {
+        .OutputTooLarge => PmError.new(.SecurityBlocked, "ERR_TAR_GZIP_LIMIT", "gzip stream exceeded max_uncompressed_bytes limit"),
+        .BadMagic => PmError.new(.Parse, "ERR_TAR_GZIP_MAGIC", "invalid gzip header magic"),
+        .ChecksumMismatch => PmError.new(.Parse, "ERR_TAR_GZIP_CRC", "gzip CRC32/ISIZE checksum mismatch"),
+        .Truncated => PmError.new(.Parse, "ERR_TAR_GZIP_TRUNCATED", "truncated gzip stream"),
+        .Corrupt => PmError.new(.Parse, "ERR_TAR_GZIP_CORRUPT", "corrupt gzip deflate stream"),
+    }
+}
+
+pub fn pm_tar_extract_gzip_bytes(tgz: [u8], limits: TarExtractLimits) -> Result<Vec<TarEntry>, PmError> {
+    let dec = std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: limits.max_uncompressed_bytes }
+    )
+    let parser = pm_tar_parser_new(limits)
+    let entries: Vec<TarEntry> = []
+    let inflate_buf = Vec.with_capacity_u8(65_536u64)
+
+    let pos: u64 = 0
+    while pos < tgz.len() {
+        let end = if pos + 16_384u64 <= tgz.len() { pos + 16_384u64 } else { tgz.len() }
+        let chunk = tgz[pos..end]
+        pos = end
+
+        inflate_buf.truncate(0u64)
+        let r: Result<u64, std.compress.gzip.Error> = try {
+            let (_, prod) = dec.push_bounded(chunk, 65_536u64, mut inflate_buf)?
+            .Ok(prod)
+        } catch {
+            e => .Err(e)
+        }
+        match r {
+            .Err(ge) => return .Err(pm_tar_map_gzip_err(ge)),
+            .Ok(prod) => {
+                if prod > 0 {
+                    match pm_tar_parser_feed(mut parser, inflate_buf.view_of(), mut entries) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                }
+            },
+        }
+
+        // Drain any remaining output produced from staged gzip input
+        while true {
+            inflate_buf.truncate(0u64)
+            let dr: Result<u64, std.compress.gzip.Error> = try {
+                let (_, prod) = dec.push_bounded(b"", 65_536u64, mut inflate_buf)?
+                .Ok(prod)
+            } catch {
+                e => .Err(e)
+            }
+            match dr {
+                .Err(ge) => return .Err(pm_tar_map_gzip_err(ge)),
+                .Ok(prod) => {
+                    if prod == 0 { break }
+                    match pm_tar_parser_feed(mut parser, inflate_buf.view_of(), mut entries) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                },
+            }
+        }
+    }
+
+    while !dec.is_finished() {
+        inflate_buf.truncate(0u64)
+        let fr: Result<u64, std.compress.gzip.Error> = try {
+            let prod = dec.finish_bounded(65_536u64, mut inflate_buf)?
+            .Ok(prod)
+        } catch {
+            e => .Err(e)
+        }
+        match fr {
+            .Err(ge) => return .Err(pm_tar_map_gzip_err(ge)),
+            .Ok(prod) => {
+                if prod > 0 {
+                    match pm_tar_parser_feed(mut parser, inflate_buf.view_of(), mut entries) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                }
+            },
+        }
+    }
+
+    match pm_tar_parser_finish(mut parser, mut entries) {
+        .Ok(_) => .Ok(move entries),
+        .Err(e) => .Err(e),
+    }
+}
+
+// --- USTAR + PAX Tarball Writer (for `aorta pack`) ---
+
+priv fn pm_tar_write_octal(mut hdr: [u8], off: u64, width: u64, val: u64) {
+    // Writes (width - 1) zero-padded octal digits + NUL
+    let digits = width - 1
+    let v = val
+    let k = digits
+    while k > 0 {
+        k -= 1
+        hdr[off + k] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3
+    }
+    hdr[off + digits] = 0u8
+}
+
+priv fn pm_tar_write_str(mut hdr: [u8], off: u64, max_len: u64, s: str) {
+    let n = if s.len() < max_len { s.len() } else { max_len }
+    for i in 0..n {
+        hdr[off + i] = s.byte(i)
+    }
+}
+
+@overflow(wrap)
+priv fn pm_tar_finalize_ustar_header(mut hdr: [u8]) {
+    // Magic "ustar\0" + version "00"
+    hdr[257] = 'u'
+    hdr[258] = 's'
+    hdr[259] = 't'
+    hdr[260] = 'a'
+    hdr[261] = 'r'
+    hdr[262] = 0u8
+    hdr[263] = '0'
+    hdr[264] = '0'
+    // Fill checksum field with spaces during sum
+    for i in 148u64..156u64 {
+        hdr[i] = ' '
+    }
+    let sum: u64 = 0
+    for i in 0u64..PM_TAR_BLOCK_SIZE {
+        sum += hdr[i].to_u64()
+    }
+    // 6 octal digits + NUL + space
+    let v = sum
+    let k: u64 = 6
+    while k > 0 {
+        k -= 1
+        hdr[148u64 + k] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3
+    }
+    hdr[154] = 0u8
+    hdr[155] = ' '
+}
+
+priv fn pm_tar_split_ustar_path(path: str) -> Option<(str, str)> {
+    let n = path.len()
+    if n <= 100 {
+        return .Some(("", path.clone()))
+    }
+    if n > 256 {
+        return .None
+    }
+    // Find a '/' such that prefix <= 155 and suffix <= 100
+    let max_slash = if n - 1 < 155 { n - 1 } else { 155 }
+    let i = max_slash
+    while i > 0 {
+        if path.byte(i) == '/' {
+            let suf_len = n - (i + 1)
+            if suf_len > 0 && suf_len <= 100 {
+                return .Some((pm_tar_slice_str(path, 0, i), pm_tar_slice_str(path, i + 1, n)))
+            }
+        }
+        i -= 1
+    }
+    .None
+}
+
+priv fn pm_tar_format_pax_record(key: str, val: str) -> str {
+    let body = " ${key}=${val}\n"
+    let base_len = body.len()
+    let total = base_len + 1
+    while true {
+        let len_str = "${total}"
+        let candidate = len_str.len() + base_len
+        if candidate == total {
+            return "${len_str}${body}"
+        }
+        total = candidate
+    }
+    ""
+}
+
+priv fn pm_tar_append_padded_bytes(mut out: Vec<u8>, data: [u8]) {
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    let pad = pm_tar_pad_for(data.len())
+    for _ in 0..pad {
+        out.push(0u8)
+    }
+}
+
+priv fn pm_tar_append_pax_header(mut out: Vec<u8>, pax_payload: str) {
+    let payload_bytes = std.bytes.of_str(pax_payload)
+    let hdr = [0u8; 512]
+    pm_tar_write_str(mut hdr, 0u64, 100u64, "PaxHeader/entry")
+    pm_tar_write_octal(mut hdr, 100u64, 8u64, 0o644u64)
+    pm_tar_write_octal(mut hdr, 108u64, 8u64, 0u64)
+    pm_tar_write_octal(mut hdr, 116u64, 8u64, 0u64)
+    pm_tar_write_octal(mut hdr, 124u64, 12u64, payload_bytes.len())
+    pm_tar_write_octal(mut hdr, 136u64, 12u64, 0u64)
+    hdr[156] = 'x'
+    pm_tar_finalize_ustar_header(mut hdr)
+    for i in 0u64..PM_TAR_BLOCK_SIZE {
+        out.push(hdr[i])
+    }
+    pm_tar_append_padded_bytes(mut out, payload_bytes.view_of())
+}
+
+pub fn pm_tar_create_gzip(files: [TarPackFile]) -> Result<Vec<u8>, PmError> {
+    let tar_out: Vec<u8> = []
+    for i in 0..files.len() {
+        let f = files[i]
+        // Validate archive path is safe relative path
+        match pm_tar_validate_relpath(f.rel_path, 0u32) {
+            .Ok(.Some(clean_path)) => {
+                let fsize = f.data.len()
+                let need_pax = false
+                let pax_buf = std.bytes.Bytes.new()
+                let ustar_prefix = ""
+                let ustar_name = ""
+                match pm_tar_split_ustar_path(clean_path) {
+                    .Some((pfx, nm)) => {
+                        ustar_prefix = pfx
+                        ustar_name = nm
+                    },
+                    .None => {
+                        need_pax = true
+                        pax_buf.push_str(pm_tar_format_pax_record("path", clean_path))
+                        ustar_name = pm_tar_slice_str(clean_path, 0, 100)
+                    },
+                }
+                if fsize >= 0o77777777777u64 {
+                    need_pax = true
+                    pax_buf.push_str(pm_tar_format_pax_record("size", "${fsize}"))
+                }
+                if need_pax {
+                    pm_tar_append_pax_header(mut tar_out, pax_buf.into_str_lossy())
+                }
+
+                let hdr = [0u8; 512]
+                pm_tar_write_str(mut hdr, 0u64, 100u64, ustar_name)
+                pm_tar_write_octal(mut hdr, 100u64, 8u64, (f.mode & 0o777u32).to_u64())
+                pm_tar_write_octal(mut hdr, 108u64, 8u64, 0u64)
+                pm_tar_write_octal(mut hdr, 116u64, 8u64, 0u64)
+                let hdr_sz = if fsize >= 0o77777777777u64 { 0u64 } else { fsize }
+                pm_tar_write_octal(mut hdr, 124u64, 12u64, hdr_sz)
+                pm_tar_write_octal(mut hdr, 136u64, 12u64, 0u64)
+                hdr[156] = '0'
+                if ustar_prefix.len() > 0 {
+                    pm_tar_write_str(mut hdr, 345u64, 155u64, ustar_prefix)
+                }
+                pm_tar_finalize_ustar_header(mut hdr)
+                for k in 0u64..PM_TAR_BLOCK_SIZE {
+                    tar_out.push(hdr[k])
+                }
+                pm_tar_append_padded_bytes(mut tar_out, f.data.view_of())
+            },
+            .Ok(.None) => {
+                return .Err(PmError.new(.InvalidArg, "ERR_TAR_PACK_PATH", "invalid pack file path '${f.rel_path}'"))
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+    // Two 512-byte zero EOF blocks
+    for _ in 0u64..1024u64 {
+        tar_out.push(0u8)
+    }
+    .Ok(std.compress.gzip.compress(tar_out.view_of()))
+}

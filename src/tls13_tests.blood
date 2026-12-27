@@ -794,3 +794,255 @@ test "tls13: Wave 17E Montgomery nnc_bi_modpow + sieved Miller-Rabin prime gen" 
         }
     }
 }
+
+// ============================================================================
+// 8. Narrowed Shareable `needs` + `Thread.spawn` Worker Keep-Alive & Root Cache
+// ============================================================================
+
+priv struct ThreadedTlsWorkerArg {
+    pub port: u16,
+    pub ca_der: Vec<Vec<u8>>,
+}
+
+priv fn threaded_tls_keepalive_worker(move arg: ThreadedTlsWorkerArg) -> str
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
+{
+    let cfg = TlsConfig {
+        server_name: "127.0.0.1",
+        alpn: ["http/1.1"],
+        verify_cert: true,
+        ca_der: arg.ca_der,
+        denied_der: [],
+        cert_der: [],
+        key_ed25519: [],
+    }
+    let conn_r = try tls_connect_tcp("127.0.0.1", arg.port, cfg)
+    let .Ok((raw_fd, client)) = conn_r else {
+        return "connect-err"
+    }
+    // Request 1 over persistent keep-alive TLS 1.3 connection
+    if (try tls_write_tcp(raw_fd, mut client, b"PING1")) is .Err(_) {
+        tls_close_tcp(raw_fd, mut client)
+        return "write1-err"
+    }
+    let r1 = match try tls_read_tcp(raw_fd, mut client, 4096u64) {
+        .Ok(b) => std.bytes.to_str(b.view_of()) catch { _ => "" },
+        .Err(_) => {
+            tls_close_tcp(raw_fd, mut client)
+            return "read1-err"
+        }
+    }
+    // Request 2 on the SAME TLS 1.3 connection (keep-alive reuse)
+    if (try tls_write_tcp(raw_fd, mut client, b"PING2")) is .Err(_) {
+        tls_close_tcp(raw_fd, mut client)
+        return "write2-err"
+    }
+    let r2 = match try tls_read_tcp(raw_fd, mut client, 4096u64) {
+        .Ok(b) => std.bytes.to_str(b.view_of()) catch { _ => "" },
+        .Err(_) => {
+            tls_close_tcp(raw_fd, mut client)
+            return "read2-err"
+        }
+    }
+    tls_close_tcp(raw_fd, mut client)
+    "${r1}|${r2}"
+}
+
+test "tls13: narrowed shareable needs work inside std.sys.Thread.spawn + denied_der + root cache" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // 1. Verify tls_load_system_roots_cached() works with shareable TlsRoots only
+        let roots_r = try tls_load_system_roots_cached()
+        assert roots_r is .Ok(_)
+
+        // 2. Verify TlsConfig.denied_der is enforced even when ca_der is cached/non-empty
+        let (cert_der, seed) = generate_self_signed_ed25519_cert("127.0.0.1")
+        let denied_cfg = TlsConfig {
+            server_name: "127.0.0.1",
+            alpn: ["http/1.1"],
+            verify_cert: true,
+            ca_der: [cert_der.clone()],
+            denied_der: [cert_der.clone()],
+            cert_der: [],
+            key_ed25519: [],
+        }
+        let d_cli = TlsClient.new(denied_cfg)
+        let d_srv = TlsServer.new(cert_der.clone(), seed, ["http/1.1"])
+        let d_ch = d_cli.take_tx()
+        assert d_srv.feed_rx(d_ch.view_of()) is .Ok(())
+        let d_sf = d_srv.take_tx()
+        assert d_cli.feed_rx(d_sf.view_of()) is .Err(TlsErr.CertVerifyFailed(_))
+
+        // 3. Real OS thread (std.sys.Thread.spawn) connecting via narrowed tls_connect_tcp + keep-alive
+        let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 }) {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+                return
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+
+        let worker_arg = ThreadedTlsWorkerArg {
+            port: port,
+            ca_der: [cert_der.clone()],
+        }
+        let spawn_r = std.sys.Thread.spawn(move worker_arg, std.sys.Thread.Options {}, threaded_tls_keepalive_worker)
+        let .Ok(thr) = move spawn_r else {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        }
+
+        // Accept on main thread and drive TlsServer through 2 keep-alive exchanges
+        let s_raw: i32 = -1i32
+        for _ in 0u64..500u64 {
+            if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(sfd) {
+                s_raw = std.os.into_raw(move sfd)
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert s_raw >= 0i32
+
+        let server = TlsServer.new(cert_der, seed, ["http/1.1"])
+        let scratch = std.bytes.Bytes.with_capacity(16384u64)
+        let req_count: u64 = 0u64
+        for _ in 0u64..1000u64 {
+            scratch.clear()
+            let sfd = std.os.from_raw(s_raw)
+            let rr = try std.sys.Net.recv_upto(sfd, mut scratch, 16384u64)
+            let _ = std.os.into_raw(move sfd)
+            if rr is .Ok(n) && n > 0u64 {
+                assert server.feed_rx(scratch.view_of()) is .Ok(())
+                let app = server.take_app_rx()
+                if app.len() > 0u64 {
+                    req_count += 1u64
+                    if req_count == 1u64 {
+                        assert server.write_app(b"PONG1") is .Ok(())
+                    } else if req_count == 2u64 {
+                        assert server.write_app(b"PONG2") is .Ok(())
+                    }
+                }
+            }
+            let s_tx = server.take_tx()
+            if s_tx.len() > 0u64 {
+                let sfd2 = std.os.from_raw(s_raw)
+                let _ = try std.sys.Net.send(sfd2, s_tx.view_of())
+                let _ = std.os.into_raw(move sfd2)
+            }
+            if server.is_rx_closed() && req_count >= 2u64 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        }
+        let sfd_end = std.os.from_raw(s_raw)
+        std.sys.Net.close_quiet(move sfd_end)
+
+        let worker_out = std.sys.Thread.join(move thr)
+        assert worker_out == "PONG1|PONG2"
+    }
+}
+
+test "tls13: TlsVerifiedChain cache binds to denied_der trust policy (P0-1 + P2-1)" {
+    provide { std.sys.Host } {
+        let (cert_der, seed) = generate_self_signed_ed25519_cert("127.0.0.1")
+
+        // 1. Handshake 1 with cert trusted and empty denied_der -> succeeds & yields TlsVerifiedChain
+        let ok_cfg = TlsConfig {
+            server_name: "127.0.0.1",
+            alpn: ["http/1.1"],
+            verify_cert: true,
+            ca_der: [cert_der.clone()],
+            denied_der: [],
+            cert_der: [],
+            key_ed25519: [],
+        }
+        let cli1 = TlsClient.new(ok_cfg)
+        let srv1 = TlsServer.new(cert_der.clone(), seed, ["http/1.1"])
+        let ch1 = cli1.take_tx()
+        assert srv1.feed_rx(ch1.view_of()) is .Ok(())
+        let sf1 = srv1.take_tx()
+        assert cli1.feed_rx(sf1.view_of()) is .Ok(())
+        assert cli1.is_handshake_done()
+        let .Some(cached_vc) = cli1.last_verified_chain else {
+            assert false
+            return
+        }
+
+        // 2. Handshake 2 reuses cached_vc with same ca_der, BUT cert is now in denied_der!
+        // Must NOT hit verified_cache and MUST fail CertVerifyFailed!
+        let denied_cfg = TlsConfig {
+            server_name: "127.0.0.1",
+            alpn: ["http/1.1"],
+            verify_cert: true,
+            ca_der: [cert_der.clone()],
+            denied_der: [cert_der.clone()],
+            cert_der: [],
+            key_ed25519: [],
+        }
+        let cli2 = TlsClient.new(denied_cfg)
+        cli2.verified_cache = [cached_vc]
+        let srv2 = TlsServer.new(cert_der.clone(), seed, ["http/1.1"])
+        let ch2 = cli2.take_tx()
+        assert srv2.feed_rx(ch2.view_of()) is .Ok(())
+        let sf2 = srv2.take_tx()
+        assert cli2.feed_rx(sf2.view_of()) is .Err(TlsErr.CertVerifyFailed(_))
+    }
+}
+
+test "tls13: tls_mac_trust_settings_empty gates macOS fast-path on zero .plist overrides" {
+    provide { std.sys.Host } {
+        let tmp = match (try std.r#test.TempDir.with_prefix("aorta_tls_trust_")) {
+            .Ok(t) => t,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let sys_dir = "${tmp.path()}/sys_trust"
+        let user_dir = "${tmp.path()}/user_trust"
+        let missing_user_dir = "${tmp.path()}/nonexistent_user_trust"
+        assert (try std.sys.Fs.make_dir_all(sys_dir)) is .Ok(())
+        assert (try std.sys.Fs.make_dir_all(user_dir)) is .Ok(())
+
+        // (a) Empty system + empty user dirs (and missing user dir) -> fast path eligible
+        assert tls_mac_trust_settings_empty(sys_dir, user_dir)
+        assert tls_mac_trust_settings_empty(sys_dir, missing_user_dir)
+        // Non-plist files do not constitute a macOS Trust Settings override
+        assert (try std.sys.write_text("${sys_dir}/README.txt", "ignore")) is .Ok(())
+        assert tls_mac_trust_settings_empty(sys_dir, user_dir)
+        // Empty path strings fail closed
+        assert !tls_mac_trust_settings_empty("", user_dir)
+        assert !tls_mac_trust_settings_empty(sys_dir, "")
+
+        // (b) On macOS, /etc/ssl/cert.pem loads valid non-empty root certs via tls_parse_pem_certs
+        if std.os.macos() {
+            let pem_r = try std.sys.Fs.read("/etc/ssl/cert.pem")
+            assert pem_r is .Ok(_)
+            if pem_r is .Ok(pem_bytes) {
+                let parsed = tls_parse_pem_certs(pem_bytes.view_of())
+                assert parsed.len() > 20u64
+            }
+        }
+
+        // (c) Presence of ANY .plist file in system OR user Trust Settings dir -> MUST return false (force system_roots fallback!)
+        assert (try std.sys.write_text("${user_dir}/User.plist", "<plist/>")) is .Ok(())
+        assert !tls_mac_trust_settings_empty(sys_dir, user_dir)
+        assert (try std.sys.Fs.remove("${user_dir}/User.plist")) is .Ok(())
+        assert tls_mac_trust_settings_empty(sys_dir, user_dir)
+
+        assert (try std.sys.write_text("${sys_dir}/Admin.PLIST", "<plist/>")) is .Ok(())
+        assert !tls_mac_trust_settings_empty(sys_dir, user_dir)
+
+        let _ = try tmp.close()
+    }
+}

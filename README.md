@@ -35,6 +35,7 @@ Measured on Apple M1 (8-core, 16 GB RAM, macOS 27.2.1) at commit `a6540ec` again
 - **Memory:** `5.12x` geomean less peak RAM than Node (`1.73 MB` startup RSS vs Node's `12.96 MB`, `4.78x` less RAM than JSCore), winning `36/36` memory benchmarks against both Bun (`3.66x` less) and Node (`5.56x` less), including Express 5.3.0 (`16.8 MB` cold vs Bun's `17.3 MB`, `39.4 MB` sustained RSS vs Bun's `90.6 MB`).
 - **Compliance:** `6,360 / 6,360` (`100%`) passing across all 3 upstream V8 `mjsunit` suites and all 25 official Node.js test suites (`0` failures, `0` crashes, `0` timeouts), plus `283` pure-Blood unit tests.
 - **Footprint:** One `16 MB` native binary (`15.25 MiB`) written in pure [Blood](https://blood-lang.org) (`v0.0.23`, plus a 108-line `MAP_JIT` C trampoline).
+- **Package manager:** `5-7 ms` warm installs, `3.7 ms` no-op installs, and `5.8 ms` `run` dispatch from the same pure-Blood binary, winning `16/16` package manager benchmarks. See [docs/pm-architecture.md](docs/pm-architecture.md).
 
 ### Apple Silicon highlights (5-run median, direct binaries)
 
@@ -55,6 +56,7 @@ Full benchmark methodology, per-suite memory and retired-instruction tables, and
 - **Drop-in Node.js and Web APIs.** Ships with `http`, `https`, `net`, `fs` (sync, async, and promises), `stream`, `crypto`, `zlib`, `child_process`, OS-threaded `worker_threads`, ESM and CJS loaders with `require(esm)`, `fetch`, global `WebSocket`, and `Intl`.
 - **Built-in TLS 1.3 and X.509.** Pure-Blood TLS 1.3 client and server (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305`, X25519) with OS root CA verification, so `node:tls`, `node:https`, and `fetch('https://...')` work without OpenSSL.
 - **WebAssembly 1.0 MVP, SIMD, and ARM64 JIT.** Full `WebAssembly` support with bidirectional JS host imports, JS-String Builtins, `SharedArrayBuffer` shared memory, and a pure-Blood ARM64 Wasm JIT (`2.46x` faster than Bun on Wasm exec).
+- **Built-in pure-Blood package manager.** Drop-in `pnpm` replacement built right into the binary (`aorta install`, `add`, `remove`, `run`, `exec`, `dlx`, `verify`, plus `pnpm` and `pnpx` symlink dispatch) with zero C/FFI additions and a global virtual store. See [docs/pm-architecture.md](docs/pm-architecture.md).
 - **Native ARM64 JavaScript JIT.** Compiles hot functions and loops straight to Apple Silicon machine code and falls back cleanly to the register VM whenever types change.
 
 See [Architecture](https://aorta.spiritledsoftware.com/docs/architecture/) for engine internals, memory management, and module structure.
@@ -97,9 +99,14 @@ npx @spiritledsoftware/aorta -e "console.log('hello from aorta')"
 aorta --version
 aorta -e "console.log('hello from aorta')"
 aorta app.ts
+aorta install --frozen-lockfile
+aorta add react
+aorta add -D typescript
+aorta run build
+aorta verify --json
 ```
 
-See [CLI Reference](https://aorta.spiritledsoftware.com/docs/cli-reference/) for supported flags.
+Symlink `aorta` as `pnpm` or `pnpx` for drop-in usage. Key package manager flags include `--node-linker`, `--frozen-lockfile`, `--no-cache`, `--min-release-age`, `--allow-build`, and `--allow-scripts`. See [CLI Reference](https://aorta.spiritledsoftware.com/docs/cli-reference/) and [docs/pm-architecture.md](docs/pm-architecture.md) for all supported flags.
 
 ### Build from source
 
