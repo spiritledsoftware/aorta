@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/spiritledsoftware/aorta/compare/v0.2.1...v0.3.0) (2026-12-27)
+
+
+### Features
+
+* **jit:** add native x86_64 JIT compiler backend (Linux SysV + Windows x64) ([#21](https://github.com/spiritledsoftware/aorta/issues/21)) ([52317bb](https://github.com/spiritledsoftware/aorta/commit/52317bbdeca0ffe19d1cafa10c6c5eaf45bf42a6))
+* **pm:** native pnpm/bun/npm lockfile support and aorta migrate ([#22](https://github.com/spiritledsoftware/aorta/issues/22)) ([598562d](https://github.com/spiritledsoftware/aorta/commit/598562d4c4349ce50f793d70c1a3dc2160d0ae79))
+
 ## [0.2.1](https://github.com/spiritledsoftware/aorta/compare/v0.2.0...v0.2.1) (2026-12-27)
 
 
