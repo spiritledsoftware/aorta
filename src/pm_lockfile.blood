@@ -543,7 +543,7 @@ pub fn pm_lockfile_parse_pkg_key(key: str) -> Result<(str, str), PmError> {
 
 pub fn pm_lockfile_format_name(fmt: LockfileFormat) -> str {
     match fmt {
-        .AortaBin => "aorta.lock (AOBLK002)",
+        .AortaBin => "aorta.lock (v1)",
         .PnpmV9 => "pnpm-lock.yaml (v9)",
         .PnpmV6 => "pnpm-lock.yaml (v6)",
         .AubeV9 => "aube-lock.yaml (v9)",
@@ -3717,6 +3717,908 @@ priv fn pm_lf_decode_binary(buf: [u8]) -> Option<(Vec<AblockFingerprint>, Lockfi
     }
 }
 
+// --- Plain-Text Git-Diff-Friendly `aorta.lock` (`# aorta-lock v1`) Codec ---
+// Single-pass linear parser & deterministic canonical serializer (UTF-8 LF text).
+// No whole-file checksum so git 3-way merges of independent deps never conflict;
+// package-level `integrity = sha512-...` verifies every tarball.
+
+priv const PM_LF_TEXT_HEADER: str = "# aorta-lock v1"
+
+priv fn pm_lf_text_hex_digit(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn pm_lf_text_hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+@overflow(wrap)
+priv fn pm_lf_text_parse_hex64(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 || n > 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..n {
+        let .Some(d) = pm_lf_text_hex_val(s.byte(i)) else { return .None }
+        acc = (acc << 4u64) | d.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn pm_lf_text_push_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' || c < 0x20u8 {
+            if i > seg_start {
+                out.push_str(s[seg_start..i])
+            }
+            if c == '"' {
+                out.push_str("\\\"")
+            } else if c == '\\' {
+                out.push_str("\\\\")
+            } else if c == '\n' {
+                out.push_str("\\n")
+            } else if c == '\r' {
+                out.push_str("\\r")
+            } else if c == '\t' {
+                out.push_str("\\t")
+            } else {
+                out.push_str("\\x")
+                out.push_byte(pm_lf_text_hex_digit((c >> 4u8) & 0x0Fu8))
+                out.push_byte(pm_lf_text_hex_digit(c & 0x0Fu8))
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > seg_start {
+        out.push_str(s[seg_start..n])
+    }
+    out.push_byte('"')
+}
+
+priv fn pm_lf_text_bare_ok(s: str, allow_eq: bool) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    for i in 0..n {
+        let c = s.byte(i)
+        if c < 0x21u8 || c > 0x7Eu8 { return false }
+        if c == '"' || c == '\\' || c == '#' || c == '[' || c == ']' { return false }
+        if !allow_eq && c == '=' { return false }
+        if c == '-' && i + 1u64 < n && s.byte(i + 1u64) == '>' { return false }
+    }
+    true
+}
+
+priv fn pm_lf_text_push_key(mut out: std.bytes.Bytes, s: str) {
+    if pm_lf_text_bare_ok(s, false) {
+        out.push_str(s)
+    } else {
+        pm_lf_text_push_quoted(mut out, s)
+    }
+}
+
+priv fn pm_lf_text_push_val(mut out: std.bytes.Bytes, s: str) {
+    if pm_lf_text_bare_ok(s, true) {
+        out.push_str(s)
+    } else {
+        pm_lf_text_push_quoted(mut out, s)
+    }
+}
+
+priv fn pm_lf_sort_deps_by_kind_name(mut v: Vec<LockDepEntry>) {
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = v[i].clone()
+        let cur_k = pm_lf_depkind_to_u8(cur.kind)
+        let j = i
+        while j > 0 {
+            let pk = pm_lf_depkind_to_u8(v[j - 1].kind)
+            if pk < cur_k { break }
+            if pk == cur_k && pm_lf_cmp_str(v[j - 1].name, cur.name) <= 0 { break }
+            v[j] = v[j - 1].clone()
+            j -= 1
+        }
+        v[j] = cur
+        i += 1
+    }
+}
+
+priv fn pm_lf_depkind_text_prefix(k: DepKind) -> str {
+    match k {
+        .Prod => "dep",
+        .Dev => "dev",
+        .Optional => "opt",
+        .Peer => "peer",
+        .PeerOptional => "peer-opt",
+    }
+}
+
+pub fn pm_lockfile_serialize_aorta_text(lock: Lockfile) -> str {
+    let cap = 1024u64 + lock.packages.len() * 140u64 + lock.snapshots.len() * 64u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+
+    // Header (no whole-file checksum so git 3-way merges of independent deps never conflict)
+    out.push_str("# aorta-lock v1\n")
+    out.push_str("version = 1\n")
+    out.push_str("auto-install-peers = ")
+    out.push_str(if lock.settings.auto_install_peers { "true\n" } else { "false\n" })
+    out.push_str("exclude-links = ")
+    out.push_str(if lock.settings.exclude_links_from_lockfile { "true\n" } else { "false\n" })
+
+    if lock.overrides.len() > 0u64 {
+        let ovs = lock.overrides.clone()
+        pm_lf_sort_pairs(mut ovs)
+        out.push_str("\n[overrides]\n")
+        for i in 0..ovs.len() {
+            let (k, v) = ovs[i]
+            pm_lf_text_push_key(mut out, k)
+            out.push_str(" = ")
+            pm_lf_text_push_quoted(mut out, v)
+            out.push_byte('\n')
+        }
+    }
+
+    if lock.catalogs.len() > 0u64 {
+        let cats = lock.catalogs.clone()
+        pm_lf_sort_catalogs(mut cats)
+        for i in 0..cats.len() {
+            let (cname, entries) = cats[i]
+            let sorted_e = entries.clone()
+            pm_lf_sort_triples(mut sorted_e)
+            out.push_str("\n[catalog ")
+            pm_lf_text_push_quoted(mut out, cname)
+            out.push_str("]\n")
+            for j in 0..sorted_e.len() {
+                let (pk, sp, vr) = sorted_e[j]
+                pm_lf_text_push_key(mut out, pk)
+                out.push_str(" = ")
+                pm_lf_text_push_quoted(mut out, sp)
+                if vr.len() > 0u64 {
+                    out.push_str(" -> ")
+                    pm_lf_text_push_val(mut out, vr)
+                }
+                out.push_byte('\n')
+            }
+        }
+    }
+
+    if lock.importers.len() > 0u64 {
+        let imps = lock.importers.clone()
+        pm_lf_sort_importers(mut imps)
+        for i in 0..imps.len() {
+            let imp = imps[i]
+            let deps = imp.deps.clone()
+            pm_lf_sort_deps_by_kind_name(mut deps)
+            out.push_str("\n[importer ")
+            pm_lf_text_push_quoted(mut out, imp.rel_dir)
+            out.push_str("]\n")
+            for j in 0..deps.len() {
+                let d = deps[j]
+                out.push_str(pm_lf_depkind_text_prefix(d.kind))
+                out.push_byte(' ')
+                pm_lf_text_push_key(mut out, d.name)
+                out.push_str(" = ")
+                pm_lf_text_push_quoted(mut out, d.specifier)
+                out.push_str(" -> ")
+                pm_lf_text_push_val(mut out, d.version)
+                out.push_byte('\n')
+            }
+        }
+    }
+
+    if lock.packages.len() > 0u64 {
+        let pkgs = lock.packages.clone()
+        pm_lf_sort_packages(mut pkgs)
+        for i in 0..pkgs.len() {
+            let p = pkgs[i]
+            out.push_str("\n[pkg ")
+            pm_lf_text_push_quoted(mut out, p.key)
+            out.push_str("]\n")
+
+            let key_matches = match pm_lockfile_parse_pkg_key(p.key) {
+                .Ok((kn, kv)) => kn == p.name && kv == p.version,
+                .Err(_) => false,
+            }
+            if !key_matches {
+                if p.name.len() > 0u64 {
+                    out.push_str("name = ")
+                    pm_lf_text_push_val(mut out, p.name)
+                    out.push_byte('\n')
+                }
+                if p.version.len() > 0u64 {
+                    out.push_str("version = ")
+                    pm_lf_text_push_val(mut out, p.version)
+                    out.push_byte('\n')
+                }
+            }
+            if p.integrity.len() > 0u64 {
+                out.push_str("integrity = ")
+                pm_lf_text_push_val(mut out, p.integrity)
+                out.push_byte('\n')
+            }
+            if p.tarball_url.len() > 0u64 {
+                out.push_str("tarball = ")
+                pm_lf_text_push_val(mut out, p.tarball_url)
+                out.push_byte('\n')
+            }
+            if p.engines_node.len() > 0u64 {
+                out.push_str("engines = ")
+                pm_lf_text_push_quoted(mut out, p.engines_node)
+                out.push_byte('\n')
+            }
+            if p.os_list.len() > 0u64 {
+                let xs = p.os_list.clone()
+                pm_lf_sort_strs(mut xs)
+                out.push_str("os =")
+                for j in 0..xs.len() {
+                    out.push_byte(' ')
+                    pm_lf_text_push_val(mut out, xs[j])
+                }
+                out.push_byte('\n')
+            }
+            if p.cpu_list.len() > 0u64 {
+                let xs = p.cpu_list.clone()
+                pm_lf_sort_strs(mut xs)
+                out.push_str("cpu =")
+                for j in 0..xs.len() {
+                    out.push_byte(' ')
+                    pm_lf_text_push_val(mut out, xs[j])
+                }
+                out.push_byte('\n')
+            }
+            if p.libc_list.len() > 0u64 {
+                let xs = p.libc_list.clone()
+                pm_lf_sort_strs(mut xs)
+                out.push_str("libc =")
+                for j in 0..xs.len() {
+                    out.push_byte(' ')
+                    pm_lf_text_push_val(mut out, xs[j])
+                }
+                out.push_byte('\n')
+            }
+            if p.has_bin {
+                out.push_str("bin = true\n")
+            }
+            if p.requires_build {
+                out.push_str("build = true\n")
+            }
+            if p.optional {
+                out.push_str("optional = true\n")
+            }
+            if p.deprecated.len() > 0u64 {
+                out.push_str("deprecated = ")
+                pm_lf_text_push_quoted(mut out, p.deprecated)
+                out.push_byte('\n')
+            }
+            if p.peer_deps.len() > 0u64 {
+                let pds = p.peer_deps.clone()
+                pm_lf_sort_pairs(mut pds)
+                for j in 0..pds.len() {
+                    let (pk, pv) = pds[j]
+                    out.push_str("peer ")
+                    pm_lf_text_push_key(mut out, pk)
+                    out.push_str(" = ")
+                    pm_lf_text_push_quoted(mut out, pv)
+                    out.push_byte('\n')
+                }
+            }
+            if p.peer_deps_optional.len() > 0u64 {
+                let pos = p.peer_deps_optional.clone()
+                pm_lf_sort_strs(mut pos)
+                for j in 0..pos.len() {
+                    out.push_str("peer-opt ")
+                    pm_lf_text_push_val(mut out, pos[j])
+                    out.push_byte('\n')
+                }
+            }
+        }
+    }
+
+    if lock.snapshots.len() > 0u64 {
+        let snaps = lock.snapshots.clone()
+        pm_lf_sort_snapshots(mut snaps)
+        for i in 0..snaps.len() {
+            let s = snaps[i]
+            out.push_str("\n[snap ")
+            pm_lf_text_push_quoted(mut out, s.key)
+            out.push_str("]\n")
+            if s.pkg_key != pm_lf_strip_peer_suffix(s.key) {
+                out.push_str("pkg = ")
+                pm_lf_text_push_val(mut out, s.pkg_key)
+                out.push_byte('\n')
+            }
+            if s.gvs_hash64 != 0u64 {
+                out.push_str("gvs = ")
+                out.push_str(pm_lf_u64_to_hex16(s.gvs_hash64))
+                out.push_byte('\n')
+            }
+            if s.dependencies.len() > 0u64 {
+                let sdeps = s.dependencies.clone()
+                pm_lf_sort_pairs(mut sdeps)
+                for j in 0..sdeps.len() {
+                    let (dk, dv) = sdeps[j]
+                    out.push_str("dep ")
+                    pm_lf_text_push_key(mut out, dk)
+                    out.push_str(" = ")
+                    pm_lf_text_push_val(mut out, dv)
+                    out.push_byte('\n')
+                }
+            }
+            if s.optional_dependencies.len() > 0u64 {
+                let sopt = s.optional_dependencies.clone()
+                pm_lf_sort_pairs(mut sopt)
+                for j in 0..sopt.len() {
+                    let (dk, dv) = sopt[j]
+                    out.push_str("opt ")
+                    pm_lf_text_push_key(mut out, dk)
+                    out.push_str(" = ")
+                    pm_lf_text_push_val(mut out, dv)
+                    out.push_byte('\n')
+                }
+            }
+            if s.transitive_peer_deps.len() > 0u64 {
+                let tps = s.transitive_peer_deps.clone()
+                pm_lf_sort_strs(mut tps)
+                for j in 0..tps.len() {
+                    out.push_str("trans-peer ")
+                    pm_lf_text_push_val(mut out, tps[j])
+                    out.push_byte('\n')
+                }
+            }
+        }
+    }
+
+    out.into_str_lossy()
+}
+
+@overflow(wrap)
+priv fn pm_lf_text_skip_ws(src: str, mut p: u64, le: u64) {
+    while p < le {
+        let c = src.byte(p)
+        if c == ' ' || c == '\t' { p += 1u64 } else { break }
+    }
+}
+
+@overflow(wrap)
+priv fn pm_lf_text_read_quoted(src: str, mut p: u64, le: u64, line_no: u64) -> Result<str, PmError> {
+    if p >= le || src.byte(p) != '"' {
+        return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: expected '\"'"))
+    }
+    p += 1u64
+    let start = p
+    // Fast path: scan for closing quote with no escapes (zero byte-by-byte copy!)
+    let has_esc = false
+    while p < le {
+        let c = src.byte(p)
+        if c == '"' {
+            let res = src[start..p].clone()
+            p += 1u64
+            return .Ok(res)
+        }
+        if c == '\\' {
+            has_esc = true
+            break
+        }
+        p += 1u64
+    }
+    if !has_esc {
+        return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unterminated quoted string"))
+    }
+    // Slow path: unescape string
+    let b = std.bytes.Bytes.with_capacity(le - start)
+    if p > start {
+        b.push_str(src[start..p])
+    }
+    while p < le {
+        let c = src.byte(p)
+        if c == '"' {
+            p += 1u64
+            return .Ok(b.into_str_lossy())
+        }
+        if c == '\\' {
+            p += 1u64
+            if p >= le {
+                return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unterminated escape sequence"))
+            }
+            let e = src.byte(p)
+            p += 1u64
+            if e == '"' { b.push_byte('"') }
+            else if e == '\\' { b.push_byte('\\') }
+            else if e == 'n' { b.push_byte('\n') }
+            else if e == 'r' { b.push_byte('\r') }
+            else if e == 't' { b.push_byte('\t') }
+            else if e == 'x' {
+                if p + 2u64 > le {
+                    return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: truncated \\x escape"))
+                }
+                let .Some(h1) = pm_lf_text_hex_val(src.byte(p)) else {
+                    return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: invalid \\x escape"))
+                }
+                let .Some(h2) = pm_lf_text_hex_val(src.byte(p + 1u64)) else {
+                    return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: invalid \\x escape"))
+                }
+                b.push_byte((h1 << 4u8) | h2)
+                p += 2u64
+            } else {
+                return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unknown escape sequence"))
+            }
+        } else {
+            b.push_byte(c)
+            p += 1u64
+        }
+    }
+    .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unterminated quoted string"))
+}
+
+@overflow(wrap)
+priv fn pm_lf_text_read_tok(src: str, mut p: u64, le: u64, stop_eq: bool, line_no: u64) -> Result<str, PmError> {
+    pm_lf_text_skip_ws(src, mut p, le)
+    if p >= le {
+        return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unexpected end of line"))
+    }
+    if src.byte(p) == '"' {
+        return pm_lf_text_read_quoted(src, mut p, le, line_no)
+    }
+    let start = p
+    while p < le {
+        let c = src.byte(p)
+        if c == ' ' || c == '\t' || (stop_eq && c == '=') {
+            break
+        }
+        p += 1u64
+    }
+    .Ok(src[start..p].clone())
+}
+
+@overflow(wrap)
+priv fn pm_lf_text_expect_eq(src: str, mut p: u64, le: u64, line_no: u64) -> Result<(), PmError> {
+    pm_lf_text_skip_ws(src, mut p, le)
+    if p >= le || src.byte(p) != '=' {
+        return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: expected '='"))
+    }
+    p += 1u64
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn pm_lf_text_expect_eol(src: str, mut p: u64, le: u64, line_no: u64) -> Result<(), PmError> {
+    pm_lf_text_skip_ws(src, mut p, le)
+    if p < le {
+        return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unexpected trailing tokens"))
+    }
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn pm_lf_text_parse_bool(s: str, line_no: u64) -> Result<bool, PmError> {
+    if s == "true" { return .Ok(true) }
+    if s == "false" { return .Ok(false) }
+    .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: expected 'true' or 'false', got '${s}'"))
+}
+
+@overflow(wrap)
+priv fn pm_lf_text_read_val_list(src: str, mut p: u64, le: u64, line_no: u64) -> Result<Vec<str>, PmError> {
+    let out: Vec<str> = []
+    while true {
+        pm_lf_text_skip_ws(src, mut p, le)
+        if p >= le { break }
+        let tok = match pm_lf_text_read_tok(src, mut p, le, false, line_no) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        out.push(tok)
+    }
+    .Ok(out)
+}
+
+@overflow(wrap)
+pub fn pm_lockfile_parse_aorta_text(src: str) -> Result<Lockfile, PmError> {
+    let n = src.len()
+    if n >= 5u64
+        && src.byte(0u64) == 'A'
+        && src.byte(1u64) == 'O'
+        && src.byte(2u64) == 'B'
+        && src.byte(3u64) == 'L'
+        && src.byte(4u64) == 'K'
+    {
+        return .Err(PmError.new(
+            .Parse,
+            "ERR_PM_LOCK_BINARY_DEPRECATED",
+            "binary aorta.lock (AOBLK) is deprecated; text-based '# aorta-lock v1' is required. Re-run 'aorta migrate --force' or regenerate with 'aorta install'.",
+        ))
+    }
+
+    let pos: u64 = if n >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+
+    let saw_header = false
+    let sec: u8 = 0u8 // 0=header, 1=overrides, 2=catalog, 3=importer, 4=pkg, 5=snap
+    let line_no: u64 = 0u64
+
+    let settings = LockfileSettings {
+        auto_install_peers: true,
+        exclude_links_from_lockfile: false,
+    }
+    let catalogs: Vec<(str, Vec<(str, str, str)>)> = []
+    let overrides: Vec<(str, str)> = []
+    let importers: Vec<LockImporter> = []
+    let packages: Vec<LockPackage> = []
+    let snapshots: Vec<LockSnapshot> = []
+
+    while pos < n {
+        line_no += 1u64
+        let ls = pos
+        while pos < n && src.byte(pos) != '\n' {
+            pos += 1u64
+        }
+        let le = if pos > ls && src.byte(pos - 1u64) == '\r' { pos - 1u64 } else { pos }
+        if pos < n && src.byte(pos) == '\n' {
+            pos += 1u64
+        }
+
+        let p = ls
+        pm_lf_text_skip_ws(src, mut p, le)
+        if p >= le {
+            continue
+        }
+
+        // First non-empty line MUST be exact `# aorta-lock v1` header
+        if !saw_header {
+            // Trim trailing ws
+            let end_t = le
+            while end_t > p && (src.byte(end_t - 1u64) == ' ' || src.byte(end_t - 1u64) == '\t') {
+                end_t -= 1u64
+            }
+            let hline = src[p..end_t]
+            if hline == PM_LF_TEXT_HEADER {
+                saw_header = true
+                continue
+            }
+            if pm_lf_starts_with(hline, "# aorta-lock v") {
+                return .Err(PmError.new(
+                    .Parse,
+                    "ERR_PM_LOCK_VERSION",
+                    "unsupported aorta.lock version header '${hline}' (expected '${PM_LF_TEXT_HEADER}')",
+                ))
+            }
+            return .Err(PmError.new(
+                .Parse,
+                "ERR_PM_LOCK_HEADER",
+                "invalid aorta.lock header on line ${line_no} (expected '${PM_LF_TEXT_HEADER}')",
+            ))
+        }
+
+        let b0 = src.byte(p)
+        if b0 == '#' {
+            continue
+        }
+
+        // Section headers: [overrides], [catalog "name"], [importer "rel"], [pkg "key"], [snap "key"]
+        if b0 == '[' {
+            let end_t = le
+            while end_t > p && (src.byte(end_t - 1u64) == ' ' || src.byte(end_t - 1u64) == '\t') {
+                end_t -= 1u64
+            }
+            if end_t <= p + 2u64 || src.byte(end_t - 1u64) != ']' {
+                return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: malformed section header"))
+            }
+            let inner_end = end_t - 1u64
+            p += 1u64
+            let kind_tok = match pm_lf_text_read_tok(src, mut p, inner_end, false, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if kind_tok == "overrides" {
+                if pm_lf_text_expect_eol(src, mut p, inner_end, line_no) is .Err(e) { return .Err(e) }
+                sec = 1u8
+            } else if kind_tok == "catalog" {
+                let cname = match pm_lf_text_read_tok(src, mut p, inner_end, false, line_no) {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                if pm_lf_text_expect_eol(src, mut p, inner_end, line_no) is .Err(e) { return .Err(e) }
+                catalogs.push((cname, []))
+                sec = 2u8
+            } else if kind_tok == "importer" {
+                let rdir = match pm_lf_text_read_tok(src, mut p, inner_end, false, line_no) {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                if pm_lf_text_expect_eol(src, mut p, inner_end, line_no) is .Err(e) { return .Err(e) }
+                importers.push(LockImporter { rel_dir: rdir, deps: [] })
+                sec = 3u8
+            } else if kind_tok == "pkg" {
+                let pkey = match pm_lf_text_read_tok(src, mut p, inner_end, false, line_no) {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                if pm_lf_text_expect_eol(src, mut p, inner_end, line_no) is .Err(e) { return .Err(e) }
+                let (pname, pver) = match pm_lockfile_parse_pkg_key(pkey) {
+                    .Ok((nm, vr)) => (nm, vr),
+                    .Err(_) => (pkey.clone(), ""),
+                }
+                packages.push(LockPackage {
+                    key: pkey,
+                    name: pname,
+                    version: pver,
+                    integrity: "",
+                    tarball_url: "",
+                    engines_node: "",
+                    os_list: [],
+                    cpu_list: [],
+                    has_bin: false,
+                    deprecated: "",
+                    peer_deps: [],
+                    peer_deps_optional: [],
+                    optional: false,
+                    libc_list: [],
+                    requires_build: false,
+                })
+                sec = 4u8
+            } else if kind_tok == "snap" {
+                let skey = match pm_lf_text_read_tok(src, mut p, inner_end, false, line_no) {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                if pm_lf_text_expect_eol(src, mut p, inner_end, line_no) is .Err(e) { return .Err(e) }
+                let pk = pm_lf_strip_peer_suffix(skey)
+                snapshots.push(LockSnapshot {
+                    key: skey,
+                    pkg_key: pk,
+                    dependencies: [],
+                    optional_dependencies: [],
+                    transitive_peer_deps: [],
+                    gvs_hash64: 0u64,
+                })
+                sec = 5u8
+            } else {
+                return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unknown section '[${kind_tok}]'"))
+            }
+            continue
+        }
+
+        // Body lines by active section
+        if sec == 0u8 {
+            let k = match pm_lf_text_read_tok(src, mut p, le, true, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if pm_lf_text_expect_eq(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+            let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+            if k == "version" {
+                if v != "1" {
+                    return .Err(PmError.new(.Parse, "ERR_PM_LOCK_VERSION", "unsupported aorta.lock version '${v}' (expected '1')"))
+                }
+            } else if k == "auto-install-peers" {
+                settings.auto_install_peers = match pm_lf_text_parse_bool(v, line_no) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Err(e),
+                }
+            } else if k == "exclude-links" {
+                settings.exclude_links_from_lockfile = match pm_lf_text_parse_bool(v, line_no) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unknown header key '${k}'"))
+            }
+        } else if sec == 1u8 {
+            let k = match pm_lf_text_read_tok(src, mut p, le, true, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if pm_lf_text_expect_eq(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+            let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+            overrides.push((k, v))
+        } else if sec == 2u8 {
+            let pk = match pm_lf_text_read_tok(src, mut p, le, true, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if pm_lf_text_expect_eq(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+            let sp = match pm_lf_text_read_tok(src, mut p, le, false, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            pm_lf_text_skip_ws(src, mut p, le)
+            let vr = ""
+            if p + 2u64 <= le && src.byte(p) == '-' && src.byte(p + 1u64) == '>' {
+                p += 2u64
+                vr = match pm_lf_text_read_tok(src, mut p, le, false, line_no) {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+            }
+            if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+            let cidx = catalogs.len() - 1u64
+            let (cn, items) = catalogs[cidx].clone()
+            items.push((pk, sp, vr))
+            catalogs[cidx] = (cn, items)
+        } else if sec == 3u8 {
+            let kind_tok = match pm_lf_text_read_tok(src, mut p, le, false, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            let dk = if kind_tok == "dep" { DepKind.Prod }
+                else if kind_tok == "dev" { DepKind.Dev }
+                else if kind_tok == "opt" { DepKind.Optional }
+                else if kind_tok == "peer" { DepKind.Peer }
+                else if kind_tok == "peer-opt" { DepKind.PeerOptional }
+                else {
+                    return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unknown importer dep kind '${kind_tok}'"))
+                }
+            let dname = match pm_lf_text_read_tok(src, mut p, le, true, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if pm_lf_text_expect_eq(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+            let dspec = match pm_lf_text_read_tok(src, mut p, le, false, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            pm_lf_text_skip_ws(src, mut p, le)
+            if p + 2u64 > le || src.byte(p) != '-' || src.byte(p + 1u64) != '>' {
+                return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: expected '->' in importer dep"))
+            }
+            p += 2u64
+            let dver = match pm_lf_text_read_tok(src, mut p, le, false, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+            let iidx = importers.len() - 1u64
+            importers[iidx].deps.push(LockDepEntry { name: dname, specifier: dspec, version: dver, kind: dk })
+        } else if sec == 4u8 {
+            let pidx = packages.len() - 1u64
+            let k = match pm_lf_text_read_tok(src, mut p, le, true, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if k == "peer" {
+                let pn = match pm_lf_text_read_tok(src, mut p, le, true, line_no) {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                if pm_lf_text_expect_eq(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                let pr = match pm_lf_text_read_tok(src, mut p, le, false, line_no) {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                packages[pidx].peer_deps.push((pn, pr))
+            } else if k == "peer-opt" {
+                let pn = match pm_lf_text_read_tok(src, mut p, le, false, line_no) {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                packages[pidx].peer_deps_optional.push(pn)
+            } else {
+                if pm_lf_text_expect_eq(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                if k == "integrity" {
+                    let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                    if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                    packages[pidx].integrity = v
+                } else if k == "tarball" {
+                    let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                    if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                    packages[pidx].tarball_url = v
+                } else if k == "name" {
+                    let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                    if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                    packages[pidx].name = v
+                } else if k == "version" {
+                    let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                    if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                    packages[pidx].version = v
+                } else if k == "engines" {
+                    let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                    if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                    packages[pidx].engines_node = v
+                } else if k == "deprecated" {
+                    let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                    if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                    packages[pidx].deprecated = v
+                } else if k == "bin" {
+                    let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                    if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                    packages[pidx].has_bin = match pm_lf_text_parse_bool(v, line_no) { .Ok(b) => b, .Err(e) => return .Err(e) }
+                } else if k == "build" {
+                    let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                    if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                    packages[pidx].requires_build = match pm_lf_text_parse_bool(v, line_no) { .Ok(b) => b, .Err(e) => return .Err(e) }
+                } else if k == "optional" {
+                    let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                    if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                    packages[pidx].optional = match pm_lf_text_parse_bool(v, line_no) { .Ok(b) => b, .Err(e) => return .Err(e) }
+                } else if k == "os" {
+                    packages[pidx].os_list = match pm_lf_text_read_val_list(src, mut p, le, line_no) { .Ok(xs) => xs, .Err(e) => return .Err(e) }
+                } else if k == "cpu" {
+                    packages[pidx].cpu_list = match pm_lf_text_read_val_list(src, mut p, le, line_no) { .Ok(xs) => xs, .Err(e) => return .Err(e) }
+                } else if k == "libc" {
+                    packages[pidx].libc_list = match pm_lf_text_read_val_list(src, mut p, le, line_no) { .Ok(xs) => xs, .Err(e) => return .Err(e) }
+                } else {
+                    return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unknown [pkg] field '${k}'"))
+                }
+            }
+        } else if sec == 5u8 {
+            let sidx = snapshots.len() - 1u64
+            let k = match pm_lf_text_read_tok(src, mut p, le, true, line_no) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if k == "dep" {
+                let dn = match pm_lf_text_read_tok(src, mut p, le, true, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                if pm_lf_text_expect_eq(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                let dv = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                snapshots[sidx].dependencies.push((dn, dv))
+            } else if k == "opt" {
+                let dn = match pm_lf_text_read_tok(src, mut p, le, true, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                if pm_lf_text_expect_eq(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                let dv = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                snapshots[sidx].optional_dependencies.push((dn, dv))
+            } else if k == "trans-peer" {
+                let tp = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                snapshots[sidx].transitive_peer_deps.push(tp)
+            } else if k == "pkg" {
+                if pm_lf_text_expect_eq(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                snapshots[sidx].pkg_key = v
+            } else if k == "gvs" {
+                if pm_lf_text_expect_eq(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                let v = match pm_lf_text_read_tok(src, mut p, le, false, line_no) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                if pm_lf_text_expect_eol(src, mut p, le, line_no) is .Err(e) { return .Err(e) }
+                let .Some(gh) = pm_lf_text_parse_hex64(v) else {
+                    return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: invalid hex gvs hash '${v}'"))
+                }
+                snapshots[sidx].gvs_hash64 = gh
+            } else {
+                return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock line ${line_no}: unknown [snap] field '${k}'"))
+            }
+        }
+    }
+
+    if !saw_header {
+        return .Err(PmError.new(.Parse, "ERR_PM_LOCK_HEADER", "empty aorta.lock (missing '${PM_LF_TEXT_HEADER}' header)"))
+    }
+
+    .Ok(Lockfile {
+        format: LockfileFormat.AortaBin,
+        lockfile_version: "1",
+        settings: settings,
+        catalogs: catalogs,
+        overrides: overrides,
+        importers: importers,
+        packages: packages,
+        snapshots: snapshots,
+    })
+}
+
 pub fn pm_lockfile_encode_aorta(lock: Lockfile) -> Vec<u8> {
     let bin_lock = lock.clone()
     bin_lock.format = LockfileFormat.AortaBin
@@ -3746,16 +4648,31 @@ pub fn pm_lockfile_read(path: str, fmt: LockfileFormat) -> Result<Lockfile, PmEr
             let b = std.sys.Fs.read(path)?
             .Ok(b)
         } catch {
-            _ => .Err("cannot read binary lockfile '${path}'")
+            _ => .Err("cannot read aorta.lock '${path}'")
         }
         let bytes = match rr {
             .Ok(b) => b,
             .Err(msg) => return .Err(PmError.new(.Io, "ERR_PM_LOCK_READ", msg)),
         }
-        return match pm_lf_decode_binary_detailed(bytes.view_of()) {
-            .Ok((_, info)) => .Ok(info.lock),
-            .Err(e) => .Err(PmError.new(.Parse, e.code, "corrupt binary lockfile '${path}': ${e.message}")),
+        let raw = bytes.view_of()
+        if raw.len >= 5u64
+            && raw[0u64] == 'A'
+            && raw[1u64] == 'O'
+            && raw[2u64] == 'B'
+            && raw[3u64] == 'L'
+            && raw[4u64] == 'K'
+        {
+            return .Err(PmError.new(
+                .Parse,
+                "ERR_PM_LOCK_BINARY_DEPRECATED",
+                "'${path}' uses an older binary aorta.lock format (AOBLK); text-based '# aorta-lock v1' is now required. Re-run 'aorta migrate --force' from your source lockfile or regenerate with 'aorta install'.",
+            ))
         }
+        let txt_res = try std.text.from_utf8_slice(raw)
+        let .Ok(src) = txt_res else {
+            return .Err(PmError.new(.Parse, "ERR_PM_LOCK_PARSE", "aorta.lock '${path}' is not valid UTF-8 text"))
+        }
+        return pm_lockfile_parse_aorta_text(src)
     }
 
     if fmt == LockfileFormat.BunV2 && pm_lockfile_is_legacy_bun_lockb(path) {
@@ -3795,10 +4712,7 @@ pub fn pm_lockfile_write_with_manifests(path: str, lock: Lockfile, manifests: [M
         let _ = try std.sys.Fs.make_dir_all(parent)
     }
     let bytes: Vec<u8> = match lock.format {
-        .AortaBin => {
-            let empty_fps: Vec<AblockFingerprint> = []
-            pm_lf_encode_binary(empty_fps.view_of(), lock)
-        },
+        .AortaBin => std.bytes.of_str(pm_lockfile_serialize_aorta_text(lock)),
         .PnpmV9 => std.bytes.of_str(pm_lockfile_serialize_pnpm_v9(lock)),
         .AubeV9 => std.bytes.of_str(pm_lockfile_serialize_pnpm_v9(lock)),
         .PnpmV6 => std.bytes.of_str(pm_lockfile_serialize_pnpm_v9(lock)),
