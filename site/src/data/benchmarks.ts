@@ -80,7 +80,7 @@ export interface ShowcaseHighlight {
 }
 
 // Verified direct-native v0.4.0 (Mach-O arm64, zero Node wrapper), Apple M1 16 GB, macOS 27.2.1
-// Median of 3 runs via /usr/bin/time -l (median of 5 for cold startup) vs Bun 1.5.0 and Node v26.15.1
+// Measured via /usr/bin/time -l vs Bun 1.5.0 and Node v26.15.1 (median of 5 for startup, effect, express; median of 3 for zlib, crypto, install)
 export const REAL_WORLD_BENCHMARKS: RealWorldRow[] = [
   {
     name: "Cold startup (-e 1+1)",
@@ -96,34 +96,34 @@ export const REAL_WORLD_BENCHMARKS: RealWorldRow[] = [
     aortaWinsBun: true,
   },
   {
-    name: "skills check-refs",
-    detail: "real TS CLI",
-    aortaMs: 12.7,
-    aortaMb: 12.8,
-    bunMs: 24.0,
-    bunMb: 22.2,
-    nodeMs: 67.1,
-    nodeMb: 75.5,
-    vsBun: "1.9x",
-    vsNode: "5.3x",
+    name: "effect@4.2.2 ESM barrel",
+    detail: "import { Effect, pipe }",
+    aortaMs: 31.3,
+    aortaMb: 23.6,
+    bunMs: 75.1,
+    bunMb: 45.2,
+    nodeMs: 183.3,
+    nodeMb: 107.0,
+    vsBun: "2.4x",
+    vsNode: "5.9x",
     aortaWinsBun: true,
   },
   {
-    name: "agent-evals lint",
-    detail: "real TS CLI",
-    aortaMs: 15.0,
-    aortaMb: 16.1,
-    bunMs: 16.9,
-    bunMb: 18.2,
-    nodeMs: 66.8,
-    nodeMb: 82.5,
+    name: "express@5.3.0 cold start",
+    detail: "require + route boot",
+    aortaMs: 60.2,
+    aortaMb: 16.8,
+    bunMs: 65.4,
+    bunMb: 17.3,
+    nodeMs: 106.7,
+    nodeMb: 29.2,
     vsBun: "1.1x",
-    vsNode: "4.5x",
+    vsNode: "1.8x",
     aortaWinsBun: true,
   },
   {
-    name: "zlib multi-chunk stream",
-    detail: "1 MB, 9.7x JIT win",
+    name: "node:zlib multi-chunk stream",
+    detail: "1 MB gunzip, 9.7x JIT win",
     aortaMs: 12.0,
     aortaMb: 13.2,
     bunMs: 26.8,
@@ -135,7 +135,7 @@ export const REAL_WORLD_BENCHMARKS: RealWorldRow[] = [
     aortaWinsBun: true,
   },
   {
-    name: "crypto AES-256-CBC + HMAC",
+    name: "node:crypto AES-256-CBC + HMAC",
     detail: "2 MB, 3.2x less RSS vs Node",
     aortaMs: 23.7,
     aortaMb: 20.3,
@@ -148,21 +148,8 @@ export const REAL_WORLD_BENCHMARKS: RealWorldRow[] = [
     aortaWinsBun: false,
   },
   {
-    name: "15_crypto_aes_hmac",
-    detail: "crypto micro-probe",
-    aortaMs: 11.1,
-    aortaMb: 19.0,
-    bunMs: 19.9,
-    bunMb: 21.2,
-    nodeMs: 44.3,
-    nodeMb: 61.6,
-    vsBun: "1.8x",
-    vsNode: "4.0x",
-    aortaWinsBun: true,
-  },
-  {
-    name: "aorta install --frozen-lockfile",
-    detail: "site/ warm cache, aorta.lock",
+    name: "Astro 7 + Starlight install",
+    detail: "aorta install --frozen-lockfile, 550 pkgs",
     aortaMs: 11.3,
     aortaMb: 7.0,
     bunMs: null,
@@ -177,6 +164,11 @@ export const REAL_WORLD_BENCHMARKS: RealWorldRow[] = [
 
 export const V040_BREAKTHROUGHS: ReleaseBreakthrough[] = [
   {
+    workload: "effect@4.2.2 ESM barrel import",
+    metric: "2.4x faster than Bun, 5.9x vs Node",
+    detail: "31.3 ms and 23.6 MB RSS vs Bun at 75.1 ms / 45.2 MB and Node at 183.3 ms / 107.0 MB",
+  },
+  {
     workload: "marked (287 KB Markdown)",
     metric: "13.7x less RSS, 2.7x faster",
     detail: "696.2 MB to 50.9 MB RSS and 884.4 ms to 328.2 ms since v0.2.1",
@@ -185,11 +177,6 @@ export const V040_BREAKTHROUGHS: ReleaseBreakthrough[] = [
     workload: "ts.transpileModule",
     metric: "From >60s timeout to 3.93 s",
     detail: "Completes in 3934.9 ms at 349.4 MB RSS with exact stdout parity",
-  },
-  {
-    workload: "tsc --noEmit (opencode project)",
-    metric: "28% faster",
-    detail: "36.3 s to 26.2 s (26176.7 ms) with exact stdout parity",
   },
 ];
 

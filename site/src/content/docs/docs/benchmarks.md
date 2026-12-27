@@ -1,11 +1,11 @@
 ---
 title: Benchmarks
-description: Direct-native v0.4.0 real-world project benchmarks, 16 micro-probes, and the 36-benchmark Apple Silicon core runtime ledger comparing Aorta against Bun 1.5.0, Node.js v26.15.1, and JavaScriptCore.
+description: Direct-native v0.4.0 public OSS benchmarks, 16 micro-probes, and the 36-benchmark Apple Silicon core runtime ledger comparing Aorta against Bun 1.5.0, Node.js v26.15.1, and JavaScriptCore.
 ---
 
-Every benchmark runs the same script across runtimes and checks stdout parity before recording timings. The first section covers the direct-native `v0.4.0` real-world project and micro-probe audit on Apple M1 (16 GB RAM, macOS 27.2.1), followed by the Waves 20-22 (`a6540ec`) 36-benchmark core runtime, memory, and HTTP server ledger.
+Every benchmark runs the same script across runtimes and checks stdout parity before recording timings. The first section covers the direct-native `v0.4.0` public OSS and micro-probe audit on Apple M1 (16 GB RAM, macOS 27.2.1), followed by the Waves 20-22 (`a6540ec`) 36-benchmark core runtime, memory, and HTTP server ledger.
 
-## Direct-native v0.4.0 real-world and micro-probe audit
+## Direct-native v0.4.0 public OSS and micro-probe audit
 
 ### Environment and methodology
 
@@ -16,7 +16,7 @@ Every benchmark runs the same script across runtimes and checks stdout parity be
 | **Aorta binary** | Direct native Mach-O `@spiritledsoftware/aorta-darwin-arm64@0.4.0` (`bin/aorta`, `aorta 0.4.0`) |
 | **Bun** | `1.5.0` (direct binary) |
 | **Node.js** | `v26.15.1` (direct binary) |
-| **Protocol** | Sequential runs, no concurrent builds, median of 3 via `/usr/bin/time -l` (median of 5 for cold startup) |
+| **Protocol** | Sequential runs, no concurrent builds, median of 3 via `/usr/bin/time -l` (median of 5 for cold startup, `effect@4.2.2`, and `express@5.3.0`) |
 
 Invoking Aorta through `npm` or `mise` (`node_modules/.bin/aorta`) adds roughly `50 ms` and `52.8 MB` of Node.js JS-wrapper overhead per launch. Installing the native binary directly (`brew install`, `install.sh`, or the platform package `bin/aorta`) skips that wrapper.
 
@@ -25,26 +25,24 @@ Invoking Aorta through `npm` or `mise` (`node_modules/.bin/aorta`) adds roughly 
 | Workload | Aorta 0.4.0 (native) | Bun 1.5.0 | Node v26.15.1 | vs Bun | vs Node |
 | :--- | ---: | ---: | ---: | :--- | :--- |
 | Cold startup (`-e '1+1'`, median of 5) | **5.67 ms / 5.53 MB** | 13.03 ms / 9.14 MB | 36.27 ms / 48.91 MB | **2.3x faster**, **1.7x less RSS** | **6.4x faster**, **8.8x less RSS** |
-| `site/` `aorta install --frozen-lockfile` (warm, `aorta.lock`, median of 3) | **11.3 ms / 7.0 MB** | n/a | n/a | Built-in | Built-in |
+| Astro 7 + Starlight `aorta install --frozen-lockfile` (550 packages, `aorta.lock` warm, median of 3) | **11.3 ms / 7.0 MB** | n/a | n/a | Built-in | Built-in |
 
-### 14 real-world JS and TS project probes (`rw01` to `rw14`, direct-native `0.4.0`, median of 3)
+### Public OSS packages and Node workloads (direct-native `0.4.0`)
 
-| Probe | Aorta 0.4.0 (ms / MB) | Aorta `--no-jit` (ms / MB) | Bun 1.5.0 (ms / MB) | Node v26.15.1 (ms / MB) | Notes and parity |
+| Workload | Aorta 0.4.0 (ms / MB) | Aorta `--no-jit` (ms / MB) | Bun 1.5.0 (ms / MB) | Node v26.15.1 (ms / MB) | Notes and parity |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `rw11_repo_skills_check_refs` (TS CLI) | **12.7 ms / 12.8 MB** | 12.4 ms / 12.9 MB | 24.0 ms / 22.2 MB | 67.1 ms / 75.5 MB | **1.9x vs Bun, 5.3x vs Node**, 5.9x less RSS vs Node, exact match |
-| `rw12_repo_agent_evals_lint` (TS CLI) | **15.0 ms / 16.1 MB** | 14.0 ms / 15.9 MB | 16.9 ms / 18.2 MB | 66.8 ms / 82.5 MB | **1.1x vs Bun, 4.5x vs Node**, 5.1x less RSS vs Node, fixed from 0.2.1 SyntaxError |
-| `rw14_zlib_multichunk_gunzip` (1 MB stream) | **12.0 ms / 13.2 MB** | 115.8 ms / 13.0 MB | 26.8 ms / 27.1 MB | 47.4 ms / 61.7 MB | **2.2x vs Bun, 4.0x vs Node**, 9.7x JIT win, 1,048,576 B round-trip (different gzip level) |
-| `rw13_crypto_aes_cbc_2mb` (AES-256-CBC + HMAC) | **23.7 ms / 20.3 MB** | 23.2 ms / 20.4 MB | 21.0 ms / 24.0 MB | 41.1 ms / 65.2 MB | **1.7x vs Node**, 3.2x less RSS vs Node, exact match |
-| `rw08_hono_router` (Hono HTTP router) | 115.8 ms / **16.9 MB** | 113.7 ms / 16.4 MB | 31.1 ms / 41.8 MB | 109.0 ms / 91.2 MB | **2.5x less RSS vs Bun, 5.4x vs Node**, exact match |
-| `rw10_lodash_cjs` (Lodash CJS ops) | 144.3 ms / **29.7 MB** | 143.2 ms / 29.5 MB | 34.0 ms / 39.2 MB | 57.3 ms / 75.1 MB | **2.5x less RSS vs Node**, exact match |
-| `rw06_marked_markdown` (Marked 287 KB MD) | 328.2 ms / **50.9 MB** | 329.3 ms / 50.6 MB | 40.1 ms / 43.7 MB | 81.2 ms / 77.2 MB | **13.7x less RSS vs 0.2.1** (696.2 MB to 50.9 MB), 2.7x faster (884.4 ms to 328.2 ms), exact match |
-| `rw03_acorn_parse_lodash` (Acorn 546 KB JS) | 588.9 ms / **44.5 MB** | 578.9 ms / 43.4 MB | 39.2 ms / 48.4 MB | 65.8 ms / 75.3 MB | **Lower RSS than Bun and Node**, exact match |
-| `rw05_zod_validate` (10k nested schemas) | 856.4 ms / **44.5 MB** | 829.4 ms / 44.0 MB | 58.7 ms / 59.4 MB | 87.6 ms / 71.5 MB | **Lower RSS than Bun and Node**, exact match |
-| `rw04_prettier_ts` (80 KB TS format) | 2583.4 ms / 229.5 MB | 2414.4 ms / 459.4 MB | 319.3 ms / 147.0 MB | 458.6 ms / 140.5 MB | 2.1x less RSS vs 0.2.1 (486.5 MB to 229.5 MB), Round 2 JIT target, exact match |
-| `rw02_ts_transpile_api` (`ts.transpileModule`) | 3934.9 ms / 349.4 MB | 3914.0 ms / 348.9 MB | 311.8 ms / 162.7 MB | 331.2 ms / 209.6 MB | **Fixed from 0.2.1 >60s timeout**, Round 2 JIT target, exact match |
-| `rw01_tsc_opencode_project` (`tsc --noEmit`) | 26176.7 ms / 2367.0 MB | 33372.2 ms / 1137.6 MB | 1036.2 ms / 603.7 MB | 1223.5 ms / 496.1 MB | **28% faster vs 0.2.1** (36.3 s to 26.2 s), Round 2 JIT target, exact match |
-| `rw09_ajv_validate` (Ajv JSON schema) | FAIL (JIT stack overflow) | 327.9 ms / **31.5 MB** | 46.6 ms / 46.4 MB | 70.5 ms / 67.8 MB | Passes with `--no-jit` (exact match, lower RSS than Bun and Node), tracked JIT recursion bug |
-| `rw07_yaml_pnpm_lock` (multi-doc YAML) | FAIL (`MULTIPLE_DOCS`) | FAIL (`MULTIPLE_DOCS`) | FAIL (`MULTIPLE_DOCS`) | FAIL (`MULTIPLE_DOCS`) | All 4 runtimes reject the multi-doc fixture with the same `YAMLParseError` |
+| `effect@4.2.2` ESM barrel (`import { Effect, pipe }`, 5-run median) | **31.3 ms / 23.6 MB** | n/a | 75.1 ms / 45.2 MB | 183.3 ms / 107.0 MB | **2.4x vs Bun, 5.9x vs Node**, 1.9x less RSS vs Bun, 4.5x less RSS vs Node, exact match |
+| `express@5.3.0` cold start (5-run median, release suite) | **60.2 ms / 16.8 MB** | n/a | 65.4 ms / 17.3 MB | 106.7 ms / 29.2 MB | **1.1x vs Bun, 1.8x vs Node**, 1.7x less RSS vs Node, exact match |
+| `node:zlib` 1 MB multi-chunk gunzip (median of 3) | **12.0 ms / 13.2 MB** | 115.8 ms / 13.0 MB | 26.8 ms / 27.1 MB | 47.4 ms / 61.7 MB | **2.2x vs Bun, 4.0x vs Node**, 9.7x JIT win, 2.1x less RSS vs Bun, 4.7x less RSS vs Node |
+| `node:crypto` AES-256-CBC + HMAC (2 MB, median of 3) | **23.7 ms / 20.3 MB** | 23.2 ms / 20.4 MB | 21.0 ms / 24.0 MB | 41.1 ms / 65.2 MB | **1.7x vs Node**, 1.2x less RSS vs Bun, 3.2x less RSS vs Node, exact match |
+| `hono` HTTP router (median of 3) | 115.8 ms / **16.9 MB** | 113.7 ms / 16.4 MB | 31.1 ms / 41.8 MB | 109.0 ms / 91.2 MB | **2.5x less RSS vs Bun, 5.4x less RSS vs Node**, exact match |
+| `lodash` CJS ops (median of 3) | 144.3 ms / **29.7 MB** | 143.2 ms / 29.5 MB | 34.0 ms / 39.2 MB | 57.3 ms / 75.1 MB | **2.5x less RSS vs Node**, exact match |
+| `marked` (287 KB Markdown, median of 3) | 328.2 ms / **50.9 MB** | 329.3 ms / 50.6 MB | 40.1 ms / 43.7 MB | 81.2 ms / 77.2 MB | **13.7x less RSS vs 0.2.1** (696.2 MB to 50.9 MB), 2.7x faster (884.4 ms to 328.2 ms), exact match |
+| `acorn` (546 KB JS parse, median of 3) | 588.9 ms / **44.5 MB** | 578.9 ms / 43.4 MB | 39.2 ms / 48.4 MB | 65.8 ms / 75.3 MB | **Lower RSS than Bun and Node**, exact match |
+| `zod` (10k nested schemas, median of 3) | 856.4 ms / **44.5 MB** | 829.4 ms / 44.0 MB | 58.7 ms / 59.4 MB | 87.6 ms / 71.5 MB | **Lower RSS than Bun and Node**, exact match |
+| `prettier` (80 KB TS format, median of 3) | 2583.4 ms / 229.5 MB | 2414.4 ms / 459.4 MB | 319.3 ms / 147.0 MB | 458.6 ms / 140.5 MB | 2.1x less RSS vs 0.2.1 (486.5 MB to 229.5 MB), Round 2 JIT target, exact match |
+| `typescript` (`ts.transpileModule`, median of 3) | 3934.9 ms / 349.4 MB | 3914.0 ms / 348.9 MB | 311.8 ms / 162.7 MB | 331.2 ms / 209.6 MB | **Fixed from 0.2.1 >60s timeout**, Round 2 JIT target, exact match |
+| `ajv` (JSON schema validation, median of 3) | FAIL (JIT stack overflow) | 327.9 ms / **31.5 MB** | 46.6 ms / 46.4 MB | 70.5 ms / 67.8 MB | Passes with `--no-jit` (exact match, lower RSS than Bun and Node), tracked JIT recursion bug |
 
 ### 16 micro-probes (`01` to `16`, direct-native `0.4.0`, median of 3, 16/16 exact stdout match)
 
@@ -69,7 +67,7 @@ Invoking Aorta through `npm` or `mise` (`node_modules/.bin/aorta`) adds roughly 
 
 ### Where Round 2 JIT work is focused
 
-Aorta `0.4.0` beats both Bun and Node on cold startup, short-lived TypeScript CLIs, streaming `zlib`, crypto micro-probes, CJS module graphs, and peak RSS across most real-world scripts. Multi-second polymorphic compiler and AST workloads (`tsc`, `prettier`, `ts.transpileModule`, and polymorphic class/shape dispatch in `06_poly_shapes_class`) still spend most of their time in the interpreter or megamorphic property paths. `rw09_ajv_validate` hits a tracked JIT recursion stack-overflow bug and passes with `--no-jit` in `327.9 ms / 31.5 MB`. Round 2 JIT work targets polymorphic inline caches, deeper call-site inlining, and JIT stack-frame budgeting for those paths.
+Aorta `0.4.0` beats both Bun and Node on cold startup, `effect@4.2.2` ESM barrel imports, `express@5.3.0` cold start and sustained RAM (`39.4 MB` vs `90.6 MB` on Bun and `106.3 MB` on Node), `node:http` (`124,669 req/s`), streaming `node:zlib`, `node:crypto` vs Node, CJS module graphs, and peak RSS across most public OSS packages. Polymorphic compiler, formatter, parser, and validator workloads (`tsc`, `prettier`, `ts.transpileModule`, `zod`, `acorn`, `marked`, `hono`, and polymorphic class/shape dispatch in `06_poly_shapes_class`) still spend most of their time in the interpreter or megamorphic property paths. `ajv` hits a tracked JIT recursion stack-overflow bug and passes with `--no-jit` in `327.9 ms / 31.5 MB`. Round 2 JIT work targets polymorphic inline caches, deeper call-site inlining, and JIT stack-frame budgeting for those paths.
 
 ---
 
@@ -230,7 +228,7 @@ Measure direct-native cold startup and package manager installs using the instal
 # Direct-native cold startup (median of 5 via /usr/bin/time -l on macOS)
 for i in 1 2 3 4 5; do /usr/bin/time -l aorta -e '1+1'; done
 
-# Warm frozen-lockfile install on aorta/site (aorta.lock)
+# Warm frozen-lockfile install on Astro 7 + Starlight docs site (550 packages, aorta.lock)
 cd site && /usr/bin/time -l aorta install --frozen-lockfile
 ```
 

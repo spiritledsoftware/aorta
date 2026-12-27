@@ -25,7 +25,7 @@ Aorta (`aorta`) runs JavaScript, TypeScript, WebAssembly, Node.js applications, 
 
 ## Footprint and benchmarks
 
-On Apple M1 (16 GB RAM, macOS 27.2.1), direct-native `aorta 0.4.0` boots in `5.67 ms` (`5.53 MB` RSS) vs Bun `1.5.0` at `13.03 ms` (`9.14 MB`) and Node `v26.15.1` at `36.27 ms` (`48.91 MB`). Real TypeScript CLIs finish in `12.7 ms` to `15.0 ms`, and warm `aorta install --frozen-lockfile` on `aorta/site` (`aorta.lock`) finishes in `11.3 ms` at `7.0 MB` RSS. Across the Waves 20-22 core runtime suite, Aorta sweeps all 10 Node suites at `2.14x` geomean over Bun and `5.12x` over Node, uses `5.12x` less peak RAM than Node, and wins `36 / 36` memory benchmarks against both Bun and Node.
+On Apple M1 (16 GB RAM, macOS 27.2.1), direct-native `aorta 0.4.0` boots in `5.67 ms` (`5.53 MB` RSS) vs Bun `1.5.0` at `13.03 ms` (`9.14 MB`) and Node `v26.15.1` at `36.27 ms` (`48.91 MB`). `effect@4.2.2` ESM barrel imports finish in `31.3 ms` (`2.4x` faster than Bun, `5.9x` faster than Node), `express@5.3.0` boots in `60.2 ms` (`16.8 MB` RSS), and warm `aorta install --frozen-lockfile` across 550 packages on the Astro 7 + Starlight docs site (`aorta.lock`) finishes in `11.3 ms` at `7.0 MB` RSS. Across the Waves 20-22 core runtime suite, Aorta sweeps all 10 Node suites at `2.14x` geomean over Bun and `5.12x` over Node, uses `5.12x` less peak RAM than Node, and wins `36 / 36` memory benchmarks against both Bun and Node.
 
 ## Where to go next
 

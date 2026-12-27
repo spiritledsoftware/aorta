@@ -59,12 +59,13 @@ assert.ok(
     indexHtml.includes('id="tab-ram-cpu"') &&
     indexHtml.includes('id="tab-jsc"') &&
     indexHtml.includes('id="tab-showcase"'),
-  "Landing page must include Real-World Projects plus all four core benchmark tabs",
+  "Landing page must include Public OSS plus all four core benchmark tabs",
 );
 
 assert.ok(
   indexHtml.includes("5.67 ms") &&
-    indexHtml.includes("12.7 ms") &&
+    indexHtml.includes("31.3 ms") &&
+    indexHtml.includes("60.2 ms") &&
     indexHtml.includes("4.9ms") &&
     indexHtml.includes("7.1x FASTER") &&
     indexHtml.includes("16 MB") &&

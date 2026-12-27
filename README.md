@@ -28,22 +28,21 @@ Aorta (`aorta`) runs JavaScript, TypeScript, WebAssembly, Node.js apps, and pack
 
 ## Verified numbers
 
-### Direct-native v0.4.0 real-world benchmarks (Apple M1, 16 GB, macOS 27.2.1)
+### Direct-native v0.4.0 public OSS benchmarks (Apple M1, 16 GB, macOS 27.2.1)
 
-Measured with the direct native Mach-O binary (`@spiritledsoftware/aorta-darwin-arm64@0.4.0`, zero npm JS-wrapper overhead) against `bun 1.5.0` and `node v26.15.1` (median of 3 via `/usr/bin/time -l`, median of 5 for cold startup).
+Measured with the direct native Mach-O binary (`@spiritledsoftware/aorta-darwin-arm64@0.4.0`, zero npm JS-wrapper overhead) against `bun 1.5.0` and `node v26.15.1` via `/usr/bin/time -l` (median of 5 for cold startup, `effect@4.2.2`, and `express@5.3.0`, median of 3 for streaming `node:zlib`, `node:crypto`, and `aorta install`).
 
 | Workload | Aorta 0.4.0 (native) | Bun 1.5.0 | Node v26.15.1 | vs Bun | vs Node |
 | :--- | ---: | ---: | ---: | :--- | :--- |
 | Cold startup (`-e '1+1'`, median of 5) | **5.67 ms / 5.53 MB** | 13.03 ms / 9.14 MB | 36.27 ms / 48.91 MB | **2.3x faster**, 1.7x less RSS | **6.4x faster**, 8.8x less RSS |
-| `skills` check-refs (real TS CLI) | **12.7 ms / 12.8 MB** | 24.0 ms / 22.2 MB | 67.1 ms / 75.5 MB | **1.9x faster**, 1.7x less RSS | **5.3x faster**, 5.9x less RSS |
-| `agent-evals` lint (real TS CLI) | **15.0 ms / 16.1 MB** | 16.9 ms / 18.2 MB | 66.8 ms / 82.5 MB | **1.1x faster**, 1.1x less RSS | **4.5x faster**, 5.1x less RSS |
-| `zlib` 1 MB multi-chunk stream | **12.0 ms / 13.2 MB** | 26.8 ms / 27.1 MB | 47.4 ms / 61.7 MB | **2.2x faster**, 9.7x JIT win | **4.0x faster**, 4.7x less RSS |
-| `crypto` AES-256-CBC + HMAC (2 MB) | **23.7 ms / 20.3 MB** | 21.0 ms / 24.0 MB | 41.1 ms / 65.2 MB | 0.89x (1.2x less RSS) | **1.7x faster**, 3.2x less RSS |
-| `15_crypto_aes_hmac` (micro) | **11.1 ms / 19.0 MB** | 19.9 ms / 21.2 MB | 44.3 ms / 61.6 MB | **1.8x faster** | **4.0x faster**, 3.2x less RSS |
-| `aorta install --frozen-lockfile` (`site/`) | **11.3 ms / 7.0 MB** | n/a | n/a | Built-in | Built-in |
+| `effect@4.2.2` ESM barrel (`import { Effect, pipe }`) | **31.3 ms / 23.6 MB** | 75.1 ms / 45.2 MB | 183.3 ms / 107.0 MB | **2.4x faster**, 1.9x less RSS | **5.9x faster**, 4.5x less RSS |
+| `express@5.3.0` cold start | **60.2 ms / 16.8 MB** | 65.4 ms / 17.3 MB | 106.7 ms / 29.2 MB | **1.1x faster** | **1.8x faster**, 1.7x less RSS |
+| `node:zlib` 1 MB multi-chunk gunzip | **12.0 ms / 13.2 MB** | 26.8 ms / 27.1 MB | 47.4 ms / 61.7 MB | **2.2x faster**, 9.7x JIT win | **4.0x faster**, 4.7x less RSS |
+| `node:crypto` AES-256-CBC + HMAC (2 MB) | **23.7 ms / 20.3 MB** | 21.0 ms / 24.0 MB | 41.1 ms / 65.2 MB | 0.89x (1.2x less RSS) | **1.7x faster**, 3.2x less RSS |
+| Astro 7 + Starlight `aorta install --frozen-lockfile` (550 pkgs) | **11.3 ms / 7.0 MB** | n/a | n/a | Built-in | Built-in |
 
-- **v0.2.1 to v0.4.0 gains.** `marked` (287 KB Markdown) dropped **13.7x in RSS** (`696.2 MB` to `50.9 MB`) and ran **2.7x faster** (`884.4 ms` to `328.2 ms`), `ts.transpileModule` moved from a `>60s` timeout to `3.93 s` (`3934.9 ms`), and `tsc --noEmit` ran **28% faster** (`36.3 s` to `26.2 s`).
-- **Known gaps tracked for Round 2 JIT.** Multi-second polymorphic compiler workloads (`tsc`, `prettier`, `ts.transpileModule`) remain faster on V8 and JSC today, and `rw09_ajv_validate` hits a tracked JIT stack-overflow bug (passing with `--no-jit` in `327.9 ms / 31.5 MB`). Full 14-project (`rw01` to `rw14`) and 16 micro-probe tables live in [Benchmarks](https://aorta.spiritledsoftware.com/docs/benchmarks/).
+- **v0.2.1 to v0.4.0 gains.** `effect@4.2.2` ESM barrel imports run **2.4x faster than Bun** and **5.9x faster than Node** (`31.3 ms / 23.6 MB`), `marked` (287 KB Markdown) dropped **13.7x in RSS** (`696.2 MB` to `50.9 MB`) and ran **2.7x faster** (`884.4 ms` to `328.2 ms`), and `ts.transpileModule` moved from a `>60s` timeout to `3.93 s` (`3934.9 ms`).
+- **Known gaps tracked for Round 2 JIT.** Polymorphic compiler, formatter, parser, and validator workloads (`tsc`, `prettier`, `ts.transpileModule`, `zod`, `acorn`, `marked`, `hono`) remain faster on V8 and JSC today, and `ajv` hits a tracked JIT stack-overflow bug (passing with `--no-jit` in `327.9 ms / 31.5 MB`). Full public OSS and 16 micro-probe tables live in [Benchmarks](https://aorta.spiritledsoftware.com/docs/benchmarks/).
 
 ### Core runtime, memory, and server ledger (Waves 20-22, commit `a6540ec`)
 
