@@ -1,0 +1,1694 @@
+namespace aorta.jit
+
+// ============================================================================
+// Pure-Blood x86_64 Native RegExp JIT Backend (System V AMD64 & Windows x64)
+//
+// Pure leaf function (zero external calls, zero XMM usage, total callee frame <= 2 KB;
+// general frames 16-byte RSP aligned, leaf specializations omit unused frame padding,
+// Win64 callee-saved RDI/RSI/RBX/RBP/R12..R15 preserved).
+//
+// Register assignment (normalized via abi_normalize_args):
+//   RDI = input_ptr  (arg0)
+//   RSI = len        (arg1)
+//   RDX = try_pos    (arg2 = start_idx)
+//   RCX = caps_out   (arg3)
+//   R8  = pos        (current match cursor)
+//   R12 = BT_BASE    (RSP + plan.bt_off, when needs_bt)
+//   R13 = BT_PTR     (current top of backtrack stack, when needs_bt)
+//   R14 = BT_BUDGET  (remaining backtrack pops, when needs_bt)
+//   R15 = FN_BASE    (LEA [RIP + L_fn_start], when needs_bt)
+//   RBX = TRAIL_LEN  (trail entry count 0..96, when needs_trail)
+//   RAX, R9, R10, R11 (+ RBP in general body) = scratch registers
+// ============================================================================
+
+priv const X_IN: u32 = aorta.x86_64.RDI
+priv const X_LEN: u32 = aorta.x86_64.RSI
+priv const X_TRY: u32 = aorta.x86_64.RDX
+priv const X_CAPS: u32 = aorta.x86_64.RCX
+priv const X_POS: u32 = aorta.x86_64.R8
+priv const X_BTBASE: u32 = aorta.x86_64.R12
+priv const X_BTPTR: u32 = aorta.x86_64.R13
+priv const X_BTBUD: u32 = aorta.x86_64.R14
+priv const X_FNBASE: u32 = aorta.x86_64.R15
+priv const X_TRAIL: u32 = aorta.x86_64.RBX
+
+priv const X_T0: u32 = aorta.x86_64.RAX
+priv const X_T1: u32 = aorta.x86_64.R9
+priv const X_T2: u32 = aorta.x86_64.R10
+priv const X_T3: u32 = aorta.x86_64.R11
+priv const X_T4: u32 = aorta.x86_64.RBP
+
+@derive(Copy, Eq)
+priv enum X64BtStubKind {
+    NormalChoice { target_pc: u32 }
+    GreedyRange { next_pc: u32 }
+    LazyStep { next_pc: u32, atom_kind: u8, atom_arg: u32, unbounded: bool, skip_target: i32 }
+}
+
+@derive(Copy, Eq)
+priv struct X64BtStub {
+    stub_lbl: aorta.x86_64.Label
+    kind: X64BtStubKind
+}
+
+@overflow(wrap)
+priv fn x64_cmp_r64_u32(mut a: aorta.x86_64.X64Asm, lhs: u32, val: u32, scratch: u32) {
+    if val <= 0x7FFF_FFFFu32 {
+        a.cmp_r64_imm32(lhs, val.to_i32())
+    } else {
+        a.mov_r32_imm32(scratch, val)
+        a.cmp_r64_r64(lhs, scratch)
+    }
+}
+
+@overflow(wrap)
+priv fn x64_add_r64_u32(mut a: aorta.x86_64.X64Asm, dst: u32, src: u32, val: u32, scratch: u32) {
+    if val == 0 {
+        if dst != src { a.mov_r64_r64(dst, src) }
+    } else if val <= 0x7FFF_FFFFu32 {
+        a.lea_r64_disp(dst, src, val.to_i32())
+    } else {
+        if dst != src { a.mov_r64_r64(dst, src) }
+        a.mov_r32_imm32(scratch, val)
+        a.add_r64_r64(dst, scratch)
+    }
+}
+
+/// Emits prologue saving callee-saved regs for `abi`, aligning stack to 16 B, and normalizing args.
+@overflow(wrap)
+priv fn x64_emit_prologue(
+    mut a: aorta.x86_64.X64Asm,
+    abi: aorta.x86_64.Abi,
+    save_rbp: bool,
+    save_bt: bool,
+    save_trail: bool,
+    raw_local: u32,
+) -> u32 {
+    let num_pushes: u32 = 0
+    if abi == .Win64 {
+        a.push(aorta.x86_64.RDI)
+        a.push(aorta.x86_64.RSI)
+        num_pushes += 2
+    }
+    if save_rbp {
+        a.push(aorta.x86_64.RBP)
+        num_pushes += 1
+    }
+    if save_bt {
+        a.push(aorta.x86_64.R12)
+        a.push(aorta.x86_64.R13)
+        a.push(aorta.x86_64.R14)
+        a.push(aorta.x86_64.R15)
+        num_pushes += 4
+    }
+    if save_trail {
+        a.push(aorta.x86_64.RBX)
+        num_pushes += 1
+    }
+    let local_bytes: u32 = if raw_local == 0 {
+        0
+    } else {
+        let aligned: u32 = (raw_local + 15) & (~15u32)
+        if (num_pushes & 1) == 0 { aligned + 8 } else { aligned }
+    }
+    if local_bytes > 0 {
+        a.sub_rsp_probed(abi, local_bytes)
+    }
+    a.abi_normalize_args(abi, 4, (num_pushes * 8 + local_bytes).to_i32())
+    local_bytes
+}
+
+/// Emits matching epilogue restoring stack and callee-saved regs in exact reverse order.
+@overflow(wrap)
+priv fn x64_emit_epilogue(
+    mut a: aorta.x86_64.X64Asm,
+    abi: aorta.x86_64.Abi,
+    save_rbp: bool,
+    save_bt: bool,
+    save_trail: bool,
+    local_bytes: u32,
+) {
+    if local_bytes > 0 {
+        a.add_r64_imm32(aorta.x86_64.RSP, local_bytes.to_i32())
+    }
+    if save_trail {
+        a.pop(aorta.x86_64.RBX)
+    }
+    if save_bt {
+        a.pop(aorta.x86_64.R15)
+        a.pop(aorta.x86_64.R14)
+        a.pop(aorta.x86_64.R13)
+        a.pop(aorta.x86_64.R12)
+    }
+    if save_rbp {
+        a.pop(aorta.x86_64.RBP)
+    }
+    if abi == .Win64 {
+        a.pop(aorta.x86_64.RSI)
+        a.pop(aorta.x86_64.RDI)
+    }
+    a.ret()
+}
+
+/// Tests ASCII byte in `r_byte` (`0..127`, zero-extended in 64-bit reg) against 128-bit mask `(lo, hi)`.
+/// Jumps to `on_miss` if bit is 0.
+@overflow(wrap)
+priv fn x64_emit_bitmask_test(
+    mut a: aorta.x86_64.X64Asm,
+    r_byte: u32,
+    lo: u64,
+    hi: u64,
+    t_lo: u32,
+    t_hi: u32,
+    t_m: u32,
+    preloaded: bool,
+    on_miss: aorta.x86_64.Label,
+) {
+    if lo == 0 && hi == 0 {
+        a.jmp(on_miss)
+        return
+    }
+    if lo == RE_ASCII_ALL && hi == RE_ASCII_ALL {
+        return
+    }
+    if hi == 0 {
+        a.cmp_r32_imm32(r_byte, 64)
+        a.jcc(.Ae, on_miss)
+        if !preloaded { a.mov_r64_imm64(t_lo, lo) }
+        a.bt_r64_r64(t_lo, r_byte)
+        a.jcc(.Ae, on_miss)
+        return
+    }
+    if lo == 0 {
+        a.cmp_r32_imm32(r_byte, 64)
+        a.jcc(.B, on_miss)
+        if !preloaded { a.mov_r64_imm64(t_hi, hi) }
+        // x86_64 register-register BT takes bit offset mod 64: for 64..127, (b mod 64) == b - 64.
+        a.bt_r64_r64(t_hi, r_byte)
+        a.jcc(.Ae, on_miss)
+        return
+    }
+    if !preloaded {
+        a.mov_r64_imm64(t_lo, lo)
+        a.mov_r64_imm64(t_hi, hi)
+    }
+    a.mov_r64_r64(t_m, t_lo)
+    a.cmp_r32_imm32(r_byte, 64)
+    a.cmovcc_r64(.Ae, t_m, t_hi)
+    a.bt_r64_r64(t_m, r_byte)
+    a.jcc(.Ae, on_miss)
+}
+
+/// Tests ASCII byte in `r_byte` (`0..127`) against 128-bit mask `(lo, hi)`.
+/// Branchless `< 64` vs `>= 64` selection; jumps to `on_hit` if bit is 1.
+@overflow(wrap)
+priv fn x64_emit_bitmask_hit(
+    mut a: aorta.x86_64.X64Asm,
+    r_byte: u32,
+    lo: u64,
+    hi: u64,
+    t_lo: u32,
+    t_hi: u32,
+    t_m: u32,
+    preloaded: bool,
+    on_hit: aorta.x86_64.Label,
+) {
+    if lo == 0 && hi == 0 {
+        return
+    }
+    if lo == RE_ASCII_ALL && hi == RE_ASCII_ALL {
+        a.jmp(on_hit)
+        return
+    }
+    if hi == 0 {
+        if !preloaded { a.mov_r64_imm64(t_lo, lo) }
+        a.xor_r32_r32(t_m, t_m)
+        a.cmp_r32_imm32(r_byte, 64)
+        a.cmovcc_r64(.B, t_m, t_lo)
+        a.bt_r64_r64(t_m, r_byte)
+        a.jcc(.B, on_hit)
+        return
+    }
+    if lo == 0 {
+        if !preloaded { a.mov_r64_imm64(t_hi, hi) }
+        a.xor_r32_r32(t_m, t_m)
+        a.cmp_r32_imm32(r_byte, 64)
+        a.cmovcc_r64(.Ae, t_m, t_hi)
+        a.bt_r64_r64(t_m, r_byte)
+        a.jcc(.B, on_hit)
+        return
+    }
+    if !preloaded {
+        a.mov_r64_imm64(t_lo, lo)
+        a.mov_r64_imm64(t_hi, hi)
+    }
+    a.mov_r64_r64(t_m, t_lo)
+    a.cmp_r32_imm32(r_byte, 64)
+    a.cmovcc_r64(.Ae, t_m, t_hi)
+    a.bt_r64_r64(t_m, r_byte)
+    a.jcc(.B, on_hit)
+}
+
+/// 8-byte SWAR scan advancing `cur_reg` by 8 while `X_LEN - cur_reg >= min_rem` (`min_rem >= 8`)
+/// and none of `input[cur_reg .. cur_reg + 8]` equals `target_byte`.
+/// Clobbers ONLY `X_T0, X_T1, X_T2, X_T3` (preserves `X_T4`, `X_POS`, `X_TRY`, etc.).
+@overflow(wrap)
+priv fn x64_emit_swar_advance_byte(
+    mut a: aorta.x86_64.X64Asm,
+    cur_reg: u32,
+    min_rem: u32,
+    target_byte: u32,
+) {
+    let eff_rem: u32 = if min_rem < 8 { 8 } else { min_rem }
+    let ones: u64 = 0x0101_0101_0101_0101u64
+    let bcast: u64 = target_byte.to_u64() * ones
+    let swar_hdr: aorta.x86_64.Label = a.new_label()
+    let swar_done: aorta.x86_64.Label = a.new_label()
+    a.mov_r64_imm64(X_T1, bcast)
+    a.mov_r64_imm64(X_T2, ones)
+    a.bind(swar_hdr)
+    a.mov_r64_r64(X_T0, X_LEN)
+    a.sub_r64_r64(X_T0, cur_reg)
+    x64_cmp_r64_u32(mut a, X_T0, eff_rem, X_T3)
+    a.jcc(.B, swar_done)
+    a.mov_r64_sib(X_T0, X_IN, cur_reg, 0, 0)
+    a.xor_r64_r64(X_T0, X_T1)
+    a.mov_r64_r64(X_T3, X_T0)
+    a.sub_r64_r64(X_T3, X_T2)
+    a.not_r64(X_T0)
+    a.and_r64_r64(X_T3, X_T0)
+    a.mov_r64_r64(X_T0, X_T2)
+    a.shl_r64_imm(X_T0, 7u8)
+    a.test_r64_r64(X_T3, X_T0)
+    a.jcc(.Ne, swar_done)
+    a.add_r64_imm32(cur_reg, 8)
+    a.jmp(swar_hdr)
+    a.bind(swar_done)
+}
+
+/// Compares `slice[src_off .. src_off + lit_len]` against `input[pos_reg .. pos_reg + lit_len]`
+/// using unaligned 8/4/2/1-byte SIB loads. Caller MUST verify `pos_reg + lit_len <= len`.
+/// Clobbers `X_T0, X_T1`.
+@overflow(wrap)
+priv fn x64_emit_memeq_const(
+    mut a: aorta.x86_64.X64Asm,
+    pos_reg: u32,
+    slice: [u8],
+    src_off: u64,
+    lit_len: u64,
+    on_miss: aorta.x86_64.Label,
+) {
+    let off: u64 = 0
+    while off < lit_len {
+        let rem: u64 = lit_len - off
+        let disp: i32 = off.to_i32()
+        if rem >= 8 {
+            let want64: u64 = re_pack_le_u64(slice, src_off + off)
+            a.mov_r64_sib(X_T0, X_IN, pos_reg, 0, disp)
+            a.mov_r64_imm64(X_T1, want64)
+            a.cmp_r64_r64(X_T0, X_T1)
+            a.jcc(.Ne, on_miss)
+            off += 8
+        } else if rem >= 4 {
+            let want32: u32 = re_pack_le_u32(slice, src_off + off)
+            a.mov_r32_sib(X_T0, X_IN, pos_reg, 0, disp)
+            a.cmp_r32_imm32(X_T0, want32.to_i32())
+            a.jcc(.Ne, on_miss)
+            off += 4
+        } else if rem >= 2 {
+            let want16: u32 = re_pack_le_u16(slice, src_off + off)
+            a.movzx_r32_sib16(X_T0, X_IN, pos_reg, 0, disp)
+            a.cmp_r32_imm32(X_T0, want16.to_i32())
+            a.jcc(.Ne, on_miss)
+            off += 2
+        } else {
+            a.movzx_r32_sib8(X_T0, X_IN, pos_reg, 0, disp)
+            a.cmp_r32_imm32(X_T0, slice[src_off + off].to_i32())
+            a.jcc(.Ne, on_miss)
+            off += 1
+        }
+    }
+}
+
+/// Tests ASCII byte in `r_byte` against atom kind, jumping to `on_miss` on mismatch.
+@overflow(wrap)
+priv fn x64_emit_atom_test(
+    mut a: aorta.x86_64.X64Asm,
+    re: aorta.CompiledRegExp,
+    atom_kind: u8,
+    atom_arg: u32,
+    r_byte: u32,
+    t_lo: u32,
+    t_hi: u32,
+    t_m: u32,
+    preloaded: bool,
+    on_miss: aorta.x86_64.Label,
+) {
+    if atom_kind == 1 {
+        return
+    }
+    if atom_kind == 0 {
+        a.cmp_r32_imm32(r_byte, 10)
+        a.jcc(.E, on_miss)
+        a.cmp_r32_imm32(r_byte, 13)
+        a.jcc(.E, on_miss)
+        return
+    }
+    if atom_kind == 3 {
+        if atom_arg >= 128 {
+            a.jmp(on_miss)
+            return
+        }
+        a.cmp_r32_imm32(r_byte, atom_arg.to_i32())
+        a.jcc(.Ne, on_miss)
+        return
+    }
+    if atom_kind == 4 {
+        if atom_arg >= 128 {
+            a.jmp(on_miss)
+            return
+        }
+        if atom_arg >= 'A' && atom_arg <= 'Z' {
+            a.mov_r32_r32(t_m, r_byte)
+            a.or_r32_imm32(t_m, 32)
+            a.cmp_r32_imm32(t_m, (atom_arg + 32).to_i32())
+            a.jcc(.Ne, on_miss)
+        } else {
+            a.cmp_r32_imm32(r_byte, atom_arg.to_i32())
+            a.jcc(.Ne, on_miss)
+        }
+        return
+    }
+    if atom_kind == 2 {
+        let cc = re.char_classes[atom_arg.to_u64()]
+        x64_emit_bitmask_test(mut a, r_byte, cc.ascii_lo, cc.ascii_hi, t_lo, t_hi, t_m, preloaded, on_miss)
+        return
+    }
+    // atom_kind == 5: Shorthand
+    let sk: u8 = atom_arg.to_u8()
+    if sk == aorta.SH_DIGIT {
+        a.lea_r32_disp(t_m, r_byte, -48)
+        a.cmp_r32_imm32(t_m, 9)
+        a.jcc(.A, on_miss)
+        return
+    }
+    if sk == aorta.SH_NOT_DIGIT {
+        a.lea_r32_disp(t_m, r_byte, -48)
+        a.cmp_r32_imm32(t_m, 9)
+        a.jcc(.Be, on_miss)
+        return
+    }
+    let (lo, hi) = re_jit_shorthand_mask(sk)
+    x64_emit_bitmask_test(mut a, r_byte, lo, hi, t_lo, t_hi, t_m, preloaded, on_miss)
+}
+
+@overflow(wrap)
+priv fn x64_emit_atom_preload(
+    mut a: aorta.x86_64.X64Asm,
+    re: aorta.CompiledRegExp,
+    atom_kind: u8,
+    atom_arg: u32,
+    t_lo: u32,
+    t_hi: u32,
+) {
+    if atom_kind == 2 {
+        let cc = re.char_classes[atom_arg.to_u64()]
+        if cc.ascii_lo != 0 && !(cc.ascii_lo == RE_ASCII_ALL && cc.ascii_hi == RE_ASCII_ALL) {
+            a.mov_r64_imm64(t_lo, cc.ascii_lo)
+        }
+        if cc.ascii_hi != 0 && !(cc.ascii_lo == RE_ASCII_ALL && cc.ascii_hi == RE_ASCII_ALL) {
+            a.mov_r64_imm64(t_hi, cc.ascii_hi)
+        }
+    } else if atom_kind == 5 {
+        let sk: u8 = atom_arg.to_u8()
+        if sk != aorta.SH_DIGIT && sk != aorta.SH_NOT_DIGIT {
+            let (lo, hi) = re_jit_shorthand_mask(sk)
+            if lo != 0 { a.mov_r64_imm64(t_lo, lo) }
+            if hi != 0 { a.mov_r64_imm64(t_hi, hi) }
+        }
+    }
+}
+
+/// Emits trail save for state slot `slot_idx` (`0..47`) when `plan.needs_trail` is true.
+/// Preserves `X_T0` (clobbers only `X_T1, X_T2`).
+@overflow(wrap)
+priv fn x64_emit_trail_save(
+    mut a: aorta.x86_64.X64Asm,
+    plan: ReJitPlan,
+    slot_idx: u32,
+    bail_lbl: aorta.x86_64.Label,
+) {
+    if !plan.needs_trail { return }
+    let skip_lbl: aorta.x86_64.Label = a.new_label()
+    a.cmp_r64_r64(X_BTPTR, X_BTBASE)
+    a.jcc(.E, skip_lbl)
+    a.cmp_r32_imm32(X_TRAIL, RE_JIT_TRAIL_MAX_ENTRIES.to_i32())
+    a.jcc(.Ae, bail_lbl)
+    // Load old_val (u32 zero-extended) from [RSP + state_off + slot_idx * 4]
+    a.mov_r32_mem(X_T1, aorta.x86_64.RSP, (plan.state_off + slot_idx * 4).to_i32())
+    a.shl_r64_imm(X_T1, 32u8)
+    if slot_idx != 0 {
+        a.or_r64_imm32(X_T1, slot_idx.to_i32())
+    }
+    a.mov_sib_r64(aorta.x86_64.RSP, X_TRAIL, 3, plan.trail_off.to_i32(), X_T1)
+    a.add_r64_imm32(X_TRAIL, 1)
+    a.bind(skip_lbl)
+}
+
+/// Pushes a 16-byte backtrack frame onto `bt_stack`:
+///   [+0] u32 resume_off, [+4] u32 trail_len, [+8] u32 pos_reg, [+12] u32 aux_reg (or 0 if aux_is_zero)
+/// Clobbers `X_T2, X_T3`.
+@overflow(wrap)
+priv fn x64_emit_bt_push(
+    mut a: aorta.x86_64.X64Asm,
+    plan: ReJitPlan,
+    stub_lbl: aorta.x86_64.Label,
+    pos_reg: u32,
+    aux_reg: u32,
+    aux_is_zero: bool,
+    bail_lbl: aorta.x86_64.Label,
+) {
+    a.lea_r64_disp(X_T2, X_BTBASE, (RE_JIT_BT_MAX_FRAMES * 16).to_i32())
+    a.cmp_r64_r64(X_BTPTR, X_T2)
+    a.jcc(.Ae, bail_lbl)
+    a.lea_r64_rip_label(X_T3, stub_lbl)
+    a.sub_r64_r64(X_T3, X_FNBASE)
+    a.mov_mem_r32(X_BTPTR, 0, X_T3)
+    if plan.needs_trail {
+        a.mov_mem_r32(X_BTPTR, 4, X_TRAIL)
+    } else {
+        a.xor_r32_r32(X_T2, X_T2)
+        a.mov_mem_r32(X_BTPTR, 4, X_T2)
+    }
+    a.mov_mem_r32(X_BTPTR, 8, pos_reg)
+    if aux_is_zero {
+        a.xor_r32_r32(X_T2, X_T2)
+        a.mov_mem_r32(X_BTPTR, 12, X_T2)
+    } else {
+        a.mov_mem_r32(X_BTPTR, 12, aux_reg)
+    }
+    a.add_r64_imm32(X_BTPTR, 16)
+}
+
+/// Deterministic greedy atom matcher (possessive or `min == max`) — zero backtrack push.
+@overflow(wrap)
+priv fn x64_emit_greedy_atom_det(
+    mut a: aorta.x86_64.X64Asm,
+    re: aorta.CompiledRegExp,
+    scratch_off: i32,
+    atom_kind: u8,
+    atom_arg: u32,
+    min: u32,
+    max: u32,
+    fail_lbl: aorta.x86_64.Label,
+) {
+    if (atom_kind == 3 || atom_kind == 4) && atom_arg >= 128 {
+        if min > 0 { a.jmp(fail_lbl) }
+        return
+    }
+    if min == 0 && max == 0 { return }
+    // X_T4 (RBP) = limit; [RSP + scratch_off] = min_lim (only stored when min > 0)
+    a.mov_r64_r64(X_T3, X_LEN)
+    a.sub_r64_r64(X_T3, X_POS)
+    if min > 0 {
+        x64_cmp_r64_u32(mut a, X_T3, min, X_T0)
+        a.jcc(.B, fail_lbl)
+        x64_add_r64_u32(mut a, X_T0, X_POS, min, X_T1)
+        a.mov_mem_r64(aorta.x86_64.RSP, scratch_off, X_T0)
+    }
+    if max == aorta.RE_MAX_UNBOUNDED {
+        a.mov_r64_r64(X_T4, X_LEN)
+    } else {
+        let use_len: aorta.x86_64.Label = a.new_label()
+        let lim_done: aorta.x86_64.Label = a.new_label()
+        x64_cmp_r64_u32(mut a, X_T3, max, X_T0)
+        a.jcc(.Be, use_len)
+        x64_add_r64_u32(mut a, X_T4, X_POS, max, X_T0)
+        a.jmp(lim_done)
+        a.bind(use_len)
+        a.mov_r64_r64(X_T4, X_LEN)
+        a.bind(lim_done)
+    }
+    if atom_kind == 1 {
+        a.mov_r64_r64(X_POS, X_T4)
+    } else {
+        x64_emit_atom_preload(mut a, re, atom_kind, atom_arg, X_T1, X_T2)
+        let loop_hdr: aorta.x86_64.Label = a.new_label()
+        let loop_end: aorta.x86_64.Label = a.new_label()
+        a.bind(loop_hdr)
+        a.cmp_r64_r64(X_POS, X_T4)
+        a.jcc(.Ae, loop_end)
+        a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+        x64_emit_atom_test(mut a, re, atom_kind, atom_arg, X_T0, X_T1, X_T2, X_T3, true, loop_end)
+        a.add_r64_imm32(X_POS, 1)
+        a.jmp(loop_hdr)
+        a.bind(loop_end)
+    }
+    if min > 0 {
+        a.cmp_r64_mem(X_POS, aorta.x86_64.RSP, scratch_off)
+        a.jcc(.B, fail_lbl)
+    }
+}
+
+/// Emits a deterministic forward op (shared between main body and simple lookaheads).
+@overflow(wrap)
+priv fn x64_emit_det_forward_op(
+    mut a: aorta.x86_64.X64Asm,
+    re: aorta.CompiledRegExp,
+    scratch_off: i32,
+    op: aorta.ReOp,
+    fail_lbl: aorta.x86_64.Label,
+) {
+    match op {
+        .Char { ch } => {
+            if ch >= 128 {
+                a.jmp(fail_lbl)
+                return
+            }
+            a.cmp_r64_r64(X_POS, X_LEN)
+            a.jcc(.Ae, fail_lbl)
+            a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+            a.cmp_r32_imm32(X_T0, ch.to_i32())
+            a.jcc(.Ne, fail_lbl)
+            a.add_r64_imm32(X_POS, 1)
+        }
+        .CharICase { ch } => {
+            if ch >= 128 {
+                a.jmp(fail_lbl)
+                return
+            }
+            a.cmp_r64_r64(X_POS, X_LEN)
+            a.jcc(.Ae, fail_lbl)
+            a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+            x64_emit_atom_test(mut a, re, 4, ch, X_T0, X_T1, X_T2, X_T3, false, fail_lbl)
+            a.add_r64_imm32(X_POS, 1)
+        }
+        .LiteralSeq { offset, len } => {
+            let l64: u64 = len.to_u64()
+            if l64 == 0 { return }
+            a.mov_r64_r64(X_T0, X_LEN)
+            a.sub_r64_r64(X_T0, X_POS)
+            x64_cmp_r64_u32(mut a, X_T0, len, X_T1)
+            a.jcc(.B, fail_lbl)
+            x64_emit_memeq_const(mut a, X_POS, re.lit_bytes.view_of(), offset.to_u64(), l64, fail_lbl)
+            x64_add_r64_u32(mut a, X_POS, X_POS, len, X_T1)
+        }
+        .Any { dot_all } => {
+            a.cmp_r64_r64(X_POS, X_LEN)
+            a.jcc(.Ae, fail_lbl)
+            if !dot_all {
+                a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+                a.cmp_r32_imm32(X_T0, 10)
+                a.jcc(.E, fail_lbl)
+                a.cmp_r32_imm32(X_T0, 13)
+                a.jcc(.E, fail_lbl)
+            }
+            a.add_r64_imm32(X_POS, 1)
+        }
+        .Class { idx } => {
+            let cc = re.char_classes[idx.to_u64()]
+            if cc.ascii_lo == 0 && cc.ascii_hi == 0 {
+                a.jmp(fail_lbl)
+                return
+            }
+            a.cmp_r64_r64(X_POS, X_LEN)
+            a.jcc(.Ae, fail_lbl)
+            if !(cc.ascii_lo == RE_ASCII_ALL && cc.ascii_hi == RE_ASCII_ALL) {
+                a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+                x64_emit_bitmask_test(mut a, X_T0, cc.ascii_lo, cc.ascii_hi, X_T1, X_T2, X_T3, false, fail_lbl)
+            }
+            a.add_r64_imm32(X_POS, 1)
+        }
+        .Shorthand { kind } => {
+            a.cmp_r64_r64(X_POS, X_LEN)
+            a.jcc(.Ae, fail_lbl)
+            a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+            x64_emit_atom_test(mut a, re, 5, kind.to_u32(), X_T0, X_T1, X_T2, X_T3, false, fail_lbl)
+            a.add_r64_imm32(X_POS, 1)
+        }
+        .AnchorStart { multiline } => {
+            if !multiline {
+                a.test_r64_r64(X_POS, X_POS)
+                a.jcc(.Ne, fail_lbl)
+            } else {
+                let ok_lbl: aorta.x86_64.Label = a.new_label()
+                a.test_r64_r64(X_POS, X_POS)
+                a.jcc(.E, ok_lbl)
+                a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, -1)
+                a.cmp_r32_imm32(X_T0, 10)
+                a.jcc(.E, ok_lbl)
+                a.cmp_r32_imm32(X_T0, 13)
+                a.jcc(.Ne, fail_lbl)
+                a.bind(ok_lbl)
+            }
+        }
+        .AnchorEnd { multiline } => {
+            if !multiline {
+                a.cmp_r64_r64(X_POS, X_LEN)
+                a.jcc(.Ne, fail_lbl)
+            } else {
+                let ok_lbl: aorta.x86_64.Label = a.new_label()
+                a.cmp_r64_r64(X_POS, X_LEN)
+                a.jcc(.E, ok_lbl)
+                a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+                a.cmp_r32_imm32(X_T0, 10)
+                a.jcc(.E, ok_lbl)
+                a.cmp_r32_imm32(X_T0, 13)
+                a.jcc(.Ne, fail_lbl)
+                a.bind(ok_lbl)
+            }
+        }
+        .BufferEndOptNl => {
+            let ok_lbl: aorta.x86_64.Label = a.new_label()
+            let chk2_lbl: aorta.x86_64.Label = a.new_label()
+            a.mov_r64_r64(X_T0, X_LEN)
+            a.sub_r64_r64(X_T0, X_POS)
+            a.test_r64_r64(X_T0, X_T0)
+            a.jcc(.E, ok_lbl)
+            a.cmp_r64_imm32(X_T0, 1)
+            a.jcc(.Ne, chk2_lbl)
+            a.movzx_r32_sib8(X_T1, X_IN, X_POS, 0, 0)
+            a.cmp_r32_imm32(X_T1, 10)
+            a.jcc(.E, ok_lbl)
+            a.cmp_r32_imm32(X_T1, 13)
+            a.jcc(.E, ok_lbl)
+            a.jmp(fail_lbl)
+            a.bind(chk2_lbl)
+            a.cmp_r64_imm32(X_T0, 2)
+            a.jcc(.Ne, fail_lbl)
+            a.movzx_r32_sib8(X_T1, X_IN, X_POS, 0, 0)
+            a.cmp_r32_imm32(X_T1, 13)
+            a.jcc(.Ne, fail_lbl)
+            a.movzx_r32_sib8(X_T1, X_IN, X_POS, 0, 1)
+            a.cmp_r32_imm32(X_T1, 10)
+            a.jcc(.Ne, fail_lbl)
+            a.bind(ok_lbl)
+        }
+        .WordBoundary { negated } => {
+            // X_T4 (RBP) = left_word (0/1), X_T0 (RAX) = right_word (0/1)
+            let left_done: aorta.x86_64.Label = a.new_label()
+            a.xor_r32_r32(X_T4, X_T4)
+            a.test_r64_r64(X_POS, X_POS)
+            a.jcc(.E, left_done)
+            a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, -1)
+            a.mov_r64_imm64(X_T1, RE_ASCII_WORD_LO)
+            a.mov_r64_imm64(X_T2, RE_ASCII_WORD_HI)
+            a.mov_r64_r64(X_T3, X_T1)
+            a.cmp_r32_imm32(X_T0, 64)
+            a.cmovcc_r64(.Ae, X_T3, X_T2)
+            a.bt_r64_r64(X_T3, X_T0)
+            a.setcc(.B, X_T4)
+            a.movzx_r32_r8(X_T4, X_T4)
+            a.bind(left_done)
+
+            let right_done: aorta.x86_64.Label = a.new_label()
+            a.xor_r32_r32(X_T0, X_T0)
+            a.cmp_r64_r64(X_POS, X_LEN)
+            a.jcc(.Ae, right_done)
+            a.movzx_r32_sib8(X_T3, X_IN, X_POS, 0, 0)
+            a.mov_r64_imm64(X_T1, RE_ASCII_WORD_LO)
+            a.mov_r64_imm64(X_T2, RE_ASCII_WORD_HI)
+            a.cmp_r32_imm32(X_T3, 64)
+            a.cmovcc_r64(.Ae, X_T1, X_T2)
+            a.bt_r64_r64(X_T1, X_T3)
+            a.setcc(.B, X_T0)
+            a.movzx_r32_r8(X_T0, X_T0)
+            a.bind(right_done)
+
+            a.cmp_r32_r32(X_T4, X_T0)
+            if negated {
+                a.jcc(.Ne, fail_lbl)
+            } else {
+                a.jcc(.E, fail_lbl)
+            }
+        }
+        .GreedyChar { ch, min, max, .. } => {
+            x64_emit_greedy_atom_det(mut a, re, scratch_off, 3, ch, min, max, fail_lbl)
+        }
+        .GreedyCharICase { ch, min, max, .. } => {
+            x64_emit_greedy_atom_det(mut a, re, scratch_off, 4, ch, min, max, fail_lbl)
+        }
+        .GreedyAny { dot_all, min, max, .. } => {
+            x64_emit_greedy_atom_det(mut a, re, scratch_off, if dot_all { 1 } else { 0 }, 0, min, max, fail_lbl)
+        }
+        .GreedyClass { idx, min, max, .. } => {
+            x64_emit_greedy_atom_det(mut a, re, scratch_off, 2, idx, min, max, fail_lbl)
+        }
+        .GreedyShorthand { kind, min, max, .. } => {
+            x64_emit_greedy_atom_det(mut a, re, scratch_off, 5, kind.to_u32(), min, max, fail_lbl)
+        }
+        _ => {}
+    }
+}
+
+/// Full greedy atom matcher with compact range choicepoint when `!possessive && max > min`.
+@overflow(wrap)
+priv fn x64_emit_greedy_atom(
+    mut a: aorta.x86_64.X64Asm,
+    re: aorta.CompiledRegExp,
+    plan: ReJitPlan,
+    scratch_off: i32,
+    next_pc: u32,
+    atom_kind: u8,
+    atom_arg: u32,
+    min: u32,
+    max: u32,
+    possessive: bool,
+    fail_lbl: aorta.x86_64.Label,
+    bail_lbl: aorta.x86_64.Label,
+    mut stubs: Vec<X64BtStub>,
+) {
+    if possessive || max == min {
+        x64_emit_greedy_atom_det(mut a, re, scratch_off, atom_kind, atom_arg, min, max, fail_lbl)
+        return
+    }
+    if (atom_kind == 3 || atom_kind == 4) && atom_arg >= 128 {
+        if min > 0 { a.jmp(fail_lbl) }
+        return
+    }
+    a.mov_r64_r64(X_T3, X_LEN)
+    a.sub_r64_r64(X_T3, X_POS)
+    if min > 0 {
+        x64_cmp_r64_u32(mut a, X_T3, min, X_T0)
+        a.jcc(.B, fail_lbl)
+        x64_add_r64_u32(mut a, X_T0, X_POS, min, X_T1)
+        a.mov_mem_r64(aorta.x86_64.RSP, scratch_off, X_T0)
+    } else {
+        a.mov_mem_r64(aorta.x86_64.RSP, scratch_off, X_POS)
+    }
+    if max == aorta.RE_MAX_UNBOUNDED {
+        a.mov_r64_r64(X_T4, X_LEN)
+    } else {
+        let use_len: aorta.x86_64.Label = a.new_label()
+        let lim_done: aorta.x86_64.Label = a.new_label()
+        x64_cmp_r64_u32(mut a, X_T3, max, X_T0)
+        a.jcc(.Be, use_len)
+        x64_add_r64_u32(mut a, X_T4, X_POS, max, X_T0)
+        a.jmp(lim_done)
+        a.bind(use_len)
+        a.mov_r64_r64(X_T4, X_LEN)
+        a.bind(lim_done)
+    }
+    if atom_kind == 1 {
+        a.mov_r64_r64(X_POS, X_T4)
+    } else {
+        x64_emit_atom_preload(mut a, re, atom_kind, atom_arg, X_T1, X_T2)
+        let loop_hdr: aorta.x86_64.Label = a.new_label()
+        let loop_end: aorta.x86_64.Label = a.new_label()
+        a.bind(loop_hdr)
+        a.cmp_r64_r64(X_POS, X_T4)
+        a.jcc(.Ae, loop_end)
+        a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+        x64_emit_atom_test(mut a, re, atom_kind, atom_arg, X_T0, X_T1, X_T2, X_T3, true, loop_end)
+        a.add_r64_imm32(X_POS, 1)
+        a.jmp(loop_hdr)
+        a.bind(loop_end)
+    }
+    // Load min_lim into X_T1
+    a.mov_r64_mem(X_T1, aorta.x86_64.RSP, scratch_off)
+    if min > 0 {
+        a.cmp_r64_r64(X_POS, X_T1)
+        a.jcc(.B, fail_lbl)
+    }
+    let no_push: aorta.x86_64.Label = a.new_label()
+    a.cmp_r64_r64(X_POS, X_T1)
+    a.jcc(.Be, no_push)
+    let stub_lbl: aorta.x86_64.Label = a.new_label()
+    stubs.push(X64BtStub { stub_lbl, kind: .GreedyRange { next_pc } })
+    a.lea_r64_disp(X_T0, X_POS, -1)
+    x64_emit_bt_push(mut a, plan, stub_lbl, X_T0, X_T1, false, bail_lbl)
+    a.bind(no_push)
+}
+
+/// Full lazy atom matcher with unbounded fast-skip optimization.
+@overflow(wrap)
+priv fn x64_emit_lazy_atom(
+    mut a: aorta.x86_64.X64Asm,
+    re: aorta.CompiledRegExp,
+    plan: ReJitPlan,
+    next_pc: u32,
+    atom_kind: u8,
+    atom_arg: u32,
+    min: u32,
+    max: u32,
+    fail_lbl: aorta.x86_64.Label,
+    bail_lbl: aorta.x86_64.Label,
+    mut stubs: Vec<X64BtStub>,
+) {
+    if (atom_kind == 3 || atom_kind == 4) && atom_arg >= 128 {
+        if min > 0 { a.jmp(fail_lbl) }
+        return
+    }
+    if min > 0 {
+        a.mov_r64_r64(X_T3, X_LEN)
+        a.sub_r64_r64(X_T3, X_POS)
+        x64_cmp_r64_u32(mut a, X_T3, min, X_T0)
+        a.jcc(.B, fail_lbl)
+        x64_add_r64_u32(mut a, X_T4, X_POS, min, X_T0)
+        if atom_kind == 1 {
+            a.mov_r64_r64(X_POS, X_T4)
+        } else {
+            x64_emit_atom_preload(mut a, re, atom_kind, atom_arg, X_T1, X_T2)
+            let m_hdr: aorta.x86_64.Label = a.new_label()
+            let m_end: aorta.x86_64.Label = a.new_label()
+            a.bind(m_hdr)
+            a.cmp_r64_r64(X_POS, X_T4)
+            a.jcc(.Ae, m_end)
+            a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+            x64_emit_atom_test(mut a, re, atom_kind, atom_arg, X_T0, X_T1, X_T2, X_T3, true, fail_lbl)
+            a.add_r64_imm32(X_POS, 1)
+            a.jmp(m_hdr)
+            a.bind(m_end)
+        }
+    }
+    let unbounded: bool = max == aorta.RE_MAX_UNBOUNDED
+    if !unbounded && max == min {
+        return
+    }
+    let skip_target: i32 = if unbounded && (atom_kind == 0 || atom_kind == 1 || atom_kind == 2) {
+        re_jit_lazy_skip_target(re, next_pc)
+    } else {
+        -1
+    }
+    if skip_target >= 0 {
+        let is_match_all: bool = atom_kind == 1
+            || (atom_kind == 2
+                && re.char_classes[atom_arg.to_u64()].ascii_lo == RE_ASCII_ALL
+                && re.char_classes[atom_arg.to_u64()].ascii_hi == RE_ASCII_ALL)
+        if is_match_all {
+            x64_emit_swar_advance_byte(mut a, X_POS, 8, skip_target.to_u32())
+        }
+        x64_emit_atom_preload(mut a, re, atom_kind, atom_arg, X_T1, X_T2)
+        let sk_hdr: aorta.x86_64.Label = a.new_label()
+        let sk_hit: aorta.x86_64.Label = a.new_label()
+        a.bind(sk_hdr)
+        a.cmp_r64_r64(X_POS, X_LEN)
+        a.jcc(.Ae, fail_lbl)
+        a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+        a.cmp_r32_imm32(X_T0, skip_target)
+        a.jcc(.E, sk_hit)
+        x64_emit_atom_test(mut a, re, atom_kind, atom_arg, X_T0, X_T1, X_T2, X_T3, true, fail_lbl)
+        a.add_r64_imm32(X_POS, 1)
+        a.jmp(sk_hdr)
+        a.bind(sk_hit)
+    }
+    let no_push: aorta.x86_64.Label = a.new_label()
+    a.cmp_r64_r64(X_POS, X_LEN)
+    a.jcc(.Ae, no_push)
+    if atom_kind != 1 {
+        a.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+        x64_emit_atom_test(mut a, re, atom_kind, atom_arg, X_T0, X_T1, X_T2, X_T3, false, no_push)
+    }
+    let stub_lbl: aorta.x86_64.Label = a.new_label()
+    stubs.push(X64BtStub {
+        stub_lbl
+        kind: .LazyStep { next_pc, atom_kind, atom_arg, unbounded, skip_target }
+    })
+    a.lea_r64_disp(X_T0, X_POS, 1)
+    let rem_after: u32 = if unbounded { aorta.RE_MAX_UNBOUNDED } else { (max - min) - 1 }
+    a.mov_r32_imm32(X_T1, rem_after)
+    x64_emit_bt_push(mut a, plan, stub_lbl, X_T0, X_T1, false, bail_lbl)
+    a.bind(no_push)
+}
+
+/// Fast leaf specialization for `anchored_words` (`^(?:break|case|...|while)$`).
+@overflow(wrap)
+priv fn x64_emit_anchored_words(mut a: aorta.x86_64.X64Asm, re: aorta.CompiledRegExp, abi: aorta.x86_64.Abi) {
+    let local_bytes: u32 = x64_emit_prologue(mut a, abi, false, false, false, 0)
+    let ret_no: aorta.x86_64.Label = a.new_label()
+    let ret_yes: aorta.x86_64.Label = a.new_label()
+    let epi: aorta.x86_64.Label = a.new_label()
+
+    a.test_r64_r64(X_TRY, X_TRY)
+    a.jcc(.Ne, ret_no)
+    if re.anchored_word_min_len > 0 {
+        x64_cmp_r64_u32(mut a, X_LEN, re.anchored_word_min_len, X_T0)
+        a.jcc(.B, ret_no)
+    }
+    x64_cmp_r64_u32(mut a, X_LEN, re.anchored_word_max_len, X_T0)
+    a.jcc(.A, ret_no)
+    if re.anchored_word_has_empty {
+        a.test_r64_r64(X_LEN, X_LEN)
+        a.jcc(.E, ret_yes)
+    } else if re.anchored_word_min_len == 0 {
+        a.test_r64_r64(X_LEN, X_LEN)
+        a.jcc(.E, ret_no)
+    }
+    // Load b0 into X_T3 (preserved across word checks via X_T0/X_T1)
+    a.movzx_r32_mem8(X_T3, X_IN, 0)
+    x64_emit_bitmask_test(mut a, X_T3, re.anchored_word_first_lo, re.anchored_word_first_hi, X_T0, X_T1, X_T2, false, ret_no)
+    a.xor_r32_r32(X_POS, X_POS)
+    for wi in 0..re.anchored_words.len() {
+        let w = re.anchored_words[wi]
+        let wl: u64 = w.len()
+        if wl == 0 { continue }
+        let nxt: aorta.x86_64.Label = a.new_label()
+        a.cmp_r32_imm32(X_T3, w[0].to_i32())
+        a.jcc(.Ne, nxt)
+        x64_cmp_r64_u32(mut a, X_LEN, wl.to_u32(), X_T0)
+        a.jcc(.Ne, nxt)
+        if wl > 1 {
+            x64_emit_memeq_const(mut a, X_POS, w.view_of(), 0, wl, nxt)
+        }
+        a.jmp(ret_yes)
+        a.bind(nxt)
+    }
+    a.bind(ret_no)
+    a.xor_r32_r32(X_T0, X_T0)
+    a.jmp(epi)
+    a.bind(ret_yes)
+    a.xor_r32_r32(X_T1, X_T1)
+    a.mov_mem_r64(X_CAPS, 0, X_T1)
+    a.mov_mem_r64(X_CAPS, 8, X_LEN)
+    a.mov_r32_imm32(X_T0, 1)
+    a.bind(epi)
+    x64_emit_epilogue(mut a, abi, false, false, false, local_bytes)
+}
+
+/// Fast leaf specialization for exact ASCII literal (`re.is_exact_literal`).
+@overflow(wrap)
+priv fn x64_emit_fast_exact_lit(mut a: aorta.x86_64.X64Asm, re: aorta.CompiledRegExp, abi: aorta.x86_64.Abi) {
+    let local_bytes: u32 = x64_emit_prologue(mut a, abi, false, false, false, 0)
+    let ret_no: aorta.x86_64.Label = a.new_label()
+    let epi: aorta.x86_64.Label = a.new_label()
+    let lit = re.prefix_literal
+    let plen: u64 = lit.len()
+    let plen32: u32 = plen.to_u32()
+
+    a.cmp_r64_r64(X_TRY, X_LEN)
+    a.jcc(.A, ret_no)
+    a.mov_r64_r64(X_T0, X_LEN)
+    a.sub_r64_r64(X_T0, X_TRY)
+    x64_cmp_r64_u32(mut a, X_T0, plen32, X_T1)
+    a.jcc(.B, ret_no)
+    if re.flags.sticky || re.anchored_start {
+        if !re.flags.sticky && re.anchored_start {
+            a.test_r64_r64(X_TRY, X_TRY)
+            a.jcc(.Ne, ret_no)
+        }
+        x64_emit_memeq_const(mut a, X_TRY, lit.view_of(), 0, plen, ret_no)
+        a.mov_mem_r64(X_CAPS, 0, X_TRY)
+        x64_add_r64_u32(mut a, X_T0, X_TRY, plen32, X_T1)
+        a.mov_mem_r64(X_CAPS, 8, X_T0)
+        a.mov_r32_imm32(X_T0, 1)
+        a.jmp(epi)
+    } else {
+        // X_POS (R8) = last valid start = len - plen
+        a.mov_r64_r64(X_POS, X_LEN)
+        a.sub_r64_imm32(X_POS, plen32.to_i32())
+        let b0: i32 = lit[0].to_i32()
+        let scan_outer: aorta.x86_64.Label = a.new_label()
+        let scan_hdr: aorta.x86_64.Label = a.new_label()
+        let scan_next: aorta.x86_64.Label = a.new_label()
+        a.align_16()
+        a.bind(scan_outer)
+        x64_emit_swar_advance_byte(mut a, X_TRY, plen32, lit[0].to_u32())
+        a.bind(scan_hdr)
+        a.cmp_r64_r64(X_TRY, X_POS)
+        a.jcc(.A, ret_no)
+        a.movzx_r32_sib8(X_T0, X_IN, X_TRY, 0, 0)
+        a.cmp_r32_imm32(X_T0, b0)
+        a.jcc(.Ne, scan_next)
+        if plen > 1 {
+            x64_emit_memeq_const(mut a, X_TRY, lit.view_of(), 0, plen, scan_next)
+        }
+        a.mov_mem_r64(X_CAPS, 0, X_TRY)
+        x64_add_r64_u32(mut a, X_T0, X_TRY, plen32, X_T1)
+        a.mov_mem_r64(X_CAPS, 8, X_T0)
+        a.mov_r32_imm32(X_T0, 1)
+        a.jmp(epi)
+        a.bind(scan_next)
+        a.add_r64_imm32(X_TRY, 1)
+        a.jmp(scan_outer)
+    }
+    a.bind(ret_no)
+    a.xor_r32_r32(X_T0, X_T0)
+    a.bind(epi)
+    x64_emit_epilogue(mut a, abi, false, false, false, local_bytes)
+}
+
+/// Fast leaf specialization for single ASCII class (`/[&<>"']/g`, `/[^ ]/y`).
+@overflow(wrap)
+priv fn x64_emit_fast_single_class(mut a: aorta.x86_64.X64Asm, re: aorta.CompiledRegExp, abi: aorta.x86_64.Abi) {
+    let local_bytes: u32 = x64_emit_prologue(mut a, abi, false, false, false, 0)
+    let ret_no: aorta.x86_64.Label = a.new_label()
+    let ret_hit: aorta.x86_64.Label = a.new_label()
+    let epi: aorta.x86_64.Label = a.new_label()
+    let lo: u64 = re.prefix_mask_lo
+    let hi: u64 = re.prefix_mask_hi
+    if lo == 0 && hi == 0 {
+        a.xor_r32_r32(X_T0, X_T0)
+        x64_emit_epilogue(mut a, abi, false, false, false, local_bytes)
+        return
+    }
+    // Guard start_idx >= len BEFORE computing (len - try_pos) in SWAR/scalar paths!
+    a.cmp_r64_r64(X_TRY, X_LEN)
+    a.jcc(.Ae, ret_no)
+    if re.flags.sticky {
+        a.movzx_r32_sib8(X_T0, X_IN, X_TRY, 0, 0)
+        x64_emit_bitmask_test(mut a, X_T0, lo, hi, X_T1, X_T2, X_T3, false, ret_no)
+        a.jmp(ret_hit)
+    } else {
+        if lo != 0 && !(lo == RE_ASCII_ALL && hi == RE_ASCII_ALL) { a.mov_r64_imm64(X_T1, lo) }
+        if hi != 0 && !(lo == RE_ASCII_ALL && hi == RE_ASCII_ALL) { a.mov_r64_imm64(X_T2, hi) }
+        let scan_hdr: aorta.x86_64.Label = a.new_label()
+        if hi == 0 {
+            // X_POS (R8) is free in single-class specialization: hoist 0x4040..40 for 8-byte >=64 skip.
+            a.mov_r64_imm64(X_POS, 0x4040_4040_4040_4040u64)
+            let scalar_chk: aorta.x86_64.Label = a.new_label()
+            a.align_16()
+            a.bind(scan_hdr)
+            a.mov_r64_r64(X_T0, X_LEN)
+            a.sub_r64_r64(X_T0, X_TRY)
+            a.cmp_r64_imm32(X_T0, 8)
+            a.jcc(.B, scalar_chk)
+            a.mov_r64_sib(X_T0, X_IN, X_TRY, 0, 0)
+            a.not_r64(X_T0)
+            a.test_r64_r64(X_T0, X_POS)
+            a.jcc(.Ne, scalar_chk)
+            a.add_r64_imm32(X_TRY, 8)
+            a.jmp(scan_hdr)
+            a.bind(scalar_chk)
+            a.cmp_r64_r64(X_TRY, X_LEN)
+            a.jcc(.Ae, ret_no)
+            a.movzx_r32_sib8(X_T0, X_IN, X_TRY, 0, 0)
+            x64_emit_bitmask_hit(mut a, X_T0, lo, hi, X_T1, X_T2, X_T3, true, ret_hit)
+            a.add_r64_imm32(X_TRY, 1)
+            a.jmp(scan_hdr)
+        } else {
+            a.align_16()
+            a.bind(scan_hdr)
+            a.cmp_r64_r64(X_TRY, X_LEN)
+            a.jcc(.Ae, ret_no)
+            a.movzx_r32_sib8(X_T0, X_IN, X_TRY, 0, 0)
+            x64_emit_bitmask_hit(mut a, X_T0, lo, hi, X_T1, X_T2, X_T3, true, ret_hit)
+            a.add_r64_imm32(X_TRY, 1)
+            a.jmp(scan_hdr)
+        }
+    }
+    a.bind(ret_hit)
+    a.mov_mem_r64(X_CAPS, 0, X_TRY)
+    a.lea_r64_disp(X_T0, X_TRY, 1)
+    a.mov_mem_r64(X_CAPS, 8, X_T0)
+    a.mov_r32_imm32(X_T0, 1)
+    a.jmp(epi)
+    a.bind(ret_no)
+    a.xor_r32_r32(X_T0, X_T0)
+    a.bind(epi)
+    x64_emit_epilogue(mut a, abi, false, false, false, local_bytes)
+}
+
+/// Compiles `re` into x86_64 (SysV or Win64) native code and installs it in `pool`.
+/// Returns entry address or 0 on failure.
+@overflow(wrap)
+pub fn re_jit_compile_x86_64(
+    mut pool: aorta.arm64.JitPool,
+    re: aorta.CompiledRegExp,
+    plan: ReJitPlan,
+    track_captures: bool,
+    abi: aorta.x86_64.Abi,
+) -> u64 needs { aorta.jit_ffi.JitMem } {
+    let asm: aorta.x86_64.X64Asm = aorta.x86_64.X64Asm.with_capacity(512)
+
+    if plan.is_anchored_words {
+        x64_emit_anchored_words(mut asm, re, abi)
+        return match try aorta.x86_64.alloc_x86_64_asm(mut pool, mut asm) {
+            .Ok(addr) => addr
+            .Err(_) => 0
+        }
+    }
+    if plan.is_fast_exact_lit {
+        x64_emit_fast_exact_lit(mut asm, re, abi)
+        return match try aorta.x86_64.alloc_x86_64_asm(mut pool, mut asm) {
+            .Ok(addr) => addr
+            .Err(_) => 0
+        }
+    }
+    if plan.is_fast_single_class {
+        x64_emit_fast_single_class(mut asm, re, abi)
+        return match try aorta.x86_64.alloc_x86_64_asm(mut pool, mut asm) {
+            .Ok(addr) => addr
+            .Err(_) => 0
+        }
+    }
+
+    // Reserve 8 bytes at `scratch_off = plan.raw_frame_bytes` for Greedy `min_lim` spill (worst case 2000 B <= 2 KB).
+    let scratch_off: i32 = plan.raw_frame_bytes.to_i32()
+    let raw_local: u32 = plan.raw_frame_bytes + 8
+    let fn_start_lbl: aorta.x86_64.Label = asm.new_label()
+    let outer_loop_lbl: aorta.x86_64.Label = asm.new_label()
+    let body_enter_lbl: aorta.x86_64.Label = asm.new_label()
+    let try_next_lbl: aorta.x86_64.Label = asm.new_label()
+    let fail_lbl: aorta.x86_64.Label = asm.new_label()
+    let ret_match_lbl: aorta.x86_64.Label = asm.new_label()
+    let ret_nomatch_lbl: aorta.x86_64.Label = asm.new_label()
+    let ret_bailout_lbl: aorta.x86_64.Label = asm.new_label()
+    let epilogue_lbl: aorta.x86_64.Label = asm.new_label()
+
+    asm.bind(fn_start_lbl)
+    let local_bytes: u32 = x64_emit_prologue(mut asm, abi, true, plan.needs_bt, plan.needs_trail, raw_local)
+
+    // Input sanity guards: start_idx > len => NoMatch; len > RE_JIT_MAX_INPUT_LEN => Bailout
+    asm.cmp_r64_r64(X_TRY, X_LEN)
+    asm.jcc(.A, ret_nomatch_lbl)
+    asm.mov_r64_imm64(X_T0, RE_JIT_MAX_INPUT_LEN)
+    asm.cmp_r64_r64(X_LEN, X_T0)
+    asm.jcc(.A, ret_bailout_lbl)
+
+    if !re.flags.sticky && re.anchored_start {
+        asm.test_r64_r64(X_TRY, X_TRY)
+        asm.jcc(.Ne, ret_nomatch_lbl)
+    }
+
+    if plan.needs_bt {
+        asm.lea_r64_disp(X_BTBASE, aorta.x86_64.RSP, plan.bt_off.to_i32())
+        asm.mov_r64_r64(X_BTPTR, X_BTBASE)
+        asm.mov_r32_imm32(X_BTBUD, RE_JIT_BT_BUDGET)
+        asm.lea_r64_rip_label(X_FNBASE, fn_start_lbl)
+    }
+    if plan.needs_trail {
+        asm.xor_r32_r32(X_TRAIL, X_TRAIL)
+    }
+
+    let is_single_start: bool = re.flags.sticky || re.anchored_start
+    let use_pfx_lit: bool = !re.flags.ignore_case && re.prefix_literal.len() >= 2 && re.prefix_literal.len() <= 64
+
+    // Outer search loop + fast prefix scan
+    asm.bind(outer_loop_lbl)
+    if is_single_start {
+        if use_pfx_lit {
+            let plen: u64 = re.prefix_literal.len()
+            asm.mov_r64_r64(X_T0, X_LEN)
+            asm.sub_r64_r64(X_T0, X_TRY)
+            x64_cmp_r64_u32(mut asm, X_T0, plen.to_u32(), X_T1)
+            asm.jcc(.B, ret_nomatch_lbl)
+            x64_emit_memeq_const(mut asm, X_TRY, re.prefix_literal.view_of(), 0, plen, ret_nomatch_lbl)
+        } else if re.prefix_char >= 0 {
+            if re.prefix_char >= 128 {
+                asm.jmp(ret_nomatch_lbl)
+            } else {
+                asm.cmp_r64_r64(X_TRY, X_LEN)
+                asm.jcc(.Ae, ret_nomatch_lbl)
+                asm.movzx_r32_sib8(X_T0, X_IN, X_TRY, 0, 0)
+                if re.flags.ignore_case {
+                    x64_emit_atom_test(mut asm, re, 4, re.prefix_char.to_u32(), X_T0, X_T1, X_T2, X_T3, false, ret_nomatch_lbl)
+                } else {
+                    asm.cmp_r32_imm32(X_T0, re.prefix_char)
+                    asm.jcc(.Ne, ret_nomatch_lbl)
+                }
+            }
+        } else if re.has_prefix_mask {
+            let eof_ok: aorta.x86_64.Label = asm.new_label()
+            asm.cmp_r64_r64(X_TRY, X_LEN)
+            if re.prefix_mask_allow_eof {
+                asm.jcc(.Ae, eof_ok)
+            } else {
+                asm.jcc(.Ae, ret_nomatch_lbl)
+            }
+            asm.movzx_r32_sib8(X_T0, X_IN, X_TRY, 0, 0)
+            x64_emit_bitmask_test(mut asm, X_T0, re.prefix_mask_lo, re.prefix_mask_hi, X_T1, X_T2, X_T3, false, ret_nomatch_lbl)
+            asm.bind(eof_ok)
+        }
+    } else if use_pfx_lit {
+        let plen: u64 = re.prefix_literal.len()
+        let plen32: u32 = plen.to_u32()
+        let b0: i32 = re.prefix_literal[0].to_i32()
+        let scan_outer: aorta.x86_64.Label = asm.new_label()
+        let scan_hdr: aorta.x86_64.Label = asm.new_label()
+        let scan_next: aorta.x86_64.Label = asm.new_label()
+        x64_cmp_r64_u32(mut asm, X_LEN, plen32, X_T0)
+        asm.jcc(.B, ret_nomatch_lbl)
+        asm.mov_r64_r64(X_T4, X_LEN)
+        asm.sub_r64_imm32(X_T4, plen32.to_i32())
+        asm.bind(scan_outer)
+        x64_emit_swar_advance_byte(mut asm, X_TRY, plen32, re.prefix_literal[0].to_u32())
+        asm.bind(scan_hdr)
+        asm.cmp_r64_r64(X_TRY, X_T4)
+        asm.jcc(.A, ret_nomatch_lbl)
+        asm.movzx_r32_sib8(X_T0, X_IN, X_TRY, 0, 0)
+        asm.cmp_r32_imm32(X_T0, b0)
+        asm.jcc(.Ne, scan_next)
+        x64_emit_memeq_const(mut asm, X_TRY, re.prefix_literal.view_of(), 0, plen, scan_next)
+        asm.jmp(body_enter_lbl)
+        asm.bind(scan_next)
+        asm.add_r64_imm32(X_TRY, 1)
+        asm.jmp(scan_outer)
+    } else if re.prefix_char >= 0 {
+        if re.prefix_char >= 128 {
+            asm.jmp(ret_nomatch_lbl)
+        } else {
+            let pc_u: u32 = re.prefix_char.to_u32()
+            let scan_hdr: aorta.x86_64.Label = asm.new_label()
+            let is_alpha_ic: bool = re.flags.ignore_case && pc_u >= 'A' && pc_u <= 'Z'
+            if !is_alpha_ic {
+                x64_emit_swar_advance_byte(mut asm, X_TRY, 8, pc_u)
+            }
+            asm.bind(scan_hdr)
+            asm.cmp_r64_r64(X_TRY, X_LEN)
+            asm.jcc(.Ae, ret_nomatch_lbl)
+            asm.movzx_r32_sib8(X_T0, X_IN, X_TRY, 0, 0)
+            if is_alpha_ic {
+                asm.or_r32_imm32(X_T0, 32)
+                asm.cmp_r32_imm32(X_T0, (pc_u + 32).to_i32())
+                asm.jcc(.E, body_enter_lbl)
+            } else {
+                asm.cmp_r32_imm32(X_T0, pc_u.to_i32())
+                asm.jcc(.E, body_enter_lbl)
+            }
+            asm.add_r64_imm32(X_TRY, 1)
+            asm.jmp(scan_hdr)
+        }
+    } else if re.has_prefix_mask {
+        let lo: u64 = re.prefix_mask_lo
+        let hi: u64 = re.prefix_mask_hi
+        if lo == 0 && hi == 0 {
+            if re.prefix_mask_allow_eof {
+                asm.cmp_r64_r64(X_TRY, X_LEN)
+                asm.jcc(.A, ret_nomatch_lbl)
+                asm.mov_r64_r64(X_TRY, X_LEN)
+                asm.jmp(body_enter_lbl)
+            } else {
+                asm.jmp(ret_nomatch_lbl)
+            }
+        } else {
+            if lo != 0 && !(lo == RE_ASCII_ALL && hi == RE_ASCII_ALL) { asm.mov_r64_imm64(X_T1, lo) }
+            if hi != 0 && !(lo == RE_ASCII_ALL && hi == RE_ASCII_ALL) { asm.mov_r64_imm64(X_T2, hi) }
+            let scan_hdr: aorta.x86_64.Label = asm.new_label()
+            asm.bind(scan_hdr)
+            asm.cmp_r64_r64(X_TRY, X_LEN)
+            if re.prefix_mask_allow_eof {
+                asm.jcc(.E, body_enter_lbl)
+                asm.jcc(.A, ret_nomatch_lbl)
+            } else {
+                asm.jcc(.Ae, ret_nomatch_lbl)
+            }
+            asm.movzx_r32_sib8(X_T0, X_IN, X_TRY, 0, 0)
+            x64_emit_bitmask_hit(mut asm, X_T0, lo, hi, X_T1, X_T2, X_T3, true, body_enter_lbl)
+            asm.add_r64_imm32(X_TRY, 1)
+            asm.jmp(scan_hdr)
+        }
+    } else {
+        asm.cmp_r64_r64(X_TRY, X_LEN)
+        asm.jcc(.A, ret_nomatch_lbl)
+    }
+
+    asm.bind(body_enter_lbl)
+    asm.mov_r64_r64(X_POS, X_TRY)
+    if plan.needs_bt {
+        asm.mov_r64_r64(X_BTPTR, X_BTBASE)
+    }
+    if plan.needs_trail {
+        asm.xor_r32_r32(X_TRAIL, X_TRAIL)
+    }
+    if plan.cap_slots > 0 {
+        asm.mov_r64_imm64(X_T0, 0xFFFF_FFFF_FFFF_FFFFu64)
+        let pairs: u32 = plan.cap_slots / 2
+        for pi in 0..pairs {
+            asm.mov_mem_r64(aorta.x86_64.RSP, (plan.state_off + pi * 8).to_i32(), X_T0)
+        }
+    }
+
+    let nops: u64 = re.ops.len()
+    let op_labels: Vec<aorta.x86_64.Label> = Vec.with_capacity(nops)
+    for _ in 0..nops {
+        op_labels.push(asm.new_label())
+    }
+    let stubs: Vec<X64BtStub> = []
+
+    let pc: u64 = 0
+    while pc < nops {
+        asm.bind(op_labels[pc])
+        let op = re.ops[pc]
+        let next_pc: u32 = (pc + 1).to_u32()
+        match op {
+            .Match => {
+                asm.jmp(ret_match_lbl)
+                pc += 1
+            }
+            .Char { .. } | .CharICase { .. } | .LiteralSeq { .. } | .Any { .. }
+            | .Class { .. } | .Shorthand { .. } | .AnchorStart { .. } | .AnchorEnd { .. }
+            | .BufferEndOptNl | .WordBoundary { .. } => {
+                x64_emit_det_forward_op(mut asm, re, scratch_off, op, fail_lbl)
+                pc += 1
+            }
+            .GreedyChar { ch, min, max, possessive } => {
+                x64_emit_greedy_atom(mut asm, re, plan, scratch_off, next_pc, 3, ch, min, max, possessive, fail_lbl, ret_bailout_lbl, mut stubs)
+                pc += 1
+            }
+            .GreedyCharICase { ch, min, max, possessive } => {
+                x64_emit_greedy_atom(mut asm, re, plan, scratch_off, next_pc, 4, ch, min, max, possessive, fail_lbl, ret_bailout_lbl, mut stubs)
+                pc += 1
+            }
+            .GreedyAny { dot_all, min, max, possessive } => {
+                x64_emit_greedy_atom(mut asm, re, plan, scratch_off, next_pc, if dot_all { 1 } else { 0 }, 0, min, max, possessive, fail_lbl, ret_bailout_lbl, mut stubs)
+                pc += 1
+            }
+            .GreedyClass { idx, min, max, possessive } => {
+                x64_emit_greedy_atom(mut asm, re, plan, scratch_off, next_pc, 2, idx, min, max, possessive, fail_lbl, ret_bailout_lbl, mut stubs)
+                pc += 1
+            }
+            .GreedyShorthand { kind, min, max, possessive } => {
+                x64_emit_greedy_atom(mut asm, re, plan, scratch_off, next_pc, 5, kind.to_u32(), min, max, possessive, fail_lbl, ret_bailout_lbl, mut stubs)
+                pc += 1
+            }
+            .LazyChar { ch, min, max } => {
+                x64_emit_lazy_atom(mut asm, re, plan, next_pc, 3, ch, min, max, fail_lbl, ret_bailout_lbl, mut stubs)
+                pc += 1
+            }
+            .LazyCharICase { ch, min, max } => {
+                x64_emit_lazy_atom(mut asm, re, plan, next_pc, 4, ch, min, max, fail_lbl, ret_bailout_lbl, mut stubs)
+                pc += 1
+            }
+            .LazyAny { dot_all, min, max } => {
+                x64_emit_lazy_atom(mut asm, re, plan, next_pc, if dot_all { 1 } else { 0 }, 0, min, max, fail_lbl, ret_bailout_lbl, mut stubs)
+                pc += 1
+            }
+            .LazyClass { idx, min, max } => {
+                x64_emit_lazy_atom(mut asm, re, plan, next_pc, 2, idx, min, max, fail_lbl, ret_bailout_lbl, mut stubs)
+                pc += 1
+            }
+            .LazyShorthand { kind, min, max } => {
+                x64_emit_lazy_atom(mut asm, re, plan, next_pc, 5, kind.to_u32(), min, max, fail_lbl, ret_bailout_lbl, mut stubs)
+                pc += 1
+            }
+            .Jump { target } => {
+                if target != next_pc {
+                    asm.jmp(op_labels[target.to_u64()])
+                }
+                pc += 1
+            }
+            .Split { first, second } => {
+                let stub_lbl: aorta.x86_64.Label = asm.new_label()
+                stubs.push(X64BtStub { stub_lbl, kind: .NormalChoice { target_pc: second } })
+                x64_emit_bt_push(mut asm, plan, stub_lbl, X_POS, X_T0, true, ret_bailout_lbl)
+                if first != next_pc {
+                    asm.jmp(op_labels[first.to_u64()])
+                }
+                pc += 1
+            }
+            .SaveStart { group } => {
+                if track_captures && plan.cap_slots > 0 {
+                    let sidx: u32 = (group - 1) * 2
+                    x64_emit_trail_save(mut asm, plan, sidx, ret_bailout_lbl)
+                    asm.mov_mem_r32(aorta.x86_64.RSP, (plan.state_off + sidx * 4).to_i32(), X_POS)
+                }
+                pc += 1
+            }
+            .SaveEnd { group } => {
+                if track_captures && plan.cap_slots > 0 {
+                    let sidx: u32 = (group - 1) * 2 + 1
+                    x64_emit_trail_save(mut asm, plan, sidx, ret_bailout_lbl)
+                    asm.mov_mem_r32(aorta.x86_64.RSP, (plan.state_off + sidx * 4).to_i32(), X_POS)
+                }
+                pc += 1
+            }
+            .ClearCaptures { start_group, end_group } => {
+                if track_captures && plan.cap_slots > 0 {
+                    asm.mov_r32_i32(X_T0, -1)
+                    let g: u32 = start_group
+                    while g <= end_group {
+                        let s0: u32 = (g - 1) * 2
+                        for d in 0..2 {
+                            let sidx: u32 = s0 + d.to_u32()
+                            let done_s: aorta.x86_64.Label = asm.new_label()
+                            asm.mov_r32_mem(X_T1, aorta.x86_64.RSP, (plan.state_off + sidx * 4).to_i32())
+                            asm.cmp_r32_r32(X_T1, X_T0)
+                            asm.jcc(.E, done_s)
+                            x64_emit_trail_save(mut asm, plan, sidx, ret_bailout_lbl)
+                            asm.mov_mem_r32(aorta.x86_64.RSP, (plan.state_off + sidx * 4).to_i32(), X_T0)
+                            asm.bind(done_s)
+                        }
+                        g += 1
+                    }
+                }
+                pc += 1
+            }
+            .CounterInit { slot } => {
+                let sidx: u32 = plan.cap_slots + plan.loop_count + slot
+                x64_emit_trail_save(mut asm, plan, sidx, ret_bailout_lbl)
+                asm.xor_r32_r32(X_T0, X_T0)
+                asm.mov_mem_r32(aorta.x86_64.RSP, (plan.state_off + sidx * 4).to_i32(), X_T0)
+                pc += 1
+            }
+            .LoopMark { slot } => {
+                let sidx: u32 = plan.cap_slots + slot
+                x64_emit_trail_save(mut asm, plan, sidx, ret_bailout_lbl)
+                asm.mov_mem_r32(aorta.x86_64.RSP, (plan.state_off + sidx * 4).to_i32(), X_POS)
+                pc += 1
+            }
+            .RepeatCheck { slot, min, max, greedy, end_pc } => {
+                let cidx: u32 = plan.cap_slots + plan.loop_count + slot
+                asm.mov_r32_mem(X_T0, aorta.x86_64.RSP, (plan.state_off + cidx * 4).to_i32())
+                if min > 0 {
+                    asm.cmp_r32_imm32(X_T0, min.to_i32())
+                    asm.jcc(.B, op_labels[next_pc.to_u64()])
+                }
+                if max != aorta.RE_MAX_UNBOUNDED {
+                    asm.cmp_r32_imm32(X_T0, max.to_i32())
+                    asm.jcc(.Ae, op_labels[end_pc.to_u64()])
+                }
+                if max == aorta.RE_MAX_UNBOUNDED || max > min {
+                    let stub_lbl: aorta.x86_64.Label = asm.new_label()
+                    if greedy {
+                        stubs.push(X64BtStub { stub_lbl, kind: .NormalChoice { target_pc: end_pc } })
+                        x64_emit_bt_push(mut asm, plan, stub_lbl, X_POS, X_T0, true, ret_bailout_lbl)
+                    } else {
+                        stubs.push(X64BtStub { stub_lbl, kind: .NormalChoice { target_pc: next_pc } })
+                        x64_emit_bt_push(mut asm, plan, stub_lbl, X_POS, X_T0, true, ret_bailout_lbl)
+                        asm.jmp(op_labels[end_pc.to_u64()])
+                    }
+                }
+                pc += 1
+            }
+            .RepeatStep { slot, min, loop_pc } => {
+                let midx: u32 = plan.cap_slots + slot
+                let cidx: u32 = plan.cap_slots + plan.loop_count + slot
+                asm.mov_r32_mem(X_T0, aorta.x86_64.RSP, (plan.state_off + cidx * 4).to_i32())
+                let do_inc: aorta.x86_64.Label = asm.new_label()
+                if min > 0 {
+                    asm.cmp_r32_imm32(X_T0, min.to_i32())
+                    asm.jcc(.B, do_inc)
+                }
+                asm.mov_r32_mem(X_T1, aorta.x86_64.RSP, (plan.state_off + midx * 4).to_i32())
+                asm.cmp_r64_r64(X_POS, X_T1)
+                asm.jcc(.E, fail_lbl)
+                asm.bind(do_inc)
+                x64_emit_trail_save(mut asm, plan, cidx, ret_bailout_lbl)
+                asm.add_r32_imm32(X_T0, 1)
+                asm.mov_mem_r32(aorta.x86_64.RSP, (plan.state_off + cidx * 4).to_i32(), X_T0)
+                asm.jmp(op_labels[loop_pc.to_u64()])
+                pc += 1
+            }
+            .Assert { sub_pc, next_pc: assert_next_pc, positive, ascii_impossible, .. } => {
+                if ascii_impossible {
+                    if positive {
+                        asm.jmp(fail_lbl)
+                    } else {
+                        asm.jmp(op_labels[assert_next_pc.to_u64()])
+                    }
+                } else {
+                    let aend: u32 = assert_next_pc - 1
+                    let akind: u8 = re_jit_classify_simple_assert(re, sub_pc, aend)
+                    let sub_match: aorta.x86_64.Label = asm.new_label()
+                    let sub_fail: aorta.x86_64.Label = asm.new_label()
+                    asm.mov_mem_r64(aorta.x86_64.RSP, plan.assert_pos_off.to_i32(), X_POS)
+                    if akind == 1 {
+                        let k: u32 = sub_pc
+                        while k < aend {
+                            x64_emit_det_forward_op(mut asm, re, scratch_off, re.ops[k.to_u64()], sub_fail)
+                            k += 1
+                        }
+                        asm.jmp(sub_match)
+                    } else {
+                        let split_second: u32 = match re.ops[sub_pc.to_u64()] {
+                            .Split { second, .. } => second
+                            _ => aend
+                        }
+                        let try_b2: aorta.x86_64.Label = asm.new_label()
+                        let k1: u32 = sub_pc + 1
+                        while k1 + 1 < split_second {
+                            x64_emit_det_forward_op(mut asm, re, scratch_off, re.ops[k1.to_u64()], try_b2)
+                            k1 += 1
+                        }
+                        asm.jmp(sub_match)
+                        asm.bind(try_b2)
+                        asm.mov_r64_mem(X_POS, aorta.x86_64.RSP, plan.assert_pos_off.to_i32())
+                        let k2: u32 = split_second
+                        while k2 < aend {
+                            x64_emit_det_forward_op(mut asm, re, scratch_off, re.ops[k2.to_u64()], sub_fail)
+                            k2 += 1
+                        }
+                    }
+                    asm.bind(sub_match)
+                    asm.mov_r64_mem(X_POS, aorta.x86_64.RSP, plan.assert_pos_off.to_i32())
+                    if positive {
+                        asm.jmp(op_labels[assert_next_pc.to_u64()])
+                    } else {
+                        asm.jmp(fail_lbl)
+                    }
+                    asm.bind(sub_fail)
+                    asm.mov_r64_mem(X_POS, aorta.x86_64.RSP, plan.assert_pos_off.to_i32())
+                    if positive {
+                        asm.jmp(fail_lbl)
+                    } else {
+                        asm.jmp(op_labels[assert_next_pc.to_u64()])
+                    }
+                }
+                let sk: u64 = pc + 1
+                while sk < assert_next_pc.to_u64() {
+                    asm.bind(op_labels[sk])
+                    sk += 1
+                }
+                pc = assert_next_pc.to_u64()
+            }
+            _ => {
+                asm.jmp(ret_bailout_lbl)
+                pc += 1
+            }
+        }
+    }
+
+    // Cold backtrack resume stubs
+    for si in 0..stubs.len() {
+        let st_item: X64BtStub = stubs[si]
+        asm.bind(st_item.stub_lbl)
+        match st_item.kind {
+            .NormalChoice { target_pc } => {
+                asm.sub_r64_imm32(X_BTPTR, 16)
+                asm.mov_r32_mem(X_POS, X_BTPTR, 8)
+                asm.jmp(op_labels[target_pc.to_u64()])
+            }
+            .GreedyRange { next_pc } => {
+                let pop_lbl: aorta.x86_64.Label = asm.new_label()
+                asm.mov_r32_mem(X_POS, X_BTPTR, -8)
+                asm.mov_r32_mem(X_T0, X_BTPTR, -4)
+                asm.cmp_r64_r64(X_POS, X_T0)
+                asm.jcc(.Be, pop_lbl)
+                asm.lea_r32_disp(X_T1, X_POS, -1)
+                asm.mov_mem_r32(X_BTPTR, -8, X_T1)
+                asm.jmp(op_labels[next_pc.to_u64()])
+                asm.bind(pop_lbl)
+                asm.sub_r64_imm32(X_BTPTR, 16)
+                asm.jmp(op_labels[next_pc.to_u64()])
+            }
+            .LazyStep { next_pc, atom_kind, atom_arg, unbounded, skip_target } => {
+                let pop_lbl: aorta.x86_64.Label = asm.new_label()
+                asm.mov_r32_mem(X_POS, X_BTPTR, -8)
+                asm.mov_r32_mem(X_T4, X_BTPTR, -4)
+                if skip_target >= 0 {
+                    let skip_fail: aorta.x86_64.Label = asm.new_label()
+                    let sk_hdr: aorta.x86_64.Label = asm.new_label()
+                    let sk_hit: aorta.x86_64.Label = asm.new_label()
+                    let is_match_all: bool = atom_kind == 1
+                        || (atom_kind == 2
+                            && re.char_classes[atom_arg.to_u64()].ascii_lo == RE_ASCII_ALL
+                            && re.char_classes[atom_arg.to_u64()].ascii_hi == RE_ASCII_ALL)
+                    if is_match_all {
+                        x64_emit_swar_advance_byte(mut asm, X_POS, 8, skip_target.to_u32())
+                    }
+                    x64_emit_atom_preload(mut asm, re, atom_kind, atom_arg, X_T1, X_T2)
+                    asm.bind(sk_hdr)
+                    asm.cmp_r64_r64(X_POS, X_LEN)
+                    asm.jcc(.Ae, skip_fail)
+                    asm.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+                    asm.cmp_r32_imm32(X_T0, skip_target)
+                    asm.jcc(.E, sk_hit)
+                    x64_emit_atom_test(mut asm, re, atom_kind, atom_arg, X_T0, X_T1, X_T2, X_T3, true, skip_fail)
+                    asm.add_r64_imm32(X_POS, 1)
+                    asm.jmp(sk_hdr)
+                    asm.bind(skip_fail)
+                    asm.sub_r64_imm32(X_BTPTR, 16)
+                    asm.jmp(fail_lbl)
+                    asm.bind(sk_hit)
+                }
+                if !unbounded {
+                    asm.test_r32_r32(X_T4, X_T4)
+                    asm.jcc(.E, pop_lbl)
+                }
+                asm.cmp_r64_r64(X_POS, X_LEN)
+                asm.jcc(.Ae, pop_lbl)
+                if atom_kind != 1 {
+                    asm.movzx_r32_sib8(X_T0, X_IN, X_POS, 0, 0)
+                    x64_emit_atom_test(mut asm, re, atom_kind, atom_arg, X_T0, X_T1, X_T2, X_T3, false, pop_lbl)
+                }
+                asm.lea_r32_disp(X_T0, X_POS, 1)
+                asm.mov_mem_r32(X_BTPTR, -8, X_T0)
+                if !unbounded {
+                    asm.sub_r32_imm32(X_T4, 1)
+                    asm.mov_mem_r32(X_BTPTR, -4, X_T4)
+                }
+                asm.jmp(op_labels[next_pc.to_u64()])
+                asm.bind(pop_lbl)
+                asm.sub_r64_imm32(X_BTPTR, 16)
+                asm.jmp(op_labels[next_pc.to_u64()])
+            }
+        }
+    }
+
+    // Shared backtrack dispatcher (L_fail)
+    asm.bind(fail_lbl)
+    if plan.needs_bt {
+        asm.cmp_r64_r64(X_BTPTR, X_BTBASE)
+        asm.jcc(.E, try_next_lbl)
+        asm.sub_r32_imm32(X_BTBUD, 1)
+        asm.jcc(.E, ret_bailout_lbl)
+        asm.mov_r32_mem(X_T3, X_BTPTR, -16)
+        if plan.needs_trail {
+            asm.mov_r32_mem(X_T0, X_BTPTR, -12)
+            let uw_hdr: aorta.x86_64.Label = asm.new_label()
+            let uw_done: aorta.x86_64.Label = asm.new_label()
+            asm.bind(uw_hdr)
+            asm.cmp_r32_r32(X_TRAIL, X_T0)
+            asm.jcc(.Be, uw_done)
+            asm.sub_r64_imm32(X_TRAIL, 1)
+            asm.mov_r64_sib(X_T1, aorta.x86_64.RSP, X_TRAIL, 3, plan.trail_off.to_i32())
+            asm.mov_r32_r32(X_T2, X_T1)
+            asm.shr_r64_imm(X_T1, 32u8)
+            asm.mov_sib_r32(aorta.x86_64.RSP, X_T2, 2, plan.state_off.to_i32(), X_T1)
+            asm.jmp(uw_hdr)
+            asm.bind(uw_done)
+        }
+        asm.add_r64_r64(X_T3, X_FNBASE)
+        asm.jmp_reg(X_T3)
+    }
+
+    // Advance outer try_pos or finish with NoMatch
+    asm.bind(try_next_lbl)
+    if is_single_start {
+        asm.jmp(ret_nomatch_lbl)
+    } else {
+        asm.add_r64_imm32(X_TRY, 1)
+        asm.jmp(outer_loop_lbl)
+    }
+
+    // Match return path
+    asm.bind(ret_match_lbl)
+    asm.mov_mem_r64(X_CAPS, 0, X_TRY)
+    asm.mov_mem_r64(X_CAPS, 8, X_POS)
+    if plan.cap_slots > 0 {
+        for si in 0..plan.cap_slots {
+            asm.movsxd_r64_mem(X_T0, aorta.x86_64.RSP, (plan.state_off + si * 4).to_i32())
+            asm.mov_mem_r64(X_CAPS, ((2 + si) * 8).to_i32(), X_T0)
+        }
+    }
+    asm.mov_r32_imm32(X_T0, 1)
+    asm.jmp(epilogue_lbl)
+
+    // NoMatch return path
+    asm.bind(ret_nomatch_lbl)
+    asm.xor_r32_r32(X_T0, X_T0)
+    asm.jmp(epilogue_lbl)
+
+    // Bailout (-1) return path
+    asm.bind(ret_bailout_lbl)
+    asm.mov_r64_imm64(X_T0, 0xFFFF_FFFF_FFFF_FFFFu64)
+
+    // Shared epilogue
+    asm.bind(epilogue_lbl)
+    x64_emit_epilogue(mut asm, abi, true, plan.needs_bt, plan.needs_trail, local_bytes)
+
+    match try aorta.x86_64.alloc_x86_64_asm(mut pool, mut asm) {
+        .Ok(addr) => addr
+        .Err(_) => 0
+    }
+}
