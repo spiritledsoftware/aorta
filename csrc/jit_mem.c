@@ -47,6 +47,25 @@ uint32_t aorta_jit_arm64_has_jscvt(void) {
 #endif
 }
 
+// Returns 1 when remaining Windows thread stack headroom drops below 128 KB
+// (protecting Windows x64's 1 MB default stack from 0xC00000FD in debug builds);
+// returns 0 on POSIX.
+uint32_t aorta_jit_stack_low_headroom(void) {
+#if defined(_WIN32)
+    ULONG_PTR low = 0;
+    ULONG_PTR high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    volatile char probe = 0;
+    uintptr_t cur = (uintptr_t)&probe;
+    if (low != 0 && cur > low && (cur - low) < (128U * 1024U)) {
+        return 1;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
 // Allocate an executable RWX/MAP_JIT page region for Blood-emitted ARM64/x86_64 code.
 uint64_t aorta_jit_alloc(uint64_t size) {
     if (size == 0) return 0;
