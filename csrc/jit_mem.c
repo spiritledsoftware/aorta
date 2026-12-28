@@ -1637,9 +1637,16 @@ static uint64_t aorta_jit_call_native_fast(
         if (r == 0.0 && d < 0.0) return 0x8000000000000000ULL;
         return aorta_box_f64(r);
     }
-    case 138: { // Math.pow
-        if (argc < 2U) return AORTA_CANON_NAN;
+    case 138: { // Math.pow (ES2024 §21.3.2.26: ToNumber(base) must run before returning NaN for argc == 1)
+        if (argc == 0U) return AORTA_CANON_NAN;
         double a = 0.0, b = 0.0;
+        if (argc == 1U) {
+            int64_t t0 = (int64_t)args[0] >> 48;
+            if (t0 == -7 || t0 < -7 || t0 > -2 || (t0 == -6 && args[0] != AORTA_VAL_HOLE)) {
+                return AORTA_CANON_NAN;
+            }
+            return AORTA_VAL_HOLE;
+        }
         if (!aorta_val_as_num(args[0], &a) || !aorta_val_as_num(args[1], &b)) return AORTA_VAL_HOLE;
         return aorta_box_f64(aorta_jit_math_pow(a, b));
     }
