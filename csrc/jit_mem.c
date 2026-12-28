@@ -232,21 +232,41 @@ uint64_t aorta_jit_math_fn_addr(uint32_t tag) {
 // BaselineVal Tier-0 JIT: Safe Flat-Slice Pointers & Trampoline
 // ============================================================================
 
-uint64_t aorta_jit_val_slice_ptr(const uint64_t *ptr, size_t len) {
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define AORTA_NOINLINE __declspec(noinline)
+#define AORTA_MEM_BARRIER() _ReadWriteBarrier()
+#else
+#define AORTA_NOINLINE __attribute__((noinline))
+#define AORTA_MEM_BARRIER() __asm__ volatile("" ::: "memory")
+#endif
+
+AORTA_NOINLINE uint64_t aorta_jit_val_slice_ptr(const uint64_t *ptr, size_t len) {
     (void)len;
     return (uint64_t)(uintptr_t)ptr;
 }
 
-uint64_t aorta_jit_raw_slice_ptr(const void *ptr, size_t len) {
+AORTA_NOINLINE uint64_t aorta_jit_raw_slice_ptr(const void *ptr, size_t len) {
     (void)len;
     return (uint64_t)(uintptr_t)ptr;
 }
 
 typedef uint64_t (*bjs_baseline_fn_t)(void *ctx);
 
-uint64_t aorta_jit_call_baseline(uint64_t fn_addr, void *ctx, size_t ctx_len) {
+AORTA_NOINLINE uint64_t aorta_jit_call_baseline(uint64_t fn_addr, void *ctx, size_t ctx_len) {
     if (fn_addr == 0 || ctx == NULL || ctx_len < 1) {
         return 1ULL;
     }
-    return ((bjs_baseline_fn_t)(uintptr_t)fn_addr)(ctx);
+    AORTA_MEM_BARRIER();
+    uint64_t rc = ((bjs_baseline_fn_t)(uintptr_t)fn_addr)(ctx);
+    AORTA_MEM_BARRIER();
+    return rc;
+}
+
+AORTA_NOINLINE void aorta_jit_read_u64_into(uint64_t *dst, size_t dst_len, uint64_t src_addr, uint64_t count) {
+    if (count > 0 && dst != NULL && src_addr != 0 && count <= dst_len) {
+        AORTA_MEM_BARRIER();
+        memcpy(dst, (const void *)(uintptr_t)src_addr, (size_t)count * sizeof(uint64_t));
+        AORTA_MEM_BARRIER();
+    }
 }
