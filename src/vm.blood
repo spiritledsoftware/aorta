@@ -566,6 +566,7 @@ pub struct Vm {
     pub jit_slow_op_calls: u64
     pub jit_park_handles: Vec<u64>
     pub jit_ctx_pool: Vec<Vec<aorta.jit_ffi.JitBaselineCtx>>
+    pub jit_shadow_spans: Vec<(u64, u64, u64, u32)>
     pub jit_native_frames: Vec<aorta.jit_ffi.JitNativeFrame>
     pub jit_mutated_arrs: Vec<u32>
     pub jit_mutated_slots: Vec<u32>
@@ -864,6 +865,7 @@ priv fn Vm.empty_shell() -> Vm {
         jit_slow_op_calls: 0
         jit_park_handles: []
         jit_ctx_pool: []
+        jit_shadow_spans: []
         jit_native_frames: []
         jit_mutated_arrs: []
         jit_mutated_slots: []
@@ -1178,6 +1180,7 @@ pub fn Vm.new() -> Vm {
         jit_slow_op_calls: 0
         jit_park_handles: []
         jit_ctx_pool: []
+        jit_shadow_spans: []
         jit_native_frames: []
         jit_mutated_arrs: []
         jit_mutated_slots: []
@@ -1367,6 +1370,13 @@ pub fn Vm.new() -> Vm {
 
 /// Releases any native `MAP_JIT` executable code pages allocated by `vm`.
 pub fn Vm.destroy(mut vm: Vm) needs { aorta.jit_ffi.JitMem } {
+    for hi in 0..vm.jit_park_handles.len() {
+        let h: u64 = vm.jit_park_handles[hi]
+        if h != 0u64 {
+            let _ = std.hot.try_box_drop<Vec<Vm>>(h)
+        }
+    }
+    vm.jit_park_handles.clear()
     let old_pool: Option<aorta.arm64.JitPool> = move vm.jit_pool
     vm.jit_pool = .None
     if old_pool is .Some(pool) {
@@ -4423,7 +4433,19 @@ priv fn vm_ensure_baseline_fn(
         .None => aorta.arm64.JitPool.with_max_bytes(vm.jit_pool_max_bytes)
     }
     if vm.jit_bl_entry_trampoline == 0 {
-        if aorta.jit.jit_compile_baseline_shared_stubs(mut pool) is .Some(stubs) {
+        let stubs_opt = aorta.jit.jit_compile_baseline_shared_stubs(mut pool)
+        if stubs_opt.is_none() && pool.total_allocated >= pool.max_total_bytes {
+            if vm.native_depth == 0 && vm.jit_reentry_depth == 0 && vm.jit_bl_active_depth == 0 {
+                if pool.pages.len() > 0 { vm.jit_pool = .Some(move pool) } else { vm.jit_pool = .None }
+                vm_reset_jit_pool_quiesced(mut vm)
+                pool = aorta.arm64.JitPool.with_max_bytes(vm.jit_pool_max_bytes)
+                vm.jit_baseline_tried[func_idx] = true
+                stubs_opt = aorta.jit.jit_compile_baseline_shared_stubs(mut pool)
+            } else {
+                vm.jit_pool_reset_pending = true
+            }
+        }
+        if stubs_opt is .Some(stubs) {
             vm.jit_bl_entry_trampoline = stubs.entry_trampoline
             vm.jit_bl_stub_load_ic = stubs.stub_load_ic
             vm.jit_bl_stub_store_ic = stubs.stub_store_ic
@@ -7239,7 +7261,11 @@ priv fn vm_baseline_exec_shadow_op(
             return .Some(next_pc)
         }
         if lv.is_string() && rv.is_string() {
-            let ord = vm.heap.strings.cmp_mut(lv.as_id(), rv.as_id())
+            let lsid: u32 = lv.as_id()
+            let rsid: u32 = rv.as_id()
+            vm_str_hot_ensure(mut vm, lsid)
+            vm_str_hot_ensure(mut vm, rsid)
+            let ord = vm.heap.strings.cmp_mut(lsid, rsid)
             if op == OP_LT_JMP_FALSE {
                 return .Some(if ord != .Less { c.to_u32() } else { next_pc })
             }
@@ -8429,12 +8455,8 @@ priv fn vm_baseline_refresh_ctx_ptrs(
     ctx.nursery_free_ptr = vm.jit_baseline_ctx[0].nursery_free_ptr
     ctx.nursery_log_len = 0
     ctx.nursery_elem_bump = 0
-    ctx.nursery_elem_slab = if vm.jit_nursery_elem_slab.len() > 0 {
-        aorta.jit_ffi.JitMem.val_slice_ptr(vm.jit_nursery_elem_slab.view_of())
-    } else {
-        0
-    }
-    ctx.nursery_elem_cap = vm.jit_nursery_elem_slab.len().to_u32()
+    ctx.nursery_elem_slab = vm.jit_baseline_ctx[0].nursery_elem_slab
+    ctx.nursery_elem_cap = vm.jit_baseline_ctx[0].nursery_elem_cap
     ctx.nursery_gen_epoch = vm.heap.nursery_gen_epoch
     ctx.nursery_inline_ptr = cur_inline_ptr
     ctx.remembered_old_len = 0
@@ -8610,10 +8632,10 @@ priv fn vm_slow_op_resume_at_ptr(
     let ap_idx: u64 = vm.heap.array_proto.to_u64()
     let op_idx: u64 = vm.heap.object_proto.to_u64()
     let cur_arr_flags: u32 = (if vm.heap.proto_has_indexed_prop { 1 } else { 0 }) | (if vm.heap.proto_has_custom_has_instance { 2 } else { 0 })
+    let cur_nfree: u32 = vm.jit_baseline_ctx[0].nursery_free_len
     if vm.jit_bl_work_seq == snap.work_seq
         && vm.heap.gc_count == snap.gc_count
         && vm.regs.cap() == snap.regs_cap
-        && vm.regs.len() == snap.regs_len
         && vm.heap.obj_hot.cap() == snap.oh_cap
         && vm.heap.strings.str_hot.cap() == snap.sh_cap
         && vm.heap.inline_slot_pool.cap() == snap.inl_cap
@@ -8627,24 +8649,19 @@ priv fn vm_slow_op_resume_at_ptr(
         && vm.jit_fn_meta.cap() == snap.fm_cap
         && vm.jit_fn_meta.len() == vm.funcs.len()
         && vm.jit_all_tpls.cap() == snap.tpl_cap
-        && vm.heap.dict_epoch == snap.dict_ep
-        && vm.heap.proto_shape_epoch == snap.proto_ep
-        && vm.heap.accessor_epoch == snap.acc_ep
-        && vm.global_lex_epoch == snap.glex_ep
-        && vm.mega_epoch == snap.mega_ep
-        && vm.global_wp_epoch == snap.gwp_ep
         && vm.heap.objects[op_idx].shape_id == snap.op_shape
-        && vm.heap.objects[gidx].shape_id == snap.g_shape
         && vm.heap.objects[ap_idx].shape_id == snap.ap_shape
         && vm.heap.objects[ap_idx].proto == snap.ap_proto
         && vm.heap.objects[op_idx].proto == snap.op_proto
-        && cur_arr_flags == snap.arr_flags
         && vm.args_arr_proto_shape == snap.args_ap_sh
-        && vm.jit_baseline_ctx[0].nursery_free_len == snap.in_nfree_len
-        && snap.in_nfree_len >= 64
+        && cur_nfree >= 16
         && !vm.heap.gc_pending && !vm.heap.strings.gc_pending
     {
-        // Fast exit: ZERO 704-byte copy, ZERO vm_baseline_refresh_ctx_ptrs!
+        // Fast in-place exit: ZERO 704-byte double-copy, ZERO vm_baseline_refresh_ctx_ptrs!
+        if vm.regs.len() != snap.regs_len {
+            let all_r: u64 = ctx_read_u64(ctx_ptr, 8)
+            ctx_write_u64(ctx_ptr, 184, all_r + vm.regs.len() * 8)
+        }
         if vm.heap.obj_hot.len() != snap.oh_len {
             ctx_write_u64(ctx_ptr, 24, vm.heap.obj_hot.len())
         }
@@ -8653,6 +8670,35 @@ priv fn vm_slow_op_resume_at_ptr(
         }
         if vm.jit_baseline_targets.len() != snap.fn_len {
             ctx_write_u64(ctx_ptr, 168, vm.jit_baseline_targets.len())
+        }
+        if vm.heap.dict_epoch != snap.dict_ep {
+            ctx_write_u32(ctx_ptr, 152, vm.heap.dict_epoch)
+        }
+        if vm.heap.proto_shape_epoch != snap.proto_ep {
+            ctx_write_u32(ctx_ptr, 356, vm.heap.proto_shape_epoch)
+        }
+        if vm.mega_epoch != snap.mega_ep {
+            ctx_write_u32(ctx_ptr, 344, vm.mega_epoch)
+        }
+        if vm.global_lex_epoch != snap.glex_ep {
+            ctx_write_u32(ctx_ptr, 212, vm.global_lex_epoch)
+        }
+        if vm.heap.objects[gidx].shape_id != snap.g_shape {
+            vm_global_wp_sync(mut vm)
+            ctx_write_u32(ctx_ptr, 232, vm.heap.objects[gidx].shape_id)
+        }
+        if vm.global_wp_epoch != snap.gwp_ep {
+            ctx_write_u32(ctx_ptr, 672, vm.global_wp_epoch)
+        }
+        if cur_arr_flags != snap.arr_flags {
+            let arr_clean: u32 = (if !vm.heap.proto_has_indexed_prop
+                && vm.heap.objects[ap_idx].proto == vm.heap.object_proto
+                && vm.heap.objects[op_idx].proto == NO_OBJ
+            { 1 } else { 0 }) | (if vm.heap.proto_has_custom_has_instance { 2 } else { 0 })
+            ctx_write_u32(ctx_ptr, 360, arr_clean)
+        }
+        if cur_nfree != snap.in_nfree_len {
+            ctx_write_u32(ctx_ptr, 424, cur_nfree)
         }
         let cur_so_fl: u32 = vm_compute_slow_op_flags(vm)
         if cur_so_fl != snap.so_fl {
@@ -8721,8 +8767,9 @@ priv fn vm_slow_op_handle_throw_ptr(
             }
         }
         // 2. Zero-cost static exception handler table inside the active JIT frame!
-        let use_zct: bool = vm.with_stack.len() == 0
-            && func_idx < vm.jit_baseline_fns.len()
+        // `zero_cost_try` statically guarantees `!has_with` in `func`, so outer callers' `with_stack`
+        // entries never affect this frame's static `func.handlers` lookup.
+        let use_zct: bool = func_idx < vm.jit_baseline_fns.len()
             && match vm.jit_baseline_fns[func_idx] {
                 .Some(b) => b.zero_cost_try
                 .None => false
@@ -8780,8 +8827,8 @@ priv fn vm_jit_slow_op_exec_in_frame(
     let c: u16 = ins.c()
     let next_pc: u32 = yield_pc + 1
 
-    // Opcodes that require full interpreter/frame control flow unwind cleanly.
-    if op == OP_AWAIT || op == OP_YIELD || op == OP_PUSH_WITH || op == OP_POP_WITH || op == OP_DEBUGGER {
+    // Opcodes that require full interpreter/frame control flow or materialized `vm.frames` unwind cleanly.
+    if op == OP_AWAIT || op == OP_YIELD || op == OP_PUSH_WITH || op == OP_POP_WITH || op == OP_DEBUGGER || op == OP_CALL_V8_INTRINSIC {
         return .None
     }
 
@@ -8848,6 +8895,63 @@ priv fn vm_jit_slow_op_exec_in_frame(
                 } else if ckind == .NativeFn {
                     let nid: u64 = vm.heap.objects[coidx].extra_id.to_u64()
                     let fn_id: u32 = vm.heap.native_fns[nid].fn_id
+                    if (fn_id == NATIVE_ID_ARR_IS_ARRAY || fn_id == 171) && argc >= 1 && vm.regs[arg_base].is_object() {
+                        vm_obj_hot_ensure(mut vm, vm.regs[arg_base].as_id())
+                    }
+                    if fn_id == 71 && argc >= 1 && vm.regs[arg_base].is_object() {
+                        vm_obj_hot_ensure(mut vm, vm.regs[arg_base].as_id())
+                    }
+                    if is_method {
+                        if this_v.is_string() {
+                            vm_str_hot_ensure(mut vm, this_v.as_id())
+                            if argc >= 1 && vm.regs[arg_base].is_string() {
+                                vm_str_hot_ensure(mut vm, vm.regs[arg_base].as_id())
+                            }
+                        } else if (fn_id == 184 || fn_id == 186) && this_v.is_object() && argc >= 1 && vm.regs[arg_base].is_string() {
+                            vm_str_hot_ensure(mut vm, vm.regs[arg_base].as_id())
+                            vm_str_hot_ensure_arr_elems(mut vm, this_v.as_id())
+                        } else if (fn_id == 342 || fn_id == 343 || fn_id == 344 || fn_id == 353 || fn_id == 354) && this_v.is_object() {
+                            if argc >= 1 && vm.regs[arg_base].is_string() {
+                                vm_str_hot_ensure(mut vm, vm.regs[arg_base].as_id())
+                            }
+                        }
+                        if vm_fast_call_method_builtin(mut vm, fn_id, this_v, arg_base, argc) is .Some(fv) {
+                            if fn_id == 175 && this_v.is_object() {
+                                vm_obj_hot_refresh_live_elems(mut vm, this_v.as_id().to_u64())
+                            } else if (fn_id == 342 || fn_id == 343 || fn_id == 344 || fn_id == 353 || fn_id == 354) && this_v.is_object() {
+                                vm_obj_hot_ensure(mut vm, this_v.as_id())
+                                if argc >= 1 && vm.regs[arg_base].is_string() {
+                                    vm_str_hot_warm_map_set_bucket(mut vm, this_v.as_id(), vm.regs[arg_base].as_id())
+                                }
+                            } else if fv.is_string() {
+                                vm_str_hot_ensure(mut vm, fv.as_id())
+                            }
+                            vm.regs[act_base + a.to_u64()] = fv
+                            return .Some(next_pc)
+                        }
+                    } else if (fn_id == NATIVE_ID_ARR_IS_ARRAY || fn_id == 171) && argc <= 1 {
+                        if vm_fast_is_array(vm, arg_base, argc) is .Some(fv) {
+                            vm.regs[act_base + a.to_u64()] = fv
+                            return .Some(next_pc)
+                        }
+                    }
+                    if fn_id == 174 && argc == 1 && this_v.is_object() {
+                        let toid: u32 = this_v.as_id()
+                        let toidx: u64 = toid.to_u64()
+                        if vm.heap.objects[toidx].kind == .Array && vm.heap.objects[toidx].shape_id == SHAPE_EMPTY
+                            && vm.heap.objects[toidx].extensible
+                            && vm.heap.objects[toidx].array_len.to_u64() == vm.heap.objects[toidx].elements.len()
+                            && vm_arr_elem_proto_clean(vm, toidx)
+                        {
+                            let __pv = vm.regs[arg_base]
+                            vm.heap.push_elem_wb(toidx, __pv)
+                            let nl: u32 = vm.heap.objects[toidx].elements.len().to_u32()
+                            vm.heap.objects[toidx].array_len = nl
+                            vm_obj_hot_refresh_live_elems(mut vm, toidx)
+                            vm.regs[act_base + a.to_u64()] = Val.int32(nl.to_i32())
+                            return .Some(next_pc)
+                        }
+                    }
                     if is_method && vm.jit_enabled && vm.step_limit == 0
                         && (fn_id == 281 || fn_id == 282 || fn_id == 235 || fn_id == 236 || fn_id == 238 || fn_id == 239 || (fn_id >= 624 && fn_id <= 627))
                     {
@@ -9608,6 +9712,69 @@ priv fn vm_jit_slow_op_dispatch(
         return aorta.jit_ffi.SLOW_OP_RET_OK
     }
 
+    // Ultra-fast lane for `OP_PUSH_TRY` / `OP_POP_TRY` (pure `try_stack` mutation: zero heap/GC/regs sync!)
+    if op_tag == aorta.jit.SLOW_OP_TAG_OP {
+        let f_base_nsp: u64 = vm.jit_native_frames_base
+        let f_cur_nsp: u64 = ctx_read_u32(ctx_ptr, 196).to_u64()
+        let f_total_nsp: u64 = f_base_nsp + f_cur_nsp
+        let f_top_fidx: u64 = ctx_read_u32(ctx_ptr, 664).to_u64()
+        let f_fidx: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        if f_cur_nsp > 0 && f_total_nsp <= vm.jit_native_frames.len() {
+            f_fidx = vm.jit_native_frames[f_total_nsp - 1].func_idx.to_u64()
+        } else if f_cur_nsp == 0 && f_top_fidx < vm.frames.len() {
+            f_fidx = vm.frames[f_top_fidx].func_idx.to_u64()
+        }
+        if f_fidx < vm.funcs.len() && yield_pc.to_u64() < vm.funcs[f_fidx].code.len() {
+            let f_ins: Instr = vm.funcs[f_fidx].code[yield_pc.to_u64()]
+            let f_op: u8 = f_ins.op()
+            if f_op == OP_PUSH_TRY || f_op == OP_POP_TRY {
+                let next_u64: u64 = (yield_pc + 1).to_u64()
+                if f_fidx < vm.jit_baseline_fns.len() {
+                    if vm.jit_baseline_fns[f_fidx] is .Some(bl_fast) {
+                        if next_u64 < bl_fast.pc_offsets.len() {
+                            vm.jit_slow_op_calls += 1
+                            if vm.trace_jit_stats {
+                                vm.jit_bl_yields += 1
+                                let yop_u: u64 = f_op.to_u64()
+                                if yop_u < vm.jit_bl_yield_ops.len() { vm.jit_bl_yield_ops[yop_u] += 1 }
+                            }
+                            let eff_try_fidx: u64 = if f_cur_nsp == 0 {
+                                f_top_fidx
+                            } else {
+                                SHADOW_TRY_FRAME_TAG | f_total_nsp
+                            }
+                            if f_op == OP_PUSH_TRY {
+                                let is_zct: bool = if f_cur_nsp == 0 {
+                                    vm.frames[f_top_fidx].use_zero_cost_try
+                                } else {
+                                    bl_fast.zero_cost_try
+                                }
+                                if !is_zct {
+                                    vm.try_stack.push(TryEntry {
+                                        frame_idx: eff_try_fidx
+                                        catch_pc: f_ins.imm_u32()
+                                        err_reg: f_ins.a()
+                                        with_depth: vm.with_stack.len()
+                                    })
+                                    if f_cur_nsp > 0 {
+                                        ctx_write_u32(ctx_ptr, 684, vm_compute_slow_op_flags(vm))
+                                    }
+                                }
+                            } else if vm.try_stack.len() > 0 && vm.try_stack[vm.try_stack.len() - 1].frame_idx == eff_try_fidx {
+                                let _ = vm.try_stack.pop() catch { std.NotFound => return aorta.jit_ffi.SLOW_OP_RET_OK }
+                                if f_cur_nsp > 0 {
+                                    ctx_write_u32(ctx_ptr, 684, vm_compute_slow_op_flags(vm))
+                                }
+                            }
+                            ctx_write_u32(ctx_ptr, 80, bl_fast.pc_offsets[next_u64])
+                            return aorta.jit_ffi.SLOW_OP_RET_OK
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Transfer live nursery free-list ownership into `vm.jit_baseline_ctx[0]` for GC/re-entry safety.
     let in_nfree_len: u32 = ctx_read_u32(ctx_ptr, 424)
     let in_nfree_ptr: u64 = ctx_read_u64(ctx_ptr, 416)
@@ -9633,6 +9800,14 @@ priv fn vm_jit_slow_op_dispatch(
     }
 
     let top_fidx: u64 = ctx_read_u32(ctx_ptr, 664).to_u64()
+    if cur_nsp > 0 {
+        vm.jit_shadow_spans.push((top_fidx, base_nsp, total_nsp, yield_pc + 1))
+    }
+    defer {
+        if cur_nsp > 0 {
+            let _ = vm.jit_shadow_spans.pop() catch { std.NotFound => (0u64, 0u64, 0u64, 0u32) }
+        }
+    }
     let func_idx: u64 = 0
     let act_base: u64 = 0
     let act_closure: u32 = NO_OBJ
@@ -10064,8 +10239,10 @@ priv fn vm_run_baseline_frames_inner(
         if act_closure != NO_OBJ {
             vm_obj_hot_ensure(mut vm, act_closure)
         }
-        let ctx_local: aorta.jit_ffi.JitBaselineCtx = vm.jit_baseline_ctx[0]
-        vm_baseline_refresh_ctx_ptrs(mut vm, mut ctx_local, act_base, cur_fidx, cached_has_call_op)
+        if ctx_vec[0].max_depth == 0 {
+            ctx_vec[0] = vm.jit_baseline_ctx[0]
+        }
+        vm_baseline_refresh_ctx_ptrs(mut vm, mut ctx_vec[0], act_base, cur_fidx, cached_has_call_op)
 
         let uv_ids_ptr: u64 = 0
         let uv_ids_len: u64 = 0
@@ -10076,57 +10253,66 @@ priv fn vm_run_baseline_frames_inner(
                 uv_ids_len = vm.heap.obj_hot[coidx].elems_len.to_u64()
             }
         }
-        ctx_local.uv_ids_ptr = uv_ids_ptr
-        ctx_local.uv_ids_len = uv_ids_len
-        ctx_local.pics_ptr = cached_pics_ptr
-        ctx_local.call_ics_ptr = cached_call_ics_ptr
-        ctx_local.esm_ptr = cached_esm_ptr
-        ctx_local.this_val = act_this_bits
-        ctx_local.frame_depth = (vm.frames.len() + shadow_sp).to_u32()
-        ctx_local.native_sp = shadow_sp.to_u32()
-        ctx_local.native_frames_ptr = nf_base_ptr + base_nsp * 64
-        ctx_local.native_frames_cap = (vm.jit_native_frames.len() - base_nsp).to_u32()
-        ctx_local.entry_target = cached_entry_addr
-        ctx_local.entry_frame_depth = entry_frame_depth.to_u32()
-        ctx_local.top_func_idx = func_idx.to_u32()
-        ctx_local.top_frame_idx = cur_fidx.to_u32()
-        ctx_local.promoted_nsp = shadow_sp.to_u32()
+        ctx_vec[0].uv_ids_ptr = uv_ids_ptr
+        ctx_vec[0].uv_ids_len = uv_ids_len
+        ctx_vec[0].pics_ptr = cached_pics_ptr
+        ctx_vec[0].call_ics_ptr = cached_call_ics_ptr
+        ctx_vec[0].esm_ptr = cached_esm_ptr
+        ctx_vec[0].this_val = act_this_bits
+        ctx_vec[0].frame_depth = (vm.frames.len() + shadow_sp).to_u32()
+        ctx_vec[0].native_sp = shadow_sp.to_u32()
+        ctx_vec[0].native_frames_ptr = nf_base_ptr + base_nsp * 64
+        ctx_vec[0].native_frames_cap = (vm.jit_native_frames.len() - base_nsp).to_u32()
+        ctx_vec[0].entry_target = cached_entry_addr
+        ctx_vec[0].entry_frame_depth = entry_frame_depth.to_u32()
+        ctx_vec[0].top_func_idx = func_idx.to_u32()
+        ctx_vec[0].top_frame_idx = cur_fidx.to_u32()
+        ctx_vec[0].promoted_nsp = shadow_sp.to_u32()
         let sent_be_budget: u32 = if cur_be_budget > 0 { cur_be_budget } else { 64 }
-        ctx_local.resume_off = resume_off
-        ctx_local.backedge_budget = sent_be_budget
-        ctx_local.status = 0
+        ctx_vec[0].resume_off = resume_off
+        ctx_vec[0].backedge_budget = sent_be_budget
+        ctx_vec[0].status = 0
 
         let _ = (my_ctx_gen, ctx_synced_key, ctx_synced_fidx, ctx_synced_rlen, ctx_synced_rcap, saved_regs_len)
 
         vm.jit_bl_work_seq += 1
         if vm.trace_jit_stats { vm.jit_bl_entries += 1 }
-        // Transfer nursery OID ownership into `ctx_vec[0]` for the native JIT run.
-        ctx_vec[0] = ctx_local
+        // Transfer nursery OID ownership into `ctx_vec[0]` and keep `vm.jit_baseline_ctx[0]` free of stale roots.
         vm.jit_baseline_ctx[0].nursery_free_len = 0
+        vm.jit_baseline_ctx[0].this_val = VAL_UNDEFINED
+        vm.jit_baseline_ctx[0].ret_val = VAL_UNDEFINED
         vm.jit_slow_op_exit_kind = SLOW_EXIT_NONE
 
         let status: u64 = vm_call_baseline_parked(mut vm, vm.jit_bl_entry_trampoline, mut ctx_vec)
 
-        // Restore live post-JIT context & nursery OID ownership back to `vm.jit_baseline_ctx[0]`.
-        vm.jit_baseline_ctx[0] = ctx_vec[0]
-        cur_be_budget = vm.jit_baseline_ctx[0].backedge_budget
+        // Restore live nursery OID ownership back to `vm.jit_baseline_ctx[0]` (zero 704-byte copy!).
+        vm.jit_baseline_ctx[0].nursery_free_len = ctx_vec[0].nursery_free_len
+        vm.jit_baseline_ctx[0].nursery_free_ptr = ctx_vec[0].nursery_free_ptr
+        cur_be_budget = ctx_vec[0].backedge_budget
 
         // Immediately flush any native nursery allocs, write-barrier sets, or Array/Object slot mutations back to Heap!
-        if vm.jit_baseline_ctx[0].nursery_log_len != 0
-            || vm.jit_baseline_ctx[0].mutated_arrs_len != 0
-            || vm.jit_baseline_ctx[0].mutated_slots_len != 0
-            || vm.jit_baseline_ctx[0].remembered_old_len != 0
-            || vm.jit_baseline_ctx[0].remembered_uv_len != 0
-            || vm.jit_baseline_ctx[0].remembered_overflow != 0
+        if (ctx_vec[0].nursery_log_len
+            | ctx_vec[0].mutated_arrs_len
+            | ctx_vec[0].mutated_slots_len
+            | ctx_vec[0].remembered_old_len
+            | ctx_vec[0].remembered_uv_len
+            | ctx_vec[0].remembered_overflow) != 0
         {
+            vm.jit_baseline_ctx[0].nursery_log_len = ctx_vec[0].nursery_log_len
+            vm.jit_baseline_ctx[0].nursery_elem_bump = ctx_vec[0].nursery_elem_bump
+            vm.jit_baseline_ctx[0].mutated_arrs_len = ctx_vec[0].mutated_arrs_len
+            vm.jit_baseline_ctx[0].mutated_slots_len = ctx_vec[0].mutated_slots_len
+            vm.jit_baseline_ctx[0].remembered_old_len = ctx_vec[0].remembered_old_len
+            vm.jit_baseline_ctx[0].remembered_uv_len = ctx_vec[0].remembered_uv_len
+            vm.jit_baseline_ctx[0].remembered_overflow = ctx_vec[0].remembered_overflow
             vm_baseline_flush_native_mutations(mut vm)
         }
 
         // Sync `vm.regs.len()` against LIVE post-JIT `(regs_top_ptr - all_regs_ptr) >> 3` (realloc-safe!).
-        vm_baseline_sync_regs_len(mut vm, vm.jit_baseline_ctx[0].all_regs_ptr, vm.jit_baseline_ctx[0].regs_top_ptr)
+        vm_baseline_sync_regs_len(mut vm, ctx_vec[0].all_regs_ptr, ctx_vec[0].regs_top_ptr)
 
         // Update shadow_sp if direct native callees are still live on `jit_native_frames[base_nsp..]`.
-        let new_nsp: u64 = vm.jit_baseline_ctx[0].native_sp.to_u64()
+        let new_nsp: u64 = ctx_vec[0].native_sp.to_u64()
         if new_nsp > shadow_sp {
             if shadow_sp == 0 {
                 vm.frames[cur_fidx].pc = vm.jit_native_frames[base_nsp].caller_pc
@@ -10138,7 +10324,7 @@ priv fn vm_run_baseline_frames_inner(
             act_base = top_nf.base_reg_u32.to_u64()
             act_this_bits = top_nf.this_val
             act_closure = top_nf.closure_oid
-            shadow_pc = vm.jit_baseline_ctx[0].yield_pc
+            shadow_pc = ctx_vec[0].yield_pc
             last_frame_key = 0xFFFF_FFFF_FFFF_FFFF
             ctx_synced_key = 0xFFFF_FFFF_FFFF_FFFF
         }
@@ -10193,7 +10379,7 @@ priv fn vm_run_baseline_frames_inner(
                 vm.funcs[func_idx].bl_clean_work += add_w
             }
             vm_refresh_fn_jit_disp(mut vm, func_idx)
-            let raw_ret: Val = Val { bits: vm.jit_baseline_ctx[0].ret_val }
+            let raw_ret: Val = Val { bits: ctx_vec[0].ret_val }
             if shadow_sp > 0 {
                 let nf: aorta.jit_ffi.JitNativeFrame = vm.jit_native_frames[base_nsp + shadow_sp - 1]
                 let nf_is_ctor: bool = (nf.pad0 & aorta.jit_ffi.NF_FLAG_IS_CTOR) != 0
@@ -10287,7 +10473,7 @@ priv fn vm_run_baseline_frames_inner(
             if vm.funcs[func_idx].bl_clean_work < 0x1000_0000u32 {
                 vm.funcs[func_idx].bl_clean_work += 16
             }
-            let be_pc: u32 = vm.jit_baseline_ctx[0].yield_pc
+            let be_pc: u32 = ctx_vec[0].yield_pc
             if shadow_sp > 0 {
                 cur_fidx = vm_materialize_shadow_frames(mut vm, cur_fidx, shadow_sp, be_pc)
                 shadow_sp = 0
@@ -10331,7 +10517,7 @@ priv fn vm_run_baseline_frames_inner(
                 vm.funcs[func_idx].backedge_count += loops_done_y
             }
         }
-        let ypc: u32 = vm.jit_baseline_ctx[0].yield_pc
+        let ypc: u32 = ctx_vec[0].yield_pc
         let yins_top: Instr = vm.funcs[func_idx].code[ypc.to_u64()]
         let yop_top: u8 = yins_top.op()
         if vm.trace_jit_stats {
@@ -14170,9 +14356,9 @@ priv fn vm_mega_populate_set_only(
                     } else if p2 == vm.heap.object_proto && vm.heap.objects[p2.to_u64()].proto == NO_OBJ {
                         let p2_shape = vm.heap.objects[p2.to_u64()].shape_id
                         if vm_shape_cacheable(vm.heap, p2_shape) && vm.heap.shapes.find(p2_shape, pkey).is_none() {
-                            vm_mega_sync_epoch(mut vm)
                             if new_shape < 0x0040_0000u32 {
                                 let pslot = vm_mega_register_proto(mut vm, p1, p1_shape)
+                                vm_mega_sync_epoch(mut vm)
                                 let packed_aux = (pslot << 22) | new_shape
                                 vm_mega_put_trans(mut vm, pre_shape, str_id, p1, packed_aux, MEGA_TAG_SET_TRANS_PROTO, entry.slot)
                             }
@@ -29766,8 +29952,9 @@ priv fn vm_unwind_exception(mut vm: Vm, err_val: Val, entry_frame_depth: u64) ->
                 return true
             }
         }
-        // Zero-cost static exception handler table lookup ONLY when frame explicitly uses `zero_cost_try`!
-        if !vm.node.timeout_triggered && vm.frames[fidx].use_zero_cost_try && vm.with_stack.len() == 0 {
+        // Zero-cost static exception handler table lookup ONLY when frame explicitly uses `zero_cost_try`
+        // and this frame itself has no active `with` scopes (`with_stack.len() == with_base`)!
+        if !vm.node.timeout_triggered && vm.frames[fidx].use_zero_cost_try && vm.with_stack.len() == vm.frames[fidx].with_base {
             let f_idx_u = vm.frames[fidx].func_idx.to_u64()
             let hlen = vm.funcs[f_idx_u].handlers.len()
             if hlen > 0 {
@@ -30338,13 +30525,33 @@ priv fn vm_call_v8_intrinsic(mut vm: Vm, name_sid: u32, args: [Val]) -> Val need
                         let par_base = base
                         let par_this = top_this
                         if wrap_fidx != NO_OBJ {
+                            let found_wrap: bool = false
                             let fi = top_fi
                             while fi > 0 {
                                 fi -= 1
                                 if vm.frames[fi].func_idx == wrap_fidx {
                                     par_base = vm.frames[fi].base_reg
                                     par_this = vm.frames[fi].this_val
+                                    found_wrap = true
                                     break
+                                }
+                            }
+                            if !found_wrap && vm.jit_shadow_spans.len() > 0 {
+                                let si: u64 = vm.jit_shadow_spans.len()
+                                while si > 0 && !found_wrap {
+                                    si -= 1
+                                    let (_, s_st, s_en, _) = vm.jit_shadow_spans[si]
+                                    let ni: u64 = if s_en <= vm.jit_native_frames.len() { s_en } else { vm.jit_native_frames.len() }
+                                    while ni > s_st {
+                                        ni -= 1
+                                        let nf: aorta.jit_ffi.JitNativeFrame = vm.jit_native_frames[ni]
+                                        if nf.func_idx == wrap_fidx {
+                                            par_base = nf.base_reg_u32.to_u64()
+                                            par_this = Val { bits: nf.this_val }
+                                            found_wrap = true
+                                            break
+                                        }
+                                    }
                                 }
                             }
                         } else if top_fi > 0 {

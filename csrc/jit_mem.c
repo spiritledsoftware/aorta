@@ -1866,15 +1866,46 @@ static uint64_t aorta_jit_call_native_fast(
     }
 }
 
-// Zero-yield C-ABI `OP_INSTANCEOF` fast path (kills 360K `result instanceof Promise` yields in Zod!).
+// Zero-yield C-ABI `OP_INSTANCEOF` (mode == 0) + flat-ASCII string relational compare
+// (mode 1: `<`, 2: `<=`, 3: `>`, 4: `>=`) fast path!
 // Returns AORTA_VAL_TRUE / AORTA_VAL_FALSE on hit, AORTA_VAL_HOLE on slow fallback.
 static uint64_t aorta_jit_instanceof(
     const AortaBaselineCtxC *ctx,
     uint64_t lhs_val,
     uint64_t rhs_val,
-    uint64_t unused
+    uint64_t mode
 ) {
-    (void)unused;
+    if (mode != 0ULL) {
+        if (((int64_t)lhs_val >> 48) != -5 || ((int64_t)rhs_val >> 48) != -5) return AORTA_VAL_HOLE;
+        uint32_t lid = (uint32_t)lhs_val;
+        uint32_t rid = (uint32_t)rhs_val;
+        int cmp = 0;
+        if (lid != rid) {
+            if ((uint64_t)lid >= ctx->str_hot_len || (uint64_t)rid >= ctx->str_hot_len || ctx->str_hot_ptr == 0) {
+                return AORTA_VAL_HOLE;
+            }
+            const AortaStrHotC *strs = (const AortaStrHotC *)(uintptr_t)ctx->str_hot_ptr;
+            const AortaStrHotC *ls = &strs[lid];
+            const AortaStrHotC *rs = &strs[rid];
+            if (ls->utf16_len == 0xFFFFFFFFU || rs->utf16_len == 0xFFFFFFFFU) return AORTA_VAL_HOLE;
+            if ((ls->flags & 1U) == 0U || (rs->flags & 1U) == 0U) return AORTA_VAL_HOLE;
+            uint32_t llen = ls->utf16_len;
+            uint32_t rlen = rs->utf16_len;
+            uint32_t mlen = (llen < rlen) ? llen : rlen;
+            if (mlen > 0U) {
+                if (ls->bytes_ptr == 0 || rs->bytes_ptr == 0) return AORTA_VAL_HOLE;
+                cmp = memcmp((const void *)(uintptr_t)ls->bytes_ptr, (const void *)(uintptr_t)rs->bytes_ptr, (size_t)mlen);
+            }
+            if (cmp == 0) {
+                cmp = (llen < rlen) ? -1 : ((llen > rlen) ? 1 : 0);
+            }
+        }
+        int res = (mode == 1ULL) ? (cmp < 0)
+                : (mode == 2ULL) ? (cmp <= 0)
+                : (mode == 3ULL) ? (cmp > 0)
+                : (cmp >= 0);
+        return res ? AORTA_VAL_TRUE : AORTA_VAL_FALSE;
+    }
     if ((ctx->arr_elem_clean & 2U) != 0U) return AORTA_VAL_HOLE; // custom @@hasInstance exists
     if (((int64_t)rhs_val >> 48) != -4) return AORTA_VAL_HOLE;
     uint32_t roid = (uint32_t)rhs_val;
