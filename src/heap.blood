@@ -58,6 +58,7 @@ pub struct Heap {
     pub live_ab_bytes: u64
     pub ab_allocs_since_gc: u64
     pub gc_threshold: u64
+    pub gc_count: u64
     pub elem_gc_threshold: u64
     pub ab_gc_threshold: u64
     pub gc_pending: bool
@@ -72,7 +73,9 @@ pub struct Heap {
     pub proto_has_indexed_prop: bool
     pub accessor_epoch: u32
     pub ta_len_accessor_dirty: bool
+    pub has_custom_has_instance: bool
     pub dict_epoch: u32
+    pub proto_shape_epoch: u32
     pub wasm_fn_meta: Map<u32, (u32, u32)>
     priv gc_sym_marks: Vec<bool>
     priv gc_shape_flags: Vec<u8>
@@ -87,6 +90,8 @@ pub struct Heap {
     pub err_stack_states: Map<u32, u32>
     pub regexp_statics_mid: u32
     pub gc_temp_roots: Vec<Val>
+    pub obj_hot: Vec<aorta.jit_ffi.ObjHot>
+    pub track_obj_hot: bool
 
     // Cached intrinsic prototype & global object IDs.
     pub object_proto: u32
@@ -192,6 +197,7 @@ pub fn Heap.new() -> Heap {
         live_ab_bytes: 0
         ab_allocs_since_gc: 0
         gc_threshold: DEFAULT_GC_THRESHOLD
+        gc_count: 0
         elem_gc_threshold: DEFAULT_ELEM_GC_THRESHOLD
         ab_gc_threshold: DEFAULT_AB_GC_THRESHOLD
         gc_pending: false
@@ -206,7 +212,9 @@ pub fn Heap.new() -> Heap {
         proto_has_indexed_prop: false
         accessor_epoch: 0
         ta_len_accessor_dirty: false
+        has_custom_has_instance: false
         dict_epoch: 1
+        proto_shape_epoch: 1
         wasm_fn_meta: Map.new()
         gc_sym_marks: []
         gc_shape_flags: []
@@ -221,6 +229,8 @@ pub fn Heap.new() -> Heap {
         err_stack_states: Map.new()
         regexp_statics_mid: NO_OBJ
         gc_temp_roots: []
+        obj_hot: []
+        track_obj_hot: false
         object_proto: NO_OBJ
         function_proto: NO_OBJ
         array_proto: NO_OBJ
@@ -312,16 +322,44 @@ pub fn Heap.push_temp_key_roots(mut h: Heap, keys: [u64]) -> u64 {
     saved
 }
 
+/// Lazily invalidates `Heap.obj_hot[oid]` in-place (zero Vec pushes, zero re-entry sync loop!)
+/// so the next JIT miss that actually touches `oid` rebuilds it on demand.
+/// Also bumps `proto_shape_epoch` whenever a prototype (`dict_ic_watched`) object is mutated.
+@inline
+@overflow(wrap)
+pub fn Heap.mark_hot_dirty(mut h: Heap, oid: u32) {
+    let oidx: u64 = oid.to_u64()
+    if oidx < h.objects.len() {
+        if h.objects[oidx].dict_ic_watched {
+            h.proto_shape_epoch += 1
+            if h.proto_shape_epoch == NO_SHAPE {
+                h.proto_shape_epoch = 1
+            }
+        }
+        if h.objects[oidx].hot_valid {
+            h.objects[oidx].hot_valid = false
+            if oidx < h.obj_hot.len() {
+                h.obj_hot[oidx] = aorta.jit_ffi.ObjHot.stale()
+            }
+        }
+    }
+}
+
 /// Sets `obj_id`'s prototype to `proto_id` and marks `proto_id` as `dict_ic_watched` so
-/// dictionary-mode mutations on any object ever attached as a prototype bump `dict_epoch`.
+/// dictionary-mode or shape mutations on any object ever attached as a prototype bump epochs.
 @inline
 pub fn Heap.set_proto(mut h: Heap, obj_id: u32, proto_id: u32) {
     let oidx: u64 = obj_id.to_u64()
     if oidx < h.objects.len() {
         h.objects[oidx].proto = proto_id
+        h.mark_hot_dirty(obj_id)
     }
     if proto_id != NO_OBJ && proto_id.to_u64() < h.objects.len() {
-        h.objects[proto_id.to_u64()].dict_ic_watched = true
+        let pu: u64 = proto_id.to_u64()
+        if !h.objects[pu].dict_ic_watched {
+            h.objects[pu].dict_ic_watched = true
+            h.mark_hot_dirty(proto_id)
+        }
     }
 }
 
@@ -335,7 +373,11 @@ pub fn Heap.pop_temp_roots(mut h: Heap, saved: u64) {
 @overflow(wrap)
 priv fn heap_alloc_obj_raw(mut h: Heap, proto: u32, kind: ObjKind, attach_buf: bool) -> u32 {
     if proto != NO_OBJ && proto.to_u64() < h.objects.len() {
-        h.objects[proto.to_u64()].dict_ic_watched = true
+        let pu: u64 = proto.to_u64()
+        if !h.objects[pu].dict_ic_watched {
+            h.objects[pu].dict_ic_watched = true
+            h.mark_hot_dirty(proto)
+        }
     }
     h.allocs_since_gc += 1
     if h.allocs_since_gc >= h.gc_threshold {
@@ -397,6 +439,12 @@ priv fn heap_alloc_obj_raw(mut h: Heap, proto: u32, kind: ObjKind, attach_buf: b
                 h.objects[idx].elements = []
             }
         }
+        if h.objects[idx].hot_valid {
+            h.objects[idx].hot_valid = false
+            if idx < h.obj_hot.len() {
+                h.obj_hot[idx] = aorta.jit_ffi.ObjHot.stale()
+            }
+        }
         return id
     }
     let id: u32 = h.objects.len().to_u32()
@@ -418,6 +466,7 @@ priv fn heap_alloc_obj_raw(mut h: Heap, proto: u32, kind: ObjKind, attach_buf: b
         marked: false
         alive: true
         dict_ic_watched: false
+        hot_valid: false
         slots: move init_slots
         elements: move init_elems
         array_len: 0
@@ -442,6 +491,16 @@ pub fn Heap.alloc_plain(mut h: Heap) -> u32 {
 pub fn Heap.alloc_plain_with_cap(mut h: Heap, cap: u64) -> u32 {
     let id: u32 = heap_alloc_obj_raw(mut h, h.object_proto, .Plain, true)
     if cap > 0 {
+        h.objects[id.to_u64()].slots.reserve(cap)
+    }
+    id
+}
+
+/// Allocates an object with custom `proto` and pre-reserved `slots` capacity (e.g. `OP_NEW` JS constructors).
+@overflow(wrap)
+pub fn Heap.alloc_obj_with_slot_cap(mut h: Heap, proto: u32, kind: ObjKind, cap: u64) -> u32 {
+    let id: u32 = heap_alloc_obj_raw(mut h, proto, kind, true)
+    if cap > 0 && h.objects[id.to_u64()].slots.cap() < cap {
         h.objects[id.to_u64()].slots.reserve(cap)
     }
     id
@@ -1282,6 +1341,7 @@ priv fn set_obj_slot(mut h: Heap, obj_id: u32, slot: u32, val: Val) {
     let cur_len: u64 = h.objects[oidx].slots.len()
     if sidx == cur_len {
         h.objects[oidx].slots.push(val)
+        h.mark_hot_dirty(obj_id)
         return
     }
     if sidx < cur_len {
@@ -1292,6 +1352,7 @@ priv fn set_obj_slot(mut h: Heap, obj_id: u32, slot: u32, val: Val) {
         h.objects[oidx].slots.push(Val.undefined())
     }
     h.objects[oidx].slots.push(val)
+    h.mark_hot_dirty(obj_id)
 }
 
 @inline
@@ -1450,6 +1511,7 @@ priv fn heap_ensure_dict_shape(mut h: Heap, obj_id: u32) -> u32 {
         index_map: move idx_map
     })
     h.objects[oidx].shape_id = new_id
+    h.mark_hot_dirty(obj_id)
     new_id
 }
 
@@ -1461,6 +1523,10 @@ priv fn heap_bump_dict_epoch_for(mut h: Heap, obj_id: u32) {
         h.dict_epoch += 1
         if h.dict_epoch == NO_SHAPE {
             h.dict_epoch = 1
+        }
+        h.proto_shape_epoch += 1
+        if h.proto_shape_epoch == NO_SHAPE {
+            h.proto_shape_epoch = 1
         }
     }
 }
@@ -1536,6 +1602,9 @@ pub fn Heap.set_prop_data(mut h: Heap, obj_id: u32, key: u64, val: Val, attrs: u
                 return false
             }
             set_obj_slot(mut h, obj_id, entry.slot, val)
+            if key == prop_key_sym(SYM_HAS_INSTANCE) {
+                h.has_custom_has_instance = true
+            }
             return true
         }
     }
@@ -1565,6 +1634,7 @@ pub fn Heap.set_prop_data(mut h: Heap, obj_id: u32, key: u64, val: Val, attrs: u
     if fast_hit is .Some((new_shape, slot)) {
         h.objects[oidx].shape_id = new_shape
         set_obj_slot(mut h, obj_id, slot, val)
+        h.mark_hot_dirty(obj_id)
     } else {
         let is_dict: bool = old_shape != SHAPE_EMPTY && h.shapes.shapes[old_shape.to_u64()].parent == NO_SHAPE
         if is_dict || h.shapes.shapes[old_shape.to_u64()].entries.len() >= 38 {
@@ -1573,7 +1643,11 @@ pub fn Heap.set_prop_data(mut h: Heap, obj_id: u32, key: u64, val: Val, attrs: u
             let (new_shape, slot) = h.shapes.transition_add(old_shape, key, data_attrs)
             h.objects[oidx].shape_id = new_shape
             set_obj_slot(mut h, obj_id, slot, val)
+            h.mark_hot_dirty(obj_id)
         }
+    }
+    if key == prop_key_sym(SYM_HAS_INSTANCE) {
+        h.has_custom_has_instance = true
     }
     if (obj_id == h.array_proto || obj_id == h.object_proto) && !prop_key_is_sym(key) {
         if h.strings.parse_array_index(prop_key_id(key)) is .Some(_) {
@@ -1620,6 +1694,10 @@ priv fn heap_bump_accessor_epoch(mut h: Heap) {
 }
 
 priv fn heap_mark_ta_len_if_proto_length(mut h: Heap, obj_id: u32, key: u64) {
+    if key == prop_key_sym(SYM_HAS_INSTANCE) && obj_id != h.function_proto {
+        h.has_custom_has_instance = true
+        return
+    }
     if key != prop_key_str(STR_LENGTH) {
         return
     }
@@ -1652,6 +1730,7 @@ pub fn Heap.define_own_data_prop(mut h: Heap, obj_id: u32, key: u64, val: Val, a
         if h.shapes.try_fast_transition(old_shape, key, data_attrs) is .Some((new_shape, slot)) {
             h.objects[oidx].shape_id = new_shape
             set_obj_slot(mut h, obj_id, slot, val)
+            h.mark_hot_dirty(obj_id)
             heap_mark_ta_len_if_proto_length(mut h, obj_id, key)
             if (obj_id == h.array_proto || obj_id == h.object_proto) && !prop_key_is_sym(key) {
                 if h.strings.parse_array_index(prop_key_id(key)) is .Some(_) {
@@ -1692,6 +1771,7 @@ pub fn Heap.define_own_data_prop(mut h: Heap, obj_id: u32, key: u64, val: Val, a
             } else {
                 let new_shape: u32 = h.shapes.transition_attrs(old_shape, key, data_attrs)
                 h.objects[oidx].shape_id = new_shape
+                h.mark_hot_dirty(obj_id)
             }
         }
         set_obj_slot(mut h, obj_id, existing.slot, val)
@@ -1709,6 +1789,7 @@ pub fn Heap.define_own_data_prop(mut h: Heap, obj_id: u32, key: u64, val: Val, a
         let (new_shape, slot) = h.shapes.transition_add(old_shape, key, data_attrs)
         h.objects[oidx].shape_id = new_shape
         set_obj_slot(mut h, obj_id, slot, val)
+        h.mark_hot_dirty(obj_id)
     }
     heap_mark_ta_len_if_proto_length(mut h, obj_id, key)
     if (obj_id == h.array_proto || obj_id == h.object_proto) && !prop_key_is_sym(key) {
@@ -1790,6 +1871,9 @@ pub fn Heap.define_own_accessor(
         if key == prop_key_str(STR_LENGTH) {
             h.ta_len_accessor_dirty = true
         }
+        if key == prop_key_sym(SYM_HAS_INSTANCE) && obj_id != h.function_proto {
+            h.has_custom_has_instance = true
+        }
         if existing.attrs != acc_attrs {
             let is_dict_e: bool = old_shape != SHAPE_EMPTY && h.shapes.shapes[old_shape.to_u64()].parent == NO_SHAPE
             if is_dict_e {
@@ -1801,6 +1885,7 @@ pub fn Heap.define_own_accessor(
             } else {
                 let new_shape: u32 = h.shapes.transition_attrs(old_shape, key, acc_attrs)
                 h.objects[oidx].shape_id = new_shape
+                h.mark_hot_dirty(obj_id)
             }
         }
         set_obj_slot(mut h, obj_id, existing.slot, Val.int32(acc_id.to_i32()))
@@ -1815,6 +1900,9 @@ pub fn Heap.define_own_accessor(
     if key == prop_key_str(STR_LENGTH) && obj_id != h.typed_array_proto {
         h.ta_len_accessor_dirty = true
     }
+    if key == prop_key_sym(SYM_HAS_INSTANCE) && obj_id != h.function_proto {
+        h.has_custom_has_instance = true
+    }
     let is_dict: bool = old_shape != SHAPE_EMPTY && h.shapes.shapes[old_shape.to_u64()].parent == NO_SHAPE
     if is_dict || h.shapes.shapes[old_shape.to_u64()].entries.len() >= 38 {
         heap_dict_add(mut h, obj_id, key, Val.int32(acc_id.to_i32()), acc_attrs)
@@ -1822,6 +1910,7 @@ pub fn Heap.define_own_accessor(
         let (new_shape, slot) = h.shapes.transition_add(old_shape, key, acc_attrs)
         h.objects[oidx].shape_id = new_shape
         set_obj_slot(mut h, obj_id, slot, Val.int32(acc_id.to_i32()))
+        h.mark_hot_dirty(obj_id)
     }
     if (obj_id == h.array_proto || obj_id == h.object_proto) && !prop_key_is_sym(key) {
         if h.strings.parse_array_index(prop_key_id(key)) is .Some(_) {
@@ -1888,6 +1977,7 @@ pub fn Heap.delete_own_prop(mut h: Heap, obj_id: u32, key: u64) -> bool {
                         h.shapes.shapes[dsh_idx].prop_count = h.shapes.shapes[dsh_idx].entries.len().to_u32()
                         h.objects[oidx].slots = move new_slots
                         h.shapes.clear_dict_free_slots(dsh)
+                        h.mark_hot_dirty(obj_id)
                     } else {
                         h.shapes.push_dict_free_slot(dsh, rslot.to_u32())
                         if elen_d > 64 && pcnt_d * 2 < elen_d {
@@ -1899,6 +1989,7 @@ pub fn Heap.delete_own_prop(mut h: Heap, obj_id: u32, key: u64) -> bool {
             } else {
                 let (new_shape, removed_slot) = h.shapes.transition_delete(old_shape, ckey)
                 h.objects[oidx].shape_id = new_shape
+                h.mark_hot_dirty(obj_id)
                 if removed_slot is .Some(sl) {
                     let sidx: u64 = sl.to_u64()
                     if sidx < h.objects[oidx].slots.len() {
@@ -2177,9 +2268,11 @@ pub fn Heap.set_elem_fast(mut h: Heap, obj_id: u32, idx: u32, val: Val) -> bool 
             h.objects[oidx].elements.push(Val.hole())
         }
         h.objects[oidx].elements.push(val)
+        h.mark_hot_dirty(obj_id)
     }
     if h.objects[oidx].kind == .Array && idx >= h.objects[oidx].array_len {
         h.objects[oidx].array_len = idx + 1
+        h.mark_hot_dirty(obj_id)
     }
     if obj_id == h.array_proto || obj_id == h.object_proto {
         h.proto_has_indexed_prop = true
@@ -2219,6 +2312,7 @@ pub fn Heap.array_push(mut h: Heap, obj_id: u32, val: Val) -> u32 {
     }
     let new_len: u32 = if len < 0xFFFF_FFFF { len + 1 } else { len }
     h.objects[oidx].array_len = new_len
+    h.mark_hot_dirty(obj_id)
     if obj_id == h.array_proto || obj_id == h.object_proto {
         h.proto_has_indexed_prop = true
     }
@@ -2234,6 +2328,7 @@ pub fn Heap.array_pop(mut h: Heap, obj_id: u32) -> Val {
     }
     let new_len: u32 = len - 1
     h.objects[oidx].array_len = new_len
+    h.mark_hot_dirty(obj_id)
     let idx: u64 = new_len.to_u64()
     let elen: u64 = h.objects[oidx].elements.len()
     if idx + 1 == elen {
@@ -2280,6 +2375,7 @@ pub fn Heap.array_set_length(mut h: Heap, obj_id: u32, new_len: u32) {
         while h.objects[oidx].elements.len() > new_len.to_u64() {
             let _ = h.objects[oidx].elements.pop() catch { NotFound => Val.hole() }
         }
+        h.mark_hot_dirty(obj_id)
         // Delete any sparse array-index properties >= new_len (respecting non-configurable).
         let shape_id: u32 = h.objects[oidx].shape_id
         let to_delete: Vec<u64> = []
@@ -2311,6 +2407,7 @@ pub fn Heap.array_set_length(mut h: Heap, obj_id: u32, new_len: u32) {
         }
     }
     h.objects[oidx].array_len = actual_len
+    h.mark_hot_dirty(obj_id)
     if h.shapes.find(h.objects[oidx].shape_id, prop_key_str(STR_LENGTH)) is .Some(le2) {
         set_obj_slot(mut h, obj_id, le2.slot, Val.number(actual_len.to_f64()))
     }
@@ -3356,8 +3453,8 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
                                 let uvid: u64 = h.closures[ex].upvalues[i].to_u64()
                                 if uvid < h.upvalues.len() {
                                     if uvid < uv_marks.len() { uv_marks[uvid] = true }
-                                    if h.upvalues[uvid] is .Closed { val } {
-                                        gc_mark_val(mut h, mut worklist, mut str_marks, val)
+                                    if h.upvalues[uvid].is_open == 0 {
+                                        gc_mark_val(mut h, mut worklist, mut str_marks, h.upvalues[uvid].val)
                                     }
                                 }
                             }
@@ -3936,6 +4033,12 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
                 if dead_sh != SHAPE_EMPTY && dead_sh.to_u64() < h.shapes.shapes.len() && h.shapes.shapes[dead_sh.to_u64()].parent == NO_SHAPE {
                     h.shapes.clear_dict_free_slots(dead_sh)
                 }
+                if h.objects[i].dict_ic_watched {
+                    h.proto_shape_epoch += 1
+                    if h.proto_shape_epoch == NO_SHAPE {
+                        h.proto_shape_epoch = 1
+                    }
+                }
                 h.objects[i].alive = false
                 h.objects[i].marked = false
                 h.objects[i].dict_ic_watched = false
@@ -3961,6 +4064,7 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
                 }
                 swept_any = true
                 h.free_objects.push(i.to_u32())
+                h.mark_hot_dirty(i.to_u32())
             }
         }
     }
@@ -3970,23 +4074,19 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
     h.ab_allocs_since_gc = 0
     h.live_elems = live_elems
     h.live_ab_bytes = live_ab_bytes
-    let prev_thresh: u64 = h.gc_threshold
-    let next_thresh: u64 = if live_count * 4 > prev_thresh * 3 {
+    h.gc_count += 1
+    let next_thresh: u64 = if live_count * 2 > DEFAULT_GC_THRESHOLD {
         live_count * 2
-    } else if live_count > DEFAULT_GC_THRESHOLD {
-        live_count + DEFAULT_GC_THRESHOLD
     } else {
         DEFAULT_GC_THRESHOLD
     }
-    h.gc_threshold = if next_thresh > DEFAULT_GC_THRESHOLD { next_thresh } else { DEFAULT_GC_THRESHOLD }
-    let next_elem_thresh: u64 = if live_elems * 4 > h.elem_gc_threshold * 3 {
+    h.gc_threshold = next_thresh
+    let next_elem_thresh: u64 = if live_elems * 2 > DEFAULT_ELEM_GC_THRESHOLD {
         live_elems * 2
-    } else if live_elems > DEFAULT_ELEM_GC_THRESHOLD {
-        live_elems + DEFAULT_ELEM_GC_THRESHOLD
     } else {
         DEFAULT_ELEM_GC_THRESHOLD
     }
-    h.elem_gc_threshold = if next_elem_thresh > DEFAULT_ELEM_GC_THRESHOLD { next_elem_thresh } else { DEFAULT_ELEM_GC_THRESHOLD }
+    h.elem_gc_threshold = next_elem_thresh
     // Adapt ArrayBuffer byte GC threshold: grow when > 65% survives, shrink back toward
     // surviving + 512 KB (minimum 512 KB) when most allocated buffers were short-lived garbage.
     let prev_ab_thresh: u64 = h.ab_gc_threshold
@@ -4006,6 +4106,11 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
             h.gc_str_worklist = move str_wl
         }
         h.strings.sweep_ephemeral(str_marks.view_of())
+        let heap_str_floor: u64 = live_count * 128
+        if h.strings.ephemeral_gc_threshold < heap_str_floor {
+            h.strings.ephemeral_gc_threshold = heap_str_floor
+            h.strings.gc_pending = h.strings.live_ephemeral_bytes >= h.strings.ephemeral_gc_threshold
+        }
     }
     if acc_marks.len() > 0 {
         h.free_accessors.clear()
@@ -4024,7 +4129,7 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
         h.free_upvalues.clear()
         for ui in 0..uv_marks.len() {
             if !uv_marks[ui] {
-                h.upvalues[ui] = .Closed { val: Val.undefined() }
+                h.upvalues[ui] = Upvalue.closed(Val.undefined())
                 h.free_upvalues.push(ui.to_u32())
             }
         }

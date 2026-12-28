@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <math.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -41,6 +42,25 @@ uint32_t aorta_jit_arm64_has_jscvt(void) {
 #elif defined(__linux__) && defined(__aarch64__)
     // Linux ARM64 HWCAP_JSCVT = (1UL << 13)
     return (getauxval(AT_HWCAP) & (1UL << 13)) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+// Returns 1 when remaining Windows thread stack headroom drops below 128 KB
+// (protecting Windows x64's 1 MB default stack from 0xC00000FD in debug builds);
+// returns 0 on POSIX.
+uint32_t aorta_jit_stack_low_headroom(void) {
+#if defined(_WIN32)
+    ULONG_PTR low = 0;
+    ULONG_PTR high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    volatile char probe = 0;
+    uintptr_t cur = (uintptr_t)&probe;
+    if (low != 0 && cur > low && (cur - low) < (128U * 1024U)) {
+        return 1;
+    }
+    return 0;
 #else
     return 0;
 #endif
@@ -199,4 +219,1097 @@ uint64_t aorta_jit_call_osr_bytes(
         buf_ptr, (size_t)elem_len,
         slots, slots_len
     );
+}
+
+// ES2024-compliant libm wrappers callable directly from ARM64 & x86_64 JIT code.
+static double aorta_jit_math_sin(double x) { return sin(x); }
+static double aorta_jit_math_cos(double x) { return cos(x); }
+static double aorta_jit_math_tan(double x) { return tan(x); }
+static double aorta_jit_math_exp(double x) { return exp(x); }
+static double aorta_jit_math_log(double x) { return log(x); }
+static double aorta_jit_math_pow(double a, double b) {
+    if (isnan(b)) return (double)NAN;
+    if (b == 0.0) return 1.0;
+    if (isnan(a)) return (double)NAN;
+    if (fabs(a) == 1.0 && isinf(b)) return (double)NAN;
+    return pow(a, b);
+}
+
+uint64_t aorta_jit_math_fn_addr(uint32_t tag) {
+    switch (tag) {
+        case 11: return (uint64_t)(uintptr_t)&aorta_jit_math_sin;
+        case 12: return (uint64_t)(uintptr_t)&aorta_jit_math_cos;
+        case 13: return (uint64_t)(uintptr_t)&aorta_jit_math_tan;
+        case 14: return (uint64_t)(uintptr_t)&aorta_jit_math_exp;
+        case 15: return (uint64_t)(uintptr_t)&aorta_jit_math_log;
+        case 16: return (uint64_t)(uintptr_t)&aorta_jit_math_pow;
+        default: return 0;
+    }
+}
+
+// ============================================================================
+// BaselineVal Tier-0 JIT: Safe Flat-Slice Pointers & Trampoline
+// ============================================================================
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define AORTA_NOINLINE __declspec(noinline)
+#define AORTA_MEM_BARRIER() _ReadWriteBarrier()
+#else
+#define AORTA_NOINLINE __attribute__((noinline))
+#define AORTA_MEM_BARRIER() __asm__ volatile("" ::: "memory")
+#endif
+
+uint64_t aorta_jit_val_slice_ptr(const uint64_t *ptr, size_t len) {
+    (void)len;
+    return (uint64_t)(uintptr_t)ptr;
+}
+
+uint64_t aorta_jit_raw_slice_ptr(const void *ptr, size_t len) {
+    (void)len;
+    return (uint64_t)(uintptr_t)ptr;
+}
+
+typedef uint64_t (*bjs_baseline_fn_t)(void *ctx);
+
+AORTA_NOINLINE uint64_t aorta_jit_call_baseline(uint64_t fn_addr, void *ctx, size_t ctx_len) {
+    if (fn_addr == 0 || ctx == NULL || ctx_len < 1) {
+        return 1ULL;
+    }
+    AORTA_MEM_BARRIER();
+    uint64_t rc = ((bjs_baseline_fn_t)(uintptr_t)fn_addr)(ctx);
+    AORTA_MEM_BARRIER();
+    return rc;
+}
+
+AORTA_NOINLINE void aorta_jit_read_u64_into(uint64_t *dst, size_t dst_len, uint64_t src_addr, uint64_t count) {
+    if (count > 0 && dst != NULL && src_addr != 0 && count <= dst_len) {
+        AORTA_MEM_BARRIER();
+        memcpy(dst, (const void *)(uintptr_t)src_addr, (size_t)count * sizeof(uint64_t));
+        AORTA_MEM_BARRIER();
+    }
+}
+
+// ============================================================================
+// Wave 3A: Zero-Unwind C-ABI Fast Helpers (ARM64, x86_64 SysV & Win64)
+// ============================================================================
+
+#define AORTA_VAL_UNDEFINED 0xFFFA000000000000ULL
+#define AORTA_VAL_NULL      0xFFFA000000000001ULL
+#define AORTA_VAL_FALSE     0xFFFA000000000002ULL
+#define AORTA_VAL_TRUE      0xFFFA000000000003ULL
+#define AORTA_VAL_HOLE            0xFFFA000000000004ULL
+#define AORTA_VAL_ITER_DONE       0xFFFA000000000005ULL
+#define AORTA_TAG_INT32           0xFFF9000000000000ULL
+#define AORTA_TAG_STRING          0xFFFB000000000000ULL
+#define AORTA_CANON_NAN           0x7FF8000000000000ULL
+#define AORTA_NO_OBJ              0xFFFFFFFFU
+#define AORTA_OBJ_HOT_STALE_SHAPE 0xFFFFFFFDU
+#define AORTA_JIT_OBJ_KIND_STALE  7U
+#define AORTA_JIT_OBJ_KIND_EXOTIC 8U
+#define AORTA_OBJ_HOT_FLAG_FAST_PROTO 0x4000U
+
+static inline uint64_t aorta_box_f64(double d) {
+    if (isnan(d)) return AORTA_CANON_NAN;
+    uint64_t bits = 0;
+    memcpy(&bits, &d, sizeof(bits));
+    if (d >= -2147483648.0 && d <= 2147483647.0) {
+        int32_t iv = (int32_t)d;
+        if ((double)iv == d && (iv != 0 || (bits >> 63) == 0)) {
+            return AORTA_TAG_INT32 | (uint64_t)(uint32_t)iv;
+        }
+    }
+    return bits;
+}
+
+static inline int aorta_val_as_num(uint64_t v, double *out) {
+    int64_t tag = (int64_t)v >> 48;
+    if (tag == -7) {
+        *out = (double)(int32_t)(uint32_t)v;
+        return 1;
+    }
+    if (tag < -7 || tag > -2) {
+        memcpy(out, &v, sizeof(double));
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint32_t shape_id;       // +0
+    uint32_t proto;          // +4
+    uint32_t kind_flags;     // +8
+    uint32_t array_len;      // +12
+    uint32_t func_idx;       // +16
+    uint32_t slots_len;      // +20
+    uint64_t slots_ptr;      // +24
+    uint64_t elems_ptr;      // +32
+    uint32_t elems_len;      // +40
+    uint32_t elems_cap;      // +44
+    uint32_t slots_cap;      // +48
+    uint32_t pad0_hi;        // +52
+    uint64_t pad1;           // +56
+} AortaObjHotC;
+
+typedef struct {
+    uint64_t bytes_ptr;      // +0
+    uint32_t utf16_len;      // +8
+    uint32_t flags;          // +12 (bit 0: FLAT_ASCII)
+} AortaStrHotC;
+
+typedef struct {
+    uint32_t shape_id;       // +0
+    uint32_t key_id;         // +4
+    uint32_t aux_id;         // +8
+    uint32_t epoch_and_slot; // +12
+} AortaMegaEntryC;
+
+// Minimal prefix view of JitBaselineCtx matching exact byte offsets in `src/jit_ffi.blood`.
+typedef struct {
+    uint64_t regs_ptr;           // +0
+    uint64_t all_regs_ptr;       // +8
+    uint64_t obj_hot_ptr;        // +16
+    uint64_t obj_hot_len;        // +24
+    uint64_t upvals_all_ptr;     // +32
+    uint64_t uv_ids_ptr;         // +40
+    uint64_t uv_ids_len;         // +48
+    uint64_t pics_ptr;           // +56
+    uint64_t this_val;           // +64
+    uint64_t ret_val;            // +72
+    uint32_t resume_off;         // +80
+    uint32_t yield_pc;           // +84
+    uint32_t backedge_budget;    // +88
+    uint32_t status;             // +92
+    uint64_t typeof_undef;       // +96
+    uint64_t typeof_bool;        // +104
+    uint64_t typeof_num;         // +112
+    uint64_t typeof_str;         // +120
+    uint64_t typeof_sym;         // +128
+    uint64_t typeof_bigint;      // +136
+    uint64_t typeof_obj;         // +144
+    uint32_t dict_epoch;         // +152
+    uint32_t frame_depth;        // +156
+    uint64_t fn_table_ptr;       // +160
+    uint64_t fn_table_len;       // +168
+    uint64_t all_regs_end;       // +176
+    uint64_t regs_top_ptr;       // +184
+    uint32_t max_depth;          // +192
+    uint32_t native_sp;          // +196
+    uint64_t native_frames_ptr;  // +200
+    uint32_t native_frames_cap;  // +208
+    uint32_t global_lex_epoch;   // +212
+    uint64_t global_lex_ptr;     // +216
+    uint64_t global_slots_ptr;   // +224
+    uint32_t global_obj_shape;   // +232
+    uint32_t global_slots_len;   // +236
+    uint64_t global_this_val;    // +240
+    uint64_t esm_ptr;            // +248
+    uint64_t str_hot_ptr;        // +256
+    uint64_t str_hot_len;        // +264
+    uint64_t mutated_arrs_ptr;   // +272
+    uint32_t mutated_arrs_len;   // +280
+    uint32_t mutated_arrs_cap;   // +284
+    uint32_t string_proto_oid;   // +288
+    uint32_t global_lex_len;     // +292
+    uint64_t typeof_fn;          // +296
+    uint64_t mega_cache_ptr;     // +304
+    uint64_t mega_protos_ptr;    // +312
+    uint64_t ascii_chars_ptr;    // +320
+    uint64_t mutated_slots_ptr;  // +328
+    uint32_t mutated_slots_len;  // +336
+    uint32_t mutated_slots_cap;  // +340
+    uint32_t mega_epoch;         // +344
+    uint32_t object_proto_oid;   // +348
+    uint32_t array_proto_oid;    // +352
+    uint32_t proto_shape_epoch;  // +356
+    uint32_t arr_elem_clean;     // +360 (bit 0: arr_elem_clean, bit 1: has_custom_has_instance)
+    uint32_t function_proto_oid; // +364
+} AortaBaselineCtxC;
+
+// Megamorphic OP_SET_PROP / OP_SET_ELEM(str): existing writable slot store AND proto-salted
+// in-place shape-transition store. Returns 1 on hit, 0 on miss (caller yields to Blood).
+static uint64_t aorta_jit_mega_set_trans(
+    AortaBaselineCtxC *ctx,
+    uint32_t oid,
+    uint32_t key_id,
+    uint64_t val
+) {
+    if ((uint64_t)oid >= ctx->obj_hot_len || ctx->mega_cache_ptr == 0) return 0;
+    AortaObjHotC *objs = (AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr;
+    AortaObjHotC *oh = &objs[oid];
+    uint32_t shape = oh->shape_id;
+    if (shape == AORTA_OBJ_HOT_STALE_SHAPE) return 0;
+    const AortaMegaEntryC *mega = (const AortaMegaEntryC *)(uintptr_t)ctx->mega_cache_ptr;
+    uint32_t idx = ((shape ^ key_id) * 0x9E3779B1U) >> 20;
+    const AortaMegaEntryC *me = &mega[idx];
+    if (me->shape_id == shape && me->key_id == key_id) {
+        uint32_t es = me->epoch_and_slot;
+        if ((es >> 18) == ctx->mega_epoch) {
+            uint32_t tag = (es >> 12) & 0x3FU;
+            uint32_t slot = es & 0x0FFFU;
+            if (tag == 1U) {
+                if (slot < oh->slots_len && oh->slots_ptr != 0) {
+                    ((uint64_t *)(uintptr_t)oh->slots_ptr)[slot] = val;
+                    return 1;
+                }
+                return 0;
+            }
+        }
+    }
+    if (oid < 64U) return 0;
+    uint32_t kf = oh->kind_flags;
+    // Require extensible (0x100) + alive (0x200) + NOT proto_watched (0x1000)
+    if ((kf & 0x1300U) != 0x300U) return 0;
+    uint32_t kind = kf & 0xFFU;
+    if (kind != 0U && !(kind == 1U && key_id != 1U)) return 0;
+    uint32_t p = oh->proto;
+    uint32_t tidx = ((shape ^ key_id ^ (p * 0x85EBCA6BU)) * 0x9E3779B1U) >> 20;
+    const AortaMegaEntryC *te = &mega[tidx];
+    if (te->shape_id != shape || te->key_id != key_id) return 0;
+    uint32_t tes = te->epoch_and_slot;
+    if ((tes >> 18) != ctx->mega_epoch) return 0;
+    uint32_t ttag = (tes >> 12) & 0x3FU;
+    uint32_t tslot = tes & 0x0FFFU;
+    if (ttag < 2U || oh->slots_len != tslot || tslot >= oh->slots_cap || oh->slots_ptr == 0) return 0;
+    if (ttag == 2U) {
+        if (p != AORTA_NO_OBJ) return 0;
+    } else if (ttag == 3U) {
+        if (p != ctx->object_proto_oid) return 0;
+    } else if (ttag < 36U && ctx->mega_protos_ptr != 0) {
+        const uint32_t *mprotos = (const uint32_t *)(uintptr_t)ctx->mega_protos_ptr;
+        uint32_t mp = mprotos[ttag - 4U];
+        if (mp == AORTA_NO_OBJ || p != mp) return 0;
+    } else {
+        return 0;
+    }
+    if ((kf & 0x800U) == 0U) {
+        if (ctx->mutated_slots_len >= ctx->mutated_slots_cap || ctx->mutated_slots_ptr == 0) return 0;
+        uint32_t *mlog = (uint32_t *)(uintptr_t)ctx->mutated_slots_ptr;
+        mlog[ctx->mutated_slots_len++] = oid;
+        oh->kind_flags = kf | 0x800U;
+    }
+    ((uint64_t *)(uintptr_t)oh->slots_ptr)[tslot] = val;
+    oh->shape_id = te->aux_id;
+    oh->slots_len = tslot + 1U;
+    return 1;
+}
+
+// Megamorphic OP_GET_PROP / OP_GET_ELEM(str_key) (`mode == 0`) AND OP_IN (`mode == 1`):
+// own-data (tags 0..1), 1-hop proto own-data (MEGA_TAG_PROTO1 == 36), 2-hop proto own-data
+// (MEGA_TAG_PROTO2 == 41), and absent-property miss (MEGA_TAG_MISS == 37) via 64KB mega_cache.
+// Returns Val (or TRUE/FALSE for mode==1) on hit, AORTA_VAL_HOLE on miss (caller yields to Blood).
+static uint64_t aorta_jit_mega_get_elem(
+    const AortaBaselineCtxC *ctx,
+    uint32_t oid,
+    uint32_t key_id,
+    uint64_t mode
+) {
+    if ((uint64_t)oid >= ctx->obj_hot_len || ctx->mega_cache_ptr == 0 || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
+    const AortaObjHotC *objs = (const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr;
+    const AortaObjHotC *oh = &objs[oid];
+    uint32_t shape = oh->shape_id;
+    if (shape == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
+    uint32_t kind = oh->kind_flags & 0xFFU;
+    if (kind == 4U || kind == AORTA_JIT_OBJ_KIND_STALE) return AORTA_VAL_HOLE;
+    const AortaMegaEntryC *mega = (const AortaMegaEntryC *)(uintptr_t)ctx->mega_cache_ptr;
+    uint32_t idx = ((shape ^ key_id) * 0x9E3779B1U) >> 20;
+    const AortaMegaEntryC *me = &mega[idx];
+    if (me->shape_id == shape && me->key_id == key_id) {
+        uint32_t es = me->epoch_and_slot;
+        if ((es >> 18) == ctx->mega_epoch) {
+            uint32_t tag = (es >> 12) & 0x3FU;
+            if (tag <= 1U) {
+                if (mode != 0ULL) return AORTA_VAL_TRUE;
+                uint32_t slot = es & 0x0FFFU;
+                if (slot < oh->slots_len && oh->slots_ptr != 0) {
+                    return ((const uint64_t *)(uintptr_t)oh->slots_ptr)[slot];
+                }
+                return AORTA_VAL_HOLE;
+            }
+        }
+    }
+    // Probe proto-salted MEGA_TAG_PROTO1 (36), MEGA_TAG_MISS (37), & MEGA_TAG_PROTO2 (41)
+    if ((oh->kind_flags & AORTA_OBJ_HOT_FLAG_FAST_PROTO) == 0U || (kind == 1U && key_id == 1U)) return AORTA_VAL_HOLE;
+    uint32_t p = oh->proto;
+    uint32_t pidx = ((shape ^ key_id ^ (p * 0xC2B2AE35U)) * 0x9E3779B1U) >> 20;
+    const AortaMegaEntryC *pe = &mega[pidx];
+    if (pe->shape_id != shape || pe->key_id != key_id) return AORTA_VAL_HOLE;
+    uint32_t pes = pe->epoch_and_slot;
+    if ((pes >> 18) != ctx->mega_epoch) return AORTA_VAL_HOLE;
+    uint32_t ptag = (pes >> 12) & 0x3FU;
+    if (ptag == 36U) { // MEGA_TAG_PROTO1
+        uint32_t holder = pe->aux_id;
+        if (p != holder || (uint64_t)holder >= ctx->obj_hot_len) return AORTA_VAL_HOLE;
+        const AortaObjHotC *hoh = &objs[holder];
+        if (hoh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
+        if (mode != 0ULL) return AORTA_VAL_TRUE;
+        uint32_t slot = pes & 0x0FFFU;
+        if (slot >= hoh->slots_len || hoh->slots_ptr == 0) return AORTA_VAL_HOLE;
+        return ((const uint64_t *)(uintptr_t)hoh->slots_ptr)[slot];
+    }
+    if (ptag == 37U) { // MEGA_TAG_MISS
+        if (p == pe->aux_id && kind != 2U && kind != 3U && kind != 6U) {
+            return (mode != 0ULL) ? AORTA_VAL_FALSE : AORTA_VAL_UNDEFINED;
+        }
+    }
+    if (ptag == 41U) { // MEGA_TAG_PROTO2
+        if (p == pe->aux_id && (uint64_t)p < ctx->obj_hot_len) {
+            const AortaObjHotC *p1oh = &objs[p];
+            if (p1oh->shape_id != AORTA_OBJ_HOT_STALE_SHAPE) {
+                uint32_t p2 = p1oh->proto;
+                if ((uint64_t)p2 < ctx->obj_hot_len) {
+                    const AortaObjHotC *p2oh = &objs[p2];
+                    if (p2oh->shape_id != AORTA_OBJ_HOT_STALE_SHAPE) {
+                        if (mode != 0ULL) return AORTA_VAL_TRUE;
+                        uint32_t slot = pes & 0x0FFFU;
+                        if (slot < p2oh->slots_len && p2oh->slots_ptr != 0) {
+                            return ((const uint64_t *)(uintptr_t)p2oh->slots_ptr)[slot];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return AORTA_VAL_HOLE;
+}
+
+static inline int aorta_str_load_ascii(
+    const AortaBaselineCtxC *ctx,
+    uint32_t sid,
+    const uint8_t **out_ptr,
+    uint32_t *out_len
+) {
+    if ((uint64_t)sid >= ctx->str_hot_len || ctx->str_hot_ptr == 0) return 0;
+    const AortaStrHotC *sh = &((const AortaStrHotC *)(uintptr_t)ctx->str_hot_ptr)[sid];
+    if ((sh->flags & 1U) == 0U) return 0;
+    *out_ptr = (const uint8_t *)(uintptr_t)sh->bytes_ptr;
+    *out_len = sh->utf16_len;
+    return 1;
+}
+
+static uint64_t aorta_jit_str_index_of(
+    const AortaBaselineCtxC *ctx,
+    uint32_t hay_sid,
+    uint32_t needle_sid,
+    int32_t from_idx
+) {
+    const uint8_t *hp = NULL, *np = NULL;
+    uint32_t hlen = 0, nlen = 0;
+    if (!aorta_str_load_ascii(ctx, hay_sid, &hp, &hlen)) return AORTA_VAL_HOLE;
+    if (!aorta_str_load_ascii(ctx, needle_sid, &np, &nlen)) return AORTA_VAL_HOLE;
+    uint32_t start = (from_idx <= 0) ? 0U : ((uint32_t)from_idx > hlen ? hlen : (uint32_t)from_idx);
+    if (nlen == 0U) {
+        return AORTA_TAG_INT32 | (uint64_t)start;
+    }
+    if (nlen > hlen || start > hlen - nlen) {
+        return AORTA_TAG_INT32 | (uint64_t)(uint32_t)-1;
+    }
+    uint8_t first = np[0];
+    if (nlen == 1U) {
+        const uint8_t *found = (const uint8_t *)memchr(hp + start, (int)first, (size_t)(hlen - start));
+        int32_t res = found ? (int32_t)(found - hp) : -1;
+        return AORTA_TAG_INT32 | (uint64_t)(uint32_t)res;
+    }
+    const uint8_t *cur = hp + start;
+    const uint8_t *limit = hp + (hlen - nlen);
+    while (cur <= limit) {
+        const uint8_t *found = (const uint8_t *)memchr(cur, (int)first, (size_t)(limit - cur) + 1U);
+        if (!found) break;
+        if (memcmp(found + 1, np + 1, (size_t)(nlen - 1U)) == 0) {
+            return AORTA_TAG_INT32 | (uint64_t)(uint32_t)(found - hp);
+        }
+        cur = found + 1;
+    }
+    return AORTA_TAG_INT32 | (uint64_t)(uint32_t)-1;
+}
+
+static uint64_t aorta_jit_str_includes(
+    const AortaBaselineCtxC *ctx,
+    uint32_t hay_sid,
+    uint32_t needle_sid,
+    int32_t from_idx
+) {
+    uint64_t idx_v = aorta_jit_str_index_of(ctx, hay_sid, needle_sid, from_idx);
+    if (idx_v == AORTA_VAL_HOLE) return AORTA_VAL_HOLE;
+    int32_t idx = (int32_t)(uint32_t)idx_v;
+    return (idx >= 0) ? AORTA_VAL_TRUE : AORTA_VAL_FALSE;
+}
+
+static uint64_t aorta_jit_str_starts_with(
+    const AortaBaselineCtxC *ctx,
+    uint32_t hay_sid,
+    uint32_t needle_sid,
+    int32_t pos
+) {
+    const uint8_t *hp = NULL, *np = NULL;
+    uint32_t hlen = 0, nlen = 0;
+    if (!aorta_str_load_ascii(ctx, hay_sid, &hp, &hlen)) return AORTA_VAL_HOLE;
+    if (!aorta_str_load_ascii(ctx, needle_sid, &np, &nlen)) return AORTA_VAL_HOLE;
+    uint32_t start = (pos <= 0) ? 0U : ((uint32_t)pos > hlen ? hlen : (uint32_t)pos);
+    if (nlen == 0U) return AORTA_VAL_TRUE;
+    if (nlen > hlen || start > hlen - nlen) return AORTA_VAL_FALSE;
+    return (memcmp(hp + start, np, (size_t)nlen) == 0) ? AORTA_VAL_TRUE : AORTA_VAL_FALSE;
+}
+
+static uint64_t aorta_jit_str_ends_with(
+    const AortaBaselineCtxC *ctx,
+    uint32_t hay_sid,
+    uint32_t needle_sid,
+    int has_end_pos,
+    int32_t end_pos
+) {
+    const uint8_t *hp = NULL, *np = NULL;
+    uint32_t hlen = 0, nlen = 0;
+    if (!aorta_str_load_ascii(ctx, hay_sid, &hp, &hlen)) return AORTA_VAL_HOLE;
+    if (!aorta_str_load_ascii(ctx, needle_sid, &np, &nlen)) return AORTA_VAL_HOLE;
+    uint32_t end = !has_end_pos ? hlen
+        : ((end_pos <= 0) ? 0U : ((uint32_t)end_pos > hlen ? hlen : (uint32_t)end_pos));
+    if (nlen == 0U) return AORTA_VAL_TRUE;
+    if (nlen > end) return AORTA_VAL_FALSE;
+    return (memcmp(hp + (end - nlen), np, (size_t)nlen) == 0) ? AORTA_VAL_TRUE : AORTA_VAL_FALSE;
+}
+
+static uint64_t aorta_jit_arr_index_of(
+    const AortaBaselineCtxC *ctx,
+    uint32_t arr_oid,
+    uint64_t needle_val,
+    int64_t from_and_mode
+) {
+    if ((uint64_t)arr_oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
+    const AortaObjHotC *oh = &((const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[arr_oid];
+    if (oh->shape_id != 0U || (oh->kind_flags & 0xFFU) != 1U) return AORTA_VAL_HOLE;
+    uint32_t len = oh->array_len;
+    if (len != oh->elems_len) return AORTA_VAL_HOLE;
+    int is_includes = (int)((uint64_t)from_and_mode >> 32) & 1;
+    int32_t from_i32 = (int32_t)(uint32_t)from_and_mode;
+    int64_t start = (from_i32 < 0) ? ((int64_t)len + (int64_t)from_i32) : (int64_t)from_i32;
+    if (start < 0) start = 0;
+    if ((uint64_t)start >= (uint64_t)len) {
+        return is_includes ? AORTA_VAL_FALSE : (AORTA_TAG_INT32 | (uint64_t)(uint32_t)-1);
+    }
+    int64_t ntag = (int64_t)needle_val >> 48;
+    // Fast bitwise path for int32 (-7), special (-6), object (-4), symbol (-3)
+    // and flat-ASCII string (-5). Bail on f64 or bigint.
+    if (ntag < -7 || ntag > -3) return AORTA_VAL_HOLE;
+    const uint64_t *elems = (const uint64_t *)(uintptr_t)oh->elems_ptr;
+    if (ntag == -5) {
+        const uint8_t *np = NULL;
+        uint32_t nlen = 0;
+        if (!aorta_str_load_ascii(ctx, (uint32_t)needle_val, &np, &nlen)) return AORTA_VAL_HOLE;
+        for (uint32_t i = (uint32_t)start; i < len; i++) {
+            uint64_t ev = elems[i];
+            if (ev == AORTA_VAL_HOLE) return AORTA_VAL_HOLE;
+            if (ev == needle_val) {
+                return is_includes ? AORTA_VAL_TRUE : (AORTA_TAG_INT32 | (uint64_t)i);
+            }
+            if (((int64_t)ev >> 48) == -5) {
+                const uint8_t *ep = NULL;
+                uint32_t elen = 0;
+                if (!aorta_str_load_ascii(ctx, (uint32_t)ev, &ep, &elen)) return AORTA_VAL_HOLE;
+                if (elen == nlen && (nlen == 0U || memcmp(ep, np, (size_t)nlen) == 0)) {
+                    return is_includes ? AORTA_VAL_TRUE : (AORTA_TAG_INT32 | (uint64_t)i);
+                }
+            }
+        }
+        return is_includes ? AORTA_VAL_FALSE : (AORTA_TAG_INT32 | (uint64_t)(uint32_t)-1);
+    }
+    if (ntag == -7) {
+        // int32 needle: check exact bit match, bail only if an element is f64 (might equal int32 e.g. 0.0 == -0.0)
+        for (uint32_t i = (uint32_t)start; i < len; i++) {
+            uint64_t ev = elems[i];
+            if (ev == needle_val) {
+                return is_includes ? AORTA_VAL_TRUE : (AORTA_TAG_INT32 | (uint64_t)i);
+            }
+            if (ev == AORTA_VAL_HOLE) return AORTA_VAL_HOLE;
+            int64_t etag = (int64_t)ev >> 48;
+            if (etag < -7 || etag > -2) return AORTA_VAL_HOLE;
+        }
+        return is_includes ? AORTA_VAL_FALSE : (AORTA_TAG_INT32 | (uint64_t)(uint32_t)-1);
+    }
+    // Special (undefined/null/bool), object, symbol: exact 64-bit equality (handle hole -> bail)
+    for (uint32_t i = (uint32_t)start; i < len; i++) {
+        uint64_t ev = elems[i];
+        if (ev == needle_val) {
+            return is_includes ? AORTA_VAL_TRUE : (AORTA_TAG_INT32 | (uint64_t)i);
+        }
+        if (ev == AORTA_VAL_HOLE) return AORTA_VAL_HOLE;
+    }
+    return is_includes ? AORTA_VAL_FALSE : (AORTA_TAG_INT32 | (uint64_t)(uint32_t)-1);
+}
+
+// Unified zero-bloat C-ABI fast NativeFn dispatcher for BaselineVal JIT (ARM64 + x86_64 SysV/Win64).
+// Eliminates ~250 instructions of duplicated per-callsite builtin code while supporting BOTH flat ASCII
+// AND flat UTF-16 strings (kills 315K charCodeAt yields in Acorn!), multi-arg Array.push, Array.pop/at/
+// indexOf/includes/isArray, String indexOf/includes/startsWith/endsWith/charAt, global isNaN/isFinite,
+// Number.isNaN/isFinite/isInteger, and Math.abs/sign/ceil/floor/trunc/sqrt/min/max/imul/clz32!
+// Returns boxed Val on hit, AORTA_VAL_HOLE on fallback (caller yields to Blood).
+static uint64_t aorta_jit_call_native_fast(
+    AortaBaselineCtxC *ctx,
+    uint64_t fn_id_and_argc,
+    uint64_t this_val,
+    const uint64_t *args
+) {
+    uint32_t fn_id = (uint32_t)(fn_id_and_argc & 0xFFFFFFFFULL);
+    uint32_t argc = (uint32_t)(fn_id_and_argc >> 32);
+    switch (fn_id) {
+    case 55: { // Object.prototype.hasOwnProperty
+        if (argc < 1U || ((int64_t)this_val >> 48) != -4 || ((int64_t)args[0] >> 48) != -5) return AORTA_VAL_HOLE;
+        uint32_t oid = (uint32_t)this_val;
+        if ((uint64_t)oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0 || ctx->mega_cache_ptr == 0) return AORTA_VAL_HOLE;
+        const AortaObjHotC *oh = &((const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid];
+        uint32_t kind = oh->kind_flags & 0xFFU;
+        if (kind == 4U || kind == AORTA_JIT_OBJ_KIND_STALE || kind == AORTA_JIT_OBJ_KIND_EXOTIC) return AORTA_VAL_HOLE;
+        uint32_t shape = oh->shape_id;
+        if (shape == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
+        uint32_t key_id = (uint32_t)args[0];
+        const AortaMegaEntryC *mega = (const AortaMegaEntryC *)(uintptr_t)ctx->mega_cache_ptr;
+        uint32_t idx = ((shape ^ key_id) * 0x9E3779B1U) >> 20;
+        const AortaMegaEntryC *me = &mega[idx];
+        if (me->shape_id == shape && me->key_id == key_id) {
+            uint32_t es = me->epoch_and_slot;
+            if ((es >> 18) == ctx->mega_epoch && (((es >> 12) & 0x3FU) <= 1U)) {
+                return AORTA_VAL_TRUE;
+            }
+        }
+        if ((oh->kind_flags & AORTA_OBJ_HOT_FLAG_FAST_PROTO) != 0U && !(kind == 1U && key_id == 1U)) {
+            uint32_t p = oh->proto;
+            uint32_t pidx = ((shape ^ key_id ^ (p * 0xC2B2AE35U)) * 0x9E3779B1U) >> 20;
+            const AortaMegaEntryC *pe = &mega[pidx];
+            if (pe->shape_id == shape && pe->key_id == key_id && pe->aux_id == p) {
+                uint32_t pes = pe->epoch_and_slot;
+                if ((pes >> 18) == ctx->mega_epoch) {
+                    uint32_t ptag = (pes >> 12) & 0x3FU;
+                    if (ptag == 36U || ptag == 37U || ptag == 41U) return AORTA_VAL_FALSE;
+                }
+            }
+        }
+        return AORTA_VAL_HOLE;
+    }
+    case 71: { // Function.prototype.call (zero-yield forwarding for hot NativeFns e.g. hasOwnProperty.call!)
+        if (((int64_t)this_val >> 48) != -4) return AORTA_VAL_HOLE;
+        uint32_t foid = (uint32_t)this_val;
+        if ((uint64_t)foid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
+        const AortaObjHotC *foh = &((const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[foid];
+        if ((foh->kind_flags & 0xFFU) != 3U) return AORTA_VAL_HOLE; // NativeFn only
+        uint32_t inner_id = foh->func_idx;
+        if (inner_id == 71U) return AORTA_VAL_HOLE; // prevent recursion
+        uint64_t inner_this = (argc >= 1U) ? args[0] : AORTA_VAL_UNDEFINED;
+        uint32_t inner_argc = (argc >= 1U) ? (argc - 1U) : 0U;
+        const uint64_t *inner_args = (argc >= 1U) ? (args + 1) : args;
+        return aorta_jit_call_native_fast(ctx, (uint64_t)inner_id | ((uint64_t)inner_argc << 32), inner_this, inner_args);
+    }
+    case 227: { // String.prototype.slice (0-len, 1-char ASCII, and full-string zero-alloc fast paths!)
+        if (((int64_t)this_val >> 48) != -5 || argc > 2U) return AORTA_VAL_HOLE;
+        uint32_t sid = (uint32_t)this_val;
+        if ((uint64_t)sid >= ctx->str_hot_len || ctx->str_hot_ptr == 0) return AORTA_VAL_HOLE;
+        const AortaStrHotC *sh = &((const AortaStrHotC *)(uintptr_t)ctx->str_hot_ptr)[sid];
+        if (sh->utf16_len == 0xFFFFFFFFU) return AORTA_VAL_HOLE;
+        int64_t len = (int64_t)sh->utf16_len;
+        int64_t from = 0;
+        if (argc >= 1U && args[0] != AORTA_VAL_UNDEFINED) {
+            if (((int64_t)args[0] >> 48) != -7) return AORTA_VAL_HOLE;
+            int32_t s = (int32_t)(uint32_t)args[0];
+            from = (s < 0) ? (len + (int64_t)s) : (int64_t)s;
+            if (from < 0) from = 0;
+            if (from > len) from = len;
+        }
+        int64_t to = len;
+        if (argc == 2U && args[1] != AORTA_VAL_UNDEFINED) {
+            if (((int64_t)args[1] >> 48) != -7) return AORTA_VAL_HOLE;
+            int32_t e = (int32_t)(uint32_t)args[1];
+            to = (e < 0) ? (len + (int64_t)e) : (int64_t)e;
+            if (to < 0) to = 0;
+            if (to > len) to = len;
+        }
+        if (from >= to) return AORTA_TAG_STRING; // STR_EMPTY
+        if (from == 0 && to == len) return this_val;
+        if (to - from == 1 && (sh->flags & 1U) != 0U && sh->bytes_ptr != 0 && ctx->ascii_chars_ptr != 0) {
+            uint8_t b = ((const uint8_t *)(uintptr_t)sh->bytes_ptr)[(uint32_t)from];
+            if (b < 128U) return ((const uint64_t *)(uintptr_t)ctx->ascii_chars_ptr)[b];
+        }
+        return AORTA_VAL_HOLE;
+    }
+    case 228: { // String.prototype.substring (0-len, 1-char ASCII, and full-string zero-alloc fast paths!)
+        if (((int64_t)this_val >> 48) != -5 || argc > 2U) return AORTA_VAL_HOLE;
+        uint32_t sid = (uint32_t)this_val;
+        if ((uint64_t)sid >= ctx->str_hot_len || ctx->str_hot_ptr == 0) return AORTA_VAL_HOLE;
+        const AortaStrHotC *sh = &((const AortaStrHotC *)(uintptr_t)ctx->str_hot_ptr)[sid];
+        if (sh->utf16_len == 0xFFFFFFFFU) return AORTA_VAL_HOLE;
+        int64_t len = (int64_t)sh->utf16_len;
+        int64_t s = 0;
+        if (argc >= 1U && args[0] != AORTA_VAL_UNDEFINED) {
+            if (((int64_t)args[0] >> 48) != -7) return AORTA_VAL_HOLE;
+            s = (int64_t)(int32_t)(uint32_t)args[0];
+            if (s < 0) s = 0;
+            if (s > len) s = len;
+        }
+        int64_t e = len;
+        if (argc == 2U && args[1] != AORTA_VAL_UNDEFINED) {
+            if (((int64_t)args[1] >> 48) != -7) return AORTA_VAL_HOLE;
+            e = (int64_t)(int32_t)(uint32_t)args[1];
+            if (e < 0) e = 0;
+            if (e > len) e = len;
+        }
+        int64_t from = (s < e) ? s : e;
+        int64_t to = (s < e) ? e : s;
+        if (from == to) return AORTA_TAG_STRING;
+        if (from == 0 && to == len) return this_val;
+        if (to - from == 1 && (sh->flags & 1U) != 0U && sh->bytes_ptr != 0 && ctx->ascii_chars_ptr != 0) {
+            uint8_t b = ((const uint8_t *)(uintptr_t)sh->bytes_ptr)[(uint32_t)from];
+            if (b < 128U) return ((const uint64_t *)(uintptr_t)ctx->ascii_chars_ptr)[b];
+        }
+        return AORTA_VAL_HOLE;
+    }
+    case 249: { // String.prototype.at
+        if (((int64_t)this_val >> 48) != -5) return AORTA_VAL_HOLE;
+        uint32_t sid = (uint32_t)this_val;
+        if ((uint64_t)sid >= ctx->str_hot_len || ctx->str_hot_ptr == 0) return AORTA_VAL_HOLE;
+        const AortaStrHotC *sh = &((const AortaStrHotC *)(uintptr_t)ctx->str_hot_ptr)[sid];
+        if ((sh->flags & 1U) == 0U || ctx->ascii_chars_ptr == 0) return AORTA_VAL_HOLE;
+        int32_t idx = 0;
+        if (argc >= 1U && args[0] != AORTA_VAL_UNDEFINED) {
+            if (((int64_t)args[0] >> 48) != -7) return AORTA_VAL_HOLE;
+            idx = (int32_t)(uint32_t)args[0];
+        }
+        int64_t k = (idx < 0) ? ((int64_t)sh->utf16_len + (int64_t)idx) : (int64_t)idx;
+        if (k < 0 || (uint64_t)k >= (uint64_t)sh->utf16_len) return AORTA_VAL_UNDEFINED;
+        if (sh->bytes_ptr == 0) return AORTA_VAL_HOLE;
+        uint8_t b = ((const uint8_t *)(uintptr_t)sh->bytes_ptr)[(uint32_t)k];
+        if (b < 128U) return ((const uint64_t *)(uintptr_t)ctx->ascii_chars_ptr)[b];
+        return AORTA_VAL_HOLE;
+    }
+    case 171: // Array.isArray
+    case 854: {
+        if (argc == 0U) return AORTA_VAL_FALSE;
+        uint64_t v = args[0];
+        if (((int64_t)v >> 48) != -4) return AORTA_VAL_FALSE;
+        uint32_t oid = (uint32_t)v;
+        if ((uint64_t)oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
+        uint32_t kind = ((const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid].kind_flags & 0xFFU;
+        if (kind == 1U) return AORTA_VAL_TRUE;
+        if (kind == 4U || kind == AORTA_JIT_OBJ_KIND_STALE) return AORTA_VAL_HOLE; // Proxy or Stale yields
+        return AORTA_VAL_FALSE;
+    }
+    case 225: // String.prototype.charCodeAt
+    case 226: // String.prototype.codePointAt
+    case 224: { // String.prototype.charAt
+        if (((int64_t)this_val >> 48) != -5) return AORTA_VAL_HOLE;
+        uint32_t sid = (uint32_t)this_val;
+        if ((uint64_t)sid >= ctx->str_hot_len || ctx->str_hot_ptr == 0) return AORTA_VAL_HOLE;
+        const AortaStrHotC *sh = &((const AortaStrHotC *)(uintptr_t)ctx->str_hot_ptr)[sid];
+        if ((sh->flags & 3U) == 0U) return AORTA_VAL_HOLE;
+        int32_t idx = 0;
+        if (argc >= 1U && args[0] != AORTA_VAL_UNDEFINED) {
+            if (((int64_t)args[0] >> 48) != -7) return AORTA_VAL_HOLE;
+            idx = (int32_t)(uint32_t)args[0];
+        }
+        if (idx < 0 || (uint32_t)idx >= sh->utf16_len) {
+            if (fn_id == 225U) return AORTA_CANON_NAN;
+            if (fn_id == 226U) return AORTA_VAL_UNDEFINED;
+            return AORTA_TAG_STRING; // STR_EMPTY == 0
+        }
+        if (sh->bytes_ptr == 0) return AORTA_VAL_HOLE;
+        uint32_t cu = 0;
+        if ((sh->flags & 1U) != 0U) {
+            cu = ((const uint8_t *)(uintptr_t)sh->bytes_ptr)[(uint32_t)idx];
+        } else {
+            const uint16_t *u16 = (const uint16_t *)(uintptr_t)sh->bytes_ptr;
+            cu = u16[(uint32_t)idx];
+            if (fn_id == 226U && cu >= 0xD800U && cu <= 0xDBFFU && (uint32_t)idx + 1U < sh->utf16_len) {
+                uint32_t lo = u16[(uint32_t)idx + 1U];
+                if (lo >= 0xDC00U && lo <= 0xDFFFU) {
+                    cu = 0x10000U + (((cu - 0xD800U) << 10) | (lo - 0xDC00U));
+                }
+            }
+        }
+        if (fn_id == 224U) {
+            if (cu < 128U && ctx->ascii_chars_ptr != 0) {
+                return ((const uint64_t *)(uintptr_t)ctx->ascii_chars_ptr)[cu];
+            }
+            return AORTA_VAL_HOLE;
+        }
+        return AORTA_TAG_INT32 | (uint64_t)cu;
+    }
+    case 230: // String.prototype.indexOf
+    case 232: // String.prototype.includes
+    case 233: // String.prototype.startsWith
+    case 234: { // String.prototype.endsWith
+        if (argc < 1U || argc > 2U) return AORTA_VAL_HOLE;
+        if (((int64_t)this_val >> 48) != -5 || ((int64_t)args[0] >> 48) != -5) return AORTA_VAL_HOLE;
+        int has_pos = (argc == 2U && args[1] != AORTA_VAL_UNDEFINED) ? 1 : 0;
+        int32_t pos = 0;
+        if (has_pos) {
+            if (((int64_t)args[1] >> 48) != -7) return AORTA_VAL_HOLE;
+            pos = (int32_t)(uint32_t)args[1];
+        }
+        if (fn_id == 230U) return aorta_jit_str_index_of(ctx, (uint32_t)this_val, (uint32_t)args[0], pos);
+        if (fn_id == 232U) return aorta_jit_str_includes(ctx, (uint32_t)this_val, (uint32_t)args[0], pos);
+        if (fn_id == 233U) return aorta_jit_str_starts_with(ctx, (uint32_t)this_val, (uint32_t)args[0], pos);
+        return aorta_jit_str_ends_with(ctx, (uint32_t)this_val, (uint32_t)args[0], has_pos, pos);
+    }
+    case 175: { // Array.prototype.pop
+        if (((int64_t)this_val >> 48) != -4) return AORTA_VAL_HOLE;
+        uint32_t oid = (uint32_t)this_val;
+        if ((uint64_t)oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
+        AortaObjHotC *oh = &((AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid];
+        uint32_t kf = oh->kind_flags;
+        if (oh->shape_id != 0U || (kf & 0x3FFU) != 0x301U) return AORTA_VAL_HOLE;
+        uint32_t len = oh->array_len;
+        if (len != oh->elems_len) return AORTA_VAL_HOLE;
+        if (len == 0U) return AORTA_VAL_UNDEFINED;
+        if (oh->elems_ptr == 0) return AORTA_VAL_HOLE;
+        uint64_t v = ((const uint64_t *)(uintptr_t)oh->elems_ptr)[len - 1U];
+        if (v == AORTA_VAL_HOLE) return AORTA_VAL_HOLE;
+        if ((kf & 0x400U) == 0U) {
+            if (ctx->mutated_arrs_len >= ctx->mutated_arrs_cap || ctx->mutated_arrs_ptr == 0) return AORTA_VAL_HOLE;
+            ((uint32_t *)(uintptr_t)ctx->mutated_arrs_ptr)[ctx->mutated_arrs_len++] = oid;
+            oh->kind_flags = kf | 0x400U;
+        }
+        oh->array_len = len - 1U;
+        oh->elems_len = len - 1U;
+        return v;
+    }
+    case 174: { // Array.prototype.push (any argc >= 0, in-cap fast path!)
+        if (((int64_t)this_val >> 48) != -4) return AORTA_VAL_HOLE;
+        if ((ctx->arr_elem_clean & 1U) == 0U) return AORTA_VAL_HOLE;
+        uint32_t oid = (uint32_t)this_val;
+        if ((uint64_t)oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
+        AortaObjHotC *oh = &((AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid];
+        uint32_t kf = oh->kind_flags;
+        if (oh->shape_id != 0U || (kf & 0x3FFU) != 0x301U || oh->proto != ctx->array_proto_oid) return AORTA_VAL_HOLE;
+        uint32_t len = oh->array_len;
+        if (len != oh->elems_len) return AORTA_VAL_HOLE;
+        if (argc == 0U) return AORTA_TAG_INT32 | (uint64_t)len;
+        uint64_t new_len = (uint64_t)len + (uint64_t)argc;
+        if (new_len > (uint64_t)oh->elems_cap || new_len > 0x7FFFFFFFULL || oh->elems_ptr == 0) return AORTA_VAL_HOLE;
+        if ((kf & 0x400U) == 0U) {
+            if (ctx->mutated_arrs_len >= ctx->mutated_arrs_cap || ctx->mutated_arrs_ptr == 0) return AORTA_VAL_HOLE;
+            ((uint32_t *)(uintptr_t)ctx->mutated_arrs_ptr)[ctx->mutated_arrs_len++] = oid;
+            oh->kind_flags = kf | 0x400U;
+        }
+        uint64_t *elems = (uint64_t *)(uintptr_t)oh->elems_ptr;
+        for (uint32_t i = 0; i < argc; i++) {
+            elems[len + i] = args[i];
+        }
+        oh->array_len = (uint32_t)new_len;
+        oh->elems_len = (uint32_t)new_len;
+        return AORTA_TAG_INT32 | new_len;
+    }
+    case 184: // Array.prototype.indexOf
+    case 186: { // Array.prototype.includes
+        if (((int64_t)this_val >> 48) != -4 || argc > 2U) return AORTA_VAL_HOLE;
+        uint64_t needle = (argc >= 1U) ? args[0] : AORTA_VAL_UNDEFINED;
+        int32_t from = 0;
+        if (argc == 2U && args[1] != AORTA_VAL_UNDEFINED) {
+            if (((int64_t)args[1] >> 48) != -7) return AORTA_VAL_HOLE;
+            from = (int32_t)(uint32_t)args[1];
+        }
+        int64_t fam = (int64_t)((uint64_t)(uint32_t)from | ((fn_id == 186U) ? (1ULL << 32) : 0ULL));
+        return aorta_jit_arr_index_of(ctx, (uint32_t)this_val, needle, fam);
+    }
+    case 200: { // Array.prototype.at
+        if (((int64_t)this_val >> 48) != -4) return AORTA_VAL_HOLE;
+        uint32_t oid = (uint32_t)this_val;
+        if ((uint64_t)oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
+        const AortaObjHotC *oh = &((const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid];
+        if (oh->shape_id != 0U || (oh->kind_flags & 0xFFU) != 1U) return AORTA_VAL_HOLE;
+        uint32_t len = oh->array_len;
+        if (len != oh->elems_len) return AORTA_VAL_HOLE;
+        int32_t idx = 0;
+        if (argc >= 1U && args[0] != AORTA_VAL_UNDEFINED) {
+            if (((int64_t)args[0] >> 48) != -7) return AORTA_VAL_HOLE;
+            idx = (int32_t)(uint32_t)args[0];
+        }
+        int64_t k = (idx < 0) ? ((int64_t)len + (int64_t)idx) : (int64_t)idx;
+        if (k < 0 || (uint64_t)k >= (uint64_t)len) return AORTA_VAL_UNDEFINED;
+        if (oh->elems_ptr == 0) return AORTA_VAL_HOLE;
+        return ((const uint64_t *)(uintptr_t)oh->elems_ptr)[(uint32_t)k]; // HOLE triggers yield
+    }
+    case 3:  // global isNaN
+    case 86: { // Number.isNaN
+        if (argc == 0U) return (fn_id == 3U) ? AORTA_VAL_TRUE : AORTA_VAL_FALSE;
+        uint64_t v = args[0];
+        int64_t tag = (int64_t)v >> 48;
+        if (tag == -7) return AORTA_VAL_FALSE;
+        if (tag < -7 || tag > -2) {
+            double d = 0.0;
+            memcpy(&d, &v, sizeof(d));
+            return isnan(d) ? AORTA_VAL_TRUE : AORTA_VAL_FALSE;
+        }
+        if (fn_id == 86U) return AORTA_VAL_FALSE;
+        if (v == AORTA_VAL_UNDEFINED) return AORTA_VAL_TRUE;
+        if (v == AORTA_VAL_NULL || v == AORTA_VAL_FALSE || v == AORTA_VAL_TRUE) return AORTA_VAL_FALSE;
+        return AORTA_VAL_HOLE;
+    }
+    case 4:  // global isFinite
+    case 87: { // Number.isFinite
+        if (argc == 0U) return AORTA_VAL_FALSE;
+        uint64_t v = args[0];
+        int64_t tag = (int64_t)v >> 48;
+        if (tag == -7) return AORTA_VAL_TRUE;
+        if (tag < -7 || tag > -2) {
+            double d = 0.0;
+            memcpy(&d, &v, sizeof(d));
+            return isfinite(d) ? AORTA_VAL_TRUE : AORTA_VAL_FALSE;
+        }
+        if (fn_id == 87U) return AORTA_VAL_FALSE;
+        return AORTA_VAL_HOLE;
+    }
+    case 88: { // Number.isInteger
+        if (argc == 0U) return AORTA_VAL_FALSE;
+        uint64_t v = args[0];
+        int64_t tag = (int64_t)v >> 48;
+        if (tag == -7) return AORTA_VAL_TRUE;
+        if (tag >= -6 && tag <= -2) return AORTA_VAL_FALSE;
+        double d = 0.0;
+        memcpy(&d, &v, sizeof(d));
+        return (isfinite(d) && trunc(d) == d) ? AORTA_VAL_TRUE : AORTA_VAL_FALSE;
+    }
+    case 130: { // Math.abs
+        if (argc == 0U) return AORTA_CANON_NAN;
+        double d = 0.0;
+        if (!aorta_val_as_num(args[0], &d)) return AORTA_VAL_HOLE;
+        return aorta_box_f64(fabs(d));
+    }
+    case 135: { // Math.sign
+        if (argc == 0U) return AORTA_CANON_NAN;
+        uint64_t v = args[0];
+        if (((int64_t)v >> 48) == -7) {
+            int32_t iv = (int32_t)(uint32_t)v;
+            int32_t s = (iv > 0) ? 1 : (iv < 0 ? -1 : 0);
+            return AORTA_TAG_INT32 | (uint64_t)(uint32_t)s;
+        }
+        double d = 0.0;
+        if (!aorta_val_as_num(v, &d)) return AORTA_VAL_HOLE;
+        if (isnan(d)) return AORTA_CANON_NAN;
+        if (d == 0.0) return v; // preserves -0.0
+        return AORTA_TAG_INT32 | (uint64_t)(uint32_t)(d > 0.0 ? 1 : -1);
+    }
+    case 131: // Math.ceil
+    case 132: // Math.floor
+    case 134: // Math.trunc
+    case 136: { // Math.sqrt
+        if (argc == 0U) return AORTA_CANON_NAN;
+        double d = 0.0;
+        if (!aorta_val_as_num(args[0], &d)) return AORTA_VAL_HOLE;
+        double r = (fn_id == 131U) ? ceil(d) : (fn_id == 132U) ? floor(d) : (fn_id == 134U) ? trunc(d) : sqrt(d);
+        return aorta_box_f64(r);
+    }
+    case 159: // Math.min
+    case 160: { // Math.max
+        if (argc != 2U) return AORTA_VAL_HOLE;
+        if (((int64_t)args[0] >> 48) == -7 && ((int64_t)args[1] >> 48) == -7) {
+            int32_t a = (int32_t)(uint32_t)args[0];
+            int32_t b = (int32_t)(uint32_t)args[1];
+            int32_t r = (fn_id == 159U) ? (a < b ? a : b) : (a > b ? a : b);
+            return AORTA_TAG_INT32 | (uint64_t)(uint32_t)r;
+        }
+        return AORTA_VAL_HOLE;
+    }
+    case 161: { // Math.imul
+        if (argc == 0U) return AORTA_TAG_INT32;
+        if (argc == 1U) {
+            int64_t t0 = (int64_t)args[0] >> 48;
+            if (t0 == -7 || t0 < -7 || t0 > -2 || (t0 == -6 && args[0] != AORTA_VAL_HOLE)) {
+                return AORTA_TAG_INT32;
+            }
+            return AORTA_VAL_HOLE;
+        }
+        if (((int64_t)args[0] >> 48) != -7 || ((int64_t)args[1] >> 48) != -7) return AORTA_VAL_HOLE;
+        uint32_t p = (uint32_t)args[0] * (uint32_t)args[1];
+        return AORTA_TAG_INT32 | (uint64_t)p;
+    }
+    case 162: { // Math.clz32
+        if (argc == 0U) return AORTA_TAG_INT32 | 32ULL;
+        if (((int64_t)args[0] >> 48) != -7) return AORTA_VAL_HOLE;
+        uint32_t u = (uint32_t)args[0];
+        uint32_t r = 0;
+        if (u == 0U) {
+            r = 32U;
+        } else {
+            while ((u & 0x80000000U) == 0U) { u <<= 1; r++; }
+        }
+        return AORTA_TAG_INT32 | (uint64_t)r;
+    }
+    default:
+        return AORTA_VAL_HOLE;
+    }
+}
+
+// Zero-yield C-ABI `OP_INSTANCEOF` fast path (kills 360K `result instanceof Promise` yields in Zod!).
+// Returns AORTA_VAL_TRUE / AORTA_VAL_FALSE on hit, AORTA_VAL_HOLE on slow fallback.
+static uint64_t aorta_jit_instanceof(
+    const AortaBaselineCtxC *ctx,
+    uint64_t lhs_val,
+    uint64_t rhs_val,
+    uint64_t unused
+) {
+    (void)unused;
+    if ((ctx->arr_elem_clean & 2U) != 0U) return AORTA_VAL_HOLE; // custom @@hasInstance exists
+    if (((int64_t)rhs_val >> 48) != -4) return AORTA_VAL_HOLE;
+    uint32_t roid = (uint32_t)rhs_val;
+    if ((uint64_t)roid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
+    const AortaObjHotC *objs = (const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr;
+    const AortaObjHotC *roh = &objs[roid];
+    uint32_t rkind = roh->kind_flags & 0xFFU;
+    if (rkind != 2U && rkind != 3U) return AORTA_VAL_HOLE; // Function or NativeFn only
+    // Verify rhs inherits from Function.prototype (handles subclass constructors, catches null-proto fns)
+    uint32_t fn_proto = ctx->function_proto_oid;
+    uint32_t rp = roh->proto;
+    int inherits_fn = 0;
+    for (int hop = 0; hop < 8 && rp != AORTA_NO_OBJ; hop++) {
+        if (rp == fn_proto) { inherits_fn = 1; break; }
+        if ((uint64_t)rp >= ctx->obj_hot_len) return AORTA_VAL_HOLE;
+        uint32_t rpk = objs[rp].kind_flags & 0xFFU;
+        if (rpk == 4U || rpk == AORTA_JIT_OBJ_KIND_STALE) return AORTA_VAL_HOLE; // Proxy or Stale
+        rp = objs[rp].proto;
+    }
+    if (!inherits_fn) return AORTA_VAL_HOLE;
+    // OrdinaryHasInstance: primitive lhs is ALWAYS false!
+    if (((int64_t)lhs_val >> 48) != -4) return AORTA_VAL_FALSE;
+    // Look up rhs.prototype via 64KB mega_cache (STR_PROTOTYPE == 2)
+    if (ctx->mega_cache_ptr == 0) return AORTA_VAL_HOLE;
+    uint32_t rshape = roh->shape_id;
+    if (rshape == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
+    uint32_t midx = ((rshape ^ 2U) * 0x9E3779B1U) >> 20;
+    const AortaMegaEntryC *me = &((const AortaMegaEntryC *)(uintptr_t)ctx->mega_cache_ptr)[midx];
+    if (me->shape_id != rshape || me->key_id != 2U) return AORTA_VAL_HOLE;
+    uint32_t es = me->epoch_and_slot;
+    if ((es >> 18) != ctx->mega_epoch || (((es >> 12) & 0x3FU) > 1U)) return AORTA_VAL_HOLE;
+    uint32_t slot = es & 0x0FFFU;
+    if (slot >= roh->slots_len || roh->slots_ptr == 0) return AORTA_VAL_HOLE;
+    uint64_t tproto_val = ((const uint64_t *)(uintptr_t)roh->slots_ptr)[slot];
+    if (((int64_t)tproto_val >> 48) != -4) return AORTA_VAL_HOLE;
+    uint32_t target_proto = (uint32_t)tproto_val;
+    uint32_t loid = (uint32_t)lhs_val;
+    if ((uint64_t)loid >= ctx->obj_hot_len) return AORTA_VAL_HOLE;
+    uint32_t lk = objs[loid].kind_flags & 0xFFU;
+    if (lk == 4U || lk == AORTA_JIT_OBJ_KIND_STALE) return AORTA_VAL_HOLE; // Proxy or Stale lhs
+    uint32_t cur = objs[loid].proto;
+    for (int hop = 0; hop < 32 && cur != AORTA_NO_OBJ; hop++) {
+        if (cur == target_proto) return AORTA_VAL_TRUE;
+        if ((uint64_t)cur >= ctx->obj_hot_len) return AORTA_VAL_HOLE;
+        uint32_t ck = objs[cur].kind_flags & 0xFFU;
+        if (ck == 4U || ck == AORTA_JIT_OBJ_KIND_STALE) return AORTA_VAL_HOLE;
+        cur = objs[cur].proto;
+    }
+    return (cur == AORTA_NO_OBJ) ? AORTA_VAL_FALSE : AORTA_VAL_HOLE;
+}
+
+static inline uint64_t aorta_val_typeof_c(const AortaBaselineCtxC *ctx, uint64_t v) {
+    int64_t tag = (int64_t)v >> 48;
+    if (tag == -7 || tag < -7 || tag > -2) return ctx->typeof_num;
+    if (tag == -6) {
+        uint32_t lo = (uint32_t)v;
+        if (lo == 0U) return ctx->typeof_undef;
+        if (lo == 1U) return ctx->typeof_obj;
+        if (lo == 4U) return AORTA_VAL_HOLE;
+        return ctx->typeof_bool;
+    }
+    if (tag == -5) return ctx->typeof_str;
+    if (tag == -3) return ctx->typeof_sym;
+    if (tag == -2) return ctx->typeof_bigint;
+    // tag == -4: object
+    uint32_t oid = (uint32_t)v;
+    if ((uint64_t)oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
+    uint32_t kind = ((const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid].kind_flags & 0xFFU;
+    if (kind == 4U || kind == AORTA_JIT_OBJ_KIND_STALE) return AORTA_VAL_HOLE;
+    if (kind == 2U || kind == 3U || kind == 6U) return ctx->typeof_fn;
+    return ctx->typeof_obj;
+}
+
+// Zero-yield C-ABI `OP_TYPEOF_GLOBAL` fast path via `mega_cache` (tags 38/39/40).
+// Kills 312K `typeof <global>` yields in Zod!
+static uint64_t aorta_jit_typeof_global(
+    const AortaBaselineCtxC *ctx,
+    uint32_t str_id,
+    uint64_t unused1,
+    uint64_t unused2
+) {
+    (void)unused1;
+    (void)unused2;
+    if (ctx->mega_cache_ptr == 0) return AORTA_VAL_HOLE;
+    uint32_t gshape = ctx->global_obj_shape;
+    uint32_t idx = ((gshape ^ str_id ^ 0x517CC1B7U) * 0x9E3779B1U) >> 20;
+    const AortaMegaEntryC *me = &((const AortaMegaEntryC *)(uintptr_t)ctx->mega_cache_ptr)[idx];
+    if (me->shape_id != gshape || me->key_id != str_id || me->aux_id != ctx->global_lex_epoch) {
+        return AORTA_VAL_HOLE;
+    }
+    uint32_t es = me->epoch_and_slot;
+    if ((es >> 18) != ctx->mega_epoch) return AORTA_VAL_HOLE;
+    uint32_t tag = (es >> 12) & 0x3FU;
+    if (tag == 38U) { // MEGA_TAG_GLOBAL_UNDEF
+        return ctx->typeof_undef;
+    }
+    uint32_t slot = es & 0x0FFFU;
+    if (tag == 39U) { // MEGA_TAG_GLOBAL_OBJ
+        if (slot >= ctx->global_slots_len || ctx->global_slots_ptr == 0) return AORTA_VAL_HOLE;
+        uint64_t v = ((const uint64_t *)(uintptr_t)ctx->global_slots_ptr)[slot];
+        return aorta_val_typeof_c(ctx, v);
+    }
+    if (tag == 40U) { // MEGA_TAG_GLOBAL_LEX
+        if (slot >= ctx->global_lex_len || ctx->global_lex_ptr == 0) return AORTA_VAL_HOLE;
+        uint64_t v = ((const uint64_t *)(uintptr_t)ctx->global_lex_ptr)[slot];
+        if (v == AORTA_VAL_HOLE) return AORTA_VAL_HOLE; // TDZ ReferenceError yields
+        return aorta_val_typeof_c(ctx, v);
+    }
+    return AORTA_VAL_HOLE;
+}
+
+// Zero-yield C-ABI fused `for-of` dense ArrayIterator.next (fn_id == 362)!
+// Kills 672K yields in Zod, 467K in Prettier, 333K in TS with ZERO {value, done} allocations!
+// Returns element Val on hit, AORTA_VAL_ITER_DONE when exhausted, or AORTA_VAL_HOLE on slow fallback.
+static uint64_t aorta_jit_arr_iter_next(
+    AortaBaselineCtxC *ctx,
+    uint64_t iter_val,
+    uint64_t callee_val,
+    uint64_t unused
+) {
+    (void)unused;
+    if ((ctx->arr_elem_clean & 1U) == 0U || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
+    if (((int64_t)iter_val >> 48) != -4 || ((int64_t)callee_val >> 48) != -4) return AORTA_VAL_HOLE;
+    uint32_t ioid = (uint32_t)iter_val;
+    uint32_t coid = (uint32_t)callee_val;
+    if ((uint64_t)ioid >= ctx->obj_hot_len || (uint64_t)coid >= ctx->obj_hot_len) return AORTA_VAL_HOLE;
+    AortaObjHotC *objs = (AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr;
+    const AortaObjHotC *coh = &objs[coid];
+    if ((coh->kind_flags & 0xFFU) != 3U || coh->func_idx != 362U) return AORTA_VAL_HOLE;
+    AortaObjHotC *ioh = &objs[ioid];
+    if (ioh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE || (ioh->kind_flags & 0xFFU) != 0U) return AORTA_VAL_HOLE;
+    if ((ioh->pad1 >> 32) != 1ULL) return AORTA_VAL_HOLE;
+    uint32_t idx = (uint32_t)ioh->pad1;
+    if (idx == 0xFFFFFFFFU) return AORTA_VAL_ITER_DONE;
+    uint32_t aoid = ioh->pad0_hi;
+    if ((uint64_t)aoid >= ctx->obj_hot_len) return AORTA_VAL_HOLE;
+    const AortaObjHotC *aoh = &objs[aoid];
+    if (aoh->shape_id != 0U || (aoh->kind_flags & 0xFFU) != 1U || aoh->proto != ctx->array_proto_oid) {
+        return AORTA_VAL_HOLE;
+    }
+    uint32_t ikf = ioh->kind_flags;
+    if ((ikf & 0x2000U) == 0U) {
+        if (ctx->mutated_arrs_len >= ctx->mutated_arrs_cap || ctx->mutated_arrs_ptr == 0) return AORTA_VAL_HOLE;
+        ((uint32_t *)(uintptr_t)ctx->mutated_arrs_ptr)[ctx->mutated_arrs_len++] = ioid | 0x80000000U;
+        ioh->kind_flags = ikf | 0x2000U;
+    }
+    if (idx >= aoh->array_len) {
+        ioh->pad1 = 0x1FFFFFFFFULL; // .Done
+        return AORTA_VAL_ITER_DONE;
+    }
+    if (idx >= aoh->elems_len || aoh->elems_ptr == 0) return AORTA_VAL_HOLE;
+    uint64_t ev = ((const uint64_t *)(uintptr_t)aoh->elems_ptr)[idx];
+    if (ev == AORTA_VAL_HOLE) return AORTA_VAL_HOLE;
+    ioh->pad1 = 0x100000000ULL | (uint64_t)(idx + 1U);
+    return ev;
+}
+
+uint64_t aorta_jit_helper_addr(uint32_t tag) {
+    switch (tag) {
+        case 1: return (uint64_t)(uintptr_t)&aorta_jit_mega_set_trans;
+        case 2: return (uint64_t)(uintptr_t)&aorta_jit_call_native_fast;
+        case 3: return (uint64_t)(uintptr_t)&aorta_jit_mega_get_elem;
+        case 4: return (uint64_t)(uintptr_t)&aorta_jit_instanceof;
+        case 5: return (uint64_t)(uintptr_t)&aorta_jit_typeof_global;
+        case 6: return (uint64_t)(uintptr_t)&aorta_jit_arr_iter_next;
+        default: return 0;
+    }
 }
