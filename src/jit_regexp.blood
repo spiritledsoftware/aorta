@@ -23,16 +23,17 @@ namespace aorta.jit
 // ============================================================================
 
 pub const RE_JIT_WARMUP: u32 = 8
-pub const RE_JIT_MAX_OPS: u64 = 256
+pub const RE_JIT_MAX_OPS: u64 = 768
 pub const RE_JIT_MAX_CAPTURES: u32 = 16
-pub const RE_JIT_MAX_LOOPS: u32 = 8
-pub const RE_JIT_BT_MAX_FRAMES: u32 = 64
-pub const RE_JIT_TRAIL_MAX_ENTRIES: u32 = 88
+pub const RE_JIT_MAX_LOOPS: u32 = 16
+pub const RE_JIT_BT_MAX_FRAMES: u32 = 96
+pub const RE_JIT_TRAIL_MAX_ENTRIES: u32 = 128
 pub const RE_JIT_BT_BUDGET: u32 = 16_384
 pub const RE_JIT_MAX_INPUT_LEN: u64 = 0x7FFF_FFFEu64
 pub const RE_JIT_MAX_ANCHORED_WORDS: u64 = 64
 pub const RE_JIT_MAX_ANCHORED_WORD_LEN: u32 = 64
-pub const RE_JIT_MAX_SIMPLE_ASSERT_OPS: u32 = 16
+pub const RE_JIT_MAX_SIMPLE_ASSERT_OPS: u32 = 48
+pub const RE_JIT_MAX_SIMPLE_ASSERT_BRANCHES: u32 = 12
 pub const RE_JIT_MAX_LIT_SEQ_LEN: u32 = 256
 pub const RE_JIT_MAX_TOTAL_LIT_BYTES: u64 = 1024
 
@@ -76,8 +77,8 @@ priv fn re_align_up_u32(v: u32, align: u32) -> u32 {
 
 /// Frame layout & eligibility summary shared between ARM64 and x86_64 emitters.
 /// Worst-case raw frame size:
-///   8 (assert_pos) + 192 (48 i32 state slots) + 704 (88 * 8B trail) + 1024 (64 * 16B bt)
-///   = 1928 B (ARM64 aligned = 1936 B; Win64 total incl. 8B scratch + 64B callee-saves = 2008 B <= 2 KB).
+///   8 (assert_pos) + 256 (64 i32 state slots: 32 cap + 32 loop) + 1024 (128 * 8B trail) + 1536 (96 * 16B bt)
+///   = 2824 B (ARM64 aligned = 2832 B <= 4095; Win64 total incl. 8B scratch + 64B callee-saves = 2904 B <= 3 KB).
 @derive(Copy, Eq)
 pub struct ReJitPlan {
     pub eligible: bool
@@ -115,6 +116,212 @@ priv fn re_jit_plan_ineligible() -> ReJitPlan {
     }
 }
 
+/// Builds V8/JSC's 16-byte nibble lookup table `(tbl_lo, tbl_hi)` from a 128-bit ASCII bitmask.
+/// For any ASCII byte `c` (`0..127`):
+///   `row = table[c & 0x0F]`, `bit = 1 << ((c >> 4) & 0x07)` -> `(row & bit) != 0` iff `c` is in mask.
+@overflow(wrap)
+pub fn re_jit_build_nibble_table(lo: u64, hi: u64) -> (u64, u64) {
+    let tbl: [u8; 16] = [0u8; 16]
+    for c in 0..128u64 {
+        let hit = if c < 64 { ((lo >> c) & 1) != 0 } else { ((hi >> (c - 64)) & 1) != 0 }
+        if hit {
+            let low_nib: u64 = c & 0x0F
+            let high_nib: u64 = (c >> 4) & 0x07
+            tbl[low_nib] = tbl[low_nib] | (1u8 << high_nib.to_u8())
+        }
+    }
+    let tlo: u64 = 0
+    let thi: u64 = 0
+    for i in 0..8u64 {
+        tlo |= tbl[i].to_u64() << (i * 8)
+        thi |= tbl[i + 8].to_u64() << (i * 8)
+    }
+    (tlo, thi)
+}
+
+/// If `(lo, hi)` represents exactly 1 ASCII byte `c`, returns `c`; else `-1`.
+@overflow(wrap)
+pub fn re_jit_mask_single_byte(lo: u64, hi: u64) -> i32 {
+    let found: i32 = -1
+    for c in 0..128u64 {
+        let hit = if c < 64 { ((lo >> c) & 1) != 0 } else { ((hi >> (c - 64)) & 1) != 0 }
+        if hit {
+            if found >= 0 { return -1 }
+            found = c.to_i32()
+        }
+    }
+    found
+}
+
+/// Pure baseline SSE2 16-byte scan plan for a 128-bit ASCII bitmask `(lo, hi)`.
+/// Strictly fits within `XMM0..XMM3` (4 constant regs), leaving `XMM4..XMM5` for scratch!
+/// `kind`:
+///   0 = scalar fallback
+///   1 = exact 1..=4 bytes in `b0..b3` (`n_bytes`, optional `negated`)
+///   2 = exact 1 range `[r0_lo..r0_hi]` + `0..=2` extra bytes `b0, b1` (`n_bytes`, optional `negated`)
+///   3 = exact 2 ranges `[r0_lo..r0_hi]` | `[r1_lo..r1_hi]` (optional `negated`)
+///   4 = exact case-folded `[A-Za-z]` (`(c | 0x20)` in `['a'..'z']`) + `0..=1` extra byte `b0` (optional `negated`)
+///   5 = non-exact bounding-range prefilter `[r0_lo..r0_hi]` (skips bytes outside bounding box at 16 B/iter)
+@derive(Copy, Eq)
+pub struct Sse2MaskPlan {
+    pub kind: u8
+    pub negated: bool
+    pub n_bytes: u8
+    pub b0: u8
+    pub b1: u8
+    pub b2: u8
+    pub b3: u8
+    pub r0_lo: u8
+    pub r0_hi: u8
+    pub r1_lo: u8
+    pub r1_hi: u8
+}
+
+priv fn sse2_mask_plan_none() -> Sse2MaskPlan {
+    Sse2MaskPlan { kind: 0, negated: false, n_bytes: 0, b0: 0, b1: 0, b2: 0, b3: 0, r0_lo: 0, r0_hi: 0, r1_lo: 0, r1_hi: 0 }
+}
+
+@overflow(wrap)
+priv fn sse2_try_exact_plan(lo: u64, hi: u64, negated: bool) -> Sse2MaskPlan {
+    let run_lo: [u8; 16] = [0u8; 16]
+    let run_hi: [u8; 16] = [0u8; 16]
+    let n_runs: u32 = 0
+    let total_bits: u32 = 0
+    let c: u64 = 0
+    while c < 128 {
+        let hit = if c < 64 { ((lo >> c) & 1) != 0 } else { ((hi >> (c - 64)) & 1) != 0 }
+        if hit {
+            let start = c
+            while c < 128 {
+                let h2 = if c < 64 { ((lo >> c) & 1) != 0 } else { ((hi >> (c - 64)) & 1) != 0 }
+                if !h2 { break }
+                total_bits += 1
+                c += 1
+            }
+            if n_runs < 16 {
+                run_lo[n_runs.to_u64()] = start.to_u8()
+                run_hi[n_runs.to_u64()] = (c - 1).to_u8()
+            }
+            n_runs += 1
+        } else {
+            c += 1
+        }
+    }
+    if total_bits == 0 || total_bits == 128 {
+        return sse2_mask_plan_none()
+    }
+    // Kind 1: 1..=4 exact bytes
+    if total_bits <= 4 {
+        let bs: [u8; 4] = [0u8; 4]
+        let bi: u64 = 0
+        for ch in 0..128u64 {
+            let hit = if ch < 64 { ((lo >> ch) & 1) != 0 } else { ((hi >> (ch - 64)) & 1) != 0 }
+            if hit && bi < 4 {
+                bs[bi] = ch.to_u8()
+                bi += 1
+            }
+        }
+        return Sse2MaskPlan {
+            kind: 1, negated, n_bytes: bi.to_u8(),
+            b0: bs[0], b1: bs[1], b2: bs[2], b3: bs[3],
+            r0_lo: 0, r0_hi: 0, r1_lo: 0, r1_hi: 0,
+        }
+    }
+    // Kind 2: 1 range (len >= 2) + 0..=2 singleton bytes
+    if n_runs <= 3 {
+        let range_cnt: u32 = 0
+        let r0l: u8 = 0
+        let r0h: u8 = 0
+        let extra: [u8; 2] = [0u8; 2]
+        let n_extra: u32 = 0
+        for ri in 0..n_runs.to_u64() {
+            if run_lo[ri] == run_hi[ri] {
+                if n_extra < 2 { extra[n_extra.to_u64()] = run_lo[ri] }
+                n_extra += 1
+            } else {
+                r0l = run_lo[ri]
+                r0h = run_hi[ri]
+                range_cnt += 1
+            }
+        }
+        if range_cnt == 1 && n_extra <= 2 && (r0h - r0l) <= 126 {
+            return Sse2MaskPlan {
+                kind: 2, negated, n_bytes: n_extra.to_u8(),
+                b0: extra[0], b1: extra[1], b2: 0, b3: 0,
+                r0_lo: r0l, r0_hi: r0h, r1_lo: 0, r1_hi: 0,
+            }
+        }
+    }
+    // Kind 3: 2 ranges (each width <= 126)
+    if n_runs == 2 && (run_hi[0] - run_lo[0]) <= 126 && (run_hi[1] - run_lo[1]) <= 126 {
+        return Sse2MaskPlan {
+            kind: 3, negated, n_bytes: 0,
+            b0: 0, b1: 0, b2: 0, b3: 0,
+            r0_lo: run_lo[0], r0_hi: run_hi[0], r1_lo: run_lo[1], r1_hi: run_hi[1],
+        }
+    }
+    // Kind 4: `[A-Za-z]` + 0..=1 extra byte (e.g. `[A-Za-z_]`)
+    let alpha_hi: u64 = 0x07FF_FFFE_07FF_FFFEu64
+    if (hi & alpha_hi) == alpha_hi {
+        let rem_lo: u64 = lo
+        let rem_hi: u64 = hi ^ alpha_hi
+        if rem_lo == 0 && rem_hi == 0 {
+            return Sse2MaskPlan {
+                kind: 4, negated, n_bytes: 0,
+                b0: 0, b1: 0, b2: 0, b3: 0,
+                r0_lo: 'a', r0_hi: 'z', r1_lo: 0, r1_hi: 0,
+            }
+        }
+        let sb: i32 = re_jit_mask_single_byte(rem_lo, rem_hi)
+        if sb >= 0 {
+            return Sse2MaskPlan {
+                kind: 4, negated, n_bytes: 1,
+                b0: sb.to_u8(), b1: 0, b2: 0, b3: 0,
+                r0_lo: 'a', r0_hi: 'z', r1_lo: 0, r1_hi: 0,
+            }
+        }
+    }
+    sse2_mask_plan_none()
+}
+
+/// Classifies a 128-bit ASCII bitmask `(lo, hi)` into an optimal pure-SSE2 16-byte scan plan.
+@overflow(wrap)
+pub fn re_jit_classify_sse2_mask(lo: u64, hi: u64) -> Sse2MaskPlan {
+    if (lo == 0 && hi == 0) || (lo == RE_ASCII_ALL && hi == RE_ASCII_ALL) {
+        return sse2_mask_plan_none()
+    }
+    let pos_plan = sse2_try_exact_plan(lo, hi, false)
+    let neg_plan = sse2_try_exact_plan(RE_ASCII_ALL ^ lo, RE_ASCII_ALL ^ hi, true)
+    if pos_plan.kind != 0 && neg_plan.kind != 0 {
+        // Prefer fewer XMM constants (kind 1 with fewer bytes beats kind 2/3)
+        if neg_plan.kind < pos_plan.kind || (neg_plan.kind == pos_plan.kind && neg_plan.n_bytes < pos_plan.n_bytes) {
+            return neg_plan
+        }
+        return pos_plan
+    }
+    if pos_plan.kind != 0 { return pos_plan }
+    if neg_plan.kind != 0 { return neg_plan }
+
+    // Kind 5: Bounding-range prefilter [min_c..max_c] when selective (width <= 96, e.g. `[&<>"']` = [0x22..0x3E])
+    let min_c: u32 = 128
+    let max_c: u32 = 0
+    for c in 0..128u64 {
+        let hit = if c < 64 { ((lo >> c) & 1) != 0 } else { ((hi >> (c - 64)) & 1) != 0 }
+        if hit {
+            if c.to_u32() < min_c { min_c = c.to_u32() }
+            if c.to_u32() > max_c { max_c = c.to_u32() }
+        }
+    }
+    if min_c <= max_c && (max_c - min_c) <= 96 {
+        return Sse2MaskPlan {
+            kind: 5, negated: false, n_bytes: 0,
+            b0: 0, b1: 0, b2: 0, b3: 0,
+            r0_lo: min_c.to_u8(), r0_hi: max_c.to_u8(), r1_lo: 0, r1_hi: 0,
+        }
+    }
+    sse2_mask_plan_none()
+}
+
 /// Returns true if `op` is a pure deterministic forward matcher safe inside a simple lookahead
 /// (never touches backtrack stack, captures, loops, or backward reads).
 pub fn re_jit_is_det_forward_op(re: aorta.CompiledRegExp, op: aorta.ReOp) -> bool {
@@ -136,67 +343,156 @@ pub fn re_jit_is_det_forward_op(re: aorta.CompiledRegExp, op: aorta.ReOp) -> boo
     }
 }
 
-/// Validates a simple non-capturing forward lookahead (`Assert`) spanning `sub_pc .. assert_end_pc`.
-/// Returns:
-///   0 => complex/unsupported (fallback to NFA VM)
-///   1 => linear deterministic sequence `[sub_pc .. assert_end_pc)`
-///   2 => 2-branch `Split` at `sub_pc` where branch1 is `[sub_pc+1 .. second-1)` ending in
-///        `Jump { target: assert_end_pc }` and branch2 is `[second .. assert_end_pc)` (e.g. `(?=\s|$)`).
-pub fn re_jit_classify_simple_assert(re: aorta.CompiledRegExp, sub_pc: u32, assert_end_pc: u32) -> u8 {
+/// Deterministic forward op check inside a lookahead; when `allow_noop_caps` is true
+/// (negative lookahead `(?!...)` or span-only `!track_captures`), capture ops are safe no-ops.
+pub fn re_jit_is_assert_det_op(re: aorta.CompiledRegExp, op: aorta.ReOp, allow_noop_caps: bool) -> bool {
+    if re_jit_is_det_forward_op(re, op) {
+        return true
+    }
+    if allow_noop_caps {
+        match op {
+            .SaveStart { .. } | .SaveEnd { .. } | .ClearCaptures { .. } => true
+            _ => false
+        }
+    } else {
+        false
+    }
+}
+
+/// Decoded simple lookahead plan: linear (`kind == 1`) or N-way `Split` chain with shared suffix (`kind == 2`).
+@derive(Copy, Eq)
+pub struct SimpleAssertPlan {
+    pub kind: u8
+    pub branch_count: u32
+    pub branch_starts: [u32; 12]
+    pub branch_ends: [u32; 12]
+    pub join_pc: u32
+}
+
+priv fn simple_assert_none() -> SimpleAssertPlan {
+    SimpleAssertPlan {
+        kind: 0
+        branch_count: 0
+        branch_starts: [0u32; 12]
+        branch_ends: [0u32; 12]
+        join_pc: 0
+    }
+}
+
+/// Validates and decodes a simple forward lookahead (`Assert`) spanning `sub_pc .. assert_end_pc`.
+/// Supports:
+///   kind == 1: pure linear deterministic sequence `[sub_pc .. assert_end_pc)`
+///   kind == 2: N-way right-nested `Split` chain (`2..=12` branches) with optional leading no-op
+///              capture saves and optional deterministic shared suffix `[join_pc .. assert_end_pc)`
+///              (e.g. `(?=\s|$)`, `(?!(#\d{1,7}|#[Xx][a-fA-F0-9]{1,6}|\w+);)`).
+pub fn re_jit_analyze_simple_assert(
+    re: aorta.CompiledRegExp,
+    sub_pc: u32,
+    assert_end_pc: u32,
+    allow_noop_caps: bool,
+) -> SimpleAssertPlan {
     if assert_end_pc < sub_pc || assert_end_pc.to_u64() >= re.ops.len() {
-        return 0
+        return simple_assert_none()
     }
     if !(re.ops[assert_end_pc.to_u64()] is .AssertEnd) {
-        return 0
+        return simple_assert_none()
     }
     let span: u32 = assert_end_pc - sub_pc
     if span > RE_JIT_MAX_SIMPLE_ASSERT_OPS {
-        return 0
+        return simple_assert_none()
     }
     // Case 1: pure linear deterministic sequence (including empty lookahead span == 0)
     let all_det: bool = true
     let k: u32 = sub_pc
     while k < assert_end_pc {
-        if !re_jit_is_det_forward_op(re, re.ops[k.to_u64()]) {
+        if !re_jit_is_assert_det_op(re, re.ops[k.to_u64()], allow_noop_caps) {
             all_det = false
             break
         }
         k += 1
     }
     if all_det {
-        return 1
+        let p = simple_assert_none()
+        p.kind = 1
+        return p
     }
-    // Case 2: single 2-way Split of two deterministic forward sequences
-    if span >= 3 && re.ops[sub_pc.to_u64()] is .Split { first, second } {
-        if first == sub_pc + 1 && second > first + 1 && second <= assert_end_pc {
-            let jmp_pc: u32 = second - 1
-            if re.ops[jmp_pc.to_u64()] is .Jump { target } && target == assert_end_pc {
-                let ok: bool = true
-                let a: u32 = first
-                while a < jmp_pc {
-                    if !re_jit_is_det_forward_op(re, re.ops[a.to_u64()]) {
-                        ok = false
-                        break
-                    }
-                    a += 1
-                }
-                if ok {
-                    let b: u32 = second
-                    while b < assert_end_pc {
-                        if !re_jit_is_det_forward_op(re, re.ops[b.to_u64()]) {
-                            ok = false
-                            break
-                        }
-                        b += 1
-                    }
-                }
-                if ok {
-                    return 2
-                }
+    // Case 2: optional leading no-op SaveStart/ClearCaptures + N-way Split chain + optional shared suffix
+    let cur: u32 = sub_pc
+    if allow_noop_caps {
+        while cur < assert_end_pc {
+            match re.ops[cur.to_u64()] {
+                .SaveStart { .. } | .SaveEnd { .. } | .ClearCaptures { .. } => { cur += 1 }
+                _ => break
             }
         }
     }
-    0
+    if cur >= assert_end_pc || !(re.ops[cur.to_u64()] is .Split { .. }) {
+        return simple_assert_none()
+    }
+    let plan = simple_assert_none()
+    let join_pc: u32 = 0xFFFF_FFFFu32
+    while cur < assert_end_pc && re.ops[cur.to_u64()] is .Split { first, second } {
+        if plan.branch_count + 1 >= RE_JIT_MAX_SIMPLE_ASSERT_BRANCHES {
+            return simple_assert_none()
+        }
+        if first != cur + 1 || second <= first || second > assert_end_pc {
+            return simple_assert_none()
+        }
+        let jmp_pc: u32 = second - 1
+        let .Jump { target } = re.ops[jmp_pc.to_u64()] else {
+            return simple_assert_none()
+        }
+        if target < second || target > assert_end_pc {
+            return simple_assert_none()
+        }
+        if join_pc == 0xFFFF_FFFFu32 {
+            join_pc = target
+        } else if target != join_pc {
+            return simple_assert_none()
+        }
+        let a: u32 = first
+        while a < jmp_pc {
+            if !re_jit_is_assert_det_op(re, re.ops[a.to_u64()], allow_noop_caps) {
+                return simple_assert_none()
+            }
+            a += 1
+        }
+        let bi: u64 = plan.branch_count.to_u64()
+        plan.branch_starts[bi] = first
+        plan.branch_ends[bi] = jmp_pc
+        plan.branch_count += 1
+        cur = second
+    }
+    if plan.branch_count == 0 || join_pc == 0xFFFF_FFFFu32 || cur > join_pc {
+        return simple_assert_none()
+    }
+    // Final branch `[cur .. join_pc)`
+    let b: u32 = cur
+    while b < join_pc {
+        if !re_jit_is_assert_det_op(re, re.ops[b.to_u64()], allow_noop_caps) {
+            return simple_assert_none()
+        }
+        b += 1
+    }
+    let last_bi: u64 = plan.branch_count.to_u64()
+    plan.branch_starts[last_bi] = cur
+    plan.branch_ends[last_bi] = join_pc
+    plan.branch_count += 1
+    // Shared suffix `[join_pc .. assert_end_pc)`
+    let s: u32 = join_pc
+    while s < assert_end_pc {
+        if !re_jit_is_assert_det_op(re, re.ops[s.to_u64()], allow_noop_caps) {
+            return simple_assert_none()
+        }
+        s += 1
+    }
+    plan.kind = 2
+    plan.join_pc = join_pc
+    plan
+}
+
+pub fn re_jit_classify_simple_assert(re: aorta.CompiledRegExp, sub_pc: u32, assert_end_pc: u32) -> u8 {
+    re_jit_analyze_simple_assert(re, sub_pc, assert_end_pc, false).kind
 }
 
 /// Returns the first ASCII target byte if `re.ops[next_pc]` starts with a fixed ASCII literal
@@ -415,12 +711,13 @@ pub fn re_jit_analyze(re: aorta.CompiledRegExp, track_captures: bool) -> ReJitPl
                 modifies_state = true
                 i += 1
             }
-            .Assert { sub_pc, next_pc, .. } => {
+            .Assert { sub_pc, next_pc, positive, .. } => {
                 if sub_pc != (i + 1).to_u32() || next_pc <= sub_pc || next_pc.to_u64() >= nops {
                     return re_jit_plan_ineligible()
                 }
-                let kind: u8 = re_jit_classify_simple_assert(re, sub_pc, next_pc - 1)
-                if kind == 0 {
+                let allow_noop: bool = !positive || !eff_caps
+                let aplan = re_jit_analyze_simple_assert(re, sub_pc, next_pc - 1, allow_noop)
+                if aplan.kind == 0 {
                     return re_jit_plan_ineligible()
                 }
                 let ak: u32 = sub_pc
