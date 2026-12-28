@@ -1258,14 +1258,14 @@ pub fn Heap.alloc_map(mut h: Heap) -> u32 {
         let id = h.free_maps.pop() catch { NotFound => 0 }
         let mu = id.to_u64()
         h.maps[mu].entries.clear()
-        h.maps[mu].next.clear()
-        h.maps[mu].index.clear()
+        h.maps[mu].buckets.clear()
         h.maps[mu].size = 0
+        h.maps[mu].used_buckets = 0
         if mu < h.map_active_iters.len() { h.map_active_iters[mu] = 0 }
         id
     } else {
         let id = h.maps.len().to_u32()
-        h.maps.push(JsMap { entries: [], next: [], index: Map.new(), size: 0 })
+        h.maps.push(JsMap { entries: [], buckets: [], size: 0, used_buckets: 0 })
         while h.map_active_iters.len() <= id.to_u64() { h.map_active_iters.push(0) }
         h.map_active_iters[id.to_u64()] = 0
         id
@@ -1281,15 +1281,14 @@ pub fn Heap.alloc_set(mut h: Heap) -> u32 {
         let id = h.free_sets.pop() catch { NotFound => 0 }
         let su = id.to_u64()
         h.sets[su].entries.clear()
-        h.sets[su].deleted.clear()
-        h.sets[su].next.clear()
-        h.sets[su].index.clear()
+        h.sets[su].buckets.clear()
         h.sets[su].size = 0
+        h.sets[su].used_buckets = 0
         if su < h.set_active_iters.len() { h.set_active_iters[su] = 0 }
         id
     } else {
         let id = h.sets.len().to_u32()
-        h.sets.push(JsSet { entries: [], deleted: [], next: [], index: Map.new(), size: 0 })
+        h.sets.push(JsSet { entries: [], buckets: [], size: 0, used_buckets: 0 })
         while h.set_active_iters.len() <= id.to_u64() { h.set_active_iters.push(0) }
         h.set_active_iters[id.to_u64()] = 0
         id
@@ -1660,14 +1659,18 @@ pub fn Heap.alloc_typed_array(
     oid
 }
 
-/// Allocates a pending `Promise` object.
+/// Allocates a pending `Promise` object (zero `reactions` Vec heap allocation until 2nd+ reaction).
 pub fn Heap.alloc_promise(mut h: Heap) -> u32 {
     let pid: u32 = if h.free_promises.len() > 0 {
         let id = h.free_promises.pop() catch { NotFound => 0 }
         let pu = id.to_u64()
         h.promises[pu].state = .Pending
         h.promises[pu].result = Val.undefined()
-        h.promises[pu].reactions.clear()
+        h.promises[pu].reaction_tag = PROM_REACT_NONE
+        h.promises[pu].single_reaction = PromiseReaction.empty()
+        if h.promises[pu].reactions.len() > 0 {
+            h.promises[pu].reactions.clear()
+        }
         h.promises[pu].handled = false
         id
     } else {
@@ -1675,6 +1678,8 @@ pub fn Heap.alloc_promise(mut h: Heap) -> u32 {
         h.promises.push(JsPromise {
             state: .Pending
             result: Val.undefined()
+            reaction_tag: PROM_REACT_NONE
+            single_reaction: PromiseReaction.empty()
             reactions: []
             handled: false
         })
@@ -1683,6 +1688,31 @@ pub fn Heap.alloc_promise(mut h: Heap) -> u32 {
     let oid: u32 = heap_alloc_obj_raw(mut h, h.promise_proto, .Promise, false)
     h.objects[oid.to_u64()].extra_id = pid
     oid
+}
+
+/// Attaches a reaction to a pending `Promise` using inline single-reaction storage and generational write barriers.
+pub fn Heap.promise_push_reaction(mut h: Heap, prom_obj: u32, r: PromiseReaction) {
+    if r.kind == REACTION_KIND_JS {
+        h.write_barrier(prom_obj, r.on_fulfilled)
+        h.write_barrier(prom_obj, r.on_rejected)
+        if r.child_promise != NO_OBJ {
+            h.write_barrier(prom_obj, Val.object(r.child_promise))
+        }
+    }
+    let pid: u64 = h.objects[prom_obj.to_u64()].extra_id.to_u64()
+    let rtag: u8 = h.promises[pid].reaction_tag
+    if rtag == PROM_REACT_NONE {
+        h.promises[pid].single_reaction = r
+        h.promises[pid].reaction_tag = PROM_REACT_SINGLE
+    } else if rtag == PROM_REACT_SINGLE {
+        let prev = h.promises[pid].single_reaction
+        h.promises[pid].single_reaction = PromiseReaction.empty()
+        h.promises[pid].reactions.push(prev)
+        h.promises[pid].reactions.push(r)
+        h.promises[pid].reaction_tag = PROM_REACT_VEC
+    } else {
+        h.promises[pid].reactions.push(r)
+    }
 }
 
 /// Allocates a `Proxy` wrapping `(target, handler)`.
@@ -1962,10 +1992,137 @@ priv fn heap_ensure_dict_shape(mut h: Heap, obj_id: u32) -> u32 {
         prop_count: live_count
         entries: move new_entries
         index_map: move idx_map
+        enum_flags: 0
+        enum_keys: []
+        enum_slots: []
     })
     h.objects[oidx].shape_id = new_id
     h.mark_hot_dirty(obj_id)
     new_id
+}
+
+/// Lazily computes and caches ES2024-ordered enumerable own string keys + slot indices on `shape_id`.
+/// Zero allocation/work for shapes that are never enumerated; invalidated on dict-mode mutations.
+@overflow(wrap)
+pub fn Heap.ensure_shape_enum_keys(mut h: Heap, shape_id: u32) -> u8 {
+    let sh_u: u64 = shape_id.to_u64()
+    if sh_u >= h.shapes.shapes.len() {
+        return 0
+    }
+    let cur_flags: u8 = h.shapes.shapes[sh_u].enum_flags
+    if cur_flags != 0 {
+        return cur_flags
+    }
+    let ec: u64 = h.shapes.shapes[sh_u].entries.len()
+    let flags: u8 = ENUM_FLAG_BUILT
+    let to_json_pk: u64 = prop_key_str(STR_TO_JSON)
+    let idx_items: Vec<(u32, u32, u32)> = []
+    let str_keys: Vec<u32> = Vec.with_capacity<u32>(ec)
+    let str_slots: Vec<u32> = Vec.with_capacity<u32>(ec)
+    for i in 0..ec {
+        let e: PropEntry = h.shapes.shapes[sh_u].entries[i]
+        if e.key == NO_PROP_KEY { continue }
+        if e.key == to_json_pk { flags = flags | ENUM_FLAG_HAS_TO_JSON }
+        if (e.attrs & ATTR_ACCESSOR) != 0 { flags = flags | ENUM_FLAG_ANY_ACC }
+        if prop_key_is_sym(e.key) || (e.attrs & ATTR_ENUMERABLE) == 0 { continue }
+        if (e.attrs & ATTR_ACCESSOR) != 0 { flags = flags | ENUM_FLAG_HAS_ACC }
+        let ksid: u32 = prop_key_id(e.key)
+        let is_idx: bool = false
+        let idx_val: u32 = 0
+        let su: u64 = ksid.to_u64()
+        let first_digit: bool = if h.strings.items[su].is_ascii {
+            h.strings.items[su].bytes.len() > 0 && h.strings.items[su].bytes[0] >= '0' && h.strings.items[su].bytes[0] <= '9'
+        } else {
+            h.strings.items[su].utf16.len() > 0 && h.strings.items[su].utf16[0] >= 48u16 && h.strings.items[su].utf16[0] <= 57u16
+        }
+        if first_digit {
+            if h.strings.parse_array_index(ksid) is .Some(ai) {
+                is_idx = true
+                idx_val = ai
+            }
+        }
+        if is_idx {
+            flags = flags | ENUM_FLAG_HAS_IDX
+            idx_items.push((idx_val, ksid, e.slot))
+        } else {
+            str_keys.push(ksid)
+            str_slots.push(e.slot)
+        }
+    }
+    if idx_items.len() == 0 {
+        h.shapes.shapes[sh_u].enum_keys = move str_keys
+        h.shapes.shapes[sh_u].enum_slots = move str_slots
+        h.shapes.shapes[sh_u].enum_flags = flags
+        return flags
+    }
+    // Sort integer-index keys ascending (O(n log n) bottom-up merge sort for large sets, insertion sort for small).
+    let in_len: u64 = idx_items.len()
+    if in_len <= 32 {
+        let i: u64 = 1
+        while i < in_len {
+            let cur = idx_items[i]
+            let j: u64 = i
+            while j > 0 && idx_items[j - 1].0 > cur.0 {
+                idx_items[j] = idx_items[j - 1]
+                j -= 1
+            }
+            idx_items[j] = cur
+            i += 1
+        }
+    } else {
+        let aux: Vec<(u32, u32, u32)> = Vec.filled<(u32, u32, u32)>(in_len, (0u32, 0u32, 0u32))
+        let width: u64 = 1
+        while width < in_len {
+            let left: u64 = 0
+            while left < in_len {
+                let mid: u64 = if left + width < in_len { left + width } else { in_len }
+                let right: u64 = if left + width * 2 < in_len { left + width * 2 } else { in_len }
+                let li: u64 = left
+                let ri: u64 = mid
+                let out_i: u64 = left
+                while li < mid && ri < right {
+                    if idx_items[li].0 <= idx_items[ri].0 {
+                        aux[out_i] = idx_items[li]
+                        li += 1
+                    } else {
+                        aux[out_i] = idx_items[ri]
+                        ri += 1
+                    }
+                    out_i += 1
+                }
+                while li < mid {
+                    aux[out_i] = idx_items[li]
+                    li += 1
+                    out_i += 1
+                }
+                while ri < right {
+                    aux[out_i] = idx_items[ri]
+                    ri += 1
+                    out_i += 1
+                }
+                for ci in left..right {
+                    idx_items[ci] = aux[ci]
+                }
+                left += width * 2
+            }
+            width = width << 1
+        }
+    }
+    let total: u64 = in_len + str_keys.len()
+    let out_keys: Vec<u32> = Vec.with_capacity<u32>(total)
+    let out_slots: Vec<u32> = Vec.with_capacity<u32>(total)
+    for i in 0..in_len {
+        out_keys.push(idx_items[i].1)
+        out_slots.push(idx_items[i].2)
+    }
+    for i in 0..str_keys.len() {
+        out_keys.push(str_keys[i])
+        out_slots.push(str_slots[i])
+    }
+    h.shapes.shapes[sh_u].enum_keys = move out_keys
+    h.shapes.shapes[sh_u].enum_slots = move out_slots
+    h.shapes.shapes[sh_u].enum_flags = flags
+    flags
 }
 
 @inline
@@ -2000,6 +2157,7 @@ priv fn heap_compact_dict_entries(mut h: Heap, sh_idx: u64) {
     h.shapes.shapes[sh_idx].entries = move new_entries
     h.shapes.shapes[sh_idx].index_map = move new_map
     h.shapes.shapes[sh_idx].prop_count = h.shapes.shapes[sh_idx].entries.len().to_u32()
+    h.shapes.invalidate_enum_cache(sh_idx.to_u32())
 }
 
 priv fn heap_dict_add(mut h: Heap, obj_id: u32, key: u64, val: Val, attrs: u8) {
@@ -2031,6 +2189,7 @@ priv fn heap_dict_add(mut h: Heap, obj_id: u32, key: u64, val: Val, attrs: u8) {
     h.shapes.shapes[sh_idx].entries.push(PropEntry { key, slot: slot_u32, attrs })
     h.shapes.shapes[sh_idx].index_map.insert(key, entry_idx)
     h.shapes.shapes[sh_idx].prop_count += 1
+    h.shapes.invalidate_enum_cache(sh_id)
     heap_bump_dict_epoch_for(mut h, obj_id)
     set_obj_slot(mut h, obj_id, slot_u32, val)
 }
@@ -2219,6 +2378,7 @@ pub fn Heap.define_own_data_prop(mut h: Heap, obj_id: u32, key: u64, val: Val, a
                 let dsh_idx = old_shape.to_u64()
                 if h.shapes.shapes[dsh_idx].index_map.lookup(key) is .Some(eidx) {
                     h.shapes.shapes[dsh_idx].entries[eidx.to_u64()].attrs = data_attrs
+                    h.shapes.invalidate_enum_cache(old_shape)
                     heap_bump_dict_epoch_for(mut h, obj_id)
                 }
             } else {
@@ -2335,6 +2495,7 @@ pub fn Heap.define_own_accessor(
                 let dsh_idx = old_shape.to_u64()
                 if h.shapes.shapes[dsh_idx].index_map.lookup(key) is .Some(eidx) {
                     h.shapes.shapes[dsh_idx].entries[eidx.to_u64()].attrs = acc_attrs
+                    h.shapes.invalidate_enum_cache(old_shape)
                     heap_bump_dict_epoch_for(mut h, obj_id)
                 }
             } else {
@@ -2441,6 +2602,7 @@ pub fn Heap.delete_own_prop(mut h: Heap, obj_id: u32, key: u64) -> bool {
                             heap_compact_dict_entries(mut h, dsh_idx)
                         }
                     }
+                    h.shapes.invalidate_enum_cache(dsh)
                     heap_bump_dict_epoch_for(mut h, obj_id)
                 }
             } else {
@@ -2905,50 +3067,121 @@ priv fn bigint_svz_hash(bi: std.bigint.BigInt) -> u64 {
     bh ^ 0x9E37_79B9_7F4A_7C15
 }
 
-priv fn val_svz_hash(h: Heap, v: Val) -> u64 {
-    if v.is_int32() {
-        return v.bits
-    }
+@inline
+@overflow(wrap)
+priv fn svz_mix_u64_to_u32(bits: u64) -> u32 {
+    let h: u64 = (bits ^ (bits >> 32)) * 0x9E37_79B9_7F4A_7C15u64
+    (h ^ (h >> 32)).to_u32()
+}
+
+@inline
+priv fn norm_svz_key(v: Val) -> Val {
     if v.is_f64() {
         let x: f64 = v.as_f64()
         if x == 0.0 {
-            return Val.int32(0).bits
+            return Val.int32(0)
         }
-        return Val.number(x).bits
+        return Val.number(x)
     }
-    if v.is_string() {
-        let sh: u64 = h.strings.hash_of(v.as_id())
-        return sh ^ 0x517C_C1B7_2722_0A95
-    }
-    if v.is_bigint() {
-        return bigint_svz_hash(h.bigints[v.as_id().to_u64()])
-    }
-    v.bits
+    v
 }
 
-/// Same as `val_svz_hash`, lazily flattening ropes and caching the computed `wyhash` on unhashed ephemeral strings.
-priv fn val_svz_hash_mut(mut h: Heap, v: Val) -> u64 {
-    if v.is_int32() {
-        return v.bits
+@inline
+@overflow(wrap)
+priv fn val_svz_hash_u32(h: Heap, v: Val) -> u32 {
+    if v.is_int32() || v.is_object() {
+        return svz_mix_u64_to_u32(v.bits)
+    }
+    if v.is_string() {
+        return str_hash_to_u30(h.strings.hash_of(v.as_id()))
     }
     if v.is_f64() {
         let x: f64 = v.as_f64()
-        if x == 0.0 {
-            return Val.int32(0).bits
-        }
-        return Val.number(x).bits
-    }
-    if v.is_string() {
-        let sh: u64 = h.strings.hash_of_mut(v.as_id())
-        return sh ^ 0x517C_C1B7_2722_0A95
+        let nv: Val = if x == 0.0 { Val.int32(0) } else { Val.number(x) }
+        return svz_mix_u64_to_u32(nv.bits)
     }
     if v.is_bigint() {
-        return bigint_svz_hash(h.bigints[v.as_id().to_u64()])
+        return svz_mix_u64_to_u32(bigint_svz_hash(h.bigints[v.as_id().to_u64()]))
     }
-    v.bits
+    svz_mix_u64_to_u32(v.bits)
 }
 
-/// Compacts tombstones out of `h.maps[mid]`, preserving insertion order, shrinking backing buffers, and rebuilding `index`.
+/// Same as `val_svz_hash_u32`, lazily flattening ropes and caching computed hash on unhashed strings.
+@inline
+@overflow(wrap)
+priv fn val_svz_hash_u32_mut(mut h: Heap, v: Val) -> u32 {
+    if v.is_int32() || v.is_object() {
+        return svz_mix_u64_to_u32(v.bits)
+    }
+    if v.is_string() {
+        return str_hash_to_u30(h.strings.hash_of_mut(v.as_id()))
+    }
+    if v.is_f64() {
+        let x: f64 = v.as_f64()
+        let nv: Val = if x == 0.0 { Val.int32(0) } else { Val.number(x) }
+        return svz_mix_u64_to_u32(nv.bits)
+    }
+    if v.is_bigint() {
+        return svz_mix_u64_to_u32(bigint_svz_hash(h.bigints[v.as_id().to_u64()]))
+    }
+    svz_mix_u64_to_u32(v.bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn map_target_bucket_cap(live_n: u64) -> u64 {
+    let cap: u64 = 8
+    while live_n * 2 > cap {
+        cap = cap << 1
+    }
+    cap
+}
+
+/// Rebuilds `h.maps[mid].buckets` at power-of-2 capacity `cap`, clearing all tombstones.
+@overflow(wrap)
+priv fn heap_map_rehash(mut h: Heap, mid: u64, cap: u64) {
+    let new_buckets: Vec<u32> = Vec.filled<u32>(cap, MAP_BUCKET_EMPTY)
+    let mask: u64 = cap - 1
+    let elen: u64 = h.maps[mid].entries.len()
+    let used: u32 = 0
+    for i in 0..elen {
+        let e: MapEntry = h.maps[mid].entries[i]
+        if e.deleted { continue }
+        let kh: u32 = val_svz_hash_u32_mut(mut h, e.key)
+        let slot: u64 = kh.to_u64() & mask
+        while new_buckets[slot] != MAP_BUCKET_EMPTY {
+            slot = (slot + 1) & mask
+        }
+        new_buckets[slot] = i.to_u32()
+        used += 1
+    }
+    h.maps[mid].buckets = move new_buckets
+    h.maps[mid].used_buckets = used
+}
+
+/// Rebuilds `h.sets[sid].buckets` at power-of-2 capacity `cap`, clearing all tombstones.
+@overflow(wrap)
+priv fn heap_set_rehash(mut h: Heap, sid: u64, cap: u64) {
+    let new_buckets: Vec<u32> = Vec.filled<u32>(cap, MAP_BUCKET_EMPTY)
+    let mask: u64 = cap - 1
+    let elen: u64 = h.sets[sid].entries.len()
+    let used: u32 = 0
+    for i in 0..elen {
+        let v: Val = h.sets[sid].entries[i]
+        if v.is_hole() { continue }
+        let kh: u32 = val_svz_hash_u32_mut(mut h, v)
+        let slot: u64 = kh.to_u64() & mask
+        while new_buckets[slot] != MAP_BUCKET_EMPTY {
+            slot = (slot + 1) & mask
+        }
+        new_buckets[slot] = i.to_u32()
+        used += 1
+    }
+    h.sets[sid].buckets = move new_buckets
+    h.sets[sid].used_buckets = used
+}
+
+/// Compacts tombstones out of `h.maps[mid]`, preserving insertion order, shrinking backing buffers, and rebuilding `buckets`.
 @overflow(wrap)
 priv fn heap_compact_map(mut h: Heap, mid: u64) {
     let empty: [u64; 0] = []
@@ -2961,8 +3194,8 @@ pub fn Heap.compact_map_with_cursors(mut h: Heap, mid: u64, mut cursors: [u64]) 
     let live_n: u64 = h.maps[mid].size.to_u64()
     if live_n == 0 {
         h.maps[mid].entries = []
-        h.maps[mid].next = []
-        h.maps[mid].index = Map.new()
+        h.maps[mid].buckets = []
+        h.maps[mid].used_buckets = 0
         for ci in 0..cursors.len() {
             cursors[ci] = 0
         }
@@ -2970,9 +3203,10 @@ pub fn Heap.compact_map_with_cursors(mut h: Heap, mid: u64, mut cursors: [u64]) 
     }
     let old_entries = std.mem.replace(mut h.maps[mid].entries, [])
     let old_len: u64 = old_entries.len()
+    let cap: u64 = map_target_bucket_cap(live_n)
+    let mask: u64 = cap - 1
     let new_entries: Vec<MapEntry> = Vec.with_capacity<MapEntry>(live_n)
-    let new_next: Vec<u32> = Vec.with_capacity<u32>(live_n)
-    let new_index: Map<u64, u32> = Map.with_capacity<u64, u32>(live_n)
+    let new_buckets: Vec<u32> = Vec.filled<u32>(cap, MAP_BUCKET_EMPTY)
     let clen: u64 = cursors.len()
     for i in 0..old_len {
         let live_seen: u64 = new_entries.len()
@@ -2983,12 +3217,14 @@ pub fn Heap.compact_map_with_cursors(mut h: Heap, mid: u64, mut cursors: [u64]) 
         }
         let e = old_entries[i]
         if e.deleted { continue }
-        let kh: u64 = if e.key.is_object() { e.key.bits } else { val_svz_hash_mut(mut h, e.key) }
-        let old_head: u32 = new_index.lookup(kh) ?? NO_OBJ
+        let kh: u32 = val_svz_hash_u32_mut(mut h, e.key)
         let idx: u32 = new_entries.len().to_u32()
         new_entries.push(e)
-        new_next.push(old_head)
-        new_index.insert(kh, idx)
+        let slot: u64 = kh.to_u64() & mask
+        while new_buckets[slot] != MAP_BUCKET_EMPTY {
+            slot = (slot + 1) & mask
+        }
+        new_buckets[slot] = idx
     }
     let final_len: u64 = new_entries.len()
     for ci in 0..clen {
@@ -2997,8 +3233,8 @@ pub fn Heap.compact_map_with_cursors(mut h: Heap, mid: u64, mut cursors: [u64]) 
         }
     }
     h.maps[mid].entries = move new_entries
-    h.maps[mid].next = move new_next
-    h.maps[mid].index = move new_index
+    h.maps[mid].buckets = move new_buckets
+    h.maps[mid].used_buckets = final_len.to_u32()
 }
 
 /// Compacts tombstoned `JsSet` entries and remaps any active iterator cursors in place.
@@ -3007,21 +3243,19 @@ pub fn Heap.compact_set_with_cursors(mut h: Heap, sid: u64, mut cursors: [u64]) 
     let live_n: u64 = h.sets[sid].size.to_u64()
     if live_n == 0 {
         h.sets[sid].entries = []
-        h.sets[sid].deleted = []
-        h.sets[sid].next = []
-        h.sets[sid].index = Map.new()
+        h.sets[sid].buckets = []
+        h.sets[sid].used_buckets = 0
         for ci in 0..cursors.len() {
             cursors[ci] = 0
         }
         return
     }
     let old_entries = std.mem.replace(mut h.sets[sid].entries, [])
-    let old_deleted = std.mem.replace(mut h.sets[sid].deleted, [])
     let old_len: u64 = old_entries.len()
+    let cap: u64 = map_target_bucket_cap(live_n)
+    let mask: u64 = cap - 1
     let new_entries: Vec<Val> = Vec.with_capacity<Val>(live_n)
-    let new_deleted: Vec<bool> = Vec.with_capacity<bool>(live_n)
-    let new_next: Vec<u32> = Vec.with_capacity<u32>(live_n)
-    let new_index: Map<u64, u32> = Map.with_capacity<u64, u32>(live_n)
+    let new_buckets: Vec<u32> = Vec.filled<u32>(cap, MAP_BUCKET_EMPTY)
     let clen: u64 = cursors.len()
     for i in 0..old_len {
         let live_seen: u64 = new_entries.len()
@@ -3030,15 +3264,16 @@ pub fn Heap.compact_set_with_cursors(mut h: Heap, sid: u64, mut cursors: [u64]) 
                 cursors[ci] = live_seen
             }
         }
-        if old_deleted[i] { continue }
         let v = old_entries[i]
-        let kh: u64 = if v.is_object() { v.bits } else { val_svz_hash_mut(mut h, v) }
-        let old_head: u32 = new_index.lookup(kh) ?? NO_OBJ
+        if v.is_hole() { continue }
+        let kh: u32 = val_svz_hash_u32_mut(mut h, v)
         let idx: u32 = new_entries.len().to_u32()
         new_entries.push(v)
-        new_deleted.push(false)
-        new_next.push(old_head)
-        new_index.insert(kh, idx)
+        let slot: u64 = kh.to_u64() & mask
+        while new_buckets[slot] != MAP_BUCKET_EMPTY {
+            slot = (slot + 1) & mask
+        }
+        new_buckets[slot] = idx
     }
     let final_len: u64 = new_entries.len()
     for ci in 0..clen {
@@ -3047,9 +3282,8 @@ pub fn Heap.compact_set_with_cursors(mut h: Heap, sid: u64, mut cursors: [u64]) 
         }
     }
     h.sets[sid].entries = move new_entries
-    h.sets[sid].deleted = move new_deleted
-    h.sets[sid].next = move new_next
-    h.sets[sid].index = move new_index
+    h.sets[sid].buckets = move new_buckets
+    h.sets[sid].used_buckets = final_len.to_u32()
 }
 
 @overflow(wrap)
@@ -3058,142 +3292,185 @@ priv fn heap_compact_set(mut h: Heap, sid: u64) {
     h.compact_set_with_cursors(sid, mut empty[0..0])
 }
 
-/// Inserts or updates `(key, value)` in a `JsMap` using O(1) SameValueZero key lookup.
+/// Inserts or updates `(key, value)` in a `JsMap` using flat open-addressed O(1) SameValueZero probing.
+@overflow(wrap)
 pub fn Heap.map_set(mut h: Heap, map_obj: u32, key: Val, value: Val) {
-    h.write_barrier(map_obj, key)
+    let norm_key: Val = norm_svz_key(key)
+    h.write_barrier(map_obj, norm_key)
     h.write_barrier(map_obj, value)
     let mid: u64 = h.objects[map_obj.to_u64()].extra_id.to_u64()
-    if key.is_object() {
-        let kh: u64 = key.bits
-        let old_head: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
-        let cur: u32 = old_head
-        while cur != NO_OBJ {
-            let cidx: u64 = cur.to_u64()
-            if !h.maps[mid].entries[cidx].deleted && h.maps[mid].entries[cidx].key.bits == kh {
-                h.maps[mid].entries[cidx].value = value
-                return
+    let kh: u32 = val_svz_hash_u32_mut(mut h, norm_key)
+    let is_bits_eq: bool = !norm_key.is_string() && !norm_key.is_bigint()
+    let blen: u64 = h.maps[mid].buckets.len()
+    let first_tomb: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let empty_slot: u64 = 0
+    if blen > 0 {
+        let mask: u64 = blen - 1
+        let slot: u64 = kh.to_u64() & mask
+        loop {
+            let b: u32 = h.maps[mid].buckets[slot]
+            if b == MAP_BUCKET_EMPTY {
+                empty_slot = slot
+                break
             }
-            cur = h.maps[mid].next[cidx]
+            if b == MAP_BUCKET_TOMB {
+                if first_tomb == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                    first_tomb = slot
+                }
+            } else {
+                let cidx: u64 = b.to_u64()
+                let ek: Val = h.maps[mid].entries[cidx].key
+                let matched: bool = if ek.bits == norm_key.bits {
+                    true
+                } else if is_bits_eq {
+                    false
+                } else {
+                    val_same_value_zero_mut(mut h, ek, norm_key)
+                }
+                if matched {
+                    h.maps[mid].entries[cidx].value = value
+                    return
+                }
+            }
+            slot = (slot + 1) & mask
         }
+    }
+    if blen == 0 {
+        if h.maps[mid].entries.len() == 0 && h.maps[mid].entries.cap() < 8 {
+            h.maps[mid].entries = Vec.with_capacity<MapEntry>(8)
+        }
+        let nb: Vec<u32> = Vec.filled<u32>(8, MAP_BUCKET_EMPTY)
         let new_idx: u32 = h.maps[mid].entries.len().to_u32()
-        h.maps[mid].entries.push(MapEntry { key, value, deleted: false })
-        h.maps[mid].next.push(old_head)
-        h.maps[mid].index.insert(kh, new_idx)
+        h.maps[mid].entries.push(MapEntry { key: norm_key, value, deleted: false })
+        nb[kh.to_u64() & 7] = new_idx
+        h.maps[mid].buckets = move nb
         h.maps[mid].size += 1
+        h.maps[mid].used_buckets = 1
+        h.mark_hot_dirty(map_obj)
         return
     }
-    // Canonicalize -0.0 to +0.0 per ECMA-262 Map.prototype.set.
-    let norm_key: Val = if key.is_f64() && key.as_f64() == 0.0 { Val.int32(0) } else { key }
-    let kh: u64 = val_svz_hash_mut(mut h, norm_key)
-    let old_head: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
-    let cur: u32 = old_head
-    while cur != NO_OBJ {
-        let cidx: u64 = cur.to_u64()
-        if !h.maps[mid].entries[cidx].deleted && val_same_value_zero(h, h.maps[mid].entries[cidx].key, norm_key) {
-            h.maps[mid].entries[cidx].value = value
-            return
+    if first_tomb == 0xFFFF_FFFF_FFFF_FFFFu64 && (h.maps[mid].used_buckets.to_u64() + 1) * 4 > blen * 3 {
+        let new_cap: u64 = map_target_bucket_cap(h.maps[mid].size.to_u64() + 1)
+        heap_map_rehash(mut h, mid, new_cap)
+        let new_idx: u32 = h.maps[mid].entries.len().to_u32()
+        h.maps[mid].entries.push(MapEntry { key: norm_key, value, deleted: false })
+        let mask: u64 = new_cap - 1
+        let slot: u64 = kh.to_u64() & mask
+        while h.maps[mid].buckets[slot] != MAP_BUCKET_EMPTY {
+            slot = (slot + 1) & mask
         }
-        cur = h.maps[mid].next[cidx]
+        h.maps[mid].buckets[slot] = new_idx
+        h.maps[mid].size += 1
+        h.maps[mid].used_buckets += 1
+        h.mark_hot_dirty(map_obj)
+        return
     }
     let new_idx: u32 = h.maps[mid].entries.len().to_u32()
     h.maps[mid].entries.push(MapEntry { key: norm_key, value, deleted: false })
-    h.maps[mid].next.push(old_head)
-    h.maps[mid].index.insert(kh, new_idx)
+    if first_tomb != 0xFFFF_FFFF_FFFF_FFFFu64 {
+        h.maps[mid].buckets[first_tomb] = new_idx
+    } else {
+        h.maps[mid].buckets[empty_slot] = new_idx
+        h.maps[mid].used_buckets += 1
+    }
     h.maps[mid].size += 1
+    h.mark_hot_dirty(map_obj)
 }
 
-/// Looks up `key` in a `JsMap` using O(1) SameValueZero equality.
+/// Looks up `key` in a `JsMap` using flat open-addressed O(1) SameValueZero equality.
+@overflow(wrap)
 pub fn Heap.map_get(h: Heap, map_obj: u32, key: Val) -> Option<Val> {
     let mid: u64 = h.objects[map_obj.to_u64()].extra_id.to_u64()
-    if key.is_object() {
-        let kh: u64 = key.bits
-        let cur: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
-        while cur != NO_OBJ {
-            let cidx: u64 = cur.to_u64()
-            if !h.maps[mid].entries[cidx].deleted && h.maps[mid].entries[cidx].key.bits == kh {
-                return .Some(h.maps[mid].entries[cidx].value)
-            }
-            cur = h.maps[mid].next[cidx]
-        }
+    let blen: u64 = h.maps[mid].buckets.len()
+    if blen == 0 || h.maps[mid].size == 0 {
         return .None
     }
-    let kh: u64 = val_svz_hash(h, key)
-    let cur: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
-    while cur != NO_OBJ {
-        let cidx: u64 = cur.to_u64()
-        if !h.maps[mid].entries[cidx].deleted && val_same_value_zero(h, h.maps[mid].entries[cidx].key, key) {
-            return .Some(h.maps[mid].entries[cidx].value)
+    let norm_key: Val = norm_svz_key(key)
+    let kh: u32 = val_svz_hash_u32(h, norm_key)
+    let is_bits_eq: bool = !norm_key.is_string() && !norm_key.is_bigint()
+    let mask: u64 = blen - 1
+    let slot: u64 = kh.to_u64() & mask
+    loop {
+        let b: u32 = h.maps[mid].buckets[slot]
+        if b == MAP_BUCKET_EMPTY {
+            return .None
         }
-        cur = h.maps[mid].next[cidx]
+        if b != MAP_BUCKET_TOMB {
+            let cidx: u64 = b.to_u64()
+            let ek: Val = h.maps[mid].entries[cidx].key
+            if ek.bits == norm_key.bits || (!is_bits_eq && val_same_value_zero(h, ek, norm_key)) {
+                return .Some(h.maps[mid].entries[cidx].value)
+            }
+        }
+        slot = (slot + 1) & mask
     }
-    .None
 }
 
 /// Looks up `key` in a `JsMap`, flattening rope keys and caching their hash in place.
+@overflow(wrap)
 pub fn Heap.map_get_mut(mut h: Heap, map_obj: u32, key: Val) -> Option<Val> {
     let mid: u64 = h.objects[map_obj.to_u64()].extra_id.to_u64()
-    if key.is_object() {
-        let kh: u64 = key.bits
-        let cur: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
-        while cur != NO_OBJ {
-            let cidx: u64 = cur.to_u64()
-            if !h.maps[mid].entries[cidx].deleted && h.maps[mid].entries[cidx].key.bits == kh {
-                return .Some(h.maps[mid].entries[cidx].value)
-            }
-            cur = h.maps[mid].next[cidx]
-        }
+    let blen: u64 = h.maps[mid].buckets.len()
+    if blen == 0 || h.maps[mid].size == 0 {
         return .None
     }
-    let kh: u64 = val_svz_hash_mut(mut h, key)
-    let cur: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
-    while cur != NO_OBJ {
-        let cidx: u64 = cur.to_u64()
-        if !h.maps[mid].entries[cidx].deleted && val_same_value_zero_mut(mut h, h.maps[mid].entries[cidx].key, key) {
-            return .Some(h.maps[mid].entries[cidx].value)
+    let norm_key: Val = norm_svz_key(key)
+    let kh: u32 = val_svz_hash_u32_mut(mut h, norm_key)
+    let is_bits_eq: bool = !norm_key.is_string() && !norm_key.is_bigint()
+    let mask: u64 = blen - 1
+    let slot: u64 = kh.to_u64() & mask
+    loop {
+        let b: u32 = h.maps[mid].buckets[slot]
+        if b == MAP_BUCKET_EMPTY {
+            return .None
         }
-        cur = h.maps[mid].next[cidx]
+        if b != MAP_BUCKET_TOMB {
+            let cidx: u64 = b.to_u64()
+            let ek: Val = h.maps[mid].entries[cidx].key
+            if ek.bits == norm_key.bits || (!is_bits_eq && val_same_value_zero_mut(mut h, ek, norm_key)) {
+                return .Some(h.maps[mid].entries[cidx].value)
+            }
+        }
+        slot = (slot + 1) & mask
     }
-    .None
 }
 
 /// Deletes `key` from a `JsMap` without auto-compacting (for VM callers that compact with cursor remap).
+@overflow(wrap)
 pub fn Heap.map_delete_no_compact(mut h: Heap, map_obj: u32, key: Val) -> bool {
     let mid: u64 = h.objects[map_obj.to_u64()].extra_id.to_u64()
-    let is_obj: bool = key.is_object()
-    let kh: u64 = if is_obj { key.bits } else { val_svz_hash_mut(mut h, key) }
-    let prev: u32 = NO_OBJ
-    let cur: u32 = h.maps[mid].index.lookup(kh) ?? NO_OBJ
-    while cur != NO_OBJ {
-        let cidx: u64 = cur.to_u64()
-        let nxt: u32 = h.maps[mid].next[cidx]
-        let matched: bool = if !h.maps[mid].entries[cidx].deleted {
-            if is_obj { h.maps[mid].entries[cidx].key.bits == kh } else { val_same_value_zero_mut(mut h, h.maps[mid].entries[cidx].key, key) }
-        } else {
-            false
-        }
-        if matched {
-            h.maps[mid].entries[cidx].deleted = true
-            h.maps[mid].entries[cidx].key = Val.undefined()
-            h.maps[mid].entries[cidx].value = Val.undefined()
-            h.maps[mid].size -= 1
-            if prev == NO_OBJ {
-                if nxt == NO_OBJ {
-                    let _ = h.maps[mid].index.remove(kh)
-                } else {
-                    h.maps[mid].index.insert(kh, nxt)
-                }
-            } else {
-                h.maps[mid].next[prev.to_u64()] = nxt
-            }
-            return true
-        }
-        prev = cur
-        cur = nxt
+    let blen: u64 = h.maps[mid].buckets.len()
+    if blen == 0 || h.maps[mid].size == 0 {
+        return false
     }
-    false
+    let norm_key: Val = norm_svz_key(key)
+    let kh: u32 = val_svz_hash_u32_mut(mut h, norm_key)
+    let is_bits_eq: bool = !norm_key.is_string() && !norm_key.is_bigint()
+    let mask: u64 = blen - 1
+    let slot: u64 = kh.to_u64() & mask
+    loop {
+        let b: u32 = h.maps[mid].buckets[slot]
+        if b == MAP_BUCKET_EMPTY {
+            return false
+        }
+        if b != MAP_BUCKET_TOMB {
+            let cidx: u64 = b.to_u64()
+            let ek: Val = h.maps[mid].entries[cidx].key
+            if ek.bits == norm_key.bits || (!is_bits_eq && val_same_value_zero_mut(mut h, ek, norm_key)) {
+                h.maps[mid].entries[cidx].deleted = true
+                h.maps[mid].entries[cidx].key = Val.undefined()
+                h.maps[mid].entries[cidx].value = Val.undefined()
+                h.maps[mid].buckets[slot] = MAP_BUCKET_TOMB
+                h.maps[mid].size -= 1
+                h.mark_hot_dirty(map_obj)
+                return true
+            }
+        }
+        slot = (slot + 1) & mask
+    }
 }
 
-/// Deletes `key` from a `JsMap` in O(1) amortized time, removing empty hash buckets and
+/// Deletes `key` from a `JsMap` in O(1) amortized time, tombstoning the bucket and
 /// compacting sparse tombstones whenever no active iterator pins entry indices.
 pub fn Heap.map_delete(mut h: Heap, map_obj: u32, key: Val) -> bool {
     if !h.map_delete_no_compact(map_obj, key) {
@@ -3214,14 +3491,14 @@ pub fn Heap.map_clear(mut h: Heap, map_obj: u32) {
     if h.map_active_iter_count(mid) == 0 {
         if h.maps[mid].entries.len() > 64 {
             h.maps[mid].entries = []
-            h.maps[mid].next = []
-            h.maps[mid].index = Map.new()
+            h.maps[mid].buckets = []
         } else {
             h.maps[mid].entries.clear()
-            h.maps[mid].next.clear()
-            h.maps[mid].index.clear()
+            h.maps[mid].buckets.clear()
         }
         h.maps[mid].size = 0
+        h.maps[mid].used_buckets = 0
+        h.mark_hot_dirty(map_obj)
         return
     }
     let n: u64 = h.maps[mid].entries.len()
@@ -3230,143 +3507,178 @@ pub fn Heap.map_clear(mut h: Heap, map_obj: u32) {
         h.maps[mid].entries[i].key = Val.undefined()
         h.maps[mid].entries[i].value = Val.undefined()
     }
-    h.maps[mid].index.clear()
+    h.maps[mid].buckets.clear()
     h.maps[mid].size = 0
+    h.maps[mid].used_buckets = 0
+    h.mark_hot_dirty(map_obj)
 }
 
-/// Adds `val` to a `JsSet` using O(1) SameValueZero equality.
+/// Adds `val` to a `JsSet` using flat open-addressed O(1) SameValueZero probing.
+@overflow(wrap)
 pub fn Heap.set_add(mut h: Heap, set_obj: u32, val: Val) {
-    h.write_barrier(set_obj, val)
+    let norm_val: Val = norm_svz_key(val)
+    h.write_barrier(set_obj, norm_val)
     let sid: u64 = h.objects[set_obj.to_u64()].extra_id.to_u64()
-    if val.is_object() {
-        let kh: u64 = val.bits
-        let old_head: u32 = h.sets[sid].index.lookup(kh) ?? NO_OBJ
-        let cur: u32 = old_head
-        while cur != NO_OBJ {
-            let cidx: u64 = cur.to_u64()
-            if !h.sets[sid].deleted[cidx] && h.sets[sid].entries[cidx].bits == kh {
-                return
+    let kh: u32 = val_svz_hash_u32_mut(mut h, norm_val)
+    let is_bits_eq: bool = !norm_val.is_string() && !norm_val.is_bigint()
+    let blen: u64 = h.sets[sid].buckets.len()
+    let first_tomb: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let empty_slot: u64 = 0
+    if blen > 0 {
+        let mask: u64 = blen - 1
+        let slot: u64 = kh.to_u64() & mask
+        loop {
+            let b: u32 = h.sets[sid].buckets[slot]
+            if b == MAP_BUCKET_EMPTY {
+                empty_slot = slot
+                break
             }
-            cur = h.sets[sid].next[cidx]
+            if b == MAP_BUCKET_TOMB {
+                if first_tomb == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                    first_tomb = slot
+                }
+            } else {
+                let cidx: u64 = b.to_u64()
+                let ev: Val = h.sets[sid].entries[cidx]
+                if ev.bits == norm_val.bits || (!is_bits_eq && val_same_value_zero_mut(mut h, ev, norm_val)) {
+                    return
+                }
+            }
+            slot = (slot + 1) & mask
         }
+    }
+    if blen == 0 {
+        if h.sets[sid].entries.len() == 0 && h.sets[sid].entries.cap() < 8 {
+            h.sets[sid].entries = Vec.with_capacity<Val>(8)
+        }
+        let nb: Vec<u32> = Vec.filled<u32>(8, MAP_BUCKET_EMPTY)
         let new_idx: u32 = h.sets[sid].entries.len().to_u32()
-        h.sets[sid].entries.push(val)
-        h.sets[sid].deleted.push(false)
-        h.sets[sid].next.push(old_head)
-        h.sets[sid].index.insert(kh, new_idx)
+        h.sets[sid].entries.push(norm_val)
+        nb[kh.to_u64() & 7] = new_idx
+        h.sets[sid].buckets = move nb
         h.sets[sid].size += 1
+        h.sets[sid].used_buckets = 1
+        h.mark_hot_dirty(set_obj)
         return
     }
-    let norm_val: Val = if val.is_f64() && val.as_f64() == 0.0 { Val.int32(0) } else { val }
-    let kh: u64 = val_svz_hash_mut(mut h, norm_val)
-    let old_head: u32 = h.sets[sid].index.lookup(kh) ?? NO_OBJ
-    let cur: u32 = old_head
-    while cur != NO_OBJ {
-        let cidx: u64 = cur.to_u64()
-        if !h.sets[sid].deleted[cidx] && val_same_value_zero(h, h.sets[sid].entries[cidx], norm_val) {
-            return
+    if first_tomb == 0xFFFF_FFFF_FFFF_FFFFu64 && (h.sets[sid].used_buckets.to_u64() + 1) * 4 > blen * 3 {
+        let new_cap: u64 = map_target_bucket_cap(h.sets[sid].size.to_u64() + 1)
+        heap_set_rehash(mut h, sid, new_cap)
+        let new_idx: u32 = h.sets[sid].entries.len().to_u32()
+        h.sets[sid].entries.push(norm_val)
+        let mask: u64 = new_cap - 1
+        let slot: u64 = kh.to_u64() & mask
+        while h.sets[sid].buckets[slot] != MAP_BUCKET_EMPTY {
+            slot = (slot + 1) & mask
         }
-        cur = h.sets[sid].next[cidx]
+        h.sets[sid].buckets[slot] = new_idx
+        h.sets[sid].size += 1
+        h.sets[sid].used_buckets += 1
+        h.mark_hot_dirty(set_obj)
+        return
     }
     let new_idx: u32 = h.sets[sid].entries.len().to_u32()
     h.sets[sid].entries.push(norm_val)
-    h.sets[sid].deleted.push(false)
-    h.sets[sid].next.push(old_head)
-    h.sets[sid].index.insert(kh, new_idx)
+    if first_tomb != 0xFFFF_FFFF_FFFF_FFFFu64 {
+        h.sets[sid].buckets[first_tomb] = new_idx
+    } else {
+        h.sets[sid].buckets[empty_slot] = new_idx
+        h.sets[sid].used_buckets += 1
+    }
     h.sets[sid].size += 1
+    h.mark_hot_dirty(set_obj)
 }
 
-/// Checks membership of `val` in a `JsSet` using O(1) SameValueZero equality.
+/// Checks membership of `val` in a `JsSet` using flat open-addressed O(1) SameValueZero equality.
+@overflow(wrap)
 pub fn Heap.set_has(h: Heap, set_obj: u32, val: Val) -> bool {
     let sid: u64 = h.objects[set_obj.to_u64()].extra_id.to_u64()
-    if val.is_object() {
-        let kh: u64 = val.bits
-        let cur: u32 = h.sets[sid].index.lookup(kh) ?? NO_OBJ
-        while cur != NO_OBJ {
-            let cidx: u64 = cur.to_u64()
-            if !h.sets[sid].deleted[cidx] && h.sets[sid].entries[cidx].bits == kh {
-                return true
-            }
-            cur = h.sets[sid].next[cidx]
-        }
+    let blen: u64 = h.sets[sid].buckets.len()
+    if blen == 0 || h.sets[sid].size == 0 {
         return false
     }
-    let kh: u64 = val_svz_hash(h, val)
-    let cur: u32 = h.sets[sid].index.lookup(kh) ?? NO_OBJ
-    while cur != NO_OBJ {
-        let cidx: u64 = cur.to_u64()
-        if !h.sets[sid].deleted[cidx] && val_same_value_zero(h, h.sets[sid].entries[cidx], val) {
-            return true
+    let norm_val: Val = norm_svz_key(val)
+    let kh: u32 = val_svz_hash_u32(h, norm_val)
+    let is_bits_eq: bool = !norm_val.is_string() && !norm_val.is_bigint()
+    let mask: u64 = blen - 1
+    let slot: u64 = kh.to_u64() & mask
+    loop {
+        let b: u32 = h.sets[sid].buckets[slot]
+        if b == MAP_BUCKET_EMPTY {
+            return false
         }
-        cur = h.sets[sid].next[cidx]
+        if b != MAP_BUCKET_TOMB {
+            let ev: Val = h.sets[sid].entries[b.to_u64()]
+            if ev.bits == norm_val.bits || (!is_bits_eq && val_same_value_zero(h, ev, norm_val)) {
+                return true
+            }
+        }
+        slot = (slot + 1) & mask
     }
-    false
 }
 
 /// Checks membership of `val` in a `JsSet`, flattening rope keys and caching their hash in place.
+@overflow(wrap)
 pub fn Heap.set_has_mut(mut h: Heap, set_obj: u32, val: Val) -> bool {
     let sid: u64 = h.objects[set_obj.to_u64()].extra_id.to_u64()
-    if val.is_object() {
-        let kh: u64 = val.bits
-        let cur: u32 = h.sets[sid].index.lookup(kh) ?? NO_OBJ
-        while cur != NO_OBJ {
-            let cidx: u64 = cur.to_u64()
-            if !h.sets[sid].deleted[cidx] && h.sets[sid].entries[cidx].bits == kh {
-                return true
-            }
-            cur = h.sets[sid].next[cidx]
-        }
+    let blen: u64 = h.sets[sid].buckets.len()
+    if blen == 0 || h.sets[sid].size == 0 {
         return false
     }
-    let kh: u64 = val_svz_hash_mut(mut h, val)
-    let cur: u32 = h.sets[sid].index.lookup(kh) ?? NO_OBJ
-    while cur != NO_OBJ {
-        let cidx: u64 = cur.to_u64()
-        if !h.sets[sid].deleted[cidx] && val_same_value_zero_mut(mut h, h.sets[sid].entries[cidx], val) {
-            return true
+    let norm_val: Val = norm_svz_key(val)
+    let kh: u32 = val_svz_hash_u32_mut(mut h, norm_val)
+    let is_bits_eq: bool = !norm_val.is_string() && !norm_val.is_bigint()
+    let mask: u64 = blen - 1
+    let slot: u64 = kh.to_u64() & mask
+    loop {
+        let b: u32 = h.sets[sid].buckets[slot]
+        if b == MAP_BUCKET_EMPTY {
+            return false
         }
-        cur = h.sets[sid].next[cidx]
+        if b != MAP_BUCKET_TOMB {
+            let ev: Val = h.sets[sid].entries[b.to_u64()]
+            if ev.bits == norm_val.bits || (!is_bits_eq && val_same_value_zero_mut(mut h, ev, norm_val)) {
+                return true
+            }
+        }
+        slot = (slot + 1) & mask
     }
-    false
 }
 
 /// Deletes `val` from a `JsSet` without auto-compacting (for VM callers that compact with cursor remap).
+@overflow(wrap)
 pub fn Heap.set_delete_no_compact(mut h: Heap, set_obj: u32, val: Val) -> bool {
     let sid: u64 = h.objects[set_obj.to_u64()].extra_id.to_u64()
-    let is_obj: bool = val.is_object()
-    let kh: u64 = if is_obj { val.bits } else { val_svz_hash_mut(mut h, val) }
-    let prev: u32 = NO_OBJ
-    let cur: u32 = h.sets[sid].index.lookup(kh) ?? NO_OBJ
-    while cur != NO_OBJ {
-        let cidx: u64 = cur.to_u64()
-        let nxt: u32 = h.sets[sid].next[cidx]
-        let matched: bool = if !h.sets[sid].deleted[cidx] {
-            if is_obj { h.sets[sid].entries[cidx].bits == kh } else { val_same_value_zero_mut(mut h, h.sets[sid].entries[cidx], val) }
-        } else {
-            false
-        }
-        if matched {
-            h.sets[sid].deleted[cidx] = true
-            h.sets[sid].entries[cidx] = Val.undefined()
-            h.sets[sid].size -= 1
-            if prev == NO_OBJ {
-                if nxt == NO_OBJ {
-                    let _ = h.sets[sid].index.remove(kh)
-                } else {
-                    h.sets[sid].index.insert(kh, nxt)
-                }
-            } else {
-                h.sets[sid].next[prev.to_u64()] = nxt
-            }
-            return true
-        }
-        prev = cur
-        cur = nxt
+    let blen: u64 = h.sets[sid].buckets.len()
+    if blen == 0 || h.sets[sid].size == 0 {
+        return false
     }
-    false
+    let norm_val: Val = norm_svz_key(val)
+    let kh: u32 = val_svz_hash_u32_mut(mut h, norm_val)
+    let is_bits_eq: bool = !norm_val.is_string() && !norm_val.is_bigint()
+    let mask: u64 = blen - 1
+    let slot: u64 = kh.to_u64() & mask
+    loop {
+        let b: u32 = h.sets[sid].buckets[slot]
+        if b == MAP_BUCKET_EMPTY {
+            return false
+        }
+        if b != MAP_BUCKET_TOMB {
+            let cidx: u64 = b.to_u64()
+            let ev: Val = h.sets[sid].entries[cidx]
+            if ev.bits == norm_val.bits || (!is_bits_eq && val_same_value_zero_mut(mut h, ev, norm_val)) {
+                h.sets[sid].entries[cidx] = Val.hole()
+                h.sets[sid].buckets[slot] = MAP_BUCKET_TOMB
+                h.sets[sid].size -= 1
+                h.mark_hot_dirty(set_obj)
+                return true
+            }
+        }
+        slot = (slot + 1) & mask
+    }
 }
 
-/// Deletes `val` from a `JsSet` in O(1) amortized time, removing empty hash buckets and
+/// Deletes `val` from a `JsSet` in O(1) amortized time, tombstoning the bucket and
 /// compacting sparse tombstones whenever no active iterator pins entry indices.
 pub fn Heap.set_delete(mut h: Heap, set_obj: u32, val: Val) -> bool {
     if !h.set_delete_no_compact(set_obj, val) {
@@ -3387,25 +3699,24 @@ pub fn Heap.set_clear(mut h: Heap, set_obj: u32) {
     if h.set_active_iter_count(sid) == 0 {
         if h.sets[sid].entries.len() > 64 {
             h.sets[sid].entries = []
-            h.sets[sid].deleted = []
-            h.sets[sid].next = []
-            h.sets[sid].index = Map.new()
+            h.sets[sid].buckets = []
         } else {
             h.sets[sid].entries.clear()
-            h.sets[sid].deleted.clear()
-            h.sets[sid].next.clear()
-            h.sets[sid].index.clear()
+            h.sets[sid].buckets.clear()
         }
         h.sets[sid].size = 0
+        h.sets[sid].used_buckets = 0
+        h.mark_hot_dirty(set_obj)
         return
     }
-    let n: u64 = h.sets[sid].deleted.len()
+    let n: u64 = h.sets[sid].entries.len()
     for i in 0..n {
-        h.sets[sid].deleted[i] = true
-        h.sets[sid].entries[i] = Val.undefined()
+        h.sets[sid].entries[i] = Val.hole()
     }
-    h.sets[sid].index.clear()
+    h.sets[sid].buckets.clear()
     h.sets[sid].size = 0
+    h.sets[sid].used_buckets = 0
+    h.mark_hot_dirty(set_obj)
 }
 
 // ============================================================================
@@ -4025,8 +4336,8 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
                         if ex < h.sets.len() {
                             let slen_s: u64 = h.sets[ex].entries.len()
                             for i in 0..slen_s {
-                                if !h.sets[ex].deleted[i] {
-                                    let sv: Val = h.sets[ex].entries[i]
+                                let sv: Val = h.sets[ex].entries[i]
+                                if !sv.is_hole() {
                                     gc_mark_val(mut h, mut worklist, mut str_marks, sv)
                                 }
                             }
@@ -4048,12 +4359,24 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
                         if ex < h.promises.len() {
                             let res: Val = h.promises[ex].result
                             gc_mark_val(mut h, mut worklist, mut str_marks, res)
-                            let rlen: u64 = h.promises[ex].reactions.len()
-                            for i in 0..rlen {
-                                let r: PromiseReaction = h.promises[ex].reactions[i]
-                                gc_mark_val(mut h, mut worklist, mut str_marks, r.on_fulfilled)
-                                gc_mark_val(mut h, mut worklist, mut str_marks, r.on_rejected)
-                                gc_mark_obj(mut h, mut worklist, r.child_promise)
+                            let rtag: u8 = h.promises[ex].reaction_tag
+                            if rtag == PROM_REACT_SINGLE {
+                                let r: PromiseReaction = h.promises[ex].single_reaction
+                                if r.kind == REACTION_KIND_JS {
+                                    gc_mark_val(mut h, mut worklist, mut str_marks, r.on_fulfilled)
+                                    gc_mark_val(mut h, mut worklist, mut str_marks, r.on_rejected)
+                                    gc_mark_obj(mut h, mut worklist, r.child_promise)
+                                }
+                            } else if rtag == PROM_REACT_VEC {
+                                let rlen: u64 = h.promises[ex].reactions.len()
+                                for i in 0..rlen {
+                                    let r: PromiseReaction = h.promises[ex].reactions[i]
+                                    if r.kind == REACTION_KIND_JS {
+                                        gc_mark_val(mut h, mut worklist, mut str_marks, r.on_fulfilled)
+                                        gc_mark_val(mut h, mut worklist, mut str_marks, r.on_rejected)
+                                        gc_mark_obj(mut h, mut worklist, r.child_promise)
+                                    }
+                                }
                             }
                         }
                     }
@@ -4221,9 +4544,9 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
         h.set_retain_iter(ex)
         let slen_s = h.sets[ex].entries.len()
         for i in 0..slen_s {
-            if i >= h.sets[ex].entries.len() || i >= h.sets[ex].deleted.len() { break }
-            if h.sets[ex].deleted[i] { continue }
+            if i >= h.sets[ex].entries.len() { break }
             let sv = h.sets[ex].entries[i]
+            if sv.is_hole() { continue }
             let val_dead = if sv.is_object() {
                 let vid = sv.as_id().to_u64()
                 vid < h.objects.len() && h.objects[vid].alive && !h.objects[vid].marked
@@ -4235,9 +4558,6 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
             }
             if val_dead {
                 let _ = h.set_delete(ws_oid, sv)
-                if i < h.sets[ex].entries.len() {
-                    h.sets[ex].entries[i] = Val.undefined()
-                }
             }
         }
         h.set_release_iter(ex)
@@ -4406,13 +4726,20 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
     }
     h.gc_threshold = next_thresh
     if live_count >= 4096 {
-        h.minor_gc_threshold = DEFAULT_MINOR_GC_THRESHOLD
+        let scaled_minor: u64 = live_count / 6
+        h.minor_gc_threshold = if scaled_minor < DEFAULT_MINOR_GC_THRESHOLD {
+            DEFAULT_MINOR_GC_THRESHOLD
+        } else if scaled_minor > 131072 {
+            131072
+        } else {
+            scaled_minor
+        }
     }
     let scaled_major: u64 = live_count / 3
     h.major_gc_threshold = if scaled_major < DEFAULT_MINOR_GC_THRESHOLD {
         DEFAULT_MINOR_GC_THRESHOLD
-    } else if scaled_major > 262144 {
-        262144
+    } else if scaled_major > 393216 {
+        393216
     } else {
         scaled_major
     }
@@ -4434,7 +4761,7 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
     }
     h.ab_gc_threshold = if next_ab_thresh > DEFAULT_AB_GC_THRESHOLD { next_ab_thresh } else { DEFAULT_AB_GC_THRESHOLD }
     if sweep_strings {
-        if h.strings.live_rope_count > 0 && str_marks.len() > 0 {
+        if (h.strings.live_rope_count > 0 || h.strings.live_slice_count > 0) && str_marks.len() > 0 {
             let str_wl: Vec<u32> = std.mem.take(mut h.gc_str_worklist)
             let slen_m = str_marks.len()
             h.strings.mark_rope_children(mut str_marks.slice_mut(0, slen_m), mut str_wl)
@@ -4557,14 +4884,13 @@ priv fn heap_sweep_dead_obj(
                     if ex < h.maps.len() {
                         if h.maps[ex].entries.cap() <= 32 {
                             h.maps[ex].entries.clear()
-                            h.maps[ex].next.clear()
-                            h.maps[ex].index.clear()
+                            h.maps[ex].buckets.clear()
                         } else {
                             h.maps[ex].entries = []
-                            h.maps[ex].next = []
-                            h.maps[ex].index = Map.new()
+                            h.maps[ex].buckets = []
                         }
                         h.maps[ex].size = 0
+                        h.maps[ex].used_buckets = 0
                         if ex < h.map_active_iters.len() { h.map_active_iters[ex] = 0 }
                         h.free_maps.push(dead_extra)
                     }
@@ -4573,16 +4899,13 @@ priv fn heap_sweep_dead_obj(
                     if ex < h.sets.len() {
                         if h.sets[ex].entries.cap() <= 32 {
                             h.sets[ex].entries.clear()
-                            h.sets[ex].deleted.clear()
-                            h.sets[ex].next.clear()
-                            h.sets[ex].index.clear()
+                            h.sets[ex].buckets.clear()
                         } else {
                             h.sets[ex].entries = []
-                            h.sets[ex].deleted = []
-                            h.sets[ex].next = []
-                            h.sets[ex].index = Map.new()
+                            h.sets[ex].buckets = []
                         }
                         h.sets[ex].size = 0
+                        h.sets[ex].used_buckets = 0
                         if ex < h.set_active_iters.len() { h.set_active_iters[ex] = 0 }
                         h.free_sets.push(dead_extra)
                     }
@@ -4623,11 +4946,13 @@ priv fn heap_sweep_dead_obj(
                 }
                 .Promise => {
                     if ex < h.promises.len() {
-                        if h.promises[ex].reactions.cap() <= 16 {
-                            h.promises[ex].reactions.clear()
-                        } else {
+                        if h.promises[ex].reactions.cap() > 16 {
                             h.promises[ex].reactions = []
+                        } else if h.promises[ex].reactions.len() > 0 {
+                            h.promises[ex].reactions.clear()
                         }
+                        h.promises[ex].reaction_tag = PROM_REACT_NONE
+                        h.promises[ex].single_reaction = PromiseReaction.empty()
                         h.promises[ex].result = Val.undefined()
                         h.promises[ex].state = .Pending
                         h.promises[ex].handled = false
@@ -4871,8 +5196,9 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
                 if ex < h.sets.len() {
                     let slen_s: u64 = h.sets[ex].entries.len()
                     for i in 0..slen_s {
-                        if !h.sets[ex].deleted[i] {
-                            gc_minor_mark_val(mut h, mut worklist, h.sets[ex].entries[i])
+                        let sv: Val = h.sets[ex].entries[i]
+                        if !sv.is_hole() {
+                            gc_minor_mark_val(mut h, mut worklist, sv)
                         }
                     }
                 }
@@ -4885,12 +5211,24 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
             .Promise => {
                 if ex < h.promises.len() {
                     gc_minor_mark_val(mut h, mut worklist, h.promises[ex].result)
-                    let rlen: u64 = h.promises[ex].reactions.len()
-                    for i in 0..rlen {
-                        let r: PromiseReaction = h.promises[ex].reactions[i]
-                        gc_minor_mark_val(mut h, mut worklist, r.on_fulfilled)
-                        gc_minor_mark_val(mut h, mut worklist, r.on_rejected)
-                        gc_minor_mark_obj(mut h, mut worklist, r.child_promise)
+                    let rtag: u8 = h.promises[ex].reaction_tag
+                    if rtag == PROM_REACT_SINGLE {
+                        let r: PromiseReaction = h.promises[ex].single_reaction
+                        if r.kind == REACTION_KIND_JS {
+                            gc_minor_mark_val(mut h, mut worklist, r.on_fulfilled)
+                            gc_minor_mark_val(mut h, mut worklist, r.on_rejected)
+                            gc_minor_mark_obj(mut h, mut worklist, r.child_promise)
+                        }
+                    } else if rtag == PROM_REACT_VEC {
+                        let rlen: u64 = h.promises[ex].reactions.len()
+                        for i in 0..rlen {
+                            let r: PromiseReaction = h.promises[ex].reactions[i]
+                            if r.kind == REACTION_KIND_JS {
+                                gc_minor_mark_val(mut h, mut worklist, r.on_fulfilled)
+                                gc_minor_mark_val(mut h, mut worklist, r.on_rejected)
+                                gc_minor_mark_obj(mut h, mut worklist, r.child_promise)
+                            }
+                        }
                     }
                 }
             }
@@ -5165,18 +5503,15 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                 if slen_s > 0 {
                     h.set_retain_iter(ex)
                     for i in 0..slen_s {
-                        if i >= h.sets[ex].entries.len() || i >= h.sets[ex].deleted.len() { break }
-                        if h.sets[ex].deleted[i] { continue }
+                        if i >= h.sets[ex].entries.len() { break }
                         let sv = h.sets[ex].entries[i]
+                        if sv.is_hole() { continue }
                         if sv.is_object() {
                             let vid = sv.as_id().to_u64()
                             if vid < h.objects.len() && h.objects[vid].alive
                                 && h.obj_gen[vid] == OBJ_GEN_YOUNG && !h.objects[vid].marked
                             {
                                 let _ = h.set_delete(woid, sv)
-                                if i < h.sets[ex].entries.len() {
-                                    h.sets[ex].entries[i] = Val.undefined()
-                                }
                             }
                         }
                     }

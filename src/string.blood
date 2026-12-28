@@ -55,6 +55,10 @@ pub const STR_DEFAULT: u32 = 50
 
 priv const EMPTY_SLOT: u32 = 0xFFFF_FFFF
 pub const NO_STR: u32 = 0xFFFF_FFFF
+pub const STR_SLICE_BIT: u32 = 0x8000_0000
+pub const STR_SLICE_OFF_MASK: u32 = 0x7FFF_FFFF
+pub const SLICE_MIN_LEN: u64 = 13
+priv const SLICE_LEAK_GUARD_PARENT_MIN: u64 = 4096
 priv const WYHASH_SEED: u64 = 0x9E37_79B9_7F4A_7C15
 pub const STARTUP_EPHEMERAL_STR_GC_THRESHOLD: u64 = 1_572_864
 pub const DEFAULT_EPHEMERAL_STR_GC_THRESHOLD: u64 = 8_388_608
@@ -68,13 +72,14 @@ priv const STR_FLAG_FREE: u8 = 4
 priv const STR_FLAG_PINNED_INTERNED: u8 = 3
 priv const STR_FLAG_ROPE_CHILD: u8 = 8
 
-/// Compact ECMAScript string with an ASCII/UTF-8 fast path and lazy Rope (`ConsString`) nodes.
+/// Compact ECMAScript string with an ASCII/UTF-8 fast path, lazy Rope (`ConsString`) nodes,
+/// and zero-copy `SlicedString` views over flat parent strings.
 ///
-/// For flat ASCII strings (`left == NO_STR`), `bytes` stores the raw ASCII bytes and `utf16` stays empty.
-/// For flat non-ASCII strings (`left == NO_STR`), `bytes` stores canonical WTF-8 and `utf16` stores
-/// exact UTF-16 code units.
-/// For unflattened Rope nodes (`left != NO_STR`), `left` and `right` are child `StrId`s, `bytes` and
-/// `utf16` are empty, `utf16_len` is the exact combined UTF-16 length, and `is_ascii` is exact.
+/// - Flat ASCII (`left == NO_STR`, `is_ascii == true`): `bytes` stores ASCII bytes, `utf16` is empty.
+/// - Flat non-ASCII (`left == NO_STR`, `is_ascii == false`): `bytes` stores WTF-8, `utf16` stores UTF-16.
+/// - Rope (`left != NO_STR`, `(right & STR_SLICE_BIT) == 0`): `left`/`right` are child `StrId`s.
+/// - SlicedString (`left != NO_STR`, `(right & STR_SLICE_BIT) != 0`): `left` is the flat root parent
+///   `StrId`, `right & STR_SLICE_OFF_MASK` is the code-unit start offset, `utf16_len` is the slice length.
 pub struct JsString {
     pub bytes: Vec<u8>
     pub utf16: Vec<u16>
@@ -85,7 +90,7 @@ pub struct JsString {
     pub right: u32
 }
 
-/// Arena of `JsString`s paired with an open-addressed `wyhash` interning table
+/// Arena of `JsString`s paired with an open-addressed hash interning table
 /// and a mark-and-sweep recyclable pool for ephemeral dynamic strings.
 pub struct StringPool {
     pub items: Vec<JsString>
@@ -99,9 +104,11 @@ pub struct StringPool {
     pub ephemeral_gc_count: u64
     pub ephemeral_count: u64
     pub live_rope_count: u64
+    pub live_slice_count: u64
     pub gc_pending: bool
     pub str_hot: Vec<aorta.jit_ffi.StrHot>
     pub track_str_hot: bool
+    pub ascii_chars: Vec<u32>
 }
 
 @inline
@@ -114,10 +121,58 @@ pub fn StringPool.mark_str_hot_dirty(mut pool: StringPool, id: u32) {
     }
 }
 
+/// Converts a 64-bit string hash into a non-zero 30-bit hash stored in `StrHot.flags >> 2`
+/// and used identically by Blood & C `JsMap`/`JsSet` open-addressed probing.
+@inline
+@overflow(wrap)
+pub fn str_hash_to_u30(h: u64) -> u32 {
+    let x: u32 = ((h ^ (h >> 32)) & 0x3FFF_FFFFu64).to_u32()
+    if x == 0 { 1 } else { x }
+}
+
+/// Fast 8-byte-stride 64-bit string hash mirrored bit-for-bit in `csrc/jit_mem.c` (`aorta_str_hash_bytes`).
+@overflow(wrap)
+pub fn str_hash_bytes(b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    let h: u64 = WYHASH_SEED ^ n
+    let i: u64 = 0
+    while i + 8 <= n {
+        let w: u64 = b[i].to_u64()
+            | (b[i + 1].to_u64() << 8)
+            | (b[i + 2].to_u64() << 16)
+            | (b[i + 3].to_u64() << 24)
+            | (b[i + 4].to_u64() << 32)
+            | (b[i + 5].to_u64() << 40)
+            | (b[i + 6].to_u64() << 48)
+            | (b[i + 7].to_u64() << 56)
+        h = (h ^ w) * 0xBF58_476D_1CE4_E5B9u64
+        h = h ^ (h >> 31)
+        i += 8
+    }
+    while i < n {
+        h = (h ^ b[i].to_u64()) * 0x94D0_49BB_1331_11EBu64
+        i += 1
+    }
+    h = (h ^ (h >> 33)) * 0xFF51_AFD7_ED55_8CCDu64
+    h = h ^ (h >> 33)
+    if h == 0 { 1 } else { h }
+}
+
+@inline
 @overflow(wrap)
 priv fn compute_hash(b: [u8]) -> u64 {
-    let h: u64 = std.hash.wyhash(b, WYHASH_SEED)
-    if h == 0 { 1 } else { h }
+    str_hash_bytes(b)
+}
+
+@inline
+priv fn str_hot_cache_hash(mut pool: StringPool, id: u32, hash: u64) {
+    let idx: u64 = id.to_u64()
+    if idx < pool.str_hot.len() && pool.str_hot[idx].utf16_len != aorta.jit_ffi.STR_HOT_STALE_LEN {
+        let low_flags: u32 = pool.str_hot[idx].flags & 3
+        if low_flags != 0 {
+            pool.str_hot[idx].flags = low_flags | (str_hash_to_u30(hash) << 2)
+        }
+    }
 }
 
 @overflow(wrap)
@@ -319,13 +374,14 @@ priv fn insert_into_table(mut pool: StringPool, id: u32, hash: u64) {
     pool.intern_count += 1
 }
 
-/// Creates a new `StringPool` with all 51 well-known ECMAScript strings pre-interned.
+/// Creates a new `StringPool` with all 51 well-known ECMAScript strings and 128 single-byte
+/// ASCII character strings pre-interned.
 pub fn StringPool.new() -> StringPool {
     let pool: StringPool = StringPool {
-        items: Vec.with_capacity<JsString>(128)
-        slots: Vec.filled<u32>(256, EMPTY_SLOT)
+        items: Vec.with_capacity<JsString>(256)
+        slots: Vec.filled<u32>(512, EMPTY_SLOT)
         intern_count: 0
-        flags: Vec.with_capacity<u8>(128)
+        flags: Vec.with_capacity<u8>(256)
         free_ids: []
         recycled_large_bytes: []
         live_ephemeral_bytes: 0
@@ -333,9 +389,11 @@ pub fn StringPool.new() -> StringPool {
         ephemeral_gc_count: 0
         ephemeral_count: 0
         live_rope_count: 0
+        live_slice_count: 0
         gc_pending: false
         str_hot: []
         track_str_hot: false
+        ascii_chars: Vec.with_capacity<u32>(128)
     }
     let _ = pool.intern("")
     let _ = pool.intern("length")
@@ -388,7 +446,17 @@ pub fn StringPool.new() -> StringPool {
     let _ = pool.intern("errors")
     let _ = pool.intern("toJSON")
     let _ = pool.intern("default")
+    for ch in 0..128u8 {
+        let b: [u8; 1] = [ch]
+        pool.ascii_chars.push(pool.intern_bytes(b[0..1]))
+    }
     pool
+}
+
+/// Zero-allocation O(1) lookup of a pre-interned single ASCII character string (`ch < 128`).
+@inline
+pub fn StringPool.ascii_char_id(pool: StringPool, ch: u8) -> u32 {
+    pool.ascii_chars[ch.to_u64()]
 }
 
 /// Returns the number of recycled string IDs currently waiting in the free list.
@@ -418,10 +486,24 @@ pub fn StringPool.is_free(pool: StringPool, id: u32) -> bool {
 @inline
 pub fn StringPool.is_rope(pool: StringPool, id: u32) -> bool {
     let idx: u64 = id.to_u64()
-    idx < pool.items.len() && pool.items[idx].left != NO_STR
+    idx < pool.items.len() && pool.items[idx].left != NO_STR && (pool.items[idx].right & STR_SLICE_BIT) == 0
 }
 
-/// Iteratively collects all UTF-16 code units of string `id` (flat or unflattened rope).
+/// Returns `true` if string `id` is a zero-copy `SlicedString` view over a flat parent string.
+@inline
+pub fn StringPool.is_slice(pool: StringPool, id: u32) -> bool {
+    let idx: u64 = id.to_u64()
+    idx < pool.items.len() && pool.items[idx].left != NO_STR && (pool.items[idx].right & STR_SLICE_BIT) != 0
+}
+
+/// Returns `true` if string `id` is directly flat (neither a Rope nor a `SlicedString`).
+@inline
+pub fn StringPool.is_flat(pool: StringPool, id: u32) -> bool {
+    let idx: u64 = id.to_u64()
+    idx < pool.items.len() && pool.items[idx].left == NO_STR
+}
+
+/// Iteratively collects all UTF-16 code units of string `id` (flat, sliced, or unflattened rope).
 @overflow(wrap)
 pub fn StringPool.to_utf16_vec(pool: StringPool, id: u32) -> Vec<u16> {
     let iu: u64 = id.to_u64()
@@ -430,7 +512,8 @@ pub fn StringPool.to_utf16_vec(pool: StringPool, id: u32) -> Vec<u16> {
     if total_len == 0 {
         return out
     }
-    if pool.items[iu].left == NO_STR {
+    let l0: u32 = pool.items[iu].left
+    if l0 == NO_STR {
         if pool.items[iu].is_ascii {
             let b = pool.items[iu].bytes.view_of()
             for i in 0..total_len {
@@ -444,14 +527,50 @@ pub fn StringPool.to_utf16_vec(pool: StringPool, id: u32) -> Vec<u16> {
         }
         return out
     }
+    let r0: u32 = pool.items[iu].right
+    if (r0 & STR_SLICE_BIT) != 0 {
+        let pu: u64 = l0.to_u64()
+        let off: u64 = (r0 & STR_SLICE_OFF_MASK).to_u64()
+        if pool.items[pu].is_ascii {
+            let b = pool.items[pu].bytes.view_of()
+            for i in 0..total_len {
+                out.push(b[off + i].to_u16())
+            }
+        } else {
+            let u = pool.items[pu].utf16.view_of()
+            for i in 0..total_len {
+                out.push(u[off + i])
+            }
+        }
+        return out
+    }
     let stack: Vec<u32> = Vec.with_capacity<u32>(64)
     stack.push(id)
     while stack.len() > 0 {
         let cur: u32 = stack.pop() catch { NotFound => break }
         let cu: u64 = cur.to_u64()
-        if pool.items[cu].left != NO_STR {
-            stack.push(pool.items[cu].right)
-            stack.push(pool.items[cu].left)
+        let cl: u32 = pool.items[cu].left
+        if cl != NO_STR {
+            let cr: u32 = pool.items[cu].right
+            if (cr & STR_SLICE_BIT) != 0 {
+                let pu: u64 = cl.to_u64()
+                let off: u64 = (cr & STR_SLICE_OFF_MASK).to_u64()
+                let slen: u64 = pool.items[cu].utf16_len.to_u64()
+                if pool.items[pu].is_ascii {
+                    let b = pool.items[pu].bytes.view_of()
+                    for i in 0..slen {
+                        out.push(b[off + i].to_u16())
+                    }
+                } else {
+                    let u = pool.items[pu].utf16.view_of()
+                    for i in 0..slen {
+                        out.push(u[off + i])
+                    }
+                }
+            } else {
+                stack.push(cr)
+                stack.push(cl)
+            }
         } else if pool.items[cu].is_ascii {
             let b = pool.items[cu].bytes.view_of()
             for i in 0..b.len() {
@@ -467,11 +586,21 @@ pub fn StringPool.to_utf16_vec(pool: StringPool, id: u32) -> Vec<u16> {
     out
 }
 
-/// Iteratively materializes canonical WTF-8/ASCII bytes of an unflattened rope without mutating `pool`.
+/// Iteratively materializes canonical WTF-8/ASCII bytes of a Rope or `SlicedString` without mutating `pool`.
 @overflow(wrap)
 priv fn rope_bytes_readonly(pool: StringPool, id: u32) -> Vec<u8> {
     let iu: u64 = id.to_u64()
     let total_len: u64 = pool.items[iu].utf16_len.to_u64()
+    let l0: u32 = pool.items[iu].left
+    let r0: u32 = pool.items[iu].right
+    if l0 != NO_STR && (r0 & STR_SLICE_BIT) != 0 {
+        let pu: u64 = l0.to_u64()
+        let off: u64 = (r0 & STR_SLICE_OFF_MASK).to_u64()
+        if pool.items[pu].is_ascii {
+            return copy_slice_to_vec(pool.items[pu].bytes.view_of()[off..off + total_len])
+        }
+        return std.utf16.utf16_to_wtf8(pool.items[pu].utf16.view_of()[off..off + total_len])
+    }
     if pool.items[iu].is_ascii {
         let out: Vec<u8> = Vec.filled<u8>(total_len, 0)
         let pos: u64 = 0
@@ -480,9 +609,21 @@ priv fn rope_bytes_readonly(pool: StringPool, id: u32) -> Vec<u8> {
         while stack.len() > 0 {
             let cur: u32 = stack.pop() catch { NotFound => break }
             let cu: u64 = cur.to_u64()
-            if pool.items[cu].left != NO_STR {
-                stack.push(pool.items[cu].right)
-                stack.push(pool.items[cu].left)
+            let cl: u32 = pool.items[cu].left
+            if cl != NO_STR {
+                let cr: u32 = pool.items[cu].right
+                if (cr & STR_SLICE_BIT) != 0 {
+                    let pu: u64 = cl.to_u64()
+                    let off: u64 = (cr & STR_SLICE_OFF_MASK).to_u64()
+                    let slen: u64 = pool.items[cu].utf16_len.to_u64()
+                    if slen > 0 {
+                        let _ = std.slice.copy_bytes(mut out.slice_mut(pos, pos + slen), pool.items[pu].bytes.view_of()[off..off + slen])
+                        pos += slen
+                    }
+                } else {
+                    stack.push(cr)
+                    stack.push(cl)
+                }
             } else {
                 let blen: u64 = pool.items[cu].bytes.len()
                 if blen > 0 {
@@ -497,11 +638,84 @@ priv fn rope_bytes_readonly(pool: StringPool, id: u32) -> Vec<u8> {
     std.utf16.utf16_to_wtf8(units.view_of())
 }
 
+/// Flattens a zero-copy `SlicedString` in place into an owned flat buffer.
+/// Preserves `is_ascii` (never flips `false` to `true`) so callers expecting `utf16` after `flatten()` remain sound.
+@overflow(wrap)
+priv fn flatten_slice_inner(mut pool: StringPool, id: u32) {
+    let iu: u64 = id.to_u64()
+    let parent_id: u32 = pool.items[iu].left
+    let pu: u64 = parent_id.to_u64()
+    let off: u64 = (pool.items[iu].right & STR_SLICE_OFF_MASK).to_u64()
+    let slen: u64 = pool.items[iu].utf16_len.to_u64()
+    if pool.items[pu].is_ascii {
+        let out: Vec<u8> = Vec.filled<u8>(slen, 0)
+        if slen > 0 {
+            let _ = std.slice.copy_bytes(mut out.slice_mut(0, slen), pool.items[pu].bytes.view_of()[off..off + slen])
+        }
+        pool.items[iu].bytes = move out
+        pool.items[iu].utf16 = []
+        pool.items[iu].is_ascii = true
+        pool.items[iu].left = NO_STR
+        pool.items[iu].right = NO_STR
+        pool.mark_str_hot_dirty(id)
+        if pool.live_slice_count > 0 {
+            pool.live_slice_count -= 1
+        }
+        pool.live_ephemeral_bytes = pool.live_ephemeral_bytes.saturating_sub(64) + slen
+        if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
+            pool.gc_pending = true
+        }
+        return
+    }
+    let src_u16 = pool.items[pu].utf16.view_of()[off..off + slen]
+    let u16_out: Vec<u16> = Vec.filled<u16>(slen, 0)
+    let or_acc: u16 = 0
+    if slen > 0 {
+        let dst_u16 = u16_out.slice_mut(0, slen)
+        for i in 0..slen {
+            let cu: u16 = src_u16[i]
+            dst_u16[i] = cu
+            or_acc = or_acc | cu
+        }
+    }
+    let wtf8: Vec<u8> = if (or_acc & 0xFF80u16) == 0 {
+        let ascii_b: Vec<u8> = Vec.filled<u8>(slen, 0)
+        if slen > 0 {
+            let dst_b = ascii_b.slice_mut(0, slen)
+            let src_b = u16_out.view_of()
+            for i in 0..slen {
+                dst_b[i] = src_b[i].to_u8()
+            }
+        }
+        move ascii_b
+    } else {
+        std.utf16.utf16_to_wtf8(u16_out.view_of())
+    }
+    let wlen: u64 = wtf8.len()
+    pool.items[iu].bytes = move wtf8
+    pool.items[iu].utf16 = move u16_out
+    pool.items[iu].is_ascii = false
+    pool.items[iu].left = NO_STR
+    pool.items[iu].right = NO_STR
+    pool.mark_str_hot_dirty(id)
+    if pool.live_slice_count > 0 {
+        pool.live_slice_count -= 1
+    }
+    pool.live_ephemeral_bytes = pool.live_ephemeral_bytes.saturating_sub(64) + wlen + slen * 2
+    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
+        pool.gc_pending = true
+    }
+}
+
 /// Iteratively flattens a Rope (`ConsString`) node in place, clearing its child references
 /// so GC can collect old parts. Stack-safe at arbitrary concat depth.
 @overflow(wrap)
 priv fn flatten_rope_inner(mut pool: StringPool, id: u32) {
     let iu: u64 = id.to_u64()
+    if (pool.items[iu].right & STR_SLICE_BIT) != 0 {
+        flatten_slice_inner(mut pool, id)
+        return
+    }
     let total_len: u64 = pool.items[iu].utf16_len.to_u64()
     let is_ascii: bool = pool.items[iu].is_ascii
     let stack: Vec<u32> = Vec.with_capacity<u32>(64)
@@ -512,9 +726,21 @@ priv fn flatten_rope_inner(mut pool: StringPool, id: u32) {
         while stack.len() > 0 {
             let cur: u32 = stack.pop() catch { NotFound => break }
             let cu: u64 = cur.to_u64()
-            if pool.items[cu].left != NO_STR {
-                stack.push(pool.items[cu].right)
-                stack.push(pool.items[cu].left)
+            let cl: u32 = pool.items[cu].left
+            if cl != NO_STR {
+                let cr: u32 = pool.items[cu].right
+                if (cr & STR_SLICE_BIT) != 0 {
+                    let pu: u64 = cl.to_u64()
+                    let off: u64 = (cr & STR_SLICE_OFF_MASK).to_u64()
+                    let slen: u64 = pool.items[cu].utf16_len.to_u64()
+                    if slen > 0 && pos + slen <= total_len {
+                        let _ = std.slice.copy_bytes(mut out.slice_mut(pos, pos + slen), pool.items[pu].bytes.view_of()[off..off + slen])
+                        pos += slen
+                    }
+                } else {
+                    stack.push(cr)
+                    stack.push(cl)
+                }
             } else {
                 let blen: u64 = pool.items[cu].bytes.len()
                 if blen > 0 && pos + blen <= total_len {
@@ -542,9 +768,26 @@ priv fn flatten_rope_inner(mut pool: StringPool, id: u32) {
     while stack.len() > 0 {
         let cur: u32 = stack.pop() catch { NotFound => break }
         let cu: u64 = cur.to_u64()
-        if pool.items[cu].left != NO_STR {
-            stack.push(pool.items[cu].right)
-            stack.push(pool.items[cu].left)
+        let cl: u32 = pool.items[cu].left
+        if cl != NO_STR {
+            let cr: u32 = pool.items[cu].right
+            if (cr & STR_SLICE_BIT) != 0 {
+                let pu: u64 = cl.to_u64()
+                let off: u64 = (cr & STR_SLICE_OFF_MASK).to_u64()
+                let slen: u64 = pool.items[cu].utf16_len.to_u64()
+                if pool.items[pu].is_ascii {
+                    for i in 0..slen {
+                        u16_out.push(pool.items[pu].bytes[off + i].to_u16())
+                    }
+                } else {
+                    for i in 0..slen {
+                        u16_out.push(pool.items[pu].utf16[off + i])
+                    }
+                }
+            } else {
+                stack.push(cr)
+                stack.push(cl)
+            }
         } else if pool.items[cu].is_ascii {
             let blen: u64 = pool.items[cu].bytes.len()
             for i in 0..blen {
@@ -573,7 +816,7 @@ priv fn flatten_rope_inner(mut pool: StringPool, id: u32) {
     }
 }
 
-/// Flattens `id` in place if it is a Rope (`ConsString`). O(1) inline no-op for flat strings.
+/// Flattens `id` in place if it is a Rope (`ConsString`) or `SlicedString`. O(1) inline no-op for flat strings.
 @inline
 pub fn StringPool.flatten(mut pool: StringPool, id: u32) {
     let iu: u64 = id.to_u64()
@@ -582,11 +825,11 @@ pub fn StringPool.flatten(mut pool: StringPool, id: u32) {
     }
 }
 
-/// Iteratively marks all child `StrId`s transitively referenced by marked Rope nodes during GC.
-/// O(1) no-op when no unflattened ropes exist.
+/// Iteratively marks all child/parent `StrId`s transitively referenced by marked Rope and `SlicedString` nodes during GC.
+/// O(1) no-op when neither unflattened ropes nor live slices exist.
 @overflow(wrap)
 pub fn StringPool.mark_rope_children(pool: StringPool, mut marks: [bool], mut worklist: Vec<u32>) {
-    if pool.live_rope_count == 0 {
+    if pool.live_rope_count == 0 && pool.live_slice_count == 0 {
         return
     }
     worklist.clear()
@@ -612,42 +855,84 @@ pub fn StringPool.mark_rope_children(pool: StringPool, mut marks: [bool], mut wo
                 worklist.push(l)
             }
         }
-        let ru: u64 = r.to_u64()
-        if ru < limit && !marks[ru] {
-            marks[ru] = true
-            if pool.items[ru].left != NO_STR {
-                worklist.push(r)
+        if (r & STR_SLICE_BIT) == 0 {
+            let ru: u64 = r.to_u64()
+            if ru < limit && !marks[ru] {
+                marks[ru] = true
+                if pool.items[ru].left != NO_STR {
+                    worklist.push(r)
+                }
             }
         }
     }
 }
 
-/// Returns a deterministic non-zero `wyhash` for string `id`, computing lazily for unhashed ephemeral strings.
+/// Returns a deterministic non-zero hash for string `id`, computing lazily for unhashed ephemeral strings.
 pub fn StringPool.hash_of(pool: StringPool, id: u32) -> u64 {
     let iu: u64 = id.to_u64()
     let h: u64 = pool.items[iu].hash
     if h != 0 {
         return h
     }
-    if pool.items[iu].left != NO_STR {
+    let l: u32 = pool.items[iu].left
+    if l != NO_STR {
+        let r: u32 = pool.items[iu].right
+        if (r & STR_SLICE_BIT) != 0 {
+            let pu: u64 = l.to_u64()
+            let off: u64 = (r & STR_SLICE_OFF_MASK).to_u64()
+            let slen: u64 = pool.items[iu].utf16_len.to_u64()
+            if pool.items[pu].is_ascii {
+                return compute_hash(pool.items[pu].bytes.view_of()[off..off + slen])
+            }
+            let flat_b: Vec<u8> = std.utf16.utf16_to_wtf8(pool.items[pu].utf16.view_of()[off..off + slen])
+            return compute_hash(flat_b.view_of())
+        }
         let flat_b: Vec<u8> = rope_bytes_readonly(pool, id)
         return compute_hash(flat_b.view_of())
     }
     compute_hash(pool.items[iu].bytes.view_of())
 }
 
-/// Returns a deterministic non-zero `wyhash` for string `id`, flattening ropes and caching the hash in place.
+/// Returns a deterministic non-zero hash for string `id`, flattening ropes (but keeping slices zero-copy!)
+/// and caching the hash in place (including `StrHot.flags`).
 pub fn StringPool.hash_of_mut(mut pool: StringPool, id: u32) -> u64 {
     let iu: u64 = id.to_u64()
     let h: u64 = pool.items[iu].hash
     if h != 0 {
+        str_hot_cache_hash(mut pool, id, h)
         return h
     }
-    if pool.items[iu].left != NO_STR {
+    let l: u32 = pool.items[iu].left
+    if l != NO_STR {
+        let r: u32 = pool.items[iu].right
+        if (r & STR_SLICE_BIT) != 0 {
+            let pu: u64 = l.to_u64()
+            let off: u64 = (r & STR_SLICE_OFF_MASK).to_u64()
+            let slen: u64 = pool.items[iu].utf16_len.to_u64()
+            let ch: u64 = if pool.items[pu].is_ascii {
+                compute_hash(pool.items[pu].bytes.view_of()[off..off + slen])
+            } else {
+                let u_slice = pool.items[pu].utf16.view_of()[off..off + slen]
+                if slen <= 256 && units_are_ascii(u_slice) {
+                    let tmp: [u8; 256] = [0; 256]
+                    for i in 0..slen {
+                        tmp[i] = u_slice[i].to_u8()
+                    }
+                    compute_hash(tmp[0..slen])
+                } else {
+                    let flat_b: Vec<u8> = std.utf16.utf16_to_wtf8(u_slice)
+                    compute_hash(flat_b.view_of())
+                }
+            }
+            pool.items[iu].hash = ch
+            str_hot_cache_hash(mut pool, id, ch)
+            return ch
+        }
         flatten_rope_inner(mut pool, id)
     }
     let ch: u64 = compute_hash(pool.items[iu].bytes.view_of())
     pool.items[iu].hash = ch
+    str_hot_cache_hash(mut pool, id, ch)
     ch
 }
 
@@ -662,6 +947,26 @@ pub fn StringPool.ensure_interned(mut pool: StringPool, sid: u32) -> u32 {
     }
     if pool.items[idx].utf16_len == 0 {
         return STR_EMPTY
+    }
+    // Zero-alloc table probe for ASCII SlicedStrings (hits existing interned identifiers/keys without flattening!).
+    let l0: u32 = pool.items[idx].left
+    if l0 != NO_STR && (pool.items[idx].right & STR_SLICE_BIT) != 0 {
+        let pu: u64 = l0.to_u64()
+        let off: u64 = (pool.items[idx].right & STR_SLICE_OFF_MASK).to_u64()
+        let slen: u64 = pool.items[idx].utf16_len.to_u64()
+        if pool.items[pu].is_ascii {
+            let sub = pool.items[pu].bytes.view_of()[off..off + slen]
+            let hash: u64 = if pool.items[idx].hash != 0 {
+                pool.items[idx].hash
+            } else {
+                let h: u64 = compute_hash(sub)
+                pool.items[idx].hash = h
+                h
+            }
+            if find_in_table(pool, hash, sub) is .Some(existing) {
+                return existing
+            }
+        }
     }
     if pool.items[idx].left != NO_STR {
         flatten_rope_inner(mut pool, sid)
@@ -693,6 +998,7 @@ pub fn StringPool.ensure_interned(mut pool: StringPool, sid: u32) -> u32 {
     }
     set_item_flag(mut pool, idx, STR_FLAG_PINNED_INTERNED)
     insert_into_table(mut pool, sid, hash)
+    str_hot_cache_hash(mut pool, sid, hash)
     sid
 }
 
@@ -708,9 +1014,21 @@ pub fn StringPool.find_interned(pool: StringPool, sid: u32) -> Option<u32> {
     if pool.items[idx].utf16_len == 0 {
         return .Some(STR_EMPTY)
     }
-    if pool.items[idx].left != NO_STR {
+    let l0: u32 = pool.items[idx].left
+    if l0 != NO_STR {
+        let r0: u32 = pool.items[idx].right
+        if (r0 & STR_SLICE_BIT) != 0 {
+            let pu: u64 = l0.to_u64()
+            let off: u64 = (r0 & STR_SLICE_OFF_MASK).to_u64()
+            let slen: u64 = pool.items[idx].utf16_len.to_u64()
+            if pool.items[pu].is_ascii {
+                let sub = pool.items[pu].bytes.view_of()[off..off + slen]
+                let hash: u64 = if pool.items[idx].hash != 0 { pool.items[idx].hash } else { compute_hash(sub) }
+                return find_in_table(pool, hash, sub)
+            }
+        }
         let flat_b: Vec<u8> = rope_bytes_readonly(pool, sid)
-        let hash: u64 = compute_hash(flat_b.view_of())
+        let hash: u64 = if pool.items[idx].hash != 0 { pool.items[idx].hash } else { compute_hash(flat_b.view_of()) }
         return find_in_table(pool, hash, flat_b.view_of())
     }
     let b = pool.items[idx].bytes.view_of()
@@ -1296,7 +1614,9 @@ pub fn StringPool.concat(mut pool: StringPool, a: u32, b: u32) -> u32 {
     if total >= ROPE_MIN_LEN {
         // Eager immutable leaf-coalescing for small flat ASCII tails: keeps deep right-skewed
         // concat chains shallow (up to 32x fewer rope nodes) without ever mutating aliased nodes.
-        if pool.items[au].left != NO_STR && pool.items[bu].left == NO_STR && pool.items[bu].is_ascii && blen <= ROPE_COALESCE_MAX {
+        if pool.items[au].left != NO_STR && (pool.items[au].right & STR_SLICE_BIT) == 0
+            && pool.items[bu].left == NO_STR && pool.items[bu].is_ascii && blen <= ROPE_COALESCE_MAX
+        {
             let ar: u32 = pool.items[au].right
             let aru: u64 = ar.to_u64()
             if pool.items[aru].left == NO_STR && pool.items[aru].is_ascii {
@@ -1315,16 +1635,28 @@ pub fn StringPool.concat(mut pool: StringPool, a: u32, b: u32) -> u32 {
         return alloc_rope(mut pool, a, b, total.to_u32(), both_ascii)
     }
 
-    // Small flat concat (total < ROPE_MIN_LEN guarantees both `a` and `b` are flat).
+    // Small flat/slice ASCII concat (total < ROPE_MIN_LEN, zero flattening!).
     if both_ascii {
         let tmp: [u8; 64] = [0; 64]
-        let _ = std.slice.copy_bytes(mut tmp[0..alen], pool.items[au].bytes.view_of())
-        let _ = std.slice.copy_bytes(mut tmp[alen..total], pool.items[bu].bytes.view_of())
+        if pool.items[au].left == NO_STR {
+            let _ = std.slice.copy_bytes(mut tmp[0..alen], pool.items[au].bytes.view_of())
+        } else {
+            let apu: u64 = pool.items[au].left.to_u64()
+            let aoff: u64 = (pool.items[au].right & STR_SLICE_OFF_MASK).to_u64()
+            let _ = std.slice.copy_bytes(mut tmp[0..alen], pool.items[apu].bytes.view_of()[aoff..aoff + alen])
+        }
+        if pool.items[bu].left == NO_STR {
+            let _ = std.slice.copy_bytes(mut tmp[alen..total], pool.items[bu].bytes.view_of())
+        } else {
+            let bpu: u64 = pool.items[bu].left.to_u64()
+            let boff: u64 = (pool.items[bu].right & STR_SLICE_OFF_MASK).to_u64()
+            let _ = std.slice.copy_bytes(mut tmp[alen..total], pool.items[bpu].bytes.view_of()[boff..boff + blen])
+        }
         return pool.alloc_ephemeral_ascii(tmp[0..total])
     }
 
     // Non-ASCII fast path: when boundary cannot form a new surrogate pair, directly memcpy bytes & UTF-16!
-    if !pool.items[au].is_ascii && !pool.items[bu].is_ascii {
+    if pool.items[au].left == NO_STR && pool.items[bu].left == NO_STR && !pool.items[au].is_ascii && !pool.items[bu].is_ascii {
         let last_a = pool.items[au].utf16[alen - 1]
         let first_b = pool.items[bu].utf16[0]
         if !(std.utf16.is_high_surrogate(last_a) && std.utf16.is_low_surrogate(first_b)) {
@@ -1353,24 +1685,36 @@ pub fn StringPool.concat(mut pool: StringPool, a: u32, b: u32) -> u32 {
         }
     }
 
-    // Non-ASCII path: concatenate UTF-16 units so boundary surrogate pairs merge accurately.
+    // Non-ASCII path: concatenate UTF-16 units (handling flat or SlicedString operands directly).
     let units: Vec<u16> = Vec.with_capacity<u16>(total)
-    if pool.items[au].is_ascii {
-        for i in 0..alen {
-            units.push(pool.items[au].bytes[i].to_u16())
+    if pool.items[au].left == NO_STR {
+        if pool.items[au].is_ascii {
+            for i in 0..alen { units.push(pool.items[au].bytes[i].to_u16()) }
+        } else {
+            for i in 0..alen { units.push(pool.items[au].utf16[i]) }
         }
     } else {
-        for i in 0..alen {
-            units.push(pool.items[au].utf16[i])
+        let apu: u64 = pool.items[au].left.to_u64()
+        let aoff: u64 = (pool.items[au].right & STR_SLICE_OFF_MASK).to_u64()
+        if pool.items[apu].is_ascii {
+            for i in 0..alen { units.push(pool.items[apu].bytes[aoff + i].to_u16()) }
+        } else {
+            for i in 0..alen { units.push(pool.items[apu].utf16[aoff + i]) }
         }
     }
-    if pool.items[bu].is_ascii {
-        for i in 0..blen {
-            units.push(pool.items[bu].bytes[i].to_u16())
+    if pool.items[bu].left == NO_STR {
+        if pool.items[bu].is_ascii {
+            for i in 0..blen { units.push(pool.items[bu].bytes[i].to_u16()) }
+        } else {
+            for i in 0..blen { units.push(pool.items[bu].utf16[i]) }
         }
     } else {
-        for i in 0..blen {
-            units.push(pool.items[bu].utf16[i])
+        let bpu: u64 = pool.items[bu].left.to_u64()
+        let boff: u64 = (pool.items[bu].right & STR_SLICE_OFF_MASK).to_u64()
+        if pool.items[bpu].is_ascii {
+            for i in 0..blen { units.push(pool.items[bpu].bytes[boff + i].to_u16()) }
+        } else {
+            for i in 0..blen { units.push(pool.items[bpu].utf16[boff + i]) }
         }
     }
     alloc_utf16_slice(mut pool, units.view_of(), false)
@@ -1443,7 +1787,10 @@ pub fn StringPool.prepend_ascii(mut pool: StringPool, prefix: [u8], b: u32) -> u
 }
 
 /// Slices a JS string by UTF-16 code-unit indices `[start, end)`.
-/// Always allocates a GC-sweepable ephemeral string without hashing or interning.
+/// Uses zero-alloc 128-ASCII cache for 1-char ASCII slices, zero-copy `SlicedString` views for
+/// slices `>= SLICE_MIN_LEN` (flattening slice-of-slice to root flat parent, with an eager-copy
+/// leak guard so tiny slices never pin large `>= 4096`-char parents), and zero-temp-Vec UTF-16->ASCII
+/// copying for eager slices out of non-ASCII parents.
 @overflow(wrap)
 pub fn StringPool.slice_utf16(mut pool: StringPool, id: u32, start: u64, end: u64) -> u32 {
     let iu: u64 = id.to_u64()
@@ -1456,31 +1803,134 @@ pub fn StringPool.slice_utf16(mut pool: StringPool, id: u32, start: u64, end: u6
     if s == 0 && e == len {
         return id
     }
-    if pool.items[iu].left != NO_STR {
-        flatten_rope_inner(mut pool, id)
+    // Resolve slice-of-slice directly to flat root parent `(root_sid, parent_off + start)`.
+    let parent_id: u32 = id
+    let pu: u64 = iu
+    let abs_s: u64 = s
+    let abs_e: u64 = e
+    let l0: u32 = pool.items[iu].left
+    if l0 != NO_STR {
+        let r0: u32 = pool.items[iu].right
+        if (r0 & STR_SLICE_BIT) != 0 {
+            let base_off: u64 = (r0 & STR_SLICE_OFF_MASK).to_u64()
+            parent_id = l0
+            pu = l0.to_u64()
+            abs_s = base_off + s
+            abs_e = base_off + e
+        } else {
+            flatten_rope_inner(mut pool, id)
+        }
     }
-    if pool.items[iu].is_ascii {
-        let slice_len: u64 = e - s
+
+    let slice_len: u64 = abs_e - abs_s
+    let parent_len: u64 = pool.items[pu].utf16_len.to_u64()
+    let parent_ascii: bool = pool.items[pu].is_ascii
+
+    // 1-char ASCII zero-allocation fast path (covers both ASCII and UTF-16 parents!).
+    if slice_len == 1 {
+        if parent_ascii {
+            let ch: u8 = pool.items[pu].bytes[abs_s]
+            if ch < 128 {
+                return pool.ascii_chars[ch.to_u64()]
+            }
+        } else {
+            let cu: u16 = pool.items[pu].utf16[abs_s]
+            if cu < 128 {
+                return pool.ascii_chars[cu.to_u64()]
+            }
+        }
+    }
+
+    // Zero-copy SlicedString path (respects leak guard: tiny slices from >=4096-char parents copy eagerly).
+    let leak_guard: bool = parent_len >= SLICE_LEAK_GUARD_PARENT_MIN && slice_len * 8 < parent_len
+    if slice_len >= SLICE_MIN_LEN && !leak_guard {
+        if pu < pool.flags.len() && (pool.flags[pu] & (STR_FLAG_PINNED | STR_FLAG_FREE)) == 0 {
+            pool.flags[pu] = pool.flags[pu] | STR_FLAG_ROPE_CHILD
+        }
+        pool.live_ephemeral_bytes += 64
+        if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
+            pool.gc_pending = true
+        }
+        pool.ephemeral_count += 1
+        pool.live_slice_count += 1
+        return alloc_item(mut pool, JsString {
+            bytes: []
+            utf16: []
+            is_ascii: parent_ascii
+            utf16_len: slice_len.to_u32()
+            hash: 0
+            left: parent_id
+            right: STR_SLICE_BIT | abs_s.to_u32()
+        }, 0)
+    }
+
+    // Eager-copy path for short slices (< SLICE_MIN_LEN) or leak-guarded slices.
+    if parent_ascii {
         if slice_len <= 256 {
             let tmp: [u8; 256] = [0; 256]
-            let _ = std.slice.copy_bytes(mut tmp[0..slice_len], pool.items[iu].bytes.view_of()[s..e])
+            let _ = std.slice.copy_bytes(mut tmp[0..slice_len], pool.items[pu].bytes.view_of()[abs_s..abs_e])
             return pool.alloc_ephemeral_ascii(tmp[0..slice_len])
         }
         if slice_len <= 512 {
             let tmp: [u8; 512] = [0; 512]
-            let _ = std.slice.copy_bytes(mut tmp[0..slice_len], pool.items[iu].bytes.view_of()[s..e])
+            let _ = std.slice.copy_bytes(mut tmp[0..slice_len], pool.items[pu].bytes.view_of()[abs_s..abs_e])
             return pool.alloc_ephemeral_ascii(tmp[0..slice_len])
         }
         let sub: Vec<u8> = Vec.filled<u8>(slice_len, 0)
-        let _ = std.slice.copy_bytes(mut sub.slice_mut(0, slice_len), pool.items[iu].bytes.view_of()[s..e])
+        let _ = std.slice.copy_bytes(mut sub.slice_mut(0, slice_len), pool.items[pu].bytes.view_of()[abs_s..abs_e])
         return alloc_ephemeral_ascii_vec(mut pool, move sub)
     }
 
-    let units: Vec<u16> = Vec.with_capacity<u16>(e - s)
-    for i in s..e {
-        units.push(pool.items[iu].utf16[i])
+    // Non-ASCII parent eager-copy: hoist UTF-16 slice view once (zero temporary Vec<u16> for ASCII slices!).
+    let src_u16 = pool.items[pu].utf16.view_of()[abs_s..abs_e]
+    let or_acc: u16 = 0
+    for i in 0..slice_len {
+        or_acc = or_acc | src_u16[i]
     }
-    alloc_utf16_slice(mut pool, units.view_of(), false)
+    if (or_acc & 0xFF80u16) == 0 {
+        if slice_len <= 256 {
+            let tmp: [u8; 256] = [0; 256]
+            for i in 0..slice_len {
+                tmp[i] = src_u16[i].to_u8()
+            }
+            return pool.alloc_ephemeral_ascii(tmp[0..slice_len])
+        }
+        if slice_len <= 512 {
+            let tmp: [u8; 512] = [0; 512]
+            for i in 0..slice_len {
+                tmp[i] = src_u16[i].to_u8()
+            }
+            return pool.alloc_ephemeral_ascii(tmp[0..slice_len])
+        }
+        let sub: Vec<u8> = Vec.filled<u8>(slice_len, 0)
+        let dst_b = sub.slice_mut(0, slice_len)
+        for i in 0..slice_len {
+            dst_b[i] = src_u16[i].to_u8()
+        }
+        return alloc_ephemeral_ascii_vec(mut pool, move sub)
+    }
+
+    // Contains non-ASCII code units: single hoisted Vec<u16> copy + WTF-8 conversion.
+    let u16_copy: Vec<u16> = Vec.filled<u16>(slice_len, 0)
+    let dst_u16 = u16_copy.slice_mut(0, slice_len)
+    for i in 0..slice_len {
+        dst_u16[i] = src_u16[i]
+    }
+    let wtf8: Vec<u8> = std.utf16.utf16_to_wtf8(u16_copy.view_of())
+    pool.live_ephemeral_bytes += ephemeral_byte_cost(wtf8.len(), slice_len)
+    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
+        pool.gc_pending = true
+    }
+    pool.ephemeral_count += 1
+    alloc_item(mut pool, JsString {
+        bytes: move wtf8
+        utf16: move u16_copy
+        is_ascii: false
+        utf16_len: slice_len.to_u32()
+        hash: 0
+        left: NO_STR
+        right: NO_STR
+    }, 0)
 }
 
 /// Sweeps unmarked ephemeral strings, recycling short ASCII buffers in place and dropping large buffers.
@@ -1491,13 +1941,18 @@ pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
     let live_bytes: u64 = 0
     let live_cnt: u64 = 0
     let live_ropes: u64 = 0
+    let live_slices: u64 = 0
     for i in 0..n {
         if (pool.flags[i] & (STR_FLAG_PINNED | STR_FLAG_FREE)) == 0 {
             let marked: bool = i < mlen && marks[i]
             if marked {
                 if pool.items[i].left != NO_STR {
                     live_bytes += 64
-                    live_ropes += 1
+                    if (pool.items[i].right & STR_SLICE_BIT) != 0 {
+                        live_slices += 1
+                    } else {
+                        live_ropes += 1
+                    }
                 } else {
                     live_bytes += ephemeral_byte_cost(pool.items[i].bytes.len(), pool.items[i].utf16.len())
                 }
@@ -1530,9 +1985,12 @@ pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
     pool.live_ephemeral_bytes = live_bytes
     pool.ephemeral_count = live_cnt
     pool.live_rope_count = live_ropes
+    pool.live_slice_count = live_slices
     pool.ephemeral_gc_count += 1
-    // Keep small/short-lived scripts lean (1.5 MB), ramping to 8 MB only on sustained string churn!
-    let base_thresh: u64 = if pool.ephemeral_gc_count >= 25 {
+    // Keep small/short-lived scripts lean (1.5 MB), ramping to 8 MB -> 16 MB on sustained string churn!
+    let base_thresh: u64 = if pool.ephemeral_gc_count >= 16 {
+        16_777_216
+    } else if pool.ephemeral_gc_count >= 6 {
         DEFAULT_EPHEMERAL_STR_GC_THRESHOLD
     } else {
         STARTUP_EPHEMERAL_STR_GC_THRESHOLD
@@ -1567,6 +2025,15 @@ pub fn StringPool.char_code_at(pool: StringPool, id: u32, idx: u64) -> Option<u1
             .Some(root.utf16[idx])
         }
     }
+    if (root.right & STR_SLICE_BIT) != 0 {
+        let pu: u64 = root.left.to_u64()
+        let off: u64 = (root.right & STR_SLICE_OFF_MASK).to_u64() + idx
+        return if pool.items[pu].is_ascii {
+            .Some(pool.items[pu].bytes[off].to_u16())
+        } else {
+            .Some(pool.items[pu].utf16[off])
+        }
+    }
     let cur: u32 = id
     let rem: u64 = idx
     loop {
@@ -1576,6 +2043,15 @@ pub fn StringPool.char_code_at(pool: StringPool, id: u32, idx: u64) -> Option<u1
                 .Some(js.bytes[rem].to_u16())
             } else {
                 .Some(js.utf16[rem])
+            }
+        }
+        if (js.right & STR_SLICE_BIT) != 0 {
+            let pu: u64 = js.left.to_u64()
+            let off: u64 = (js.right & STR_SLICE_OFF_MASK).to_u64() + rem
+            return if pool.items[pu].is_ascii {
+                .Some(pool.items[pu].bytes[off].to_u16())
+            } else {
+                .Some(pool.items[pu].utf16[off])
             }
         }
         let l_len: u64 = pool.items[js.left.to_u64()].utf16_len.to_u64()
@@ -1608,6 +2084,21 @@ pub fn StringPool.code_point_at(pool: StringPool, id: u32, idx: u64) -> Option<u
         }
         return .Some(first.to_u32())
     }
+    if (js.right & STR_SLICE_BIT) != 0 {
+        let pu: u64 = js.left.to_u64()
+        let off: u64 = (js.right & STR_SLICE_OFF_MASK).to_u64()
+        if pool.items[pu].is_ascii {
+            return .Some(pool.items[pu].bytes[off + idx].to_u32())
+        }
+        let first: u16 = pool.items[pu].utf16[off + idx]
+        if std.utf16.is_high_surrogate(first) && idx + 1 < len {
+            let second: u16 = pool.items[pu].utf16[off + idx + 1]
+            if std.utf16.is_low_surrogate(second) {
+                return .Some(std.utf16.surrogate_scalar(first, second))
+            }
+        }
+        return .Some(first.to_u32())
+    }
     let .Some(first) = pool.char_code_at(id, idx) else { return .None }
     if std.utf16.is_high_surrogate(first) && idx + 1 < len {
         if pool.char_code_at(id, idx + 1) is .Some(second) {
@@ -1628,6 +2119,15 @@ pub fn StringPool.utf16_len(pool: StringPool, id: u32) -> u64 {
 pub fn StringPool.to_utf8(pool: StringPool, id: u32) -> str {
     let js = pool.items[id.to_u64()]
     if js.left != NO_STR {
+        if (js.right & STR_SLICE_BIT) != 0 {
+            let pu: u64 = js.left.to_u64()
+            let off: u64 = (js.right & STR_SLICE_OFF_MASK).to_u64()
+            let slen: u64 = js.utf16_len.to_u64()
+            if pool.items[pu].is_ascii {
+                return std.text.from_utf8_slice(pool.items[pu].bytes.view_of()[off..off + slen]) ?? ""
+            }
+            return std.utf16.utf16_to_utf8_lossy(pool.items[pu].utf16.view_of()[off..off + slen])
+        }
         if js.is_ascii {
             let flat_b: Vec<u8> = rope_bytes_readonly(pool, id)
             return std.text.from_utf8_slice(flat_b.view_of()) ?? ""
@@ -1643,6 +2143,52 @@ pub fn StringPool.to_utf8(pool: StringPool, id: u32) -> str {
     }
 }
 
+/// Helper: compares two non-rope strings (`flat` or `SlicedString`) of identical `utf16_len` with zero allocations.
+@overflow(wrap)
+priv fn str_eq_flat_or_slice(pool: StringPool, a: u32, b: u32, len: u64) -> bool {
+    let au: u64 = a.to_u64()
+    let bu: u64 = b.to_u64()
+    let a_is_slice: bool = pool.items[au].left != NO_STR
+    let b_is_slice: bool = pool.items[bu].left != NO_STR
+    let apu: u64 = if a_is_slice { pool.items[au].left.to_u64() } else { au }
+    let bpu: u64 = if b_is_slice { pool.items[bu].left.to_u64() } else { bu }
+    let aoff: u64 = if a_is_slice { (pool.items[au].right & STR_SLICE_OFF_MASK).to_u64() } else { 0 }
+    let boff: u64 = if b_is_slice { (pool.items[bu].right & STR_SLICE_OFF_MASK).to_u64() } else { 0 }
+    let a_ascii: bool = pool.items[apu].is_ascii
+    let b_ascii: bool = pool.items[bpu].is_ascii
+    if a_ascii && b_ascii {
+        return pool.items[apu].bytes.view_of()[aoff..aoff + len].eq(pool.items[bpu].bytes.view_of()[boff..boff + len])
+    }
+    if !a_ascii && !b_ascii {
+        let ua = pool.items[apu].utf16.view_of()
+        let ub = pool.items[bpu].utf16.view_of()
+        for i in 0..len {
+            if ua[aoff + i] != ub[boff + i] {
+                return false
+            }
+        }
+        return true
+    }
+    if a_ascii {
+        let ba = pool.items[apu].bytes.view_of()
+        let ub = pool.items[bpu].utf16.view_of()
+        for i in 0..len {
+            if ba[aoff + i].to_u16() != ub[boff + i] {
+                return false
+            }
+        }
+        return true
+    }
+    let ua = pool.items[apu].utf16.view_of()
+    let bb = pool.items[bpu].bytes.view_of()
+    for i in 0..len {
+        if ua[aoff + i] != bb[boff + i].to_u16() {
+            return false
+        }
+    }
+    true
+}
+
 /// Exact ECMAScript string equality.
 pub fn StringPool.eq(pool: StringPool, a: u32, b: u32) -> bool {
     if a == b {
@@ -1650,17 +2196,22 @@ pub fn StringPool.eq(pool: StringPool, a: u32, b: u32) -> bool {
     }
     let ja = pool.items[a.to_u64()]
     let jb = pool.items[b.to_u64()]
-    if ja.utf16_len != jb.utf16_len || ja.is_ascii != jb.is_ascii {
+    if ja.utf16_len != jb.utf16_len {
+        return false
+    }
+    if ja.hash != 0 && jb.hash != 0 && ja.hash != jb.hash {
         return false
     }
     if ja.left == NO_STR && jb.left == NO_STR {
         if ja.bytes.len() != jb.bytes.len() {
             return false
         }
-        if ja.hash != 0 && jb.hash != 0 && ja.hash != jb.hash {
-            return false
-        }
         return ja.bytes.view_of().eq(jb.bytes.view_of())
+    }
+    let a_non_rope: bool = ja.left == NO_STR || (ja.right & STR_SLICE_BIT) != 0
+    let b_non_rope: bool = jb.left == NO_STR || (jb.right & STR_SLICE_BIT) != 0
+    if a_non_rope && b_non_rope {
+        return str_eq_flat_or_slice(pool, a, b, ja.utf16_len.to_u64())
     }
     let ba: Vec<u8> = if ja.left != NO_STR { rope_bytes_readonly(pool, a) } else { [] }
     let bb: Vec<u8> = if jb.left != NO_STR { rope_bytes_readonly(pool, b) } else { [] }
@@ -1669,31 +2220,34 @@ pub fn StringPool.eq(pool: StringPool, a: u32, b: u32) -> bool {
     sa.eq(sb)
 }
 
-/// Exact ECMAScript string equality, flattening any Rope operands in place for O(1) future checks.
+/// Exact ECMAScript string equality, flattening Rope operands in place while keeping `SlicedString`s zero-copy.
 pub fn StringPool.eq_mut(mut pool: StringPool, a: u32, b: u32) -> bool {
     if a == b {
         return true
     }
     let au: u64 = a.to_u64()
     let bu: u64 = b.to_u64()
-    if pool.items[au].utf16_len != pool.items[bu].utf16_len || pool.items[au].is_ascii != pool.items[bu].is_ascii {
+    if pool.items[au].utf16_len != pool.items[bu].utf16_len {
         return false
     }
-    if pool.items[au].left != NO_STR {
+    if pool.items[au].hash != 0 && pool.items[bu].hash != 0 && pool.items[au].hash != pool.items[bu].hash {
+        return false
+    }
+    if pool.items[au].left != NO_STR && (pool.items[au].right & STR_SLICE_BIT) == 0 {
         flatten_rope_inner(mut pool, a)
     }
-    if pool.items[bu].left != NO_STR {
+    if pool.items[bu].left != NO_STR && (pool.items[bu].right & STR_SLICE_BIT) == 0 {
         flatten_rope_inner(mut pool, b)
     }
-    let ja = pool.items[au]
-    let jb = pool.items[bu]
-    if ja.bytes.len() != jb.bytes.len() {
-        return false
+    if pool.items[au].left == NO_STR && pool.items[bu].left == NO_STR {
+        let ja = pool.items[au]
+        let jb = pool.items[bu]
+        if ja.bytes.len() != jb.bytes.len() {
+            return false
+        }
+        return ja.bytes.view_of().eq(jb.bytes.view_of())
     }
-    if ja.hash != 0 && jb.hash != 0 && ja.hash != jb.hash {
-        return false
-    }
-    ja.bytes.view_of().eq(jb.bytes.view_of())
+    str_eq_flat_or_slice(pool, a, b, pool.items[au].utf16_len.to_u64())
 }
 
 /// Exact ECMAScript lexicographical comparison by UTF-16 code units.
@@ -1701,18 +2255,31 @@ pub fn StringPool.cmp(pool: StringPool, a: u32, b: u32) -> Ordering {
     if a == b {
         return .Equal
     }
-    let ja = pool.items[a.to_u64()]
-    let jb = pool.items[b.to_u64()]
-    if ja.left == NO_STR && jb.left == NO_STR {
-        if ja.is_ascii && jb.is_ascii {
-            return std.bytes.cmp(ja.bytes.view_of(), jb.bytes.view_of())
-        }
+    let au: u64 = a.to_u64()
+    let bu: u64 = b.to_u64()
+    let ja = pool.items[au]
+    let jb = pool.items[bu]
+    let a_non_rope: bool = ja.left == NO_STR || (ja.right & STR_SLICE_BIT) != 0
+    let b_non_rope: bool = jb.left == NO_STR || (jb.right & STR_SLICE_BIT) != 0
+    if a_non_rope && b_non_rope {
+        let apu: u64 = if ja.left != NO_STR { ja.left.to_u64() } else { au }
+        let bpu: u64 = if jb.left != NO_STR { jb.left.to_u64() } else { bu }
+        let aoff: u64 = if ja.left != NO_STR { (ja.right & STR_SLICE_OFF_MASK).to_u64() } else { 0 }
+        let boff: u64 = if jb.left != NO_STR { (jb.right & STR_SLICE_OFF_MASK).to_u64() } else { 0 }
         let alen: u64 = ja.utf16_len.to_u64()
         let blen: u64 = jb.utf16_len.to_u64()
+        let a_ascii: bool = pool.items[apu].is_ascii
+        let b_ascii: bool = pool.items[bpu].is_ascii
+        if a_ascii && b_ascii {
+            return std.bytes.cmp(
+                pool.items[apu].bytes.view_of()[aoff..aoff + alen],
+                pool.items[bpu].bytes.view_of()[boff..boff + blen],
+            )
+        }
         let min_len: u64 = if alen < blen { alen } else { blen }
         for i in 0..min_len {
-            let ca: u16 = if ja.is_ascii { ja.bytes[i].to_u16() } else { ja.utf16[i] }
-            let cb: u16 = if jb.is_ascii { jb.bytes[i].to_u16() } else { jb.utf16[i] }
+            let ca: u16 = if a_ascii { pool.items[apu].bytes[aoff + i].to_u16() } else { pool.items[apu].utf16[aoff + i] }
+            let cb: u16 = if b_ascii { pool.items[bpu].bytes[boff + i].to_u16() } else { pool.items[bpu].utf16[boff + i] }
             if ca < cb {
                 return .Less
             }
@@ -1753,20 +2320,22 @@ pub fn StringPool.cmp(pool: StringPool, a: u32, b: u32) -> Ordering {
     }
 }
 
-/// Exact ECMAScript lexicographical comparison, flattening any Rope operands in place.
+/// Exact ECMAScript lexicographical comparison, flattening Rope operands in place (slices stay zero-copy).
 pub fn StringPool.cmp_mut(mut pool: StringPool, a: u32, b: u32) -> Ordering {
     if a == b {
         return .Equal
     }
-    pool.flatten(a)
-    pool.flatten(b)
+    if pool.is_rope(a) { pool.flatten(a) }
+    if pool.is_rope(b) { pool.flatten(b) }
     pool.cmp(a, b)
 }
 
 /// Searches for `needle` in `hay` starting at UTF-16 index `from`; returns index or -1.
 pub fn StringPool.index_of(pool: StringPool, hay: u32, needle: u32, from: u64) -> i64 {
-    let h = pool.items[hay.to_u64()]
-    let n = pool.items[needle.to_u64()]
+    let hu: u64 = hay.to_u64()
+    let nu: u64 = needle.to_u64()
+    let h = pool.items[hu]
+    let n = pool.items[nu]
     let hlen: u64 = h.utf16_len.to_u64()
     let nlen: u64 = n.utf16_len.to_u64()
     let start: u64 = if from > hlen { hlen } else { from }
@@ -1776,19 +2345,29 @@ pub fn StringPool.index_of(pool: StringPool, hay: u32, needle: u32, from: u64) -
     if nlen > hlen || start > hlen - nlen {
         return -1
     }
-    if h.left == NO_STR && n.left == NO_STR {
-        if h.is_ascii && n.is_ascii {
-            let found: u64 = std.bytes.find(h.bytes.view_of(), start, hlen, n.bytes.view_of())
+    let h_non_rope: bool = h.left == NO_STR || (h.right & STR_SLICE_BIT) != 0
+    let n_non_rope: bool = n.left == NO_STR || (n.right & STR_SLICE_BIT) != 0
+    if h_non_rope && n_non_rope {
+        let hpu: u64 = if h.left != NO_STR { h.left.to_u64() } else { hu }
+        let npu: u64 = if n.left != NO_STR { n.left.to_u64() } else { nu }
+        let hoff: u64 = if h.left != NO_STR { (h.right & STR_SLICE_OFF_MASK).to_u64() } else { 0 }
+        let noff: u64 = if n.left != NO_STR { (n.right & STR_SLICE_OFF_MASK).to_u64() } else { 0 }
+        let h_ascii: bool = pool.items[hpu].is_ascii
+        let n_ascii: bool = pool.items[npu].is_ascii
+        if h_ascii && n_ascii {
+            let hs = pool.items[hpu].bytes.view_of()[hoff..hoff + hlen]
+            let ns = pool.items[npu].bytes.view_of()[noff..noff + nlen]
+            let found: u64 = std.bytes.find(hs, start, hlen, ns)
             return if found == hlen { -1 } else { found.to_i64() }
         }
         let limit: u64 = hlen - nlen
-        let n0: u16 = if n.is_ascii { n.bytes[0].to_u16() } else { n.utf16[0] }
+        let n0: u16 = if n_ascii { pool.items[npu].bytes[noff].to_u16() } else { pool.items[npu].utf16[noff] }
         for i in start..=limit {
-            let hc: u16 = if h.is_ascii { h.bytes[i].to_u16() } else { h.utf16[i] }
+            let hc: u16 = if h_ascii { pool.items[hpu].bytes[hoff + i].to_u16() } else { pool.items[hpu].utf16[hoff + i] }
             if hc == n0 {
                 let matched: bool = for j in 1..nlen {
-                    let ha: u16 = if h.is_ascii { h.bytes[i + j].to_u16() } else { h.utf16[i + j] }
-                    let na: u16 = if n.is_ascii { n.bytes[j].to_u16() } else { n.utf16[j] }
+                    let ha: u16 = if h_ascii { pool.items[hpu].bytes[hoff + i + j].to_u16() } else { pool.items[hpu].utf16[hoff + i + j] }
+                    let na: u16 = if n_ascii { pool.items[npu].bytes[noff + j].to_u16() } else { pool.items[npu].utf16[noff + j] }
                     if ha != na {
                         break false
                     }
@@ -1810,14 +2389,14 @@ pub fn StringPool.index_of(pool: StringPool, hay: u32, needle: u32, from: u64) -
         let found: u64 = std.bytes.find(hs, start, hlen, ns)
         return if found == hlen { -1 } else { found.to_i64() }
     }
-    let hu: Vec<u16> = pool.to_utf16_vec(hay)
-    let nu: Vec<u16> = pool.to_utf16_vec(needle)
+    let hu_vec: Vec<u16> = pool.to_utf16_vec(hay)
+    let nu_vec: Vec<u16> = pool.to_utf16_vec(needle)
     let limit: u64 = hlen - nlen
-    let n0: u16 = nu[0]
+    let n0: u16 = nu_vec[0]
     for i in start..=limit {
-        if hu[i] == n0 {
+        if hu_vec[i] == n0 {
             let matched: bool = for j in 1..nlen {
-                if hu[i + j] != nu[j] {
+                if hu_vec[i + j] != nu_vec[j] {
                     break false
                 }
             } else {
@@ -1831,22 +2410,44 @@ pub fn StringPool.index_of(pool: StringPool, hay: u32, needle: u32, from: u64) -
     -1
 }
 
-/// Searches for `needle` in `hay`, flattening any Rope operands in place first.
+/// Searches for `needle` in `hay`, flattening Rope operands in place (slices stay zero-copy).
 pub fn StringPool.index_of_mut(mut pool: StringPool, hay: u32, needle: u32, from: u64) -> i64 {
-    pool.flatten(hay)
-    pool.flatten(needle)
+    if pool.is_rope(hay) { pool.flatten(hay) }
+    if pool.is_rope(needle) { pool.flatten(needle) }
     pool.index_of(hay, needle, from)
 }
 
 /// Parses an exact ECMAScript array index (`0 <= i < 2^32 - 1`, canonical decimal, no leading zeros).
 pub fn StringPool.parse_array_index(pool: StringPool, id: u32) -> Option<u32> {
     let .Some(js) = pool.items.get_view(id.to_u64()) else { return .None }
-    if !js.is_ascii {
-        return .None
-    }
     let len: u64 = js.utf16_len.to_u64()
     if len == 0 || len > 10 {
         return .None
+    }
+    if !js.is_ascii || js.left != NO_STR {
+        // Defensive fallback for non-flat/UTF-16 strings of length 1..=10 (e.g. short ropes).
+        let .Some(c0) = pool.char_code_at(id, 0) else { return .None }
+        if len == 1 {
+            if c0 >= 48u16 && c0 <= 57u16 {
+                return .Some((c0 - 48u16).to_u32())
+            }
+            return .None
+        }
+        if c0 < 49u16 || c0 > 57u16 {
+            return .None
+        }
+        let acc: u64 = (c0 - 48u16).to_u64()
+        for i in 1..len {
+            let .Some(cu) = pool.char_code_at(id, i) else { return .None }
+            if cu < 48u16 || cu > 57u16 {
+                return .None
+            }
+            acc = acc * 10 + (cu - 48u16).to_u64()
+        }
+        if acc >= 4_294_967_295 {
+            return .None
+        }
+        return .Some(acc.to_u32())
     }
     let b0: u8 = js.bytes[0]
     if len == 1 {
