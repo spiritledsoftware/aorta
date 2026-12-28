@@ -233,6 +233,7 @@ pub struct CompiledBaselineFn {
     pub code_size: u32
     pub pc_offsets: Vec<u32>
     pub pics: Vec<aorta.jit_ffi.JitPic4>
+    pub call_ic_count: u32
     pub param_count: u16
     pub reg_count: u16
     pub is_strict: bool
@@ -241,6 +242,7 @@ pub struct CompiledBaselineFn {
     pub is_generator: bool
     pub has_call_op: bool
     pub zero_cost_try: bool
+    pub is_fast_leaf: bool
 }
 
 /// Arch-neutral basic-block, liveness, and hot-VReg pinning analysis shared by ARM64 & x86_64 `BaselineVal`.
@@ -249,8 +251,11 @@ pub struct BaselineAnalysis {
     pub loop_hdrs: Vec<bool>
     pub can_fuse_next: Vec<bool>
     pub has_closures: bool
+    pub captured_mask: u64
+    pub call_ic_count: u32
     pub has_call_op: bool
     pub zero_cost_try: bool
+    pub has_dynamic_try: bool
     pub uses_this: bool
     pub uses_upvals: bool
     pub uses_esm: bool
@@ -387,7 +392,7 @@ priv fn bl_instr_uses_defs(ins: aorta.Instr) -> (u64, u64) {
 }
 
 @overflow(wrap)
-pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
+pub fn jit_baseline_analyze(funcs: [aorta.BytecodeFunc], func: aorta.BytecodeFunc) -> BaselineAnalysis {
     let n: u64 = func.code.len()
     let is_jump_target: Vec<bool> = Vec.filled<bool>(n, false)
     let loop_hdrs: Vec<bool> = Vec.filled<bool>(n, false)
@@ -398,8 +403,11 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
             loop_hdrs: move loop_hdrs
             can_fuse_next: move can_fuse_next
             has_closures: false
+            captured_mask: 0
+            call_ic_count: 0
             has_call_op: false
             zero_cost_try: false
+            has_dynamic_try: false
             uses_this: false
             uses_upvals: false
             uses_esm: false
@@ -413,6 +421,7 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
 
     let has_closures: bool = false
     let has_call_op: bool = false
+    let call_ic_count: u32 = 0
     let push_try_count: u64 = 0
     let pop_try_count: u64 = 0
     let has_with: bool = false
@@ -420,16 +429,18 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
     let uses_upvals: bool = false
     let uses_esm: bool = false
     let uses_arguments: bool = false
-    let in_loop: Vec<bool> = Vec.filled<bool>(n, false)
+    // O(n) difference-array loop coverage (fast even on 20K+ op tsc functions!).
+    let loop_delta: Vec<i32> = Vec.filled<i32>(n + 1, 0)
     for pc in 0..n {
         let ins: aorta.Instr = func.code[pc]
         let op: u8 = ins.op()
-        if op == aorta.OP_MAKE_CLOSURE || op == aorta.OP_CLOSE_UPVALS {
+        if op == aorta.OP_MAKE_CLOSURE || op == aorta.OP_CLOSE_UPVALS || op == aorta.OP_NEW_CLASS {
             has_closures = true
         }
-        if op == aorta.OP_CALL || op == aorta.OP_CALL_METHOD || op == aorta.OP_CALL_SPREAD
-            || op == aorta.OP_NEW || op == aorta.OP_NEW_SPREAD
-        {
+        if op == aorta.OP_CALL || op == aorta.OP_CALL_METHOD {
+            has_call_op = true
+            call_ic_count += 1
+        } else if op == aorta.OP_CALL_SPREAD || op == aorta.OP_NEW || op == aorta.OP_NEW_SPREAD {
             has_call_op = true
         }
         if op == aorta.OP_LOAD_THIS {
@@ -463,9 +474,8 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
                 is_jump_target[tgt] = true
                 loop_hdrs[tgt] = true
                 if tgt < pc {
-                    for lp in tgt..=pc {
-                        in_loop[lp] = true
-                    }
+                    loop_delta[tgt] += 1
+                    loop_delta[pc + 1] -= 1
                 }
             }
         } else if op == aorta.OP_LT_JMP_FALSE {
@@ -483,6 +493,14 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
             }
         }
     }
+    let in_loop: Vec<bool> = Vec.filled<bool>(n, false)
+    let loop_depth: i32 = 0
+    for pc in 0..n {
+        loop_depth += loop_delta[pc]
+        if loop_depth > 0 {
+            in_loop[pc] = true
+        }
+    }
     for hi in 0..func.handlers.len() {
         let h: aorta.TryHandler = func.handlers[hi]
         if h.start_pc.to_u64() < n { is_jump_target[h.start_pc.to_u64()] = true }
@@ -491,9 +509,20 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
         if h.finally_pc != aorta.NO_PC && h.finally_pc.to_u64() < n { is_jump_target[h.finally_pc.to_u64()] = true }
     }
 
-    // Fast bounded backward dataflow for compare+branch fusion (only when no closures capture locals
-    // and function size is reasonable for O(n) pass; large funcs skip fusion if > 8192 ops).
-    if !has_closures && n <= 8192 {
+    // Exact captured-local mask: ONLY exclude registers actually captured by child closures/classes
+    // (or sloppy-mode `arguments`-aliased parameter slots) — kills the `has_closures || n > 8192` cliff!
+    let captured_mask: u64 = if has_closures {
+        compute_closure_captures_mask(funcs, func)
+    } else {
+        0u64
+    }
+    if uses_arguments && !func.is_strict && func.param_count > 0 {
+        captured_mask = captured_mask | bl_range_bits(0, func.param_count)
+    }
+
+    // Bounded backward dataflow for compare+branch fusion (supports closures via `captured_mask` and
+    // scales up to 32K ops so giant `tsc` checker functions also fuse compare+branch!).
+    if n <= 32768 {
         let uses: Vec<u64> = Vec.with_capacity(n)
         let defs: Vec<u64> = Vec.with_capacity(n)
         for pc in 0..n {
@@ -587,6 +616,7 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
                     && next_ins.a() == ins.a()
                     && next_ins.imm_u32().to_u64() < n
                     && ins.a() < 64
+                    && (captured_mask & (1u64 << ins.a().to_u64())) == 0
                     && (live_out[pc + 1] & (1u64 << ins.a().to_u64())) == 0
                 {
                     can_fuse_next[pc] = true
@@ -595,12 +625,11 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
         }
     }
 
-    // Arch-neutral Cross-Basic-Block Top-VReg Hardware Pinning Pass:
-    // Score every non-captured virtual register < min(64, reg_count) weighted 16x inside loops,
-    // and select up to 5 hottest vregs for callee-saved hardware register pinning.
+    // Arch-neutral Cross-Basic-Block Top-VReg Hardware Pinning Pass (Wave 3A Pillar 3):
+    // NO `has_closures` or `n > 8192` cliff! Excludes ONLY registers in `captured_mask`.
     let pinned_vregs: [u16; 5] = [aorta.NO_REG; 5]
     let pinned_count: u8 = 0
-    if !has_closures && func.reg_count > 0 && n <= 8192 {
+    if func.reg_count > 0 && captured_mask != 0xFFFF_FFFF_FFFF_FFFFu64 {
         let max_r: u64 = if func.reg_count.to_u64() < 64 { func.reg_count.to_u64() } else { 64 }
         let scores: [u32; 64] = [0u32; 64]
         for pc in 0..n {
@@ -614,8 +643,13 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
                 u | d
             }
             if mask == 0 || mask == 0xFFFF_FFFF_FFFF_FFFFu64 { continue }
-            for r in 0..max_r {
-                if (mask & (1u64 << r)) != 0 {
+            let eligible_mask: u64 = mask & (~captured_mask)
+            if eligible_mask == 0 { continue }
+            let rem: u64 = eligible_mask
+            while rem != 0 {
+                let r: u64 = rem.trailing_zeros()
+                rem = rem & (rem - 1)
+                if r < max_r {
                     scores[r] += w
                 }
             }
@@ -625,7 +659,7 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
             let best_r: u64 = 64
             let best_s: u32 = 3 // require score >= 4 to justify prologue load + epilogue spill
             for r in 0..max_r {
-                if !picked[r] && scores[r] > best_s {
+                if !picked[r] && (captured_mask & (1u64 << r)) == 0 && scores[r] > best_s {
                     best_s = scores[r]
                     best_r = r
                 }
@@ -654,31 +688,123 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
         && !func.is_generator
         && push_try_count > 0
         && push_try_count == func.handlers.len()
-        && pop_try_count == push_try_count
+        && pop_try_count >= push_try_count
     if zero_cost_try {
-        for hi in 0..func.handlers.len() {
+        let hlen: u64 = func.handlers.len()
+        let close_pop_pcs: Vec<u32> = Vec.with_capacity<u32>(hlen)
+        for hi in 0..hlen {
             let h: aorta.TryHandler = func.handlers[hi]
-            if h.start_pc == 0 || h.start_pc > h.end_pc || h.end_pc.to_u64() >= n {
+            if h.start_pc == 0 || h.start_pc > h.end_pc || h.end_pc.to_u64() > n {
                 zero_cost_try = false
                 break
             }
             let push_ins: aorta.Instr = func.code[(h.start_pc - 1).to_u64()]
-            let pop_ins: aorta.Instr = func.code[h.end_pc.to_u64()]
             if push_ins.op() != aorta.OP_PUSH_TRY
-                || pop_ins.op() != aorta.OP_POP_TRY
                 || push_ins.imm_u32() != h.catch_pc
                 || push_ins.a() != h.err_reg
             {
                 zero_cost_try = false
                 break
             }
-            for hj in 0..hi {
-                if func.handlers[hj].end_pc == h.end_pc {
+            // Compiler emits `OP_POP_TRY` at `h.end_pc` (for-of / destructuring) OR `h.end_pc - 1` (try/catch/finally)!
+            let pop_pc: u32 = 0xFFFF_FFFF
+            if h.end_pc.to_u64() < n && func.code[h.end_pc.to_u64()].op() == aorta.OP_POP_TRY {
+                pop_pc = h.end_pc
+            } else if h.end_pc > h.start_pc && func.code[(h.end_pc - 1).to_u64()].op() == aorta.OP_POP_TRY {
+                pop_pc = h.end_pc - 1
+            } else {
+                zero_cost_try = false
+                break
+            }
+            for hj in 0..close_pop_pcs.len() {
+                if close_pop_pcs[hj] == pop_pc {
                     zero_cost_try = false
                     break
                 }
             }
             if !zero_cost_try { break }
+            close_pop_pcs.push(pop_pc)
+        }
+        // Any extra `OP_POP_TRY` (e.g. early `return`/`break`/`continue` out of a `try` block) is
+        // 100% sound under static `[start_pc, end_pc)` lookup iff ONLY guaranteed non-throwing
+        // exit ops execute between the `OP_POP_TRY` sequence and the terminating `RETURN`/`JMP`
+        // that leaves all `k` popped enclosing handlers!
+        if zero_cost_try && pop_try_count > push_try_count {
+            let pc_i: u64 = 0
+            while pc_i < n && zero_cost_try {
+                if func.code[pc_i].op() == aorta.OP_POP_TRY {
+                    let p32: u32 = pc_i.to_u32()
+                    let is_close: bool = false
+                    for hi in 0..close_pop_pcs.len() {
+                        if close_pop_pcs[hi] == p32 {
+                            is_close = true
+                            break
+                        }
+                    }
+                    if !is_close {
+                        let k_pops: u64 = 0
+                        let cur: u64 = pc_i
+                        while cur < n && func.code[cur].op() == aorta.OP_POP_TRY {
+                            // Do not merge with a handler's own closing pop_pc
+                            let cur32: u32 = cur.to_u32()
+                            let hits_close: bool = false
+                            for hi in 0..close_pop_pcs.len() {
+                                if close_pop_pcs[hi] == cur32 { hits_close = true; break }
+                            }
+                            if hits_close { break }
+                            k_pops += 1
+                            cur += 1
+                        }
+                        // Walk non-throwing straight-line tail to `OP_RETURN`, `OP_RETURN_UNDEF`, or `OP_JMP`
+                        let steps: u32 = 0
+                        let tail_ok: bool = false
+                        while cur < n && steps < 16 {
+                            let top: u8 = func.code[cur].op()
+                            if top == aorta.OP_RETURN || top == aorta.OP_RETURN_UNDEF {
+                                tail_ok = true
+                                break
+                            }
+                            if top == aorta.OP_JMP {
+                                let jtgt: u32 = func.code[cur].imm_u32()
+                                // Verify `jtgt` leaves at least `k_pops` enclosing handlers of `p32`
+                                // (and stays inside any non-popped outer handlers if nested).
+                                let left_cnt: u64 = 0
+                                let enclosing_cnt: u64 = 0
+                                for hi in 0..hlen {
+                                    let hh: aorta.TryHandler = func.handlers[hi]
+                                    if p32 >= hh.start_pc && p32 < hh.end_pc {
+                                        enclosing_cnt += 1
+                                        if jtgt < hh.start_pc || jtgt >= hh.end_pc {
+                                            left_cnt += 1
+                                        }
+                                    }
+                                }
+                                if left_cnt == k_pops && enclosing_cnt >= k_pops {
+                                    tail_ok = true
+                                }
+                                break
+                            }
+                            if top == aorta.OP_CLOSE_UPVALS || top == aorta.OP_MOV
+                                || top == aorta.OP_LOAD_UNDEF || top == aorta.OP_LOAD_NULL
+                                || top == aorta.OP_LOAD_TRUE || top == aorta.OP_LOAD_FALSE
+                                || top == aorta.OP_LOAD_INT || top == aorta.OP_LOAD_CONST
+                                || top == aorta.OP_NOP
+                            {
+                                cur += 1
+                                steps += 1
+                                continue
+                            }
+                            break
+                        }
+                        if !tail_ok {
+                            zero_cost_try = false
+                            break
+                        }
+                        pc_i = cur
+                    }
+                }
+                pc_i += 1
+            }
         }
     }
 
@@ -687,8 +813,11 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
         loop_hdrs: move loop_hdrs
         can_fuse_next: move can_fuse_next
         has_closures
+        captured_mask
+        call_ic_count
         has_call_op
         zero_cost_try
+        has_dynamic_try: push_try_count > 0 && !zero_cost_try
         uses_this
         uses_upvals
         uses_esm
@@ -1516,7 +1645,7 @@ pub fn compute_closure_captures_mask(funcs: [aorta.BytecodeFunc], func: aorta.By
 
 /// Computes exact per-instruction `(use_mask, def_mask)` for a single bytecode instruction.
 @overflow(wrap)
-priv fn instr_use_def_masks(ins: aorta.Instr, closure_capture_mask: u64) -> (u64, u64) {
+priv fn instr_use_def_masks(func: aorta.BytecodeFunc, ins: aorta.Instr, closure_capture_mask: u64) -> (u64, u64) {
     let op: u8 = ins.op()
     let use_mask: u64 = 0
     let def_mask: u64 = 0
@@ -1643,6 +1772,18 @@ priv fn instr_use_def_masks(ins: aorta.Instr, closure_capture_mask: u64) -> (u64
     } else if op == aorta.OP_ITER_NEXT || op == aorta.OP_FOR_IN_NEXT {
         use_mask = reg_bit(ins.c()) | closure_capture_mask
         def_mask = reg_bit(ins.a()) | reg_bit(ins.b())
+    } else if op == aorta.OP_NEW_OBJECT_LIT {
+        let tpl_idx: u64 = ins.c().to_u64()
+        if tpl_idx < func.obj_templates.len() {
+            let sbase: u16 = ins.b()
+            let scnt: u16 = func.obj_templates[tpl_idx].keys.len().to_u16()
+            for k in 0..scnt {
+                use_mask = use_mask | reg_bit(sbase + k)
+            }
+            def_mask = reg_bit(ins.a())
+        } else {
+            use_mask = 0xFFFF_FFFF_FFFF_FFFF
+        }
     } else if op == aorta.OP_NEW_ARRAY {
         let sbase: u16 = ins.b()
         let scnt: u16 = ins.c()
@@ -1722,7 +1863,7 @@ priv fn compute_loop_touched_mask(
     let h_u64: u64 = header_pc.to_u64()
     let b_u64: u64 = backedge_pc.to_u64()
     for pc in h_u64..=b_u64 {
-        let (u, d) = instr_use_def_masks(func.code[pc], 0)
+        let (u, d) = instr_use_def_masks(func, func.code[pc], 0)
         mask = mask | u | d
     }
     mask
@@ -1831,7 +1972,7 @@ priv fn compute_liveness_with_captures(
                 use_mask = 0
                 def_mask = 0
             } else {
-                let (u, d) = instr_use_def_masks(ins, closure_capture_mask)
+                let (u, d) = instr_use_def_masks(func, ins, closure_capture_mask)
                 use_mask = u
                 def_mask = d
             }
