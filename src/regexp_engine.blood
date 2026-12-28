@@ -55,13 +55,32 @@ pub struct CharRange {
     pub hi: u32
 }
 
-/// Compact character class: sorted disjoint ranges + negated flag + shorthand bits.
+/// Compact character class: sorted disjoint ranges + negated flag + shorthand bits
+/// + precomputed 128-bit ASCII membership bitmask (`ascii_lo`, `ascii_hi`).
 /// Shorthand bits: bit0=\d, bit1=\D, bit2=\w, bit3=\W, bit4=\s, bit5=\S.
 pub struct CharClass {
     pub ranges: Vec<CharRange>
     pub negated: bool
     pub shorthands: u8
+    pub ascii_lo: u64
+    pub ascii_hi: u64
+    pub has_non_ascii: bool
+    pub matches_all: bool
 }
+
+/// Precomputed fast-fail guard for forward lookahead assertions (`(?=...)` / `(?!...)`).
+@derive(Copy, Eq)
+pub struct AssertGuard {
+    pub has_mask: bool
+    pub allow_eof: bool
+    pub allow_non_ascii: bool
+    pub mask_lo: u64
+    pub mask_hi: u64
+    pub req_lit_off: u32
+    pub req_lit_len: u32
+}
+
+priv const ASSERT_GUARD_NONE: u32 = 4_294_967_295
 
 /// Flat bytecode instruction for the backtracking NFA VM.
 @derive(Copy, Eq)
@@ -76,6 +95,8 @@ pub enum ReOp {
     CharBack { ch: u32 }
     /// Match case-folded character backward (lookbehind).
     CharICaseBack { ch: u32 }
+    /// Match exact ASCII literal sequence `re.lit_bytes[offset..offset+len]` forward.
+    LiteralSeq { offset: u32, len: u32 }
     /// Match any character forward (excludes ES LineTerminators unless `dot_all`).
     Any { dot_all: bool }
     /// Match any character backward (lookbehind).
@@ -88,6 +109,18 @@ pub enum ReOp {
     Shorthand { kind: u8 }
     /// Match shorthand class backward.
     ShorthandBack { kind: u8 }
+    /// Fused greedy single-atom quantifiers (zero trail/counter overhead, compact range choicepoint).
+    GreedyChar { ch: u32, min: u32, max: u32, possessive: bool }
+    GreedyCharICase { ch: u32, min: u32, max: u32, possessive: bool }
+    GreedyAny { dot_all: bool, min: u32, max: u32, possessive: bool }
+    GreedyClass { idx: u32, min: u32, max: u32, possessive: bool }
+    GreedyShorthand { kind: u8, min: u32, max: u32, possessive: bool }
+    /// Fused lazy single-atom quantifiers (zero trail/counter overhead, 1-slot advancing choicepoint).
+    LazyChar { ch: u32, min: u32, max: u32 }
+    LazyCharICase { ch: u32, min: u32, max: u32 }
+    LazyAny { dot_all: bool, min: u32, max: u32 }
+    LazyClass { idx: u32, min: u32, max: u32 }
+    LazyShorthand { kind: u8, min: u32, max: u32 }
     /// Start-of-input (or start-of-line if `multiline`) assertion `^`.
     AnchorStart { multiline: bool }
     /// End-of-input (or end-of-line if `multiline`) assertion `$`.
@@ -121,7 +154,7 @@ pub enum ReOp {
     /// Match backreference to ES2025 named group(s) sharing `re.named_groups[name_idx].0`.
     NamedBackref { name_idx: u32, ignore_case: bool, backward: bool }
     /// Run atomic sub-assertion starting at `sub_pc` (ending in `AssertEnd`), then resume at `next_pc` at original `pos`.
-    Assert { sub_pc: u32, next_pc: u32, positive: bool, ascii_impossible: bool }
+    Assert { sub_pc: u32, next_pc: u32, positive: bool, ascii_impossible: bool, guard_idx: u32 }
     /// Marks successful end of a lookahead or lookbehind sub-program.
     AssertEnd
 }
@@ -137,21 +170,32 @@ pub struct CompiledRegExp {
     pub named_backref_groups: Vec<Vec<u32>>
     pub source: str
     pub char_classes: Vec<CharClass>
+    pub lit_bytes: Vec<u8>
+    pub assert_guards: Vec<AssertGuard>
     pub loop_count: u32
     pub anchored_start: bool
     pub prefix_char: i32
     pub prefix_literal: Vec<u8>
     pub required_literal: Vec<u8>
     pub is_exact_literal: bool
+    pub is_single_ascii_class: bool
     pub has_backref: bool
     pub has_bounded_loop: bool
     pub has_prefix_mask: bool
     pub prefix_mask_lo: u64
     pub prefix_mask_hi: u64
     pub prefix_mask_allows_non_ascii: bool
+    pub prefix_mask_allow_eof: bool
     pub can_match_ascii: bool
     pub too_large: u8
     pub pair_set: Set<u32>
+    pub anchored_words: Vec<Vec<u8>>
+    pub anchored_word_table: Vec<u32>
+    pub anchored_word_min_len: u32
+    pub anchored_word_max_len: u32
+    pub anchored_word_first_lo: u64
+    pub anchored_word_first_hi: u64
+    pub anchored_word_has_empty: bool
 }
 
 /// Checked regular expression execution result (distinguishing runtime size/stack errors).
@@ -368,7 +412,71 @@ priv fn match_shorthand(kind: u8, c: u32, unicode_icase: bool) -> bool {
     !is_whitespace(c)
 }
 
+@overflow(wrap)
+priv fn make_char_class(move ranges: Vec<CharRange>, negated: bool, shorthands: u8) -> CharClass {
+    let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let has_non_ascii = false
+    for ri in 0..ranges.len() {
+        let r = ranges[ri]
+        if r.hi >= 128 {
+            has_non_ascii = true
+        }
+        if r.lo < 128 {
+            let end_c = if r.hi < 127 { r.hi } else { 127 }
+            let c = r.lo
+            while c <= end_c {
+                if c < 64 {
+                    lo |= 1u64 << c.to_u64()
+                } else {
+                    hi |= 1u64 << (c - 64).to_u64()
+                }
+                c += 1
+            }
+        }
+    }
+    if shorthands != 0 {
+        let d_lo: u64 = 0x03FF_0000_0000_0000u64 // '0'..'9'
+        let s_lo: u64 = (1u64 << 9) | (1u64 << 10) | (1u64 << 11) | (1u64 << 12) | (1u64 << 13) | (1u64 << 32)
+        let w_hi: u64 = 0x07FF_FFFE_87FF_FFFEu64 // 'A'..'Z', '_', 'a'..'z'
+        if (shorthands & SH_BIT_DIGIT) != 0 { lo |= d_lo }
+        if (shorthands & SH_BIT_NOT_DIGIT) != 0 { lo |= all ^ d_lo; hi = all; has_non_ascii = true }
+        if (shorthands & SH_BIT_WORD) != 0 { lo |= d_lo; hi |= w_hi }
+        if (shorthands & SH_BIT_NOT_WORD) != 0 { lo |= all ^ d_lo; hi |= all ^ w_hi; has_non_ascii = true }
+        if (shorthands & SH_BIT_SPACE) != 0 { lo |= s_lo; has_non_ascii = true }
+        if (shorthands & SH_BIT_NOT_SPACE) != 0 { lo |= all ^ s_lo; hi = all; has_non_ascii = true }
+    }
+    if negated {
+        lo = all ^ lo
+        hi = all ^ hi
+        has_non_ascii = true
+    }
+    let matches_all = (negated && ranges.len() == 0 && shorthands == 0)
+        || (!negated && (
+            ((shorthands & SH_BIT_SPACE) != 0 && (shorthands & SH_BIT_NOT_SPACE) != 0)
+            || ((shorthands & SH_BIT_DIGIT) != 0 && (shorthands & SH_BIT_NOT_DIGIT) != 0)
+            || ((shorthands & SH_BIT_WORD) != 0 && (shorthands & SH_BIT_NOT_WORD) != 0)
+        ))
+    CharClass {
+        ranges: move ranges
+        negated
+        shorthands
+        ascii_lo: lo
+        ascii_hi: hi
+        has_non_ascii
+        matches_all
+    }
+}
+
+@overflow(wrap)
 priv fn match_char_class(cc: CharClass, c: u32, unicode_icase: bool) -> bool {
+    if c < 64 {
+        return ((cc.ascii_lo >> c.to_u64()) & 1) != 0
+    }
+    if c < 128 {
+        return ((cc.ascii_hi >> (c - 64).to_u64()) & 1) != 0
+    }
     let matched = false
     let sh = cc.shorthands
     if sh != 0 {
@@ -1855,7 +1963,7 @@ priv fn parse_unicode_property_escape(mut p: ReParser, negated: bool) -> CharCla
         if negated {
             ranges = invert_ranges(ranges)
         }
-        return CharClass { ranges, negated: false, shorthands: 0 }
+        return make_char_class(move ranges, false, 0)
     }
     // ES2018 /u mode: complement BEFORE case-folding (so \P{Lu}/iu = CaseFold(Complement(Lu)))
     let base = if negated { invert_ranges(raw_ranges) } else { move raw_ranges }
@@ -1864,7 +1972,7 @@ priv fn parse_unicode_property_escape(mut p: ReParser, negated: bool) -> CharCla
         push_range_with_icase(mut ranges, base[i].lo, base[i].hi, p.flags)
     }
     normalize_ranges(mut ranges)
-    CharClass { ranges, negated: false, shorthands: 0 }
+    make_char_class(move ranges, false, 0)
 }
 
 // ============================================================================
@@ -2234,7 +2342,7 @@ priv fn compile_unicode_set_to_ast(mut p: ReParser, us: UnicodeSet) -> u32 {
     }
     if us.strings.len() == 0 {
         let idx = p.char_classes.len().to_u32()
-        p.char_classes.push(CharClass { ranges, negated: false, shorthands: 0 })
+        p.char_classes.push(make_char_class(move ranges, false, 0))
         return add_node(mut p, AstNode.Class { idx })
     }
     let strings: Vec<Vec<u32>> = []
@@ -2267,7 +2375,7 @@ priv fn compile_unicode_set_to_ast(mut p: ReParser, us: UnicodeSet) -> u32 {
     }
     if ranges.len() > 0 {
         let idx = p.char_classes.len().to_u32()
-        p.char_classes.push(CharClass { ranges, negated: false, shorthands: 0 })
+        p.char_classes.push(make_char_class(move ranges, false, 0))
         branches.push(add_node(mut p, AstNode.Class { idx }))
     }
     if has_empty {
@@ -2713,7 +2821,7 @@ priv fn parse_char_class(mut p: ReParser) -> u32 fails { RegExpErr } {
     p.pos += 1
     normalize_ranges(mut ranges)
     let idx = p.char_classes.len().to_u32()
-    p.char_classes.push(CharClass { ranges, negated, shorthands })
+    p.char_classes.push(make_char_class(move ranges, negated, shorthands))
     add_node(mut p, AstNode.Class { idx })
 }
 
@@ -2874,45 +2982,61 @@ priv fn re_mask_add_ascii(ch: u32, icase: bool, mut lo: u64, mut hi: u64) {
 /// Returns `(known, can_match_empty, lo, hi, allows_non_ascii)`.
 /// Invariant: when `known == true`, every non-empty match's first char `c` either has its bit set
 /// in `(lo, hi)` (for `c < 128`) or `allows_non_ascii == true` (for `c >= 128`).
+/// Computes the sound 128-bit ASCII first-char mask for `node_id`.
+/// Returns `(known, can_empty_non_eof, can_eof, lo, hi, allows_non_ascii)`.
+/// Invariant: when `known == true && !can_empty_non_eof`, every match starting at `pos < len`
+/// must begin with a char `c` whose bit is set in `(lo, hi)` (for `c < 128`) or `allows_non_ascii`
+/// (for `c >= 128`), and a match at `pos == len` is only possible when `can_eof == true`.
 @overflow(wrap)
-priv fn ast_first_char_mask(
+priv fn ast_first_char_mask_ex(
     nodes: Vec<AstNode>,
     char_classes: Vec<CharClass>,
     node_id: u32,
     flags: RegExpFlags,
     depth: u32,
-) -> (bool, bool, u64, u64, bool) {
+) -> (bool, bool, bool, u64, u64, bool) {
     if depth > 24 {
-        return (false, true, 0, 0, true)
+        return (false, true, true, 0, 0, true)
     }
     match nodes[node_id.to_u64()] {
-        AstNode.Empty | AstNode.AnchorStart | AstNode.AnchorEnd
-        | AstNode.BufferStart | AstNode.BufferEnd | AstNode.BufferEndOptNl
+        AstNode.Empty | AstNode.AnchorStart | AstNode.BufferStart
         | AstNode.WordBoundary { .. } | AstNode.Assert { .. } => {
-            (true, true, 0, 0, false)
+            (true, true, true, 0, 0, false)
+        }
+        AstNode.AnchorEnd => {
+            if !flags.multiline {
+                return (true, false, true, 0, 0, false)
+            }
+            (true, false, true, (1u64 << 10) | (1u64 << 13), 0, true)
+        }
+        AstNode.BufferEnd => {
+            (true, false, true, 0, 0, false)
+        }
+        AstNode.BufferEndOptNl => {
+            (true, false, true, (1u64 << 10) | (1u64 << 13), 0, true)
         }
         AstNode.Literal { ch } => {
             if ch >= 128 {
                 if flags.ignore_case {
                     // Conservatively bail on non-ASCII case-folded literals (e.g., \u017F -> s, \u212A -> k).
-                    return (false, false, 0, 0, true)
+                    return (false, false, false, 0, 0, true)
                 }
-                return (true, false, 0, 0, true)
+                return (true, false, false, 0, 0, true)
             }
             let lo: u64 = 0
             let hi: u64 = 0
             re_mask_add_ascii(ch, flags.ignore_case, mut lo, mut hi)
             let non_ascii = flags.ignore_case && is_unicode_mode(flags)
                 && (ch == 's' || ch == 'S' || ch == 'k' || ch == 'K')
-            (true, false, lo, hi, non_ascii)
+            (true, false, false, lo, hi, non_ascii)
         }
         AstNode.Any => {
             let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
             if flags.dot_all {
-                return (true, false, all, all, true)
+                return (true, false, false, all, all, true)
             }
             let lo = all ^ (1u64 << 10) ^ (1u64 << 13)
-            (true, false, lo, all, true)
+            (true, false, false, lo, all, true)
         }
         AstNode.Shorthand { kind } => {
             let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
@@ -2920,71 +3044,23 @@ priv fn ast_first_char_mask(
             let s_lo: u64 = (1u64 << 9) | (1u64 << 10) | (1u64 << 11) | (1u64 << 12) | (1u64 << 13) | (1u64 << 32)
             let w_lo: u64 = d_lo
             let w_hi: u64 = 0x07FF_FFFE_87FF_FFFEu64 // 'A'..'Z' (1..26), '_' (31), 'a'..'z' (33..58)
-            if kind == SH_DIGIT { return (true, false, d_lo, 0, false) }
-            if kind == SH_NOT_DIGIT { return (true, false, all ^ d_lo, all, true) }
-            if kind == SH_SPACE { return (true, false, s_lo, 0, true) }
-            if kind == SH_NOT_SPACE { return (true, false, all ^ s_lo, all, true) }
+            if kind == SH_DIGIT { return (true, false, false, d_lo, 0, false) }
+            if kind == SH_NOT_DIGIT { return (true, false, false, all ^ d_lo, all, true) }
+            if kind == SH_SPACE { return (true, false, false, s_lo, 0, true) }
+            if kind == SH_NOT_SPACE { return (true, false, false, all ^ s_lo, all, true) }
             if kind == SH_WORD {
-                return (true, false, w_lo, w_hi, flags.ignore_case && is_unicode_mode(flags))
+                return (true, false, false, w_lo, w_hi, flags.ignore_case && is_unicode_mode(flags))
             }
-            if kind == SH_NOT_WORD { return (true, false, all ^ w_lo, all ^ w_hi, true) }
-            (false, true, 0, 0, true)
+            if kind == SH_NOT_WORD { return (true, false, false, all ^ w_lo, all ^ w_hi, true) }
+            (false, true, true, 0, 0, true)
         }
         AstNode.Class { idx } => {
             let cc = char_classes[idx.to_u64()]
-            let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
-            let lo: u64 = 0
-            let hi: u64 = 0
-            let non_ascii = false
             let u_icase = flags.ignore_case && is_unicode_mode(flags)
-            for ri in 0..cc.ranges.len() {
-                let r = cc.ranges[ri]
-                if r.hi >= 128 {
-                    non_ascii = true
-                    if u_icase {
-                        if r.lo <= 0x017F && r.hi >= 0x017F {
-                            re_mask_add_ascii('s', true, mut lo, mut hi)
-                        }
-                        if r.lo <= 0x212A && r.hi >= 0x212A {
-                            re_mask_add_ascii('k', true, mut lo, mut hi)
-                        }
-                    }
-                }
-                if r.lo < 128 {
-                    let end_c = if r.hi < 127 { r.hi } else { 127 }
-                    let c = r.lo
-                    while c <= end_c {
-                        re_mask_add_ascii(c, flags.ignore_case, mut lo, mut hi)
-                        if u_icase && (c == 's' || c == 'S' || c == 'k' || c == 'K') {
-                            non_ascii = true
-                        }
-                        c += 1
-                    }
-                }
-            }
-            if cc.shorthands != 0 {
-                let d_lo: u64 = 0x03FF_0000_0000_0000u64
-                let s_lo: u64 = (1u64 << 9) | (1u64 << 10) | (1u64 << 11) | (1u64 << 12) | (1u64 << 13) | (1u64 << 32)
-                let w_hi: u64 = 0x07FF_FFFE_87FF_FFFEu64
-                if (cc.shorthands & SH_BIT_DIGIT) != 0 { lo |= d_lo }
-                if (cc.shorthands & SH_BIT_NOT_DIGIT) != 0 { lo |= all ^ d_lo; hi = all; non_ascii = true }
-                if (cc.shorthands & SH_BIT_WORD) != 0 {
-                    lo |= d_lo
-                    hi |= w_hi
-                    if u_icase { non_ascii = true }
-                }
-                if (cc.shorthands & SH_BIT_NOT_WORD) != 0 { lo |= all ^ d_lo; hi |= all ^ w_hi; non_ascii = true }
-                if (cc.shorthands & SH_BIT_SPACE) != 0 { lo |= s_lo; non_ascii = true }
-                if (cc.shorthands & SH_BIT_NOT_SPACE) != 0 { lo |= all ^ s_lo; hi = all; non_ascii = true }
-            }
-            if cc.negated {
-                lo = all ^ lo
-                hi = all ^ hi
-                non_ascii = true
-            }
-            (true, false, lo, hi, non_ascii)
+            let non_ascii = cc.has_non_ascii || (u_icase && (cc.shorthands & SH_BIT_WORD) != 0)
+            (true, false, false, cc.ascii_lo, cc.ascii_hi, non_ascii)
         }
-        AstNode.Group { child, .. } => ast_first_char_mask(nodes, char_classes, child, flags, depth + 1)
+        AstNode.Group { child, .. } => ast_first_char_mask_ex(nodes, char_classes, child, flags, depth + 1)
         AstNode.ModGroup { child, add_flags, remove_flags } => {
             let ef = flags
             if (add_flags & 1) != 0 { ef.ignore_case = true }
@@ -2993,66 +3069,308 @@ priv fn ast_first_char_mask(
             if (remove_flags & 1) != 0 { ef.ignore_case = false }
             if (remove_flags & 2) != 0 { ef.multiline = false }
             if (remove_flags & 4) != 0 { ef.dot_all = false }
-            ast_first_char_mask(nodes, char_classes, child, ef, depth + 1)
+            ast_first_char_mask_ex(nodes, char_classes, child, ef, depth + 1)
         }
         AstNode.Repeat { child, min, max, .. } => {
             if max == 0 {
-                return (true, true, 0, 0, false)
+                return (true, true, true, 0, 0, false)
             }
-            let r = ast_first_char_mask(nodes, char_classes, child, flags, depth + 1)
-            if !r.0 { return (false, true, 0, 0, true) }
-            (true, r.1 || min == 0, r.2, r.3, r.4)
+            let r = ast_first_char_mask_ex(nodes, char_classes, child, flags, depth + 1)
+            if !r.0 { return (false, true, true, 0, 0, true) }
+            (true, r.1 || min == 0, r.2 || min == 0, r.3, r.4, r.5)
         }
         AstNode.Seq { items } => {
             let lo: u64 = 0
             let hi: u64 = 0
             let non_ascii = false
             let all_empty = true
+            let any_eof = false
             for i in 0..items.len() {
-                let r = ast_first_char_mask(nodes, char_classes, items[i], flags, depth + 1)
-                if !r.0 { return (false, true, 0, 0, true) }
-                lo |= r.2
-                hi |= r.3
-                non_ascii = non_ascii || r.4
+                let r = ast_first_char_mask_ex(nodes, char_classes, items[i], flags, depth + 1)
+                if !r.0 { return (false, true, true, 0, 0, true) }
+                lo |= r.3
+                hi |= r.4
+                non_ascii = non_ascii || r.5
                 if !r.1 {
                     all_empty = false
+                    if r.2 { any_eof = true }
                     break
                 }
             }
-            (true, all_empty, lo, hi, non_ascii)
+            if all_empty { any_eof = true }
+            (true, all_empty, any_eof, lo, hi, non_ascii)
         }
         AstNode.Alt { branches } => {
-            if branches.len() == 0 { return (true, true, 0, 0, false) }
+            if branches.len() == 0 { return (true, true, true, 0, 0, false) }
             let lo: u64 = 0
             let hi: u64 = 0
             let non_ascii = false
             let any_empty = false
+            let any_eof = false
             for i in 0..branches.len() {
-                let r = ast_first_char_mask(nodes, char_classes, branches[i], flags, depth + 1)
-                if !r.0 { return (false, true, 0, 0, true) }
-                lo |= r.2
-                hi |= r.3
-                non_ascii = non_ascii || r.4
+                let r = ast_first_char_mask_ex(nodes, char_classes, branches[i], flags, depth + 1)
+                if !r.0 { return (false, true, true, 0, 0, true) }
+                lo |= r.3
+                hi |= r.4
+                non_ascii = non_ascii || r.5
                 any_empty = any_empty || r.1
+                any_eof = any_eof || r.2
             }
-            (true, any_empty, lo, hi, non_ascii)
+            (true, any_empty, any_eof, lo, hi, non_ascii)
         }
-        _ => (false, true, 0, 0, true)
+        _ => (false, true, true, 0, 0, true)
     }
 }
 
-/// Computes a 128-bit ASCII start-character bitmask when every possible match starts with a known
-/// first-char set (non-empty). Returns `(valid, lo_mask, hi_mask, allows_non_ascii)`.
-priv fn ast_ascii_prefix_mask(nodes: Vec<AstNode>, char_classes: Vec<CharClass>, node_id: u32, flags: RegExpFlags) -> (bool, u64, u64, bool) {
-    let r = ast_first_char_mask(nodes, char_classes, node_id, flags, 0)
+/// Computes a 128-bit ASCII start-character bitmask when every match at `pos < len` starts with a known
+/// first-char set. Returns `(valid, lo_mask, hi_mask, allows_non_ascii, allow_eof)`.
+priv fn ast_ascii_prefix_mask(nodes: Vec<AstNode>, char_classes: Vec<CharClass>, node_id: u32, flags: RegExpFlags) -> (bool, u64, u64, bool, bool) {
+    let r = ast_first_char_mask_ex(nodes, char_classes, node_id, flags, 0)
     let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
     if !r.0 || r.1 {
-        return (false, 0, 0, true)
+        return (false, 0, 0, true, true)
     }
-    if r.2 == all && r.3 == all && r.4 {
-        return (false, 0, 0, true)
+    if r.3 == all && r.4 == all && r.5 {
+        return (false, 0, 0, true, true)
     }
-    (true, r.2, r.3, r.4)
+    (true, r.3, r.4, r.5, r.2)
+}
+
+/// Checks if the entire AST (ignoring non-capturing groups) is a single Class or Shorthand atom.
+priv fn ast_is_single_class_or_shorthand(nodes: Vec<AstNode>, node_id: u32, depth: u32) -> bool {
+    if depth > 16 { return false }
+    match nodes[node_id.to_u64()] {
+        AstNode.Class { .. } | AstNode.Shorthand { .. } => true
+        AstNode.Group { child, capture_idx } => capture_idx == 0 && ast_is_single_class_or_shorthand(nodes, child, depth + 1)
+        AstNode.Seq { items } => items.len() == 1 && ast_is_single_class_or_shorthand(nodes, items[0], depth + 1)
+        _ => false
+    }
+}
+
+/// Safe required ASCII literal extractor that respects `ignore_case` (accepting only non-letter
+/// ASCII literals when `icase == true`) and `ModGroup` flag overrides.
+priv fn ast_find_required_ascii_lit_safe(
+    nodes: Vec<AstNode>,
+    char_classes: Vec<CharClass>,
+    node_id: u32,
+    icase: bool,
+    mut cur: Vec<u8>,
+    mut best: Vec<u8>,
+    depth: u32,
+) {
+    if depth > 24 {
+        cur.clear()
+        return
+    }
+    match nodes[node_id.to_u64()] {
+        AstNode.Empty => {}
+        AstNode.Literal { ch } => {
+            let ok = ch < 128 && (!icase || !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')))
+            if ok && cur.len() < 64 {
+                cur.push(ch.to_u8())
+                if cur.len() > best.len() {
+                    best.clear()
+                    for i in 0..cur.len() { best.push(cur[i]) }
+                }
+            } else {
+                cur.clear()
+            }
+        }
+        AstNode.Class { idx } => {
+            let cc = char_classes[idx.to_u64()]
+            if !cc.negated && cc.shorthands == 0 && cc.ranges.len() == 1 && cc.ranges[0].lo == cc.ranges[0].hi {
+                let ch = cc.ranges[0].lo
+                let ok = ch < 128 && (!icase || !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')))
+                if ok && cur.len() < 64 {
+                    cur.push(ch.to_u8())
+                    if cur.len() > best.len() {
+                        best.clear()
+                        for i in 0..cur.len() { best.push(cur[i]) }
+                    }
+                    return
+                }
+            }
+            cur.clear()
+        }
+        AstNode.Group { child, .. } => {
+            ast_find_required_ascii_lit_safe(nodes, char_classes, child, icase, mut cur, mut best, depth + 1)
+        }
+        AstNode.ModGroup { child, add_flags, remove_flags } => {
+            let next_ic = if (add_flags & 1) != 0 { true } else if (remove_flags & 1) != 0 { false } else { icase }
+            ast_find_required_ascii_lit_safe(nodes, char_classes, child, next_ic, mut cur, mut best, depth + 1)
+        }
+        AstNode.Repeat { child, min, .. } => {
+            if min >= 1 {
+                cur.clear()
+                ast_find_required_ascii_lit_safe(nodes, char_classes, child, icase, mut cur, mut best, depth + 1)
+                cur.clear()
+            } else {
+                cur.clear()
+            }
+        }
+        AstNode.Seq { items } => {
+            for i in 0..items.len() {
+                ast_find_required_ascii_lit_safe(nodes, char_classes, items[i], icase, mut cur, mut best, depth + 1)
+            }
+        }
+        _ => {
+            cur.clear()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn re_fnv1a_bytes(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..bytes.len() {
+        h ^= bytes[i].to_u64()
+        h *= 1099511628211u64
+    }
+    h
+}
+
+/// Collects a pure exact ASCII literal sequence into `out` (returns false if any non-ASCII-literal node).
+priv fn ast_extract_exact_ascii_word(nodes: Vec<AstNode>, node_id: u32, mut out: Vec<u8>, depth: u32) -> bool {
+    if depth > 24 || out.len() > 64 { return false }
+    match nodes[node_id.to_u64()] {
+        AstNode.Empty => true
+        AstNode.Literal { ch } => {
+            if ch < 128 && out.len() < 64 {
+                out.push(ch.to_u8())
+                true
+            } else {
+                false
+            }
+        }
+        AstNode.Group { child, capture_idx } => capture_idx == 0 && ast_extract_exact_ascii_word(nodes, child, mut out, depth + 1)
+        AstNode.Seq { items } => {
+            for i in 0..items.len() {
+                if !ast_extract_exact_ascii_word(nodes, items[i], mut out, depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Detects anchored exact ASCII word sets like `^(?:enum)$` or `^(?:break|case|...|super)$`
+/// and compiles them into an O(1) open-addressed FNV-1a lookup table + first-byte bitmask.
+@overflow(wrap)
+priv fn try_build_anchored_word_set(
+    nodes: Vec<AstNode>,
+    root: u32,
+    flags: RegExpFlags,
+    capture_count: u32,
+) -> (Vec<Vec<u8>>, Vec<u32>, u32, u32, u64, u64, bool) {
+    let empty_w: Vec<Vec<u8>> = []
+    let empty_t: Vec<u32> = []
+    if capture_count != 0 || flags.multiline || flags.sticky || flags.ignore_case {
+        return (move empty_w, move empty_t, 0, 0, 0, 0, false)
+    }
+    // Unwrap outer non-capturing groups
+    let cur = root
+    let depth: u32 = 0
+    while depth < 16 {
+        match nodes[cur.to_u64()] {
+            AstNode.Group { capture_idx: 0, child } => { cur = child; depth += 1 }
+            _ => break
+        }
+    }
+    let items = match nodes[cur.to_u64()] {
+        AstNode.Seq { items } => items
+        _ => return (move empty_w, move empty_t, 0, 0, 0, 0, false)
+    }
+    if items.len() < 3 {
+        return (move empty_w, move empty_t, 0, 0, 0, 0, false)
+    }
+    let has_start = match nodes[items[0].to_u64()] {
+        AstNode.AnchorStart | AstNode.BufferStart => true
+        _ => false
+    }
+    let has_end = match nodes[items[items.len() - 1].to_u64()] {
+        AstNode.AnchorEnd | AstNode.BufferEnd => true
+        _ => false
+    }
+    if !has_start || !has_end {
+        return (move empty_w, move empty_t, 0, 0, 0, 0, false)
+    }
+    let words: Vec<Vec<u8>> = []
+    if items.len() == 3 {
+        let mid = items[1]
+        let md: u32 = 0
+        while md < 16 {
+            match nodes[mid.to_u64()] {
+                AstNode.Group { capture_idx: 0, child } => { mid = child; md += 1 }
+                _ => break
+            }
+        }
+        match nodes[mid.to_u64()] {
+            AstNode.Alt { branches } => {
+                if branches.len() == 0 || branches.len() > 512 {
+                    return (move empty_w, move empty_t, 0, 0, 0, 0, false)
+                }
+                for bi in 0..branches.len() {
+                    let w: Vec<u8> = []
+                    if !ast_extract_exact_ascii_word(nodes, branches[bi], mut w, 0) {
+                        return (move empty_w, move empty_t, 0, 0, 0, 0, false)
+                    }
+                    words.push(move w)
+                }
+            }
+            _ => {
+                let w: Vec<u8> = []
+                if !ast_extract_exact_ascii_word(nodes, mid, mut w, 0) {
+                    return (move empty_w, move empty_t, 0, 0, 0, 0, false)
+                }
+                words.push(move w)
+            }
+        }
+    } else {
+        // `^a b c$` -> single exact word from items[1..len-1]
+        let w: Vec<u8> = []
+        for ii in 1..(items.len() - 1) {
+            if !ast_extract_exact_ascii_word(nodes, items[ii], mut w, 0) {
+                return (move empty_w, move empty_t, 0, 0, 0, 0, false)
+            }
+        }
+        words.push(move w)
+    }
+    if words.len() == 0 {
+        return (move empty_w, move empty_t, 0, 0, 0, 0, false)
+    }
+    let min_len: u32 = 0xFFFF_FFFF
+    let max_len: u32 = 0
+    let flo: u64 = 0
+    let fhi: u64 = 0
+    let has_empty = false
+    for wi in 0..words.len() {
+        let wl = words[wi].len().to_u32()
+        if wl < min_len { min_len = wl }
+        if wl > max_len { max_len = wl }
+        if wl == 0 {
+            has_empty = true
+        } else {
+            let b0 = words[wi][0].to_u32()
+            if b0 < 64 { flo |= 1u64 << b0.to_u64() } else { fhi |= 1u64 << (b0 - 64).to_u64() }
+        }
+    }
+    let cap: u64 = 8
+    while cap < words.len() * 2 {
+        cap *= 2
+    }
+    let table = Vec.filled<u32>(cap, 0)
+    let mask = cap - 1
+    for wi in 0..words.len() {
+        let h = re_fnv1a_bytes(words[wi].view_of())
+        let slot = h & mask
+        while table[slot] != 0 {
+            slot = (slot + 1) & mask
+        }
+        table[slot] = (wi + 1).to_u32()
+    }
+    (move words, move table, min_len, max_len, flo, fhi, has_empty)
 }
 
 /// Collects a required leading exact ASCII byte prefix (when `!flags.ignore_case`)
@@ -3208,6 +3526,8 @@ priv fn ast_find_required_ascii_lit(
 
 priv struct ReCompiler {
     ops: Vec<ReOp>
+    lit_bytes: Vec<u8>
+    assert_guards: Vec<AssertGuard>
     flags: RegExpFlags
     capture_count: u32
     named_groups: Vec<(str, u32)>
@@ -3264,7 +3584,22 @@ priv fn emit_char(mut c: ReCompiler, ch: u32, backward: bool) {
     }
 }
 
-priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backward: bool) fails { RegExpErr } {
+priv fn unwrap_noncap_group(nodes: Vec<AstNode>, node_id: u32) -> u32 {
+    let cur = node_id
+    let d: u32 = 0
+    while d < 16 {
+        match nodes[cur.to_u64()] {
+            AstNode.Group { capture_idx: 0, child } => { cur = child; d += 1 }
+            AstNode.Seq { items } => {
+                if items.len() == 1 { cur = items[0]; d += 1 } else { break }
+            }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, char_classes: Vec<CharClass>, node_id: u32, backward: bool) fails { RegExpErr } {
     if c.ops.len() >= 38000 {
         fail RegExpErr { message: "__RE_TOO_LARGE__" }
     }
@@ -3281,7 +3616,13 @@ priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backw
             }
         }
         AstNode.Class { idx } => {
-            if backward {
+            if char_classes[idx.to_u64()].matches_all {
+                if backward {
+                    let _ = re_emit(mut c, ReOp.AnyBack { dot_all: true })
+                } else {
+                    let _ = re_emit(mut c, ReOp.Any { dot_all: true })
+                }
+            } else if backward {
                 let _ = re_emit(mut c, ReOp.ClassBack { idx })
             } else {
                 let _ = re_emit(mut c, ReOp.Class { idx })
@@ -3372,11 +3713,36 @@ priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backw
                 let i = n
                 while i > 0 {
                     i -= 1
-                    compile_node(mut c, nodes, items[i], true)?
+                    compile_node(mut c, nodes, char_classes, items[i], true)?
+                }
+            } else if !c.flags.ignore_case {
+                let i: u64 = 0
+                while i < n {
+                    let run_end = i
+                    while run_end < n {
+                        if nodes[items[run_end].to_u64()] is AstNode.Literal { ch } && ch < 128 {
+                            run_end += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if run_end - i >= 2 {
+                        let off = c.lit_bytes.len().to_u32()
+                        for k in i..run_end {
+                            if nodes[items[k].to_u64()] is AstNode.Literal { ch } {
+                                c.lit_bytes.push(ch.to_u8())
+                            }
+                        }
+                        let _ = re_emit(mut c, ReOp.LiteralSeq { offset: off, len: (run_end - i).to_u32() })
+                        i = run_end
+                    } else {
+                        compile_node(mut c, nodes, char_classes, items[i], false)?
+                        i += 1
+                    }
                 }
             } else {
                 for i in 0..n {
-                    compile_node(mut c, nodes, items[i], false)?
+                    compile_node(mut c, nodes, char_classes, items[i], false)?
                 }
             }
         }
@@ -3386,7 +3752,7 @@ priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backw
                 return
             }
             if n == 1 {
-                compile_node(mut c, nodes, branches[0], backward)?
+                compile_node(mut c, nodes, char_classes, branches[0], backward)?
                 return
             }
             let end_jumps: Vec<u32> = []
@@ -3394,13 +3760,13 @@ priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backw
                 if i + 1 < n {
                     let split_pc = re_emit(mut c, ReOp.Split { first: 0, second: 0 })
                     let first_pc = c.ops.len().to_u32()
-                    compile_node(mut c, nodes, branches[i], backward)?
+                    compile_node(mut c, nodes, char_classes, branches[i], backward)?
                     let jmp_pc = re_emit(mut c, ReOp.Jump { target: 0 })
                     end_jumps.push(jmp_pc)
                     let second_pc = c.ops.len().to_u32()
                     c.ops[split_pc.to_u64()] = ReOp.Split { first: first_pc, second: second_pc }
                 } else {
-                    compile_node(mut c, nodes, branches[i], backward)?
+                    compile_node(mut c, nodes, char_classes, branches[i], backward)?
                 }
             }
             let end_pc = c.ops.len().to_u32()
@@ -3416,31 +3782,91 @@ priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backw
             if (remove_flags & 1) != 0 { c.flags.ignore_case = false }
             if (remove_flags & 2) != 0 { c.flags.multiline = false }
             if (remove_flags & 4) != 0 { c.flags.dot_all = false }
-            compile_node(mut c, nodes, child, backward)?
+            compile_node(mut c, nodes, char_classes, child, backward)?
             c.flags = saved
         }
         AstNode.Group { child, capture_idx } => {
             if capture_idx > 0 {
                 if backward {
                     let _ = re_emit(mut c, ReOp.SaveEnd { group: capture_idx })
-                    compile_node(mut c, nodes, child, true)?
+                    compile_node(mut c, nodes, char_classes, child, true)?
                     let _ = re_emit(mut c, ReOp.SaveStart { group: capture_idx })
                 } else {
                     let _ = re_emit(mut c, ReOp.SaveStart { group: capture_idx })
-                    compile_node(mut c, nodes, child, false)?
+                    compile_node(mut c, nodes, char_classes, child, false)?
                     let _ = re_emit(mut c, ReOp.SaveEnd { group: capture_idx })
                 }
             } else {
-                compile_node(mut c, nodes, child, backward)?
+                compile_node(mut c, nodes, char_classes, child, backward)?
             }
         }
         AstNode.Repeat { child, min, max, greedy } => {
             if min >= 2_000_000 && min < 0xFFFF_FFFF && ast_can_match_empty(nodes, child, 0) {
                 fail RegExpErr { message: "__RE_RANGE_OVERFLOW__" }
             }
-            if min == 1 && max == 1 {
-                compile_node(mut c, nodes, child, backward)?
+            if max == 0 {
                 return
+            }
+            if min == 1 && max == 1 {
+                compile_node(mut c, nodes, char_classes, child, backward)?
+                return
+            }
+            // Fuse forward single-atom quantifiers into dedicated tight-loop superinstructions
+            // (zero trail entries, zero loop counters, compact 1-slot backtracking ChoicePoint).
+            if !backward && min <= max {
+                let leaf = unwrap_noncap_group(nodes, child)
+                let uni = is_unicode_mode(c.flags)
+                match nodes[leaf.to_u64()] {
+                    AstNode.Any => {
+                        let da = c.flags.dot_all
+                        if greedy {
+                            let _ = re_emit(mut c, ReOp.GreedyAny { dot_all: da, min, max, possessive: false })
+                        } else {
+                            let _ = re_emit(mut c, ReOp.LazyAny { dot_all: da, min, max })
+                        }
+                        return
+                    }
+                    AstNode.Literal { ch } => {
+                        if uni || ch <= 0xFFFF {
+                            if c.flags.ignore_case {
+                                let canon = canonicalize_char(ch, uni)
+                                if greedy {
+                                    let _ = re_emit(mut c, ReOp.GreedyCharICase { ch: canon, min, max, possessive: false })
+                                } else {
+                                    let _ = re_emit(mut c, ReOp.LazyCharICase { ch: canon, min, max })
+                                }
+                            } else if greedy {
+                                let _ = re_emit(mut c, ReOp.GreedyChar { ch, min, max, possessive: false })
+                            } else {
+                                let _ = re_emit(mut c, ReOp.LazyChar { ch, min, max })
+                            }
+                            return
+                        }
+                    }
+                    AstNode.Class { idx } => {
+                        if char_classes[idx.to_u64()].matches_all {
+                            if greedy {
+                                let _ = re_emit(mut c, ReOp.GreedyAny { dot_all: true, min, max, possessive: false })
+                            } else {
+                                let _ = re_emit(mut c, ReOp.LazyAny { dot_all: true, min, max })
+                            }
+                        } else if greedy {
+                            let _ = re_emit(mut c, ReOp.GreedyClass { idx, min, max, possessive: false })
+                        } else {
+                            let _ = re_emit(mut c, ReOp.LazyClass { idx, min, max })
+                        }
+                        return
+                    }
+                    AstNode.Shorthand { kind } => {
+                        if greedy {
+                            let _ = re_emit(mut c, ReOp.GreedyShorthand { kind, min, max, possessive: false })
+                        } else {
+                            let _ = re_emit(mut c, ReOp.LazyShorthand { kind, min, max })
+                        }
+                        return
+                    }
+                    _ => {}
+                }
             }
             if min > 1 || max != RE_MAX_UNBOUNDED {
                 c.has_bounded_loop = true
@@ -3463,7 +3889,7 @@ priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backw
                     end_group: cap_range.1
                 })
             }
-            compile_node(mut c, nodes, child, backward)?
+            compile_node(mut c, nodes, char_classes, child, backward)?
             let _ = re_emit(mut c, ReOp.RepeatStep { slot, min, loop_pc })
             let end_pc = c.ops.len().to_u32()
             c.ops[loop_pc.to_u64()] = ReOp.RepeatCheck {
@@ -3487,12 +3913,150 @@ priv fn compile_node(mut c: ReCompiler, nodes: Vec<AstNode>, node_id: u32, backw
                 AssertKind.LookaheadPos => false
                 AssertKind.LookaheadNeg => false
             }
-            let assert_pc = re_emit(mut c, ReOp.Assert { sub_pc: 0, next_pc: 0, positive, ascii_impossible: false })
+            let guard_idx = ASSERT_GUARD_NONE
+            if !sub_backward {
+                let pm = ast_ascii_prefix_mask(nodes, char_classes, child, c.flags)
+                let cur_lit: Vec<u8> = []
+                let best_lit: Vec<u8> = []
+                ast_find_required_ascii_lit_safe(nodes, char_classes, child, c.flags.ignore_case, mut cur_lit, mut best_lit, 0)
+                if pm.0 || best_lit.len() > 0 {
+                    let req_off: u32 = 0
+                    let req_len: u32 = best_lit.len().to_u32()
+                    if req_len > 0 {
+                        req_off = c.lit_bytes.len().to_u32()
+                        for bi in 0..best_lit.len() {
+                            c.lit_bytes.push(best_lit[bi])
+                        }
+                    }
+                    guard_idx = c.assert_guards.len().to_u32()
+                    c.assert_guards.push(AssertGuard {
+                        has_mask: pm.0
+                        allow_eof: pm.4
+                        allow_non_ascii: pm.3
+                        mask_lo: pm.1
+                        mask_hi: pm.2
+                        req_lit_off: req_off
+                        req_lit_len: req_len
+                    })
+                }
+            }
+            let assert_pc = re_emit(mut c, ReOp.Assert { sub_pc: 0, next_pc: 0, positive, ascii_impossible: false, guard_idx })
             let sub_pc = c.ops.len().to_u32()
-            compile_node(mut c, nodes, child, sub_backward)?
+            compile_node(mut c, nodes, char_classes, child, sub_backward)?
             let _ = re_emit(mut c, ReOp.AssertEnd)
             let next_pc = c.ops.len().to_u32()
-            c.ops[assert_pc.to_u64()] = ReOp.Assert { sub_pc, next_pc, positive, ascii_impossible: false }
+            c.ops[assert_pc.to_u64()] = ReOp.Assert { sub_pc, next_pc, positive, ascii_impossible: false, guard_idx }
+        }
+    }
+}
+
+/// Returns true if a greedy single-atom op cannot possibly match `next_op` at any backtracked
+/// position `p < end`, making it 100% sound to promote the greedy quantifier to possessive.
+priv fn greedy_is_disjoint_from_next(
+    op: ReOp,
+    next_op: ReOp,
+    char_classes: Vec<CharClass>,
+    lit_bytes: Vec<u8>,
+    uni: bool,
+) -> bool {
+    match next_op {
+        ReOp.Match | ReOp.AssertEnd => true
+        ReOp.AnchorEnd { multiline } => {
+            if !multiline { return true }
+            match op {
+                ReOp.GreedyAny { dot_all, .. } => !dot_all
+                ReOp.GreedyChar { ch, .. } => !is_line_terminator(ch)
+                ReOp.GreedyCharICase { ch, .. } => !is_line_terminator(ch)
+                ReOp.GreedyShorthand { kind, .. } => kind == SH_DIGIT || kind == SH_WORD || kind == SH_NOT_SPACE
+                ReOp.GreedyClass { idx, .. } => {
+                    let cc = char_classes[idx.to_u64()]
+                    !match_char_class(cc, 10, uni) && !match_char_class(cc, 13, uni)
+                        && !match_char_class(cc, 0x2028, uni) && !match_char_class(cc, 0x2029, uni)
+                }
+                _ => false
+            }
+        }
+        ReOp.Char { ch: c2 } => {
+            if c2 > 0xFFFF || (c2 >= 0xD800 && c2 <= 0xDFFF) { return false }
+            match op {
+                ReOp.GreedyAny { dot_all, .. } => !dot_all && is_line_terminator(c2)
+                ReOp.GreedyChar { ch: c1, .. } => c1 != c2
+                ReOp.GreedyCharICase { ch: c1, .. } => canonicalize_char(c2, uni) != c1
+                ReOp.GreedyShorthand { kind, .. } => !match_shorthand(kind, c2, uni)
+                ReOp.GreedyClass { idx, .. } => !match_char_class(char_classes[idx.to_u64()], c2, uni)
+                _ => false
+            }
+        }
+        ReOp.LiteralSeq { offset, len } => {
+            if len == 0 { return false }
+            let c2 = lit_bytes[offset.to_u64()].to_u32()
+            match op {
+                ReOp.GreedyAny { dot_all, .. } => !dot_all && is_line_terminator(c2)
+                ReOp.GreedyChar { ch: c1, .. } => c1 != c2
+                ReOp.GreedyCharICase { ch: c1, .. } => canonicalize_char(c2, uni) != c1
+                ReOp.GreedyShorthand { kind, .. } => !match_shorthand(kind, c2, uni)
+                ReOp.GreedyClass { idx, .. } => !match_char_class(char_classes[idx.to_u64()], c2, uni)
+                _ => false
+            }
+        }
+        ReOp.Class { idx: idx2 } => {
+            let cc2 = char_classes[idx2.to_u64()]
+            match op {
+                ReOp.GreedyChar { ch: c1, .. } => !match_char_class(cc2, c1, uni)
+                ReOp.GreedyShorthand { kind, .. } => {
+                    kind == SH_DIGIT && (cc2.ascii_lo & 0x03FF_0000_0000_0000u64) == 0
+                }
+                _ => false
+            }
+        }
+        ReOp.Shorthand { kind: k2 } => {
+            match op {
+                ReOp.GreedyChar { ch: c1, .. } => !match_shorthand(k2, c1, uni)
+                ReOp.GreedyShorthand { kind: k1, .. } => {
+                    (k1 == SH_DIGIT && k2 == SH_NOT_DIGIT) || (k1 == SH_NOT_DIGIT && k2 == SH_DIGIT)
+                        || (k1 == SH_WORD && k2 == SH_NOT_WORD) || (k1 == SH_NOT_WORD && k2 == SH_WORD)
+                        || (k1 == SH_SPACE && k2 == SH_NOT_SPACE) || (k1 == SH_NOT_SPACE && k2 == SH_SPACE)
+                        || (k1 == SH_SPACE && (k2 == SH_DIGIT || k2 == SH_WORD))
+                        || ((k1 == SH_DIGIT || k1 == SH_WORD) && k2 == SH_SPACE)
+                }
+                ReOp.GreedyClass { idx, .. } => {
+                    k2 == SH_DIGIT && (char_classes[idx.to_u64()].ascii_lo & 0x03FF_0000_0000_0000u64) == 0
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn promote_possessive_ops(mut ops: Vec<ReOp>, char_classes: Vec<CharClass>, lit_bytes: Vec<u8>, flags: RegExpFlags) {
+    let n = ops.len()
+    let uni = is_unicode_mode(flags)
+    for oi in 0..n {
+        let op = ops[oi]
+        let is_greedy = match op {
+            ReOp.GreedyChar { .. } | ReOp.GreedyCharICase { .. } | ReOp.GreedyAny { .. }
+            | ReOp.GreedyClass { .. } | ReOp.GreedyShorthand { .. } => true
+            _ => false
+        }
+        if !is_greedy { continue }
+        let nxt = oi + 1
+        while nxt < n {
+            match ops[nxt] {
+                ReOp.SaveStart { .. } | ReOp.SaveEnd { .. } => { nxt += 1 }
+                _ => break
+            }
+        }
+        if nxt >= n { continue }
+        if greedy_is_disjoint_from_next(op, ops[nxt], char_classes, lit_bytes, uni) {
+            ops[oi] = match op {
+                ReOp.GreedyChar { ch, min, max, .. } => ReOp.GreedyChar { ch, min, max, possessive: true }
+                ReOp.GreedyCharICase { ch, min, max, .. } => ReOp.GreedyCharICase { ch, min, max, possessive: true }
+                ReOp.GreedyAny { dot_all, min, max, .. } => ReOp.GreedyAny { dot_all, min, max, possessive: true }
+                ReOp.GreedyClass { idx, min, max, .. } => ReOp.GreedyClass { idx, min, max, possessive: true }
+                ReOp.GreedyShorthand { kind, min, max, .. } => ReOp.GreedyShorthand { kind, min, max, possessive: true }
+                _ => op
+            }
         }
     }
 }
@@ -3742,35 +4306,39 @@ priv fn make_too_large_regexp(parsed_flags: RegExpFlags, source: str, kind: u8) 
         named_backref_groups: []
         source: source.clone()
         char_classes: []
+        lit_bytes: []
+        assert_guards: []
         loop_count: 0
         anchored_start: false
         prefix_char: -1
         prefix_literal: []
         required_literal: []
         is_exact_literal: false
+        is_single_ascii_class: false
         has_backref: false
         has_bounded_loop: false
         has_prefix_mask: false
         prefix_mask_lo: 0
         prefix_mask_hi: 0
         prefix_mask_allows_non_ascii: true
+        prefix_mask_allow_eof: true
         can_match_ascii: true
         too_large: kind
         pair_set: Set.new()
+        anchored_words: []
+        anchored_word_table: []
+        anchored_word_min_len: 0
+        anchored_word_max_len: 0
+        anchored_word_first_lo: 0
+        anchored_word_first_hi: 0
+        anchored_word_has_empty: false
     }
 }
 
 priv fn char_class_matches_any_ascii(cc: CharClass, ignore_case: bool, unicode: bool) -> bool {
-    let uic = ignore_case && unicode
-    for c in 0u32..128u32 {
-        if match_char_class(cc, c, uic) {
-            return true
-        }
-        if ignore_case && match_char_class(cc, canonicalize_char(c, unicode), uic) {
-            return true
-        }
-    }
-    false
+    let _ = ignore_case
+    let _ = unicode
+    cc.ascii_lo != 0 || cc.ascii_hi != 0
 }
 
 priv fn can_reach_on_ascii(
@@ -3822,6 +4390,26 @@ priv fn can_reach_on_ascii(
                         visited[(pc + 1).to_u64()] = true
                         queue.push(pc + 1)
                     }
+                }
+            }
+            ReOp.GreedyChar { ch, min, .. } | ReOp.LazyChar { ch, min, .. } => {
+                if (min == 0 || ch < 128) && (pc + 1).to_u64() < n && !visited[(pc + 1).to_u64()] {
+                    visited[(pc + 1).to_u64()] = true
+                    queue.push(pc + 1)
+                }
+            }
+            ReOp.GreedyCharICase { ch, min, .. } | ReOp.LazyCharICase { ch, min, .. } => {
+                let ok = min == 0 || ch < 128 || (uni && (ch == 0x017F || ch == 0x212A))
+                if ok && (pc + 1).to_u64() < n && !visited[(pc + 1).to_u64()] {
+                    visited[(pc + 1).to_u64()] = true
+                    queue.push(pc + 1)
+                }
+            }
+            ReOp.GreedyClass { idx, min, .. } | ReOp.LazyClass { idx, min, .. } => {
+                if (min == 0 || char_class_matches_any_ascii(char_classes[idx.to_u64()], ic, uni))
+                    && (pc + 1).to_u64() < n && !visited[(pc + 1).to_u64()] {
+                    visited[(pc + 1).to_u64()] = true
+                    queue.push(pc + 1)
                 }
             }
             ReOp.Jump { target } => {
@@ -3992,21 +4580,70 @@ pub fn compile_regexp_utf16(pat_units_in: [u16], flags: str) -> CompiledRegExp f
             named_backref_groups: []
             source: escaped_src
             char_classes: []
+            lit_bytes: []
+            assert_guards: []
             loop_count: 0
             anchored_start: false
             prefix_char: -1
             prefix_literal: []
             required_literal: []
             is_exact_literal: false
+            is_single_ascii_class: false
             has_backref: false
             has_bounded_loop: false
             has_prefix_mask: false
             prefix_mask_lo: 0
             prefix_mask_hi: 0
             prefix_mask_allows_non_ascii: true
+            prefix_mask_allow_eof: true
             can_match_ascii: true
             too_large: 0
             pair_set: move pair_set
+            anchored_words: []
+            anchored_word_table: []
+            anchored_word_min_len: 0
+            anchored_word_max_len: 0
+            anchored_word_first_lo: 0
+            anchored_word_first_hi: 0
+            anchored_word_has_empty: false
+        }
+    }
+    let aw = try_build_anchored_word_set(parser.nodes, root, parsed_flags, parser.capture_count)
+    if aw.1.len() > 0 {
+        return CompiledRegExp {
+            ops: [ReOp.Match]
+            flags: parsed_flags
+            capture_count: 0
+            named_groups: []
+            named_backref_groups: []
+            source: escaped_src
+            char_classes: []
+            lit_bytes: []
+            assert_guards: []
+            loop_count: 0
+            anchored_start: true
+            prefix_char: -1
+            prefix_literal: []
+            required_literal: []
+            is_exact_literal: false
+            is_single_ascii_class: false
+            has_backref: false
+            has_bounded_loop: false
+            has_prefix_mask: false
+            prefix_mask_lo: 0
+            prefix_mask_hi: 0
+            prefix_mask_allows_non_ascii: false
+            prefix_mask_allow_eof: aw.6
+            can_match_ascii: true
+            too_large: 0
+            pair_set: Set.new()
+            anchored_words: aw.0
+            anchored_word_table: aw.1
+            anchored_word_min_len: aw.2
+            anchored_word_max_len: aw.3
+            anchored_word_first_lo: aw.4
+            anchored_word_first_hi: aw.5
+            anchored_word_has_empty: aw.6
         }
     }
     let anchored_start = ast_is_anchored_start(parser.nodes, root, parsed_flags.multiline)
@@ -4023,9 +4660,13 @@ pub fn compile_regexp_utf16(pat_units_in: [u16], flags: str) -> CompiledRegExp f
             ast_find_required_ascii_lit(parser.nodes, parser.char_classes, root, mut cur_lit, mut required_literal, 0)
         }
     }
-    let pm = if prefix_char < 0 { ast_ascii_prefix_mask(parser.nodes, parser.char_classes, root, parsed_flags) } else { (false, 0u64, 0u64, true) }
+    let pm = if prefix_char < 0 { ast_ascii_prefix_mask(parser.nodes, parser.char_classes, root, parsed_flags) } else { (false, 0u64, 0u64, true, true) }
+    let is_single_ascii_class = pm.0 && parser.capture_count == 0 && !anchored_start
+        && ast_is_single_class_or_shorthand(parser.nodes, root, 0)
     let comp = ReCompiler {
         ops: []
+        lit_bytes: []
+        assert_guards: []
         flags: parsed_flags
         capture_count: parser.capture_count
         named_groups: parser.named_groups
@@ -4034,7 +4675,7 @@ pub fn compile_regexp_utf16(pat_units_in: [u16], flags: str) -> CompiledRegExp f
         has_backref: false
         has_bounded_loop: false
     }
-    let comp_res = try compile_node(mut comp, parser.nodes, root, false)
+    let comp_res = try compile_node(mut comp, parser.nodes, parser.char_classes, root, false)
     match comp_res {
         .Ok(_) => {}
         .Err(e) => {
@@ -4048,10 +4689,11 @@ pub fn compile_regexp_utf16(pat_units_in: [u16], flags: str) -> CompiledRegExp f
         }
     }
     let _ = re_emit(mut comp, ReOp.Match)
+    promote_possessive_ops(mut comp.ops, parser.char_classes, comp.lit_bytes, parsed_flags)
     for oi in 0..comp.ops.len() {
-        if comp.ops[oi] is ReOp.Assert { sub_pc, next_pc, positive, .. } {
+        if comp.ops[oi] is ReOp.Assert { sub_pc, next_pc, positive, guard_idx, .. } {
             if !can_reach_on_ascii(comp.ops, parser.char_classes, parsed_flags, sub_pc, true, 0) {
-                comp.ops[oi] = ReOp.Assert { sub_pc, next_pc, positive, ascii_impossible: true }
+                comp.ops[oi] = ReOp.Assert { sub_pc, next_pc, positive, ascii_impossible: true, guard_idx }
             }
         }
     }
@@ -4064,21 +4706,32 @@ pub fn compile_regexp_utf16(pat_units_in: [u16], flags: str) -> CompiledRegExp f
         named_backref_groups: comp.named_backref_groups
         source: escaped_src
         char_classes: parser.char_classes
+        lit_bytes: comp.lit_bytes
+        assert_guards: comp.assert_guards
         loop_count: comp.loop_count
         anchored_start
         prefix_char
         prefix_literal: move prefix_literal
         required_literal: move required_literal
         is_exact_literal
+        is_single_ascii_class
         has_backref: comp.has_backref
         has_bounded_loop: comp.has_bounded_loop
         has_prefix_mask: pm.0
         prefix_mask_lo: pm.1
         prefix_mask_hi: pm.2
         prefix_mask_allows_non_ascii: pm.3
+        prefix_mask_allow_eof: pm.4
         can_match_ascii
         too_large: 0
         pair_set: Set.new()
+        anchored_words: []
+        anchored_word_table: []
+        anchored_word_min_len: 0
+        anchored_word_max_len: 0
+        anchored_word_first_lo: 0
+        anchored_word_first_hi: 0
+        anchored_word_has_empty: false
     }
 }
 
@@ -4103,6 +4756,10 @@ priv struct ChoicePoint {
     pc: u32
     pos: u64
     trail_len: u32
+    mode: u8        // 0 = normal, 1 = GreedyRange, 2 = LazyStep
+    op_kind: u8     // for LazyStep: 0=Any(no dotAll), 1=Any(dotAll), 2=Class, 3=Char, 4=CharICase, 5=Shorthand
+    op_arg: u32     // char / class idx / shorthand kind
+    bound_pos: u64  // GreedyRange: min_pos; LazyStep: remaining extra steps
 }
 
 pub struct RegExpVmState {
@@ -4255,6 +4912,216 @@ priv fn match_backref_bwd(
     match_backref_fwd(is_ascii, ascii, input, cap_start, cap_len, base, ignore_case, unicode)
 }
 
+@overflow(wrap)
+priv fn push_normal_choice(mut st: RegExpVmState, pc: u32, pos: u64) {
+    st.choices.push(ChoicePoint {
+        pc
+        pos
+        trail_len: st.trail.len().to_u32()
+        mode: 0
+        op_kind: 0
+        op_arg: 0
+        bound_pos: 0
+    })
+}
+
+@overflow(wrap)
+priv fn lazy_atom_matches_ascii(re: CompiledRegExp, op_kind: u8, op_arg: u32, b: u32, unicode: bool) -> bool {
+    if op_kind == 1 { return true }
+    if op_kind == 0 { return b != 10 && b != 13 }
+    if op_kind == 2 {
+        let cc = re.char_classes[op_arg.to_u64()]
+        let m = if b < 64 { cc.ascii_lo } else { cc.ascii_hi }
+        return ((m >> (b & 63).to_u64()) & 1) != 0
+    }
+    if op_kind == 3 { return b == op_arg }
+    if op_kind == 4 { return canonicalize_char(b, unicode) == op_arg }
+    match_shorthand(op_arg.to_u8(), b, false)
+}
+
+@overflow(wrap)
+priv fn lazy_atom_matches_u32(re: CompiledRegExp, op_kind: u8, op_arg: u32, ch: u32, unicode: bool, unicode_icase: bool) -> bool {
+    if op_kind == 1 { return true }
+    if op_kind == 0 { return !is_line_terminator(ch) }
+    if op_kind == 2 { return match_char_class(re.char_classes[op_arg.to_u64()], ch, unicode_icase) }
+    if op_kind == 3 { return ch == op_arg }
+    if op_kind == 4 { return canonicalize_char(ch, unicode) == op_arg }
+    match_shorthand(op_arg.to_u8(), ch, unicode_icase)
+}
+
+/// Fast-skips an unbounded lazy single-atom quantifier on ASCII directly to the earliest
+/// candidate position where `re.ops[next_pc]` could possibly match. Returns `-1` on guaranteed fail.
+@overflow(wrap)
+priv fn lazy_skip_ascii_pos(
+    re: CompiledRegExp,
+    ascii: [u8],
+    next_pc: u32,
+    cur_pos: u64,
+    input_len: u64,
+    op_kind: u8,
+    op_arg: u32,
+) -> i64 {
+    if next_pc.to_u64() >= re.ops.len() {
+        return cur_pos.to_i64()
+    }
+    match re.ops[next_pc.to_u64()] {
+        ReOp.Char { ch } => {
+            if ch >= 128 { return -1 }
+            let target = ch.to_u8()
+            if op_kind == 1 {
+                let found = std.bytes.find_byte(ascii, cur_pos, input_len, target)
+                return if found >= input_len { -1 } else { found.to_i64() }
+            }
+            if op_kind == 0 {
+                let p = cur_pos
+                while p < input_len {
+                    let b = ascii[p]
+                    if b == target { return p.to_i64() }
+                    if b == 10 || b == 13 { return -1 }
+                    p += 1
+                }
+                return -1
+            }
+            if op_kind == 2 {
+                let cc = re.char_classes[op_arg.to_u64()]
+                let lo = cc.ascii_lo
+                let hi = cc.ascii_hi
+                let p = cur_pos
+                while p < input_len {
+                    let b = ascii[p]
+                    if b == target { return p.to_i64() }
+                    let m = if b < 64 { lo } else { hi }
+                    if ((m >> (b & 63).to_u64()) & 1) == 0 { return -1 }
+                    p += 1
+                }
+                return -1
+            }
+            cur_pos.to_i64()
+        }
+        ReOp.LiteralSeq { offset, len } => {
+            if len == 0 { return cur_pos.to_i64() }
+            if op_kind == 1 {
+                let off = offset.to_u64()
+                let lv = re.lit_bytes.view_of()
+                let found = std.bytes.find(ascii, cur_pos, input_len, lv[off..(off + len.to_u64())])
+                return if found >= input_len { -1 } else { found.to_i64() }
+            }
+            let target = re.lit_bytes[offset.to_u64()]
+            if op_kind == 0 {
+                let p = cur_pos
+                while p < input_len {
+                    let b = ascii[p]
+                    if b == target { return p.to_i64() }
+                    if b == 10 || b == 13 { return -1 }
+                    p += 1
+                }
+                return -1
+            }
+            if op_kind == 2 {
+                let cc = re.char_classes[op_arg.to_u64()]
+                let lo = cc.ascii_lo
+                let hi = cc.ascii_hi
+                let p = cur_pos
+                while p < input_len {
+                    let b = ascii[p]
+                    if b == target { return p.to_i64() }
+                    let m = if b < 64 { lo } else { hi }
+                    if ((m >> (b & 63).to_u64()) & 1) == 0 { return -1 }
+                    p += 1
+                }
+                return -1
+            }
+            cur_pos.to_i64()
+        }
+        ReOp.Assert { positive: true, guard_idx, .. } => {
+            if guard_idx == ASSERT_GUARD_NONE { return cur_pos.to_i64() }
+            let g = re.assert_guards[guard_idx.to_u64()]
+            if !g.has_mask { return cur_pos.to_i64() }
+            let glo = g.mask_lo
+            let ghi = g.mask_hi
+            if op_kind == 1 {
+                let p = cur_pos
+                while p < input_len {
+                    let b = ascii[p].to_u64()
+                    let m = if b < 64 { glo } else { ghi }
+                    if ((m >> (b & 63)) & 1) != 0 { return p.to_i64() }
+                    p += 1
+                }
+                return if g.allow_eof { input_len.to_i64() } else { -1 }
+            }
+            if op_kind == 0 {
+                let p = cur_pos
+                while p < input_len {
+                    let b = ascii[p].to_u64()
+                    let m = if b < 64 { glo } else { ghi }
+                    if ((m >> (b & 63)) & 1) != 0 { return p.to_i64() }
+                    if b == 10 || b == 13 { return -1 }
+                    p += 1
+                }
+                return if g.allow_eof { input_len.to_i64() } else { -1 }
+            }
+            if op_kind == 2 {
+                let cc = re.char_classes[op_arg.to_u64()]
+                let clo = cc.ascii_lo
+                let chi = cc.ascii_hi
+                let p = cur_pos
+                while p < input_len {
+                    let b = ascii[p].to_u64()
+                    let gm = if b < 64 { glo } else { ghi }
+                    if ((gm >> (b & 63)) & 1) != 0 { return p.to_i64() }
+                    let cm = if b < 64 { clo } else { chi }
+                    if ((cm >> (b & 63)) & 1) == 0 { return -1 }
+                    p += 1
+                }
+                return if g.allow_eof { input_len.to_i64() } else { -1 }
+            }
+            cur_pos.to_i64()
+        }
+        ReOp.Split { first, second } => {
+            if op_kind != 1 { return cur_pos.to_i64() }
+            let f_u = first.to_u64()
+            let s_u = second.to_u64()
+            if f_u >= re.ops.len() || s_u + 1 >= re.ops.len() { return cur_pos.to_i64() }
+            if re.ops[f_u] is ReOp.Assert { positive: true, guard_idx: g1_idx, .. } && g1_idx != ASSERT_GUARD_NONE {
+                let g1 = re.assert_guards[g1_idx.to_u64()]
+                if g1.has_mask {
+                    let s_is_one_char = match re.ops[s_u] {
+                        ReOp.Char { .. } | ReOp.CharICase { .. } | ReOp.Any { .. }
+                        | ReOp.Class { .. } | ReOp.Shorthand { .. } => true
+                        _ => false
+                    }
+                    if s_is_one_char {
+                        if re.ops[s_u + 1] is ReOp.Assert { positive: true, guard_idx: g2_idx, .. } && g2_idx != ASSERT_GUARD_NONE {
+                            let g2 = re.assert_guards[g2_idx.to_u64()]
+                            if g2.has_mask && !g2.allow_eof {
+                                let lo1 = g1.mask_lo
+                                let hi1 = g1.mask_hi
+                                let lo2 = g2.mask_lo
+                                let hi2 = g2.mask_hi
+                                let p = cur_pos
+                                while p < input_len {
+                                    let b1 = ascii[p].to_u64()
+                                    let m1 = if b1 < 64 { lo1 } else { hi1 }
+                                    if ((m1 >> (b1 & 63)) & 1) != 0 { return p.to_i64() }
+                                    if p + 1 < input_len {
+                                        let b2 = ascii[p + 1].to_u64()
+                                        let m2 = if b2 < 64 { lo2 } else { hi2 }
+                                        if ((m2 >> (b2 & 63)) & 1) != 0 { return p.to_i64() }
+                                    }
+                                    p += 1
+                                }
+                                return if g1.allow_eof { input_len.to_i64() } else { -1 }
+                            }
+                        }
+                    }
+                }
+            }
+            cur_pos.to_i64()
+        }
+        _ => cur_pos.to_i64()
+    }
+}
+
 /// Runs the backtracking VM from `(start_pc, start_pos)`.
 /// If `is_sub_assert` is true, stops at `ReOp.AssertEnd` and returns `Some(pos)`;
 /// otherwise stops at `ReOp.Match` and returns `Some(end_pos)`.
@@ -4267,6 +5134,7 @@ priv fn run_vm(
     start_pc: u32,
     start_pos: u64,
     is_sub_assert: bool,
+    track_captures: bool,
     mut st: RegExpVmState
 ) -> Option<u64> {
     let choice_base = st.choices.len()
@@ -4303,8 +5171,15 @@ priv fn run_vm(
             ReOp.Char { ch } => {
                 if pos >= input_len {
                     failed = true
+                } else if is_ascii {
+                    if ascii[pos].to_u32() == ch {
+                        pos += 1
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
                 } else {
-                    let rd = read_fwd(is_ascii, ascii, input, pos, unicode)
+                    let rd = read_fwd(false, ascii, input, pos, unicode)
                     if rd.0 == ch {
                         pos += rd.1
                         pc += 1
@@ -4316,10 +5191,49 @@ priv fn run_vm(
             ReOp.CharICase { ch } => {
                 if pos >= input_len {
                     failed = true
+                } else if is_ascii {
+                    let b = ascii[pos].to_u32()
+                    let c = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+                    if c == ch {
+                        pos += 1
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
                 } else {
-                    let rd = read_fwd(is_ascii, ascii, input, pos, unicode)
+                    let rd = read_fwd(false, ascii, input, pos, unicode)
                     if canonicalize_char(rd.0, unicode) == ch {
                         pos += rd.1
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
+                }
+            }
+            ReOp.LiteralSeq { offset, len } => {
+                let l64 = len.to_u64()
+                if pos + l64 > input_len {
+                    failed = true
+                } else {
+                    let off = offset.to_u64()
+                    let ok = true
+                    if is_ascii {
+                        for k in 0..l64 {
+                            if ascii[pos + k] != re.lit_bytes[off + k] {
+                                ok = false
+                                break
+                            }
+                        }
+                    } else {
+                        for k in 0..l64 {
+                            if input[pos + k] != re.lit_bytes[off + k].to_u16() {
+                                ok = false
+                                break
+                            }
+                        }
+                    }
+                    if ok {
+                        pos += l64
                         pc += 1
                     } else {
                         failed = true
@@ -4355,8 +5269,16 @@ priv fn run_vm(
             ReOp.Any { dot_all } => {
                 if pos >= input_len {
                     failed = true
+                } else if is_ascii {
+                    let b = ascii[pos]
+                    if dot_all || (b != 10 && b != 13) {
+                        pos += 1
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
                 } else {
-                    let rd = read_fwd(is_ascii, ascii, input, pos, unicode)
+                    let rd = read_fwd(false, ascii, input, pos, unicode)
                     if dot_all || !is_line_terminator(rd.0) {
                         pos += rd.1
                         pc += 1
@@ -4381,8 +5303,18 @@ priv fn run_vm(
             ReOp.Class { idx } => {
                 if pos >= input_len {
                     failed = true
+                } else if is_ascii {
+                    let cc = re.char_classes[idx.to_u64()]
+                    let b = ascii[pos].to_u64()
+                    let m = if b < 64 { cc.ascii_lo } else { cc.ascii_hi }
+                    if ((m >> (b & 63)) & 1) != 0 {
+                        pos += 1
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
                 } else {
-                    let rd = read_fwd(is_ascii, ascii, input, pos, unicode)
+                    let rd = read_fwd(false, ascii, input, pos, unicode)
                     if match_char_class(re.char_classes[idx.to_u64()], rd.0, unicode_icase) {
                         pos += rd.1
                         pc += 1
@@ -4430,6 +5362,575 @@ priv fn run_vm(
                     }
                 }
             }
+            ReOp.GreedyAny { dot_all, min, max, possessive } => {
+                let sp = pos
+                let min_pos: u64 = sp
+                if is_ascii {
+                    let limit = if max == RE_MAX_UNBOUNDED {
+                        input_len
+                    } else {
+                        let rem = input_len - sp
+                        let m64 = max.to_u64()
+                        if m64 < rem { sp + m64 } else { input_len }
+                    }
+                    let min_lim = sp + min.to_u64()
+                    if min_lim > limit {
+                        failed = true
+                    } else {
+                        if dot_all {
+                            pos = limit
+                        } else {
+                            while pos < limit {
+                                let b = ascii[pos]
+                                if b == 10 || b == 13 { break }
+                                pos += 1
+                            }
+                        }
+                        if pos < min_lim {
+                            failed = true
+                        } else {
+                            st.steps += pos - sp
+                            min_pos = min_lim
+                        }
+                    }
+                } else {
+                    let matched: u32 = 0
+                    while matched < max && pos < input_len {
+                        let rd = read_fwd(false, ascii, input, pos, unicode)
+                        if !dot_all && is_line_terminator(rd.0) { break }
+                        pos += rd.1
+                        matched += 1
+                        if matched == min { min_pos = pos }
+                    }
+                    if matched < min {
+                        failed = true
+                    } else {
+                        st.steps += matched.to_u64()
+                        if min == 0 { min_pos = sp }
+                    }
+                }
+                if !failed {
+                    if !possessive && pos > min_pos {
+                        let prev_pos = if is_ascii || !unicode { pos - 1 } else { pos - read_bwd(false, ascii, input, pos, true).1 }
+                        st.choices.push(ChoicePoint {
+                            pc: pc + 1
+                            pos: prev_pos
+                            trail_len: st.trail.len().to_u32()
+                            mode: 1
+                            op_kind: 0
+                            op_arg: 0
+                            bound_pos: min_pos
+                        })
+                    }
+                    pc += 1
+                }
+            }
+            ReOp.GreedyChar { ch, min, max, possessive } => {
+                let sp = pos
+                let min_pos: u64 = sp
+                if is_ascii {
+                    if ch >= 128 {
+                        if min > 0 { failed = true }
+                    } else {
+                        let target = ch.to_u8()
+                        let limit = if max == RE_MAX_UNBOUNDED {
+                            input_len
+                        } else {
+                            let rem = input_len - sp
+                            let m64 = max.to_u64()
+                            if m64 < rem { sp + m64 } else { input_len }
+                        }
+                        let min_lim = sp + min.to_u64()
+                        if min_lim > limit {
+                            failed = true
+                        } else {
+                            while pos < limit && ascii[pos] == target {
+                                pos += 1
+                            }
+                            if pos < min_lim {
+                                failed = true
+                            } else {
+                                st.steps += pos - sp
+                                min_pos = min_lim
+                            }
+                        }
+                    }
+                } else {
+                    let matched: u32 = 0
+                    while matched < max && pos < input_len {
+                        let rd = read_fwd(false, ascii, input, pos, unicode)
+                        if rd.0 != ch { break }
+                        pos += rd.1
+                        matched += 1
+                        if matched == min { min_pos = pos }
+                    }
+                    if matched < min {
+                        failed = true
+                    } else {
+                        st.steps += matched.to_u64()
+                        if min == 0 { min_pos = sp }
+                    }
+                }
+                if !failed {
+                    if !possessive && pos > min_pos {
+                        let prev_pos = if is_ascii || !unicode { pos - 1 } else { pos - read_bwd(false, ascii, input, pos, true).1 }
+                        st.choices.push(ChoicePoint {
+                            pc: pc + 1
+                            pos: prev_pos
+                            trail_len: st.trail.len().to_u32()
+                            mode: 1
+                            op_kind: 0
+                            op_arg: 0
+                            bound_pos: min_pos
+                        })
+                    }
+                    pc += 1
+                }
+            }
+            ReOp.GreedyCharICase { ch, min, max, possessive } => {
+                let sp = pos
+                let min_pos: u64 = sp
+                if is_ascii {
+                    if ch >= 128 {
+                        if min > 0 { failed = true }
+                    } else {
+                        let limit = if max == RE_MAX_UNBOUNDED {
+                            input_len
+                        } else {
+                            let rem = input_len - sp
+                            let m64 = max.to_u64()
+                            if m64 < rem { sp + m64 } else { input_len }
+                        }
+                        let min_lim = sp + min.to_u64()
+                        if min_lim > limit {
+                            failed = true
+                        } else {
+                            let target = ch.to_u8()
+                            let alt = if ch >= 'A' && ch <= 'Z' { (ch + 32).to_u8() } else { target }
+                            while pos < limit && (ascii[pos] == target || ascii[pos] == alt) {
+                                pos += 1
+                            }
+                            if pos < min_lim {
+                                failed = true
+                            } else {
+                                st.steps += pos - sp
+                                min_pos = min_lim
+                            }
+                        }
+                    }
+                } else {
+                    let matched: u32 = 0
+                    while matched < max && pos < input_len {
+                        let rd = read_fwd(false, ascii, input, pos, unicode)
+                        if canonicalize_char(rd.0, unicode) != ch { break }
+                        pos += rd.1
+                        matched += 1
+                        if matched == min { min_pos = pos }
+                    }
+                    if matched < min {
+                        failed = true
+                    } else {
+                        st.steps += matched.to_u64()
+                        if min == 0 { min_pos = sp }
+                    }
+                }
+                if !failed {
+                    if !possessive && pos > min_pos {
+                        let prev_pos = if is_ascii || !unicode { pos - 1 } else { pos - read_bwd(false, ascii, input, pos, true).1 }
+                        st.choices.push(ChoicePoint {
+                            pc: pc + 1
+                            pos: prev_pos
+                            trail_len: st.trail.len().to_u32()
+                            mode: 1
+                            op_kind: 0
+                            op_arg: 0
+                            bound_pos: min_pos
+                        })
+                    }
+                    pc += 1
+                }
+            }
+            ReOp.GreedyClass { idx, min, max, possessive } => {
+                let cc = re.char_classes[idx.to_u64()]
+                let sp = pos
+                let min_pos: u64 = sp
+                if is_ascii {
+                    let lo = cc.ascii_lo
+                    let hi = cc.ascii_hi
+                    let limit = if max == RE_MAX_UNBOUNDED {
+                        input_len
+                    } else {
+                        let rem = input_len - sp
+                        let m64 = max.to_u64()
+                        if m64 < rem { sp + m64 } else { input_len }
+                    }
+                    let min_lim = sp + min.to_u64()
+                    if min_lim > limit {
+                        failed = true
+                    } else {
+                        while pos < limit {
+                            let b = ascii[pos].to_u64()
+                            let m = if b < 64 { lo } else { hi }
+                            if ((m >> (b & 63)) & 1) == 0 { break }
+                            pos += 1
+                        }
+                        if pos < min_lim {
+                            failed = true
+                        } else {
+                            st.steps += pos - sp
+                            min_pos = min_lim
+                        }
+                    }
+                } else {
+                    let matched: u32 = 0
+                    while matched < max && pos < input_len {
+                        let rd = read_fwd(false, ascii, input, pos, unicode)
+                        if !match_char_class(cc, rd.0, unicode_icase) { break }
+                        pos += rd.1
+                        matched += 1
+                        if matched == min { min_pos = pos }
+                    }
+                    if matched < min {
+                        failed = true
+                    } else {
+                        st.steps += matched.to_u64()
+                        if min == 0 { min_pos = sp }
+                    }
+                }
+                if !failed {
+                    if !possessive && pos > min_pos {
+                        let prev_pos = if is_ascii || !unicode { pos - 1 } else { pos - read_bwd(false, ascii, input, pos, true).1 }
+                        st.choices.push(ChoicePoint {
+                            pc: pc + 1
+                            pos: prev_pos
+                            trail_len: st.trail.len().to_u32()
+                            mode: 1
+                            op_kind: 0
+                            op_arg: 0
+                            bound_pos: min_pos
+                        })
+                    }
+                    pc += 1
+                }
+            }
+            ReOp.GreedyShorthand { kind, min, max, possessive } => {
+                let sp = pos
+                let min_pos: u64 = sp
+                if is_ascii {
+                    let limit = if max == RE_MAX_UNBOUNDED {
+                        input_len
+                    } else {
+                        let rem = input_len - sp
+                        let m64 = max.to_u64()
+                        if m64 < rem { sp + m64 } else { input_len }
+                    }
+                    let min_lim = sp + min.to_u64()
+                    if min_lim > limit {
+                        failed = true
+                    } else {
+                        if kind == SH_DIGIT {
+                            while pos < limit {
+                                let b = ascii[pos]
+                                if b < '0' || b > '9' { break }
+                                pos += 1
+                            }
+                        } else if kind == SH_SPACE {
+                            while pos < limit {
+                                let b = ascii[pos]
+                                if !(b == ' ' || (b >= 9 && b <= 13)) { break }
+                                pos += 1
+                            }
+                        } else if kind == SH_WORD {
+                            let w_lo: u64 = 0x03FF_0000_0000_0000u64
+                            let w_hi: u64 = 0x07FF_FFFE_87FF_FFFEu64
+                            while pos < limit {
+                                let b = ascii[pos].to_u64()
+                                let m = if b < 64 { w_lo } else { w_hi }
+                                if ((m >> (b & 63)) & 1) == 0 { break }
+                                pos += 1
+                            }
+                        } else {
+                            while pos < limit && match_shorthand(kind, ascii[pos].to_u32(), false) {
+                                pos += 1
+                            }
+                        }
+                        if pos < min_lim {
+                            failed = true
+                        } else {
+                            st.steps += pos - sp
+                            min_pos = min_lim
+                        }
+                    }
+                } else {
+                    let matched: u32 = 0
+                    while matched < max && pos < input_len {
+                        let rd = read_fwd(false, ascii, input, pos, unicode)
+                        if !match_shorthand(kind, rd.0, unicode_icase) { break }
+                        pos += rd.1
+                        matched += 1
+                        if matched == min { min_pos = pos }
+                    }
+                    if matched < min {
+                        failed = true
+                    } else {
+                        st.steps += matched.to_u64()
+                        if min == 0 { min_pos = sp }
+                    }
+                }
+                if !failed {
+                    if !possessive && pos > min_pos {
+                        let prev_pos = if is_ascii || !unicode { pos - 1 } else { pos - read_bwd(false, ascii, input, pos, true).1 }
+                        st.choices.push(ChoicePoint {
+                            pc: pc + 1
+                            pos: prev_pos
+                            trail_len: st.trail.len().to_u32()
+                            mode: 1
+                            op_kind: 0
+                            op_arg: 0
+                            bound_pos: min_pos
+                        })
+                    }
+                    pc += 1
+                }
+            }
+            ReOp.LazyAny { dot_all, min, max } => {
+                let op_k: u8 = if dot_all { 1 } else { 0 }
+                let matched: u32 = 0
+                if is_ascii {
+                    let min_lim = pos + min.to_u64()
+                    if min_lim > input_len {
+                        failed = true
+                    } else if dot_all {
+                        pos = min_lim
+                        matched = min
+                    } else {
+                        while pos < min_lim {
+                            let b = ascii[pos]
+                            if b == 10 || b == 13 { failed = true; break }
+                            pos += 1
+                        }
+                        if !failed { matched = min }
+                    }
+                } else {
+                    while matched < min && pos < input_len {
+                        let rd = read_fwd(false, ascii, input, pos, unicode)
+                        if !dot_all && is_line_terminator(rd.0) { failed = true; break }
+                        pos += rd.1
+                        matched += 1
+                    }
+                    if matched < min { failed = true }
+                }
+                if !failed {
+                    if min > 0 { st.steps += min.to_u64() }
+                    let rem_max: u64 = if max == RE_MAX_UNBOUNDED { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (max - min).to_u64() }
+                    if is_ascii && max == RE_MAX_UNBOUNDED {
+                        let skipped_to = lazy_skip_ascii_pos(re, ascii, pc + 1, pos, input_len, op_k, 0)
+                        if skipped_to < 0 {
+                            failed = true
+                        } else {
+                            let np = skipped_to.to_u64()
+                            if np > pos {
+                                st.steps += np - pos
+                                pos = np
+                            }
+                        }
+                    }
+                    if !failed {
+                        if rem_max > 0 && pos < input_len {
+                            let can_adv = false
+                            let next_p = pos
+                            if is_ascii {
+                                let b = ascii[pos].to_u32()
+                                if dot_all || (b != 10 && b != 13) {
+                                    can_adv = true
+                                    next_p = pos + 1
+                                }
+                            } else {
+                                let rd = read_fwd(false, ascii, input, pos, unicode)
+                                if dot_all || !is_line_terminator(rd.0) {
+                                    can_adv = true
+                                    next_p = pos + rd.1
+                                }
+                            }
+                            if can_adv {
+                                st.choices.push(ChoicePoint {
+                                    pc: pc + 1
+                                    pos: next_p
+                                    trail_len: st.trail.len().to_u32()
+                                    mode: 2
+                                    op_kind: op_k
+                                    op_arg: 0
+                                    bound_pos: rem_max - 1
+                                })
+                            }
+                        }
+                        pc += 1
+                    }
+                }
+            }
+            ReOp.LazyClass { idx, min, max } => {
+                let cc = re.char_classes[idx.to_u64()]
+                let matched: u32 = 0
+                if is_ascii {
+                    let min_lim = pos + min.to_u64()
+                    if min_lim > input_len {
+                        failed = true
+                    } else {
+                        let lo = cc.ascii_lo
+                        let hi = cc.ascii_hi
+                        while pos < min_lim {
+                            let b = ascii[pos].to_u64()
+                            let m = if b < 64 { lo } else { hi }
+                            if ((m >> (b & 63)) & 1) == 0 { failed = true; break }
+                            pos += 1
+                        }
+                        if !failed { matched = min }
+                    }
+                } else {
+                    while matched < min && pos < input_len {
+                        let rd = read_fwd(false, ascii, input, pos, unicode)
+                        if !match_char_class(cc, rd.0, unicode_icase) { failed = true; break }
+                        pos += rd.1
+                        matched += 1
+                    }
+                    if matched < min { failed = true }
+                }
+                if !failed {
+                    if min > 0 { st.steps += min.to_u64() }
+                    let rem_max: u64 = if max == RE_MAX_UNBOUNDED { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (max - min).to_u64() }
+                    if is_ascii && max == RE_MAX_UNBOUNDED {
+                        let skipped_to = lazy_skip_ascii_pos(re, ascii, pc + 1, pos, input_len, 2, idx)
+                        if skipped_to < 0 {
+                            failed = true
+                        } else {
+                            let np = skipped_to.to_u64()
+                            if np > pos {
+                                st.steps += np - pos
+                                pos = np
+                            }
+                        }
+                    }
+                    if !failed {
+                        if rem_max > 0 && pos < input_len {
+                            let can_adv = false
+                            let next_p = pos
+                            if is_ascii {
+                                let b = ascii[pos].to_u64()
+                                let m = if b < 64 { cc.ascii_lo } else { cc.ascii_hi }
+                                if ((m >> (b & 63)) & 1) != 0 {
+                                    can_adv = true
+                                    next_p = pos + 1
+                                }
+                            } else {
+                                let rd = read_fwd(false, ascii, input, pos, unicode)
+                                if match_char_class(cc, rd.0, unicode_icase) {
+                                    can_adv = true
+                                    next_p = pos + rd.1
+                                }
+                            }
+                            if can_adv {
+                                st.choices.push(ChoicePoint {
+                                    pc: pc + 1
+                                    pos: next_p
+                                    trail_len: st.trail.len().to_u32()
+                                    mode: 2
+                                    op_kind: 2
+                                    op_arg: idx
+                                    bound_pos: rem_max - 1
+                                })
+                            }
+                        }
+                        pc += 1
+                    }
+                }
+            }
+            ReOp.LazyChar { ch, min, max } => {
+                let matched: u32 = 0
+                while matched < min && pos < input_len {
+                    let rd = read_fwd(is_ascii, ascii, input, pos, unicode)
+                    if rd.0 != ch { failed = true; break }
+                    pos += rd.1
+                    matched += 1
+                }
+                if matched < min { failed = true }
+                if !failed {
+                    if min > 0 { st.steps += min.to_u64() }
+                    let rem_max: u64 = if max == RE_MAX_UNBOUNDED { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (max - min).to_u64() }
+                    if rem_max > 0 && pos < input_len {
+                        let rd = read_fwd(is_ascii, ascii, input, pos, unicode)
+                        if rd.0 == ch {
+                            st.choices.push(ChoicePoint {
+                                pc: pc + 1
+                                pos: pos + rd.1
+                                trail_len: st.trail.len().to_u32()
+                                mode: 2
+                                op_kind: 3
+                                op_arg: ch
+                                bound_pos: rem_max - 1
+                            })
+                        }
+                    }
+                    pc += 1
+                }
+            }
+            ReOp.LazyCharICase { ch, min, max } => {
+                let matched: u32 = 0
+                while matched < min && pos < input_len {
+                    let rd = read_fwd(is_ascii, ascii, input, pos, unicode)
+                    if canonicalize_char(rd.0, unicode) != ch { failed = true; break }
+                    pos += rd.1
+                    matched += 1
+                }
+                if matched < min { failed = true }
+                if !failed {
+                    if min > 0 { st.steps += min.to_u64() }
+                    let rem_max: u64 = if max == RE_MAX_UNBOUNDED { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (max - min).to_u64() }
+                    if rem_max > 0 && pos < input_len {
+                        let rd = read_fwd(is_ascii, ascii, input, pos, unicode)
+                        if canonicalize_char(rd.0, unicode) == ch {
+                            st.choices.push(ChoicePoint {
+                                pc: pc + 1
+                                pos: pos + rd.1
+                                trail_len: st.trail.len().to_u32()
+                                mode: 2
+                                op_kind: 4
+                                op_arg: ch
+                                bound_pos: rem_max - 1
+                            })
+                        }
+                    }
+                    pc += 1
+                }
+            }
+            ReOp.LazyShorthand { kind, min, max } => {
+                let matched: u32 = 0
+                while matched < min && pos < input_len {
+                    let rd = read_fwd(is_ascii, ascii, input, pos, unicode)
+                    if !match_shorthand(kind, rd.0, unicode_icase) { failed = true; break }
+                    pos += rd.1
+                    matched += 1
+                }
+                if matched < min { failed = true }
+                if !failed {
+                    if min > 0 { st.steps += min.to_u64() }
+                    let rem_max: u64 = if max == RE_MAX_UNBOUNDED { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (max - min).to_u64() }
+                    if rem_max > 0 && pos < input_len {
+                        let rd = read_fwd(is_ascii, ascii, input, pos, unicode)
+                        if match_shorthand(kind, rd.0, unicode_icase) {
+                            st.choices.push(ChoicePoint {
+                                pc: pc + 1
+                                pos: pos + rd.1
+                                trail_len: st.trail.len().to_u32()
+                                mode: 2
+                                op_kind: 5
+                                op_arg: kind.to_u32()
+                                bound_pos: rem_max - 1
+                            })
+                        }
+                    }
+                    pc += 1
+                }
+            }
             ReOp.AnchorStart { multiline } => {
                 let ok = pos == 0 || (multiline && pos > 0 && is_line_terminator(re_unit(is_ascii, ascii, input, pos - 1).to_u32()))
                 if ok { pc += 1 } else { failed = true }
@@ -4455,46 +5956,48 @@ priv fn run_vm(
                 pc = target
             }
             ReOp.Split { first, second } => {
-                st.choices.push(ChoicePoint {
-                    pc: second
-                    pos
-                    trail_len: st.trail.len().to_u32()
-                })
+                push_normal_choice(mut st, second, pos)
                 pc = first
             }
             ReOp.SaveStart { group } => {
-                let slot = group * 2
-                if record_trail || st.choices.len() > choice_base {
-                    st.trail.push(TrailEntry.Capture { slot, old_val: st.captures[slot.to_u64()] })
+                if track_captures {
+                    let slot = group * 2
+                    if record_trail || st.choices.len() > choice_base {
+                        st.trail.push(TrailEntry.Capture { slot, old_val: st.captures[slot.to_u64()] })
+                    }
+                    st.captures[slot.to_u64()] = pos.to_i64()
                 }
-                st.captures[slot.to_u64()] = pos.to_i64()
                 pc += 1
             }
             ReOp.SaveEnd { group } => {
-                let slot = group * 2 + 1
-                if record_trail || st.choices.len() > choice_base {
-                    st.trail.push(TrailEntry.Capture { slot, old_val: st.captures[slot.to_u64()] })
+                if track_captures {
+                    let slot = group * 2 + 1
+                    if record_trail || st.choices.len() > choice_base {
+                        st.trail.push(TrailEntry.Capture { slot, old_val: st.captures[slot.to_u64()] })
+                    }
+                    st.captures[slot.to_u64()] = pos.to_i64()
                 }
-                st.captures[slot.to_u64()] = pos.to_i64()
                 pc += 1
             }
             ReOp.ClearCaptures { start_group, end_group } => {
-                let track = record_trail || st.choices.len() > choice_base
-                let g = start_group
-                while g <= end_group {
-                    let s0 = g * 2
-                    let s1 = s0 + 1
-                    let v0 = st.captures[s0.to_u64()]
-                    let v1 = st.captures[s1.to_u64()]
-                    if v0 != -1 {
-                        if track { st.trail.push(TrailEntry.Capture { slot: s0, old_val: v0 }) }
-                        st.captures[s0.to_u64()] = -1
+                if track_captures {
+                    let track = record_trail || st.choices.len() > choice_base
+                    let g = start_group
+                    while g <= end_group {
+                        let s0 = g * 2
+                        let s1 = s0 + 1
+                        let v0 = st.captures[s0.to_u64()]
+                        let v1 = st.captures[s1.to_u64()]
+                        if v0 != -1 {
+                            if track { st.trail.push(TrailEntry.Capture { slot: s0, old_val: v0 }) }
+                            st.captures[s0.to_u64()] = -1
+                        }
+                        if v1 != -1 {
+                            if track { st.trail.push(TrailEntry.Capture { slot: s1, old_val: v1 }) }
+                            st.captures[s1.to_u64()] = -1
+                        }
+                        g += 1
                     }
-                    if v1 != -1 {
-                        if track { st.trail.push(TrailEntry.Capture { slot: s1, old_val: v1 }) }
-                        st.captures[s1.to_u64()] = -1
-                    }
-                    g += 1
                 }
                 pc += 1
             }
@@ -4574,18 +6077,10 @@ priv fn run_vm(
                     } else if cnt >= max {
                         pc = end_pc
                     } else if greedy {
-                        st.choices.push(ChoicePoint {
-                            pc: end_pc
-                            pos
-                            trail_len: st.trail.len().to_u32()
-                        })
+                        push_normal_choice(mut st, end_pc, pos)
                         pc += 1
                     } else {
-                        st.choices.push(ChoicePoint {
-                            pc: pc + 1
-                            pos
-                            trail_len: st.trail.len().to_u32()
-                        })
+                        push_normal_choice(mut st, pc + 1, pos)
                         pc = end_pc
                     }
                 }
@@ -4681,8 +6176,47 @@ priv fn run_vm(
                     }
                 }
             }
-            ReOp.Assert { sub_pc, next_pc, positive, ascii_impossible } => {
-                if is_ascii && ascii_impossible {
+            ReOp.Assert { sub_pc, next_pc, positive, ascii_impossible, guard_idx } => {
+                let quick_impossible = is_ascii && ascii_impossible
+                if !quick_impossible && guard_idx != ASSERT_GUARD_NONE {
+                    let g = re.assert_guards[guard_idx.to_u64()]
+                    if g.has_mask {
+                        if pos >= input_len {
+                            if !g.allow_eof {
+                                quick_impossible = true
+                            }
+                        } else if is_ascii {
+                            let b = ascii[pos].to_u64()
+                            let m = if b < 64 { g.mask_lo } else { g.mask_hi }
+                            if ((m >> (b & 63)) & 1) == 0 {
+                                quick_impossible = true
+                            }
+                        } else {
+                            let u = input[pos].to_u32()
+                            if u < 64 {
+                                if ((g.mask_lo >> u.to_u64()) & 1) == 0 { quick_impossible = true }
+                            } else if u < 128 {
+                                if ((g.mask_hi >> (u - 64).to_u64()) & 1) == 0 { quick_impossible = true }
+                            } else if !g.allow_non_ascii {
+                                quick_impossible = true
+                            }
+                        }
+                    }
+                    if !quick_impossible && is_ascii && g.req_lit_len > 0 && input_len - pos <= 512 {
+                        let off = g.req_lit_off.to_u64()
+                        let rlen = g.req_lit_len.to_u64()
+                        let found = if rlen == 1 {
+                            std.bytes.find_byte(ascii, pos, input_len, re.lit_bytes[off])
+                        } else {
+                            let lv = re.lit_bytes.view_of()
+                            std.bytes.find(ascii, pos, input_len, lv[off..(off + rlen)])
+                        }
+                        if found >= input_len {
+                            quick_impossible = true
+                        }
+                    }
+                }
+                if quick_impossible {
                     if positive {
                         failed = true
                     } else {
@@ -4690,7 +6224,7 @@ priv fn run_vm(
                     }
                 } else {
                     let saved_trail = st.trail.len()
-                    let sub_res = run_vm(re, is_ascii, ascii, input, sub_pc, pos, true, mut st)
+                    let sub_res = run_vm(re, is_ascii, ascii, input, sub_pc, pos, true, track_captures, mut st)
                     if st.step_limit_hit {
                         return .None
                     }
@@ -4723,10 +6257,155 @@ priv fn run_vm(
             }
             let last_idx = st.choices.len() - 1
             let cp = st.choices[last_idx]
-            st.choices.truncate(last_idx)
-            unwind_trail(mut st, cp.trail_len.to_u64())
-            pc = cp.pc
-            pos = cp.pos
+            if cp.mode == 0 {
+                st.choices.truncate(last_idx)
+                unwind_trail(mut st, cp.trail_len.to_u64())
+                pc = cp.pc
+                pos = cp.pos
+            } else if cp.mode == 1 {
+                let resume_pc = cp.pc
+                let resume_pos = cp.pos
+                let tlen = cp.trail_len.to_u64()
+                if resume_pos > cp.bound_pos {
+                    let next_bt = if is_ascii || !unicode {
+                        resume_pos - 1
+                    } else {
+                        resume_pos - read_bwd(false, ascii, input, resume_pos, true).1
+                    }
+                    st.choices[last_idx].pos = next_bt
+                } else {
+                    st.choices.truncate(last_idx)
+                }
+                unwind_trail(mut st, tlen)
+                pc = resume_pc
+                pos = resume_pos
+            } else {
+                // mode == 2: LazyStep
+                let resume_pc = cp.pc
+                let resume_pos = cp.pos
+                let tlen = cp.trail_len.to_u64()
+                let rem = cp.bound_pos
+                let eff_pos = resume_pos
+                let eff_rem = rem
+                // Fast-skip unbounded lazy steps on ASCII directly to the next candidate position!
+                if is_ascii && eff_rem >= input_len - eff_pos && (cp.op_kind == 0 || cp.op_kind == 1 || cp.op_kind == 2) {
+                    let skipped = lazy_skip_ascii_pos(re, ascii, resume_pc, eff_pos, input_len, cp.op_kind, cp.op_arg)
+                    if skipped < 0 {
+                        st.choices.truncate(last_idx)
+                        unwind_trail(mut st, tlen)
+                        // Continue failing outward
+                        if st.choices.len() == choice_base {
+                            return .None
+                        }
+                        // Pop next choice on next iteration via re-check
+                        let pop_idx = st.choices.len() - 1
+                        let cp2 = st.choices[pop_idx]
+                        if cp2.mode == 0 {
+                            st.choices.truncate(pop_idx)
+                            unwind_trail(mut st, cp2.trail_len.to_u64())
+                            pc = cp2.pc
+                            pos = cp2.pos
+                        } else {
+                            // Keep outer ChoicePoint intact; trigger immediate fail at a known-fail step
+                            // by letting the outer loop unwind it cleanly.
+                            // Easiest: handle in a tiny inner backtrack loop!
+                            let found_outer = false
+                            while st.choices.len() > choice_base {
+                                let li = st.choices.len() - 1
+                                let cpo = st.choices[li]
+                                if cpo.mode == 0 {
+                                    st.choices.truncate(li)
+                                    unwind_trail(mut st, cpo.trail_len.to_u64())
+                                    pc = cpo.pc
+                                    pos = cpo.pos
+                                    found_outer = true
+                                    break
+                                } else if cpo.mode == 1 {
+                                    let rp = cpo.pos
+                                    if rp > cpo.bound_pos {
+                                        let nbt = if is_ascii || !unicode { rp - 1 } else { rp - read_bwd(false, ascii, input, rp, true).1 }
+                                        st.choices[li].pos = nbt
+                                    } else {
+                                        st.choices.truncate(li)
+                                    }
+                                    unwind_trail(mut st, cpo.trail_len.to_u64())
+                                    pc = cpo.pc
+                                    pos = rp
+                                    found_outer = true
+                                    break
+                                } else {
+                                    let rp = cpo.pos
+                                    let rm = cpo.bound_pos
+                                    let can_m = false
+                                    let np: u64 = rp
+                                    if rm > 0 && rp < input_len {
+                                        if is_ascii {
+                                            if lazy_atom_matches_ascii(re, cpo.op_kind, cpo.op_arg, ascii[rp].to_u32(), unicode) {
+                                                can_m = true
+                                                np = rp + 1
+                                            }
+                                        } else {
+                                            let rd = read_fwd(false, ascii, input, rp, unicode)
+                                            if lazy_atom_matches_u32(re, cpo.op_kind, cpo.op_arg, rd.0, unicode, unicode_icase) {
+                                                can_m = true
+                                                np = rp + rd.1
+                                            }
+                                        }
+                                    }
+                                    if can_m {
+                                        st.choices[li].pos = np
+                                        st.choices[li].bound_pos = rm - 1
+                                    } else {
+                                        st.choices.truncate(li)
+                                    }
+                                    unwind_trail(mut st, cpo.trail_len.to_u64())
+                                    pc = cpo.pc
+                                    pos = rp
+                                    found_outer = true
+                                    break
+                                }
+                            }
+                            if !found_outer {
+                                return .None
+                            }
+                        }
+                        continue
+                    } else {
+                        let sp_u = skipped.to_u64()
+                        if sp_u > eff_pos {
+                            let delta = sp_u - eff_pos
+                            st.steps += delta
+                            eff_pos = sp_u
+                            eff_rem -= delta
+                        }
+                    }
+                }
+                let can_more = false
+                let next_pos: u64 = eff_pos
+                if eff_rem > 0 && eff_pos < input_len {
+                    if is_ascii {
+                        if lazy_atom_matches_ascii(re, cp.op_kind, cp.op_arg, ascii[eff_pos].to_u32(), unicode) {
+                            can_more = true
+                            next_pos = eff_pos + 1
+                        }
+                    } else {
+                        let rd = read_fwd(false, ascii, input, eff_pos, unicode)
+                        if lazy_atom_matches_u32(re, cp.op_kind, cp.op_arg, rd.0, unicode, unicode_icase) {
+                            can_more = true
+                            next_pos = eff_pos + rd.1
+                        }
+                    }
+                }
+                if can_more {
+                    st.choices[last_idx].pos = next_pos
+                    st.choices[last_idx].bound_pos = eff_rem - 1
+                } else {
+                    st.choices.truncate(last_idx)
+                }
+                unwind_trail(mut st, tlen)
+                pc = resume_pc
+                pos = eff_pos
+            }
         }
     }
     st.choices.truncate(choice_base)
@@ -4746,8 +6425,17 @@ priv fn matches_ascii_prefix(unit: u16, prefix_char: i32, ignore_case: bool, uni
 }
 
 /// Core zero-allocation RegExp execution returning match span `(start, end)` while
-/// leaving capture slots `2..cap_slots` populated inside `st.captures`.
-priv fn exec_regexp_raw(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: [u16], start_idx: u64, mut st: RegExpVmState) -> ReSpanResult {
+/// leaving capture slots `2..cap_slots` populated inside `st.captures` (when `need_captures` is true).
+@overflow(wrap)
+priv fn exec_regexp_raw(
+    re: CompiledRegExp,
+    is_ascii: bool,
+    ascii: [u8],
+    input: [u16],
+    start_idx: u64,
+    need_captures: bool,
+    mut st: RegExpVmState,
+) -> ReSpanResult {
     if re.too_large == 1 {
         return ReSpanResult.TooLarge { msg: "Regular expression too large" }
     }
@@ -4769,10 +6457,103 @@ priv fn exec_regexp_raw(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: 
         && std.utf16.is_low_surrogate(input[eff_start]) {
         eff_start -= 1
     }
+    // O(1) anchored exact ASCII word-set fast path (`^(?:enum)$`, `^(?:break|case|...|super)$`).
+    if re.anchored_word_table.len() > 0 {
+        if eff_start != 0 || input_len < re.anchored_word_min_len.to_u64() || input_len > re.anchored_word_max_len.to_u64() {
+            return ReSpanResult.NoMatch
+        }
+        if input_len == 0 {
+            return if re.anchored_word_has_empty { ReSpanResult.Match { start: 0, end: 0 } } else { ReSpanResult.NoMatch }
+        }
+        let b0 = if is_ascii { ascii[0].to_u32() } else { input[0].to_u32() }
+        if b0 >= 128 {
+            return ReSpanResult.NoMatch
+        }
+        let m0 = if b0 < 64 { re.anchored_word_first_lo } else { re.anchored_word_first_hi }
+        if ((m0 >> (b0 & 63).to_u64()) & 1) == 0 {
+            return ReSpanResult.NoMatch
+        }
+        let h: u64 = 14695981039346656037u64
+        if is_ascii {
+            for i in 0..input_len {
+                h ^= ascii[i].to_u64()
+                h *= 1099511628211u64
+            }
+        } else {
+            for i in 0..input_len {
+                let u = input[i]
+                if u >= 128 { return ReSpanResult.NoMatch }
+                h ^= u.to_u64()
+                h *= 1099511628211u64
+            }
+        }
+        let mask = re.anchored_word_table.len() - 1
+        let slot = h & mask
+        while true {
+            let entry = re.anchored_word_table[slot]
+            if entry == 0 {
+                return ReSpanResult.NoMatch
+            }
+            let w = re.anchored_words[(entry - 1).to_u64()]
+            if w.len() == input_len {
+                let eq = true
+                if is_ascii {
+                    for i in 0..input_len {
+                        if ascii[i] != w[i] { eq = false; break }
+                    }
+                } else {
+                    for i in 0..input_len {
+                        if input[i] != w[i].to_u16() { eq = false; break }
+                    }
+                }
+                if eq {
+                    return ReSpanResult.Match { start: 0, end: input_len }
+                }
+            }
+            slot = (slot + 1) & mask
+        }
+    }
     if !re.flags.sticky && re.anchored_start && eff_start > 0 {
         return ReSpanResult.NoMatch
     }
     if is_ascii && !re.can_match_ascii {
+        return ReSpanResult.NoMatch
+    }
+    // Single-ASCII-class fast path (`/[&<>"']/g`, `/[^ ]/`, `/\s/`, etc.) — zero VM setup.
+    if re.is_single_ascii_class && is_ascii {
+        let lo = re.prefix_mask_lo
+        let hi = re.prefix_mask_hi
+        if re.flags.sticky {
+            if eff_start >= input_len {
+                return ReSpanResult.NoMatch
+            }
+            let b = ascii[eff_start].to_u64()
+            let m = if b < 64 { lo } else { hi }
+            if ((m >> (b & 63)) & 1) != 0 {
+                return ReSpanResult.Match { start: eff_start, end: eff_start + 1 }
+            }
+            return ReSpanResult.NoMatch
+        }
+        if hi == 0 {
+            let p = eff_start
+            while p < input_len {
+                let b = ascii[p].to_u64()
+                if b < 64 && ((lo >> b) & 1) != 0 {
+                    return ReSpanResult.Match { start: p, end: p + 1 }
+                }
+                p += 1
+            }
+        } else {
+            let p = eff_start
+            while p < input_len {
+                let b = ascii[p].to_u64()
+                let m = if b < 64 { lo } else { hi }
+                if ((m >> (b & 63)) & 1) != 0 {
+                    return ReSpanResult.Match { start: p, end: p + 1 }
+                }
+                p += 1
+            }
+        }
         return ReSpanResult.NoMatch
     }
     // Zero-VM-setup byte-0 fast-fail for anchored (`^` without `/m`) and sticky (`/y`) patterns!
@@ -4797,19 +6578,28 @@ priv fn exec_regexp_raw(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: 
             }
         } else if re.has_prefix_mask {
             if eff_start >= input_len {
-                return ReSpanResult.NoMatch
-            }
-            let u0 = re_unit(is_ascii, ascii, input, eff_start).to_u32()
-            if u0 < 64 {
-                if (re.prefix_mask_lo & (1u64 << u0.to_u64())) == 0 {
+                if !re.prefix_mask_allow_eof {
                     return ReSpanResult.NoMatch
                 }
-            } else if u0 < 128 {
-                if (re.prefix_mask_hi & (1u64 << (u0 - 64).to_u64())) == 0 {
+            } else if is_ascii {
+                let b0 = ascii[eff_start].to_u64()
+                let m = if b0 < 64 { re.prefix_mask_lo } else { re.prefix_mask_hi }
+                if ((m >> (b0 & 63)) & 1) == 0 {
                     return ReSpanResult.NoMatch
                 }
-            } else if !re.prefix_mask_allows_non_ascii {
-                return ReSpanResult.NoMatch
+            } else {
+                let u0 = input[eff_start].to_u32()
+                if u0 < 64 {
+                    if (re.prefix_mask_lo & (1u64 << u0.to_u64())) == 0 {
+                        return ReSpanResult.NoMatch
+                    }
+                } else if u0 < 128 {
+                    if (re.prefix_mask_hi & (1u64 << (u0 - 64).to_u64())) == 0 {
+                        return ReSpanResult.NoMatch
+                    }
+                } else if !re.prefix_mask_allows_non_ascii {
+                    return ReSpanResult.NoMatch
+                }
             }
         }
     }
@@ -4877,9 +6667,10 @@ priv fn exec_regexp_raw(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: 
         }
     }
 
+    let track_caps = re.capture_count > 0 && (need_captures || re.has_backref)
     let cap_slots = (re.capture_count.to_u64() + 1) * 2
     let loop_slots = re.loop_count.to_u64()
-    if re.capture_count > 0 && st.captures.len() < cap_slots {
+    if track_caps && st.captures.len() < cap_slots {
         st.captures.reserve(cap_slots - st.captures.len())
         while st.captures.len() < cap_slots { st.captures.push(-1i64) }
     }
@@ -4900,7 +6691,6 @@ priv fn exec_regexp_raw(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: 
     st.stack_overflow = false
     if st.memo.len() > 0 { st.memo.clear() }
 
-    let has_caps = re.capture_count > 0
     let use_prefix_lit = is_ascii && !re.flags.ignore_case && !re.flags.sticky && re.prefix_literal.len() >= 2
     let max_pos = if re.flags.sticky || re.anchored_start { eff_start } else { input_len }
     let pos = eff_start
@@ -4952,30 +6742,49 @@ priv fn exec_regexp_raw(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: 
                 }
             }
         } else if re.has_prefix_mask && !re.flags.sticky {
-            while pos <= max_pos && pos < input_len {
-                let u = re_unit(is_ascii, ascii, input, pos).to_u32()
-                if u < 64 {
-                    if (re.prefix_mask_lo & (1u64 << u.to_u64())) != 0 { break }
-                } else if u < 128 {
-                    if (re.prefix_mask_hi & (1u64 << (u - 64).to_u64())) != 0 { break }
-                } else if re.prefix_mask_allows_non_ascii {
-                    break
+            if is_ascii {
+                let lo = re.prefix_mask_lo
+                let hi = re.prefix_mask_hi
+                if hi == 0 {
+                    while pos <= max_pos && pos < input_len {
+                        let b = ascii[pos].to_u64()
+                        if b < 64 && ((lo >> b) & 1) != 0 { break }
+                        pos += 1
+                    }
+                } else {
+                    while pos <= max_pos && pos < input_len {
+                        let b = ascii[pos].to_u64()
+                        let m = if b < 64 { lo } else { hi }
+                        if ((m >> (b & 63)) & 1) != 0 { break }
+                        pos += 1
+                    }
                 }
-                pos += 1
+            } else {
+                while pos <= max_pos && pos < input_len {
+                    let u = input[pos].to_u32()
+                    if u < 64 {
+                        if (re.prefix_mask_lo & (1u64 << u.to_u64())) != 0 { break }
+                    } else if u < 128 {
+                        if (re.prefix_mask_hi & (1u64 << (u - 64).to_u64())) != 0 { break }
+                    } else if re.prefix_mask_allows_non_ascii {
+                        break
+                    }
+                    pos += 1
+                }
             }
-            if pos >= input_len || pos > max_pos {
+            if pos > max_pos || (pos >= input_len && !re.prefix_mask_allow_eof) {
                 return ReSpanResult.NoMatch
             }
         }
 
-        // Only reset capture slots 2..cap_slots when captures exist; CounterInit/LoopMark always
-        // initialize loop_counters/loop_marks before reading them.
-        if has_caps {
+        // Only reset capture slots 2..cap_slots when captures are needed; CounterInit/LoopMark
+        // always initialize loop_counters/loop_marks before reading them.
+        if track_caps {
             for i in 2..cap_slots { st.captures[i] = -1 }
         }
         if st.trail.len() > 0 { st.trail.clear() }
 
-        let res = run_vm(re, is_ascii, ascii, input, 0, pos, false, mut st)
+        let res = run_vm(re, is_ascii, ascii, input, 0, pos, false, track_caps, mut st)
         if res is .Some(end_pos) {
             return ReSpanResult.Match { start: pos, end: end_pos }
         }
@@ -4997,7 +6806,7 @@ priv fn exec_regexp_raw(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: 
 }
 
 priv fn exec_regexp_core(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input: [u16], start_idx: u64, mut st: RegExpVmState) -> ReExecResult {
-    match exec_regexp_raw(re, is_ascii, ascii, input, start_idx, mut st) {
+    match exec_regexp_raw(re, is_ascii, ascii, input, start_idx, true, mut st) {
         .Match { start, end } => {
             let group_total = re.capture_count.to_u64() + 1
             let captures: Vec<(i64, i64)> = Vec.with_capacity(group_total)
@@ -5015,16 +6824,24 @@ priv fn exec_regexp_core(re: CompiledRegExp, is_ascii: bool, ascii: [u8], input:
     }
 }
 
-/// Zero-captures-alloc execution returning only the match span `(start, end)`.
+/// Zero-captures-alloc execution returning only the match span `(start, end)` while
+/// populating `st.captures[2..cap_slots]` for callers like `String.prototype.replace`.
 pub fn exec_regexp_span_ascii_checked_with(re: CompiledRegExp, ascii: [u8], start_idx: u64, mut st: RegExpVmState) -> ReSpanResult {
     let empty_u16: Vec<u16> = []
-    exec_regexp_raw(re, true, ascii, empty_u16.view_of(), start_idx, mut st)
+    exec_regexp_raw(re, true, ascii, empty_u16.view_of(), start_idx, true, mut st)
 }
 
-/// Zero-captures-alloc execution against a UTF-16 slice returning only the match span `(start, end)`.
+/// Zero-captures-alloc execution against a UTF-16 slice returning only the match span `(start, end)`
+/// while populating `st.captures[2..cap_slots]`.
 pub fn exec_regexp_span_utf16_checked_with(re: CompiledRegExp, input: [u16], start_idx: u64, mut st: RegExpVmState) -> ReSpanResult {
     let empty_u8: Vec<u8> = []
-    exec_regexp_raw(re, false, empty_u8.view_of(), input, start_idx, mut st)
+    exec_regexp_raw(re, false, empty_u8.view_of(), input, start_idx, true, mut st)
+}
+
+/// Pure boolean/span execution skipping capture recording when no backreferences exist.
+pub fn exec_regexp_test_ascii_checked_with(re: CompiledRegExp, ascii: [u8], start_idx: u64, mut st: RegExpVmState) -> ReSpanResult {
+    let empty_u16: Vec<u16> = []
+    exec_regexp_raw(re, true, ascii, empty_u16.view_of(), start_idx, false, mut st)
 }
 
 /// Execute a compiled regular expression against an ASCII byte slice reusing caller-owned scratch state.
