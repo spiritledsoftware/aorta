@@ -229,6 +229,7 @@ pub struct OsrForOfHeader {
 /// Handle to a compiled native `BaselineVal` function (shared for BOTH method-entry & OSR loop-entry).
 pub struct CompiledBaselineFn {
     pub entry_addr: u64
+    pub fast_entry_addr: u64
     pub code_size: u32
     pub pc_offsets: Vec<u32>
     pub pics: Vec<aorta.jit_ffi.JitPic4>
@@ -242,7 +243,7 @@ pub struct CompiledBaselineFn {
     pub zero_cost_try: bool
 }
 
-/// Arch-neutral basic-block & liveness analysis shared by ARM64 and x86_64 `BaselineVal` emitters.
+/// Arch-neutral basic-block, liveness, and hot-VReg pinning analysis shared by ARM64 & x86_64 `BaselineVal`.
 pub struct BaselineAnalysis {
     pub is_jump_target: Vec<bool>
     pub loop_hdrs: Vec<bool>
@@ -250,6 +251,13 @@ pub struct BaselineAnalysis {
     pub has_closures: bool
     pub has_call_op: bool
     pub zero_cost_try: bool
+    pub uses_this: bool
+    pub uses_upvals: bool
+    pub uses_esm: bool
+    pub has_ic: bool
+    pub is_fast_leaf: bool
+    pub pinned_vregs: [u16; 5]
+    pub pinned_count: u8
 }
 
 @inline
@@ -392,6 +400,13 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
             has_closures: false
             has_call_op: false
             zero_cost_try: false
+            uses_this: false
+            uses_upvals: false
+            uses_esm: false
+            has_ic: false
+            is_fast_leaf: false
+            pinned_vregs: [aorta.NO_REG; 5]
+            pinned_count: 0
         }
     }
     is_jump_target[0] = true
@@ -400,14 +415,29 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
     let has_call_op: bool = false
     let push_try_count: u64 = 0
     let has_with: bool = false
+    let uses_this: bool = false
+    let uses_upvals: bool = false
+    let uses_esm: bool = false
+    let in_loop: Vec<bool> = Vec.filled<bool>(n, false)
     for pc in 0..n {
         let ins: aorta.Instr = func.code[pc]
         let op: u8 = ins.op()
         if op == aorta.OP_MAKE_CLOSURE || op == aorta.OP_CLOSE_UPVALS {
             has_closures = true
         }
-        if op == aorta.OP_CALL || op == aorta.OP_CALL_METHOD {
+        if op == aorta.OP_CALL || op == aorta.OP_CALL_METHOD || op == aorta.OP_CALL_SPREAD
+            || op == aorta.OP_NEW || op == aorta.OP_NEW_SPREAD
+        {
             has_call_op = true
+        }
+        if op == aorta.OP_LOAD_THIS {
+            uses_this = true
+        }
+        if op == aorta.OP_GET_UPVAL || op == aorta.OP_SET_UPVAL {
+            uses_upvals = true
+        }
+        if op == aorta.OP_GET_ESM_BINDING {
+            uses_esm = true
         }
         if op == aorta.OP_PUSH_TRY {
             push_try_count += 1
@@ -425,6 +455,11 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
             if tgt < n {
                 is_jump_target[tgt] = true
                 loop_hdrs[tgt] = true
+                if tgt < pc {
+                    for lp in tgt..=pc {
+                        in_loop[lp] = true
+                    }
+                }
             }
         } else if op == aorta.OP_LT_JMP_FALSE {
             let tgt: u64 = ins.c().to_u64()
@@ -553,6 +588,59 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
         }
     }
 
+    // Arch-neutral Cross-Basic-Block Top-VReg Hardware Pinning Pass:
+    // Score every non-captured virtual register < min(64, reg_count) weighted 16x inside loops,
+    // and select up to 5 hottest vregs for callee-saved hardware register pinning.
+    let pinned_vregs: [u16; 5] = [aorta.NO_REG; 5]
+    let pinned_count: u8 = 0
+    if !has_closures && func.reg_count > 0 && n <= 8192 {
+        let max_r: u64 = if func.reg_count.to_u64() < 64 { func.reg_count.to_u64() } else { 64 }
+        let scores: [u32; 64] = [0u32; 64]
+        for pc in 0..n {
+            let ins: aorta.Instr = func.code[pc]
+            let op: u8 = ins.op()
+            let w: u32 = if in_loop[pc] { 16 } else { 1 }
+            let mask: u64 = if op == aorta.OP_NEW_OBJECT_LIT {
+                bl_bit(ins.a())
+            } else {
+                let (u, d) = bl_instr_uses_defs(ins)
+                u | d
+            }
+            if mask == 0 || mask == 0xFFFF_FFFF_FFFF_FFFFu64 { continue }
+            for r in 0..max_r {
+                if (mask & (1u64 << r)) != 0 {
+                    scores[r] += w
+                }
+            }
+        }
+        let picked: [bool; 64] = [false; 64]
+        for slot in 0..5u64 {
+            let best_r: u64 = 64
+            let best_s: u32 = 3 // require score >= 4 to justify prologue load + epilogue spill
+            for r in 0..max_r {
+                if !picked[r] && scores[r] > best_s {
+                    best_s = scores[r]
+                    best_r = r
+                }
+            }
+            if best_r >= 64 { break }
+            picked[best_r] = true
+            pinned_vregs[slot] = best_r.to_u16()
+            pinned_count += 1
+        }
+    }
+
+    let is_fast_leaf: bool = !has_call_op
+        && !uses_upvals
+        && !uses_esm
+        && !has_closures
+        && !has_with
+        && push_try_count == 0
+        && !func.is_async
+        && !func.is_generator
+        && func.reg_count <= 24
+        && n <= 256
+
     BaselineAnalysis {
         is_jump_target: move is_jump_target
         loop_hdrs: move loop_hdrs
@@ -560,6 +648,13 @@ pub fn jit_baseline_analyze(func: aorta.BytecodeFunc) -> BaselineAnalysis {
         has_closures
         has_call_op
         zero_cost_try: !has_with && push_try_count > 0 && push_try_count == func.handlers.len()
+        uses_this
+        uses_upvals
+        uses_esm
+        has_ic: func.ic_keys.len() > 0
+        is_fast_leaf
+        pinned_vregs
+        pinned_count
     }
 }
 
