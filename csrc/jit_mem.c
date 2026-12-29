@@ -404,6 +404,30 @@ void aorta_jit_ctx_copy_to_raw(uint64_t dst_ptr, const void *src_ctx, size_t src
 #define AORTA_OBJ_HOT_FLAG_NURSERY_ELEMS 0x80000U
 #define AORTA_OBJ_HOT_FLAG_NURSERY_NEW 0x100000U
 #define AORTA_OBJ_HOT_FLAG_NO_HAS_INSTANCE 0x200000U
+#define AORTA_OBJ_HOT_ELEM_KIND_SHIFT  22U
+#define AORTA_OBJ_HOT_ELEM_KIND_MASK   0x00C00000U
+#define AORTA_OBJ_HOT_ELEM_KIND_I32    0x00000000U
+#define AORTA_OBJ_HOT_ELEM_KIND_F64    0x00400000U
+#define AORTA_OBJ_HOT_ELEM_KIND_VAL    0x00800000U
+#define AORTA_OBJ_HOT_ELEM_KIND_HOLEY  0x00C00000U
+
+static inline uint32_t aorta_elem_kind_for_val_bits(uint64_t v) {
+    int64_t tag = (int64_t)v >> 48;
+    if (tag == -7) return 0U; // PACKED_I32
+    if (tag < -7 || tag > -2) return 1U; // PACKED_F64
+    if (v == AORTA_VAL_HOLE) return 3U; // HOLEY
+    return 2U; // PACKED_VAL
+}
+
+static inline uint32_t aorta_widen_elem_kind_kf(uint32_t kf, uint64_t v) {
+    uint32_t cur = (kf & AORTA_OBJ_HOT_ELEM_KIND_MASK) >> AORTA_OBJ_HOT_ELEM_KIND_SHIFT;
+    if (cur == 3U) return kf;
+    uint32_t vk = aorta_elem_kind_for_val_bits(v);
+    if (vk > cur) {
+        return (kf & ~AORTA_OBJ_HOT_ELEM_KIND_MASK) | (vk << AORTA_OBJ_HOT_ELEM_KIND_SHIFT);
+    }
+    return kf;
+}
 #define AORTA_NURSERY_ARGS_MAGIC       0x41524753U
 #define AORTA_CALL_TARGET_CAN_DIRECT   4U
 #define AORTA_CALL_TARGET_CLASS_CTOR   16U
@@ -696,9 +720,15 @@ typedef struct {
     uint32_t slow_op_flags;       // +684
     uint64_t stub_new_ic;         // +688
     uint64_t pad_w3a;             // +696
+    // Round 3 PR E1: L1i-resident Threaded Assembly Interpreter (LLInt) fields (+704..+736)
+    uint64_t llint_code_ptr;      // +704
+    uint64_t llint_consts_ptr;    // +712
+    uint64_t llint_dispatch_ptr;  // +720
+    uint32_t llint_code_len;      // +728
+    uint32_t llint_consts_len;    // +732
 } AortaBaselineCtxC;
 
-typedef char aorta_ctx_size_check[(sizeof(AortaBaselineCtxC) == 704) ? 1 : -1];
+typedef char aorta_ctx_size_check[(sizeof(AortaBaselineCtxC) == 736) ? 1 : -1];
 
 // 2-level StubCache (4096 primary + 1024 victim) constants & hash helpers (Wave 3A Pillar 4).
 // epoch_and_slot packing: bits 16..31 = mega_epoch (16b), bits 12..15 = tag (4b), bits 0..11 = slot (12b).
@@ -1573,10 +1603,15 @@ static uint64_t aorta_jit_call_native_fast(
             oh->kind_flags = kf | 0x400U;
         }
         uint64_t *elems = (uint64_t *)(uintptr_t)oh->elems_ptr;
+        uint32_t new_kf = oh->kind_flags;
         for (uint32_t i = 0; i < argc; i++) {
             uint64_t av = args[i];
             elems[len + i] = av;
+            new_kf = aorta_widen_elem_kind_kf(new_kf, av);
             aorta_jit_wb_obj(ctx, oh, oid, av);
+        }
+        if ((new_kf & AORTA_OBJ_HOT_ELEM_KIND_MASK) != (oh->kind_flags & AORTA_OBJ_HOT_ELEM_KIND_MASK)) {
+            oh->kind_flags = (oh->kind_flags & ~AORTA_OBJ_HOT_ELEM_KIND_MASK) | (new_kf & AORTA_OBJ_HOT_ELEM_KIND_MASK);
         }
         oh->array_len = (uint32_t)new_len;
         oh->elems_len = (uint32_t)new_len;
@@ -2236,8 +2271,14 @@ static uint64_t aorta_jit_alloc_fast(
         uint32_t bump = ctx->nursery_elem_bump;
         ctx->nursery_elem_bump = bump + cap;
         uint64_t *edst = ((uint64_t *)(uintptr_t)ctx->nursery_elem_slab) + bump;
+        uint32_t ek = 0U;
         if (cnt > 0U) {
-            memcpy(edst, src_regs, (size_t)cnt * sizeof(uint64_t));
+            for (uint32_t i = 0; i < cnt; i++) {
+                uint64_t v = src_regs[i];
+                edst[i] = v;
+                uint32_t vk = aorta_elem_kind_for_val_bits(v);
+                if (vk > ek) ek = vk;
+            }
         }
         uint32_t oid = ((const uint32_t *)(uintptr_t)ctx->nursery_free_ptr)[--ctx->nursery_free_len];
         ((uint32_t *)(uintptr_t)ctx->nursery_log_ptr)[ctx->nursery_log_len++] = oid;
@@ -2245,7 +2286,8 @@ static uint64_t aorta_jit_alloc_fast(
         oh->shape_id = 0U;
         oh->proto = ctx->array_proto_oid;
         oh->kind_flags = 1U | 0x300U | AORTA_OBJ_HOT_FLAG_FAST_PROTO | AORTA_OBJ_HOT_FLAG_INLINE_SLOTS
-            | AORTA_OBJ_HOT_FLAG_NURSERY_ELEMS | AORTA_OBJ_HOT_FLAG_NURSERY_NEW | AORTA_OBJ_HOT_FLAG_NO_HAS_INSTANCE;
+            | AORTA_OBJ_HOT_FLAG_NURSERY_ELEMS | AORTA_OBJ_HOT_FLAG_NURSERY_NEW | AORTA_OBJ_HOT_FLAG_NO_HAS_INSTANCE
+            | (ek << AORTA_OBJ_HOT_ELEM_KIND_SHIFT);
         oh->array_len = cnt;
         oh->func_idx = AORTA_NO_OBJ;
         oh->slots_len = 0U;
