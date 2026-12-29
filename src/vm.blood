@@ -557,6 +557,7 @@ pub struct Vm {
     pub jit_opt_deopt_count: Vec<u8>
     pub jit_opt_compiles: u64
     pub jit_opt_deopts: u64
+    pub jit_opt_inlined_calls: u64
     pub jit_bl_entry_trampoline: u64
     pub jit_bl_stub_load_ic: u64
     pub jit_bl_stub_store_ic: u64
@@ -862,6 +863,7 @@ priv fn Vm.empty_shell() -> Vm {
         jit_opt_deopt_count: []
         jit_opt_compiles: 0
         jit_opt_deopts: 0
+        jit_opt_inlined_calls: 0
         jit_bl_entry_trampoline: 0
         jit_bl_stub_load_ic: 0
         jit_bl_stub_store_ic: 0
@@ -1183,6 +1185,7 @@ pub fn Vm.new() -> Vm {
         jit_opt_deopt_count: []
         jit_opt_compiles: 0
         jit_opt_deopts: 0
+        jit_opt_inlined_calls: 0
         jit_bl_entry_trampoline: 0
         jit_bl_stub_load_ic: 0
         jit_bl_stub_store_ic: 0
@@ -1484,8 +1487,8 @@ priv fn vm_jit_self_binding_ok(vm: Vm, self_name: u32, self_upval_idx: i32, clos
 }
 
 priv const JIT_FN_WARMUP: u32 = 24
-priv const JIT_TIER2_CALL_WARMUP: u32 = 300
-priv const JIT_TIER2_BE_WARMUP: u32 = 512
+priv const JIT_TIER2_CALL_WARMUP: u32 = 250
+priv const JIT_TIER2_BE_WARMUP: u32 = 400
 priv const JIT_TIER2_MAX_DEOPTS: u8 = 4
 priv const JIT_OSR_WARMUP: u16 = 32
 priv const BL_YIELD_THROTTLE: u32 = 64
@@ -4261,7 +4264,7 @@ pub fn Vm.print_jit_stats(vm: Vm) needs { std.sys.Stdio } {
     let lp_whole: u64 = loop_pct_10 / 10
     let lp_frac: u64 = loop_pct_10 % 10
     std.sys.Stdio.eprintln(
-        "[jit-stats] hot_fns=${hot_fns} compiled_fns=${comp_fns} rejected_fns=${rej_fns} fn_coverage_pct=${fn_whole}.${fn_frac}% hot_loops=${hot_loops} compiled_loops=${comp_loops} rejected_loops=${rej_loops} loop_coverage_pct=${lp_whole}.${lp_frac}% jit_pool_bytes=${pool_bytes} gc_runs=${vm.heap.gc_count} tier2_compiles=${vm.jit_opt_compiles} tier2_deopts=${vm.jit_opt_deopts}"
+        "[jit-stats] hot_fns=${hot_fns} compiled_fns=${comp_fns} rejected_fns=${rej_fns} fn_coverage_pct=${fn_whole}.${fn_frac}% hot_loops=${hot_loops} compiled_loops=${comp_loops} rejected_loops=${rej_loops} loop_coverage_pct=${lp_whole}.${lp_frac}% jit_pool_bytes=${pool_bytes} gc_runs=${vm.heap.gc_count} tier2_compiles=${vm.jit_opt_compiles} tier2_deopts=${vm.jit_opt_deopts} tier2_inlines=${vm.jit_opt_inlined_calls}"
     )
     if rej_fns > 0 {
         vm.jit_fn_reject_reasons.for_each { r, cnt =>
@@ -4627,6 +4630,227 @@ priv fn vm_patch_call_ics_for_callee(mut vm: Vm, callee_fidx: u32, new_fast_entr
 }
 
 /// Tier-2 Optimizing JIT warmup & seamless tier-up (swaps `fast_entry_addr` while keeping Baseline `entry_addr` pinned!).
+/// Resolves a JS function `func_idx` from a `JitPic4` proto-holder way (returns `CALL_IC_UNINIT` if not a JS fn).
+@overflow(wrap)
+priv fn vm_pic_way_func_idx(vm: Vm, shp: u32, v: u32, holder_oid: u32) -> u32 {
+    if shp == NO_SHAPE || holder_oid == NO_OBJ || holder_oid.to_u64() >= vm.heap.objects.len() {
+        return aorta.jit_ffi.CALL_IC_UNINIT
+    }
+    let proto_mask: u32 = aorta.jit_ffi.PIC_FLAG_PROTO1 | aorta.jit_ffi.PIC_FLAG_PROTO2
+    if (v & proto_mask) == 0 || (v & (aorta.jit_ffi.PIC_FLAG_SLOW | aorta.jit_ffi.PIC_FLAG_MISS)) != 0 {
+        return aorta.jit_ffi.CALL_IC_UNINIT
+    }
+    let slot: u64 = (v & aorta.jit_ffi.PIC_SLOT_MASK).to_u64()
+    if slot >= vm.heap.slot_len(holder_oid.to_u64()) {
+        return aorta.jit_ffi.CALL_IC_UNINIT
+    }
+    let fv: Val = vm.heap.get_slot(holder_oid.to_u64(), slot)
+    if !fv.is_object() { return aorta.jit_ffi.CALL_IC_UNINIT }
+    let oid: u64 = fv.as_id().to_u64()
+    if oid >= vm.heap.objects.len() { return aorta.jit_ffi.CALL_IC_UNINIT }
+    if vm.heap.objects[oid].kind != .Function { return aorta.jit_ffi.CALL_IC_UNINIT }
+    let cid: u64 = vm.heap.objects[oid].extra_id.to_u64()
+    if cid < vm.heap.closures.len() { vm.heap.closures[cid].func_idx } else { aorta.jit_ffi.CALL_IC_UNINIT }
+}
+
+/// Builds a `CallIcSnapshot` vector for `fidx`, enriching `OP_CALL_METHOD` sites with 1/2-way
+/// prototype method targets from the immediately preceding `OP_GET_PROP` `JitPic4` when needed.
+@overflow(wrap)
+priv fn vm_snapshot_call_ics_for_fn(vm: Vm, fidx: u64) -> Vec<aorta.jit.CallIcSnapshot> {
+    let out: Vec<aorta.jit.CallIcSnapshot> = []
+    if fidx >= vm.jit_baseline_call_ics.len() {
+        return out
+    }
+    for ci in 0..vm.jit_baseline_call_ics[fidx].len() {
+        out.push(aorta.jit.CallIcSnapshot.from_ci(vm.jit_baseline_call_ics[fidx][ci]))
+    }
+    if fidx < vm.funcs.len() && fidx < vm.jit_baseline_pics.len() {
+        let code = vm.funcs[fidx].code.view_of()
+        let ci_idx: u64 = 0
+        for pc in 0..code.len() {
+            let ins: Instr = code[pc]
+            let op: u8 = ins.op()
+            if op == OP_CALL || op == OP_CALL_METHOD {
+                if op == OP_CALL_METHOD && ci_idx < out.len()
+                    && (out[ci_idx].callee_func_idx == aorta.jit_ffi.CALL_IC_UNINIT
+                        || out[ci_idx].callee_func_idx == aorta.jit_ffi.CALL_IC_MEGA)
+                    && pc > 0
+                {
+                    let prev: Instr = code[pc - 1]
+                    if prev.op() == OP_GET_PROP && prev.a() == ins.b() + 1 && prev.b() == ins.b() {
+                        let pic_i: u64 = prev.c().to_u64()
+                        if pic_i < vm.jit_baseline_pics[fidx].len() {
+                            let p = vm.jit_baseline_pics[fidx][pic_i]
+                            if p.s2 == NO_SHAPE && p.s3 == NO_SHAPE {
+                                let f0: u32 = vm_pic_way_func_idx(vm, p.s0, p.v0, p.m0)
+                                let f1: u32 = vm_pic_way_func_idx(vm, p.s1, p.v1, p.m1)
+                                if f0 != aorta.jit_ffi.CALL_IC_UNINIT {
+                                    out[ci_idx].callee_func_idx = f0
+                                    if f1 != aorta.jit_ffi.CALL_IC_UNINIT && f1 != f0 {
+                                        out[ci_idx].callee_func_idx2 = f1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ci_idx += 1
+            }
+        }
+    }
+    out
+}
+
+/// Builds an immutable `WarpSnapshot` for `func_idx`, including BFS `callee_snaps` (depth <= 5)
+/// for Monomorphic & 2-Way JS-to-JS Inlining and Truffle Polymorphic Callee Splitting.
+@overflow(wrap)
+priv fn vm_build_warp_snapshot(vm: Vm, func_idx: u64) -> aorta.jit.WarpSnapshot {
+    let clen: u64 = vm.funcs[func_idx].code.len()
+    let code_fb: Vec<u8> = Vec.with_capacity<u8>(clen)
+    for pc in 0..clen {
+        code_fb.push(vm.funcs[func_idx].code[pc].feedback())
+    }
+    let pics_snap: Vec<aorta.jit.PicSnapshot> = []
+    if func_idx < vm.jit_baseline_pics.len() {
+        for pi in 0..vm.jit_baseline_pics[func_idx].len() {
+            pics_snap.push(aorta.jit.PicSnapshot.from_pic(vm.jit_baseline_pics[func_idx][pi]))
+        }
+    }
+    let cics_snap: Vec<aorta.jit.CallIcSnapshot> = vm_snapshot_call_ics_for_fn(vm, func_idx)
+
+    // BFS collect eligible callee snapshots up to depth 5 (cap 48 unique callees)
+    let callee_snaps: Vec<aorta.jit.CalleeSnapshot> = []
+    let queue_fi: Vec<u32> = []
+    let queue_depth: Vec<u32> = []
+    for ci in 0..cics_snap.len() {
+        let t1: u32 = cics_snap[ci].callee_func_idx
+        let t2: u32 = cics_snap[ci].callee_func_idx2
+        if t1 != aorta.jit_ffi.CALL_IC_UNINIT && t1 != aorta.jit_ffi.CALL_IC_MEGA {
+            queue_fi.push(t1); queue_depth.push(1)
+        }
+        if t2 != aorta.jit_ffi.CALL_IC_UNINIT && t2 != aorta.jit_ffi.CALL_IC_MEGA {
+            queue_fi.push(t2); queue_depth.push(1)
+        }
+    }
+    let qpos: u64 = 0
+    while qpos < queue_fi.len() && callee_snaps.len() < 48 {
+        let cf: u32 = queue_fi[qpos]
+        let cd: u32 = queue_depth[qpos]
+        qpos += 1
+        if cf.to_u64() >= vm.funcs.len() { continue }
+        let seen: bool = false
+        for si in 0..callee_snaps.len() {
+            if callee_snaps[si].func_idx == cf { seen = true; break }
+        }
+        if seen { continue }
+        let cfn = vm.funcs[cf.to_u64()]
+        if cfn.code.len() == 0 || cfn.code.len() > aorta.jit.OPT_INLINE_MAX_CALLEE_OPS
+            || cfn.is_generator || cfn.is_async || cfn.upval_descs.len() > 0 || cfn.handlers.len() > 0
+        {
+            continue
+        }
+        let c_fb: Vec<u8> = Vec.with_capacity<u8>(cfn.code.len())
+        for pc in 0..cfn.code.len() { c_fb.push(cfn.code[pc].feedback()) }
+        let c_pics: Vec<aorta.jit.PicSnapshot> = []
+        if cf.to_u64() < vm.jit_baseline_pics.len() {
+            for pi in 0..vm.jit_baseline_pics[cf.to_u64()].len() {
+                c_pics.push(aorta.jit.PicSnapshot.from_pic(vm.jit_baseline_pics[cf.to_u64()][pi]))
+            }
+        }
+        let c_cics: Vec<aorta.jit.CallIcSnapshot> = vm_snapshot_call_ics_for_fn(vm, cf.to_u64())
+        if cd < aorta.jit.OPT_INLINE_MAX_DEPTH {
+            for ci in 0..c_cics.len() {
+                let nt1: u32 = c_cics[ci].callee_func_idx
+                let nt2: u32 = c_cics[ci].callee_func_idx2
+                if nt1 != aorta.jit_ffi.CALL_IC_UNINIT && nt1 != aorta.jit_ffi.CALL_IC_MEGA {
+                    queue_fi.push(nt1); queue_depth.push(cd + 1)
+                }
+                if nt2 != aorta.jit_ffi.CALL_IC_UNINIT && nt2 != aorta.jit_ffi.CALL_IC_MEGA {
+                    queue_fi.push(nt2); queue_depth.push(cd + 1)
+                }
+            }
+        }
+        callee_snaps.push(aorta.jit.CalleeSnapshot {
+            func_idx: cf
+            code_fb: move c_fb
+            pics: move c_pics
+            call_ics: move c_cics
+        })
+    }
+
+    let ap_idx: u64 = vm.heap.array_proto.to_u64()
+    let op_idx: u64 = vm.heap.object_proto.to_u64()
+    let g_idx: u64 = vm.heap.global_obj.to_u64()
+    let live_arr_clean: bool = !vm.heap.proto_has_indexed_prop
+        && ap_idx < vm.heap.objects.len() && vm.heap.objects[ap_idx].proto == vm.heap.object_proto
+        && op_idx < vm.heap.objects.len() && vm.heap.objects[op_idx].proto == NO_OBJ
+    aorta.jit.WarpSnapshot {
+        func_idx: func_idx.to_u32()
+        code_fb: move code_fb
+        pics: move pics_snap
+        call_ics: move cics_snap
+        callee_snaps: move callee_snaps
+        global_wp_epoch: vm.global_wp_epoch
+        global_obj_shape: if g_idx < vm.heap.objects.len() { vm.heap.objects[g_idx].shape_id } else { NO_SHAPE }
+        dict_epoch: vm.heap.dict_epoch
+        proto_shape_epoch: vm.heap.proto_shape_epoch
+        string_proto_oid: vm.heap.string_proto
+        object_proto_oid: vm.heap.object_proto
+        array_proto_oid: vm.heap.array_proto
+        arr_elem_clean: live_arr_clean
+        deopt_attempt: vm.jit_opt_deopt_count[func_idx]
+    }
+}
+
+/// Promotes hot mono, 2-way poly, and prototype-PIC method callees observed inside `func_idx` to Tier-2.
+@overflow(wrap)
+priv fn vm_promote_hot_callees_tier2(mut vm: Vm, func_idx: u64, min_hits: u16) needs { aorta.jit_ffi.JitMem } {
+    if func_idx < vm.jit_baseline_call_ics.len() {
+        let clen2: u64 = vm.jit_baseline_call_ics[func_idx].len()
+        for ci2 in 0..clen2 {
+            let info = vm.jit_baseline_call_ics[func_idx][ci2]
+            if info.callee_func_idx != aorta.jit_ffi.CALL_IC_UNINIT
+                && info.callee_func_idx != aorta.jit_ffi.CALL_IC_MEGA
+                && info.hit_count >= min_hits
+            {
+                let cf: u64 = info.callee_func_idx.to_u64()
+                if cf != func_idx && (cf >= vm.jit_opt_tried.len() || !vm.jit_opt_tried[cf]) {
+                    let _ = vm_ensure_tier2_fn(mut vm, cf)
+                }
+            } else if info.callee_func_idx == aorta.jit_ffi.CALL_IC_MEGA && info.closure_oid != NO_OBJ {
+                let cf1: u64 = info.closure_oid.to_u64()
+                let cf2: u64 = info.pics_ptr
+                if cf1 != func_idx && cf1 < vm.funcs.len() && (cf1 >= vm.jit_opt_tried.len() || !vm.jit_opt_tried[cf1]) {
+                    let _ = vm_ensure_tier2_fn(mut vm, cf1)
+                }
+                if cf2 != func_idx && cf2 < vm.funcs.len() && (cf2 >= vm.jit_opt_tried.len() || !vm.jit_opt_tried[cf2]) {
+                    let _ = vm_ensure_tier2_fn(mut vm, cf2)
+                }
+            }
+        }
+    }
+    // Also promote hot prototype method callees observed in polymorphic `JitPic4`s (e.g. `objs[i].val()`)!
+    if func_idx < vm.jit_baseline_pics.len() {
+        let plen: u64 = vm.jit_baseline_pics[func_idx].len()
+        for pi in 0..plen {
+            let p = vm.jit_baseline_pics[func_idx][pi]
+            let f0: u32 = vm_pic_way_func_idx(vm, p.s0, p.v0, p.m0)
+            let f1: u32 = vm_pic_way_func_idx(vm, p.s1, p.v1, p.m1)
+            let f2: u32 = vm_pic_way_func_idx(vm, p.s2, p.v2, p.m2)
+            let f3: u32 = vm_pic_way_func_idx(vm, p.s3, p.v3, p.m3)
+            let ways: [u32; 4] = [f0, f1, f2, f3]
+            for wi in 0..4u64 {
+                let wf: u32 = ways[wi]
+                if wf != aorta.jit_ffi.CALL_IC_UNINIT && wf.to_u64() != func_idx && wf.to_u64() < vm.funcs.len() {
+                    if wf.to_u64() >= vm.jit_opt_tried.len() || !vm.jit_opt_tried[wf.to_u64()] {
+                        let _ = vm_ensure_tier2_fn(mut vm, wf.to_u64())
+                    }
+                }
+            }
+        }
+    }
+}
+
 @overflow(wrap)
 pub fn vm_ensure_tier2_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_ffi.JitMem } {
     if !vm_jit_arch_supported(vm) || !vm.jit_enabled || vm.step_limit > 0 {
@@ -4662,45 +4886,7 @@ pub fn vm_ensure_tier2_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_f
     }
     vm.jit_opt_tried[func_idx] = true
 
-    // Build immutable `WarpSnapshot`
-    let clen: u64 = vm.funcs[func_idx].code.len()
-    let code_fb: Vec<u8> = Vec.with_capacity<u8>(clen)
-    for pc in 0..clen {
-        code_fb.push(vm.funcs[func_idx].code[pc].feedback())
-    }
-    let pics_snap: Vec<aorta.jit.PicSnapshot> = []
-    if func_idx < vm.jit_baseline_pics.len() {
-        for pi in 0..vm.jit_baseline_pics[func_idx].len() {
-            pics_snap.push(aorta.jit.PicSnapshot.from_pic(vm.jit_baseline_pics[func_idx][pi]))
-        }
-    }
-    let cics_snap: Vec<aorta.jit.CallIcSnapshot> = []
-    if func_idx < vm.jit_baseline_call_ics.len() {
-        for ci in 0..vm.jit_baseline_call_ics[func_idx].len() {
-            cics_snap.push(aorta.jit.CallIcSnapshot.from_ci(vm.jit_baseline_call_ics[func_idx][ci]))
-        }
-    }
-    let ap_idx: u64 = vm.heap.array_proto.to_u64()
-    let op_idx: u64 = vm.heap.object_proto.to_u64()
-    let g_idx: u64 = vm.heap.global_obj.to_u64()
-    let live_arr_clean: bool = !vm.heap.proto_has_indexed_prop
-        && ap_idx < vm.heap.objects.len() && vm.heap.objects[ap_idx].proto == vm.heap.object_proto
-        && op_idx < vm.heap.objects.len() && vm.heap.objects[op_idx].proto == NO_OBJ
-    let snap: aorta.jit.WarpSnapshot = aorta.jit.WarpSnapshot {
-        func_idx: func_idx.to_u32()
-        code_fb: move code_fb
-        pics: move pics_snap
-        call_ics: move cics_snap
-        global_wp_epoch: vm.global_wp_epoch
-        global_obj_shape: if g_idx < vm.heap.objects.len() { vm.heap.objects[g_idx].shape_id } else { NO_SHAPE }
-        dict_epoch: vm.heap.dict_epoch
-        proto_shape_epoch: vm.heap.proto_shape_epoch
-        string_proto_oid: vm.heap.string_proto
-        object_proto_oid: vm.heap.object_proto
-        array_proto_oid: vm.heap.array_proto
-        arr_elem_clean: live_arr_clean
-        deopt_attempt: vm.jit_opt_deopt_count[func_idx]
-    }
+    let snap: aorta.jit.WarpSnapshot = vm_build_warp_snapshot(vm, func_idx)
 
     let tpl_base: u32 = vm_ensure_fn_tpl_base(mut vm, func_idx)
     let old_pool: Option<aorta.arm64.JitPool> = move vm.jit_pool
@@ -4722,7 +4908,6 @@ pub fn vm_ensure_tier2_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_f
     )
     vm.jit_pool = .Some(move pool)
     let .Some(opt) = opt_res else {
-        // If a feedback-widened recompile declined/failed, restore Baseline cleanly!
         if vm.jit_opt_fns[func_idx].is_some() {
             if func_idx < vm.jit_baseline_fns.len() && vm.jit_baseline_fns[func_idx] is .Some(bl2) {
                 if func_idx < vm.jit_baseline_targets.len() {
@@ -4736,33 +4921,21 @@ pub fn vm_ensure_tier2_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_f
         return false
     }
 
-    // Swap `fast_entry_addr` ONLY (keep `entry_addr` pinned to Baseline for deopt & fast_leaf yields!)
+    // Swap `fast_entry_addr` ONLY (keep `entry_addr` pinned to Baseline for deopt & fast_leaf yields!).
+    // Keep `CALL_TARGET_FAST_LEAF` on leaf Tier-2 functions (`!opt.may_call_or_slow`) — `deopt_tail_lbl`
+    // handles fast_leaf deopt directly by jumping to `baseline_entry_addr`!
     if func_idx < vm.jit_baseline_targets.len() {
         vm.jit_baseline_targets[func_idx].fast_entry_addr = opt.fast_entry_addr
-        if opt.may_call_or_slow || opt.deopt_count > 0 {
+        if opt.may_call_or_slow {
             vm.jit_baseline_targets[func_idx].flags = vm.jit_baseline_targets[func_idx].flags & ~aorta.jit_ffi.CALL_TARGET_FAST_LEAF
         }
         let new_flags: u16 = vm.jit_baseline_targets[func_idx].flags.to_u16()
         vm_patch_call_ics_for_callee(mut vm, func_idx.to_u32(), opt.fast_entry_addr, new_flags)
     }
+    vm.jit_opt_inlined_calls += opt.inlined_calls.to_u64()
     vm.jit_opt_fns[func_idx] = .Some(move opt)
     vm.jit_opt_compiles += 1
-    // Also opportunistically promote hot monomorphic callees seen in `CallLinkInfo`!
-    if func_idx < vm.jit_baseline_call_ics.len() {
-        let clen2: u64 = vm.jit_baseline_call_ics[func_idx].len()
-        for ci2 in 0..clen2 {
-            let info = vm.jit_baseline_call_ics[func_idx][ci2]
-            if info.callee_func_idx != aorta.jit_ffi.CALL_IC_UNINIT
-                && info.callee_func_idx != aorta.jit_ffi.CALL_IC_MEGA
-                && info.hit_count >= 128
-            {
-                let cf: u64 = info.callee_func_idx.to_u64()
-                if cf != func_idx && (cf >= vm.jit_opt_tried.len() || !vm.jit_opt_tried[cf]) {
-                    let _ = vm_ensure_tier2_fn(mut vm, cf)
-                }
-            }
-        }
-    }
+    vm_promote_hot_callees_tier2(mut vm, func_idx, 150)
     true
 }
 
@@ -10283,8 +10456,8 @@ priv fn vm_jit_slow_op_dispatch(
         }
         let be_ins: Instr = vm.funcs[func_idx].code[yield_pc.to_u64()]
         let hdr_pc: u32 = be_ins.imm_u32()
-        let burst_iters: u32 = if vm.funcs[func_idx].backedge_count < 256 { 64 }
-            else if vm.funcs[func_idx].backedge_count < JIT_TIER2_BE_WARMUP { 256 }
+        let burst_iters: u32 = if vm.funcs[func_idx].backedge_count < 128 { 64 }
+            else if vm.funcs[func_idx].backedge_count < 512 { 256 }
             else { 8192 }
         if vm.funcs[func_idx].backedge_count < 0x1000_0000u32 {
             vm.funcs[func_idx].backedge_count += burst_iters
@@ -10292,20 +10465,7 @@ priv fn vm_jit_slow_op_dispatch(
         if vm.funcs[func_idx].backedge_count >= JIT_TIER2_BE_WARMUP {
             let _ = vm_ensure_tier2_fn(mut vm, func_idx)
         }
-        if func_idx < vm.jit_baseline_call_ics.len() {
-            for ci2 in 0..vm.jit_baseline_call_ics[func_idx].len() {
-                let info = vm.jit_baseline_call_ics[func_idx][ci2]
-                if info.callee_func_idx != aorta.jit_ffi.CALL_IC_UNINIT
-                    && info.callee_func_idx != aorta.jit_ffi.CALL_IC_MEGA
-                    && info.hit_count >= JIT_TIER2_CALL_WARMUP.to_u16()
-                {
-                    let cf: u64 = info.callee_func_idx.to_u64()
-                    if cf >= vm.jit_opt_tried.len() || !vm.jit_opt_tried[cf] {
-                        let _ = vm_ensure_tier2_fn(mut vm, cf)
-                    }
-                }
-            }
-        }
+        vm_promote_hot_callees_tier2(mut vm, func_idx, JIT_TIER2_CALL_WARMUP.to_u16())
         vm_refresh_fn_jit_disp(mut vm, func_idx)
         let osr_key: u64 = (func_idx << 32) | yield_pc.to_u64()
         vm.jit_hot_loops_seen.insert(osr_key)
@@ -10317,7 +10477,7 @@ priv fn vm_jit_slow_op_dispatch(
             return aorta.jit_ffi.SLOW_OP_RET_UNWIND
         }
         let next_pc: u32 = hdr_pc
-        let next_budget: u32 = if vm.funcs[func_idx].backedge_count < JIT_TIER2_BE_WARMUP { 256 } else { 8192 }
+        let next_budget: u32 = if vm.funcs[func_idx].backedge_count < 512 { 256 } else { 8192 }
         let in_tier2: bool = func_idx < vm.jit_opt_fns.len() && vm.jit_opt_fns[func_idx].is_some()
         if cur_nsp == 0 && !in_tier2 {
             let ran_tier1: bool = false
