@@ -133,6 +133,7 @@ pub struct Heap {
     pub major_gc_pending: bool
     pub minor_gc_count: u64
     pub major_gc_count: u64
+    pub prev_major_live_count: u64
     pub nursery_gen_epoch: u32
     pub swept_proto_watched: bool
     pub alloc_sites: Vec<AllocSite>
@@ -279,6 +280,7 @@ pub fn Heap.empty_shell() -> Heap {
         major_gc_pending: false
         minor_gc_count: 0
         major_gc_count: 0
+        prev_major_live_count: 0
         nursery_gen_epoch: 1
         swept_proto_watched: false
         alloc_sites: []
@@ -330,10 +332,13 @@ pub fn Heap.new() -> Heap {
     push_well_known_sym(mut strings, mut symbols, "Symbol.unscopables")
     push_well_known_sym(mut strings, mut symbols, "Symbol.asyncIterator")
     push_well_known_sym(mut strings, mut symbols, "Symbol.matchAll")
+    let async_id_sid: u32 = strings.intern("_asyncId")
+    let shapes: ShapeTable = ShapeTable.new()
+    shapes.async_id_key = prop_key_str(async_id_sid)
 
     let h: Heap = Heap {
         strings: move strings
-        shapes: ShapeTable.new()
+        shapes: move shapes
         objects: Vec.with_capacity<JsObject>(64)
         free_objects: []
         accessors: []
@@ -430,6 +435,7 @@ pub fn Heap.new() -> Heap {
         major_gc_pending: false
         minor_gc_count: 0
         major_gc_count: 0
+        prev_major_live_count: 0
         nursery_gen_epoch: 1
         swept_proto_watched: false
         alloc_sites: [AllocSite.new()]
@@ -930,9 +936,13 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, attach_bu
             if h.young_objs.len() >= 4096 {
                 h.minor_gc_pending = true
                 h.gc_pending = true
-            } else if h.old_promoted_since_major >= 4096 {
-                h.major_gc_pending = true
-                h.gc_pending = true
+            } else {
+                let half_major: u64 = h.major_gc_threshold / 2
+                let cap_major_min: u64 = if half_major > 32768 { half_major } else { 32768 }
+                if h.old_promoted_since_major >= cap_major_min {
+                    h.major_gc_pending = true
+                    h.gc_pending = true
+                }
             }
         }
     }
@@ -941,49 +951,23 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, attach_bu
     if h.free_objects.len() > 0 {
         let id: u32 = h.free_objects.pop() catch { NotFound => 0 }
         let idx: u64 = id.to_u64()
-        h.objects[idx].shape_id = SHAPE_EMPTY
+        // `free_objects` entries satisfy the clean-free-object invariant maintained by `heap_sweep_dead_obj`:
+        // shape_id=SHAPE_EMPTY, extensible=true, marked=false, dict_ic_watched=false, hot_valid=false,
+        // inline_slots_len=0, elements_kind=ELEM_KIND_PACKED_I32, array_len=0, extra_id=NO_OBJ,
+        // overflow_slots/elements empty (cap=0), obj_gen=OBJ_GEN_YOUNG, obj_remembered=false, obj_alloc_site=0.
         h.objects[idx].proto = proto
         h.objects[idx].kind = kind
-        h.objects[idx].extensible = true
-        h.objects[idx].marked = false
         h.objects[idx].alive = true
-        h.objects[idx].dict_ic_watched = false
-        h.objects[idx].inline_slots_len = 0
-        h.objects[idx].elements_kind = ELEM_KIND_PACKED_I32
-        h.inline_slot_pool[idx] = aorta.jit_ffi.InlineSlots4.empty()
-        h.obj_gen[idx] = gen
-        h.obj_remembered[idx] = false
-        if idx < h.obj_alloc_site.len() {
-            h.obj_alloc_site[idx] = rec_site
-        }
-        if !pretenure {
+        if pretenure {
+            h.obj_gen[idx] = OBJ_GEN_OLD
+        } else {
             h.young_objs.push(id)
         }
-        if h.objects[idx].overflow_slots.cap() > 0 {
-            h.objects[idx].overflow_slots.clear()
-            if h.free_slot_vecs.len() < 4096 {
-                h.free_slot_vecs.push(std.mem.replace(mut h.objects[idx].overflow_slots, []))
-            } else {
-                h.objects[idx].overflow_slots = []
-            }
+        if rec_site != 0 && idx < h.obj_alloc_site.len() {
+            h.obj_alloc_site[idx] = rec_site
         }
-        h.objects[idx].elements.clear()
-        h.objects[idx].array_len = 0
-        h.objects[idx].extra_id = NO_OBJ
-        if kind == .Array {
-            if attach_buf && h.objects[idx].elements.cap() == 0 && h.free_elem_vecs.len() > 0 {
-                h.objects[idx].elements = h.free_elem_vecs.pop() catch { NotFound => [] }
-            }
-        } else if h.objects[idx].elements.cap() > 0 {
-            if h.free_elem_vecs.len() < 4096 {
-                h.free_elem_vecs.push(std.mem.replace(mut h.objects[idx].elements, []))
-            } else {
-                h.objects[idx].elements = []
-            }
-        }
-        h.objects[idx].hot_valid = false
-        if idx < h.obj_hot.len() {
-            h.obj_hot[idx] = aorta.jit_ffi.ObjHot.stale()
+        if attach_buf && kind == .Array && h.free_elem_vecs.len() > 0 {
+            h.objects[idx].elements = h.free_elem_vecs.pop() catch { NotFound => [] }
         }
         if pretenure && proto != NO_OBJ && proto.to_u64() < h.obj_gen.len() && h.obj_gen[proto.to_u64()] == OBJ_GEN_YOUNG {
             h.remember_old_obj(id)
@@ -1035,50 +1019,42 @@ priv fn heap_alloc_obj_raw(mut h: Heap, proto: u32, kind: ObjKind, attach_buf: b
 @overflow(wrap)
 pub fn Heap.refill_nursery_oids(mut h: Heap, mut dst: Vec<u32>, cur_len: u64, target_len: u64) -> u64 {
     let n: u64 = cur_len
+    if n >= target_len {
+        return n
+    }
     if dst.len() < target_len {
-        let need: u64 = target_len - dst.len()
-        dst.reserve(need)
-        for _ in 0..need {
+        let need_dst: u64 = target_len - dst.len()
+        dst.reserve(need_dst)
+        for _ in 0..need_dst {
             dst.push(0)
         }
     }
-    while n < target_len {
-        let id: u32 = if h.free_objects.len() > 0 {
-            let fid: u32 = h.free_objects.pop() catch { NotFound => 0 }
-            let idx: u64 = fid.to_u64()
-            h.objects[idx].alive = false
-            h.objects[idx].marked = false
-            h.objects[idx].hot_valid = false
-            h.objects[idx].dict_ic_watched = false
-            h.objects[idx].inline_slots_len = 0
-            h.objects[idx].elements_kind = ELEM_KIND_PACKED_I32
-            h.inline_slot_pool[idx] = aorta.jit_ffi.InlineSlots4.empty()
-            h.obj_gen[idx] = OBJ_GEN_YOUNG
-            h.obj_remembered[idx] = false
-            if idx < h.obj_alloc_site.len() {
-                h.obj_alloc_site[idx] = 0
-            }
-            if h.objects[idx].overflow_slots.cap() > 0 {
-                h.objects[idx].overflow_slots.clear()
-                if h.free_slot_vecs.len() < 4096 {
-                    h.free_slot_vecs.push(std.mem.replace(mut h.objects[idx].overflow_slots, []))
-                } else {
-                    h.objects[idx].overflow_slots = []
-                }
-            }
-            if h.objects[idx].elements.cap() > 0 {
-                h.objects[idx].elements.clear()
-                if h.free_elem_vecs.len() < 4096 {
-                    h.free_elem_vecs.push(std.mem.replace(mut h.objects[idx].elements, []))
-                } else {
-                    h.objects[idx].elements = []
-                }
-            }
-            h.objects[idx].array_len = 0
-            h.objects[idx].extra_id = NO_OBJ
-            fid
-        } else {
-            let nid: u32 = h.objects.len().to_u32()
+    // Fast bulk pop from `free_objects`: every entry already satisfies the clean-free-object invariant
+    // maintained by `heap_sweep_dead_obj` (zero per-OID random-access writes across 5 heap Vecs!).
+    let free_len: u64 = h.free_objects.len()
+    if free_len > 0 {
+        let need: u64 = target_len - n
+        let take: u64 = if free_len < need { free_len } else { need }
+        let base: u64 = free_len - take
+        let fi: u64 = free_len
+        while fi > base {
+            fi -= 1
+            dst[n] = h.free_objects[fi]
+            n += 1
+        }
+        h.free_objects.truncate(base)
+    }
+    // Bulk-grow the arena when `free_objects` was exhausted.
+    if n < target_len {
+        let grow: u64 = target_len - n
+        h.objects.reserve(grow)
+        h.inline_slot_pool.reserve(grow)
+        h.obj_gen.reserve(grow)
+        h.obj_remembered.reserve(grow)
+        h.obj_alloc_site.reserve(grow)
+        let empty_inl: aorta.jit_ffi.InlineSlots4 = aorta.jit_ffi.InlineSlots4.empty()
+        let next_id: u32 = h.objects.len().to_u32()
+        for _ in 0..grow {
             h.objects.push(JsObject {
                 shape_id: SHAPE_EMPTY
                 proto: NO_OBJ
@@ -1095,14 +1071,14 @@ pub fn Heap.refill_nursery_oids(mut h: Heap, mut dst: Vec<u32>, cur_len: u64, ta
                 array_len: 0
                 extra_id: NO_OBJ
             })
-            h.inline_slot_pool.push(aorta.jit_ffi.InlineSlots4.empty())
+            h.inline_slot_pool.push(empty_inl)
             h.obj_gen.push(OBJ_GEN_YOUNG)
             h.obj_remembered.push(false)
             h.obj_alloc_site.push(0)
-            nid
+            dst[n] = next_id
+            next_id += 1
+            n += 1
         }
-        dst[n] = id
-        n += 1
     }
     let obj_len: u64 = h.objects.len()
     if h.obj_hot.len() < obj_len {
@@ -2337,6 +2313,7 @@ priv fn heap_ensure_dict_shape(mut h: Heap, obj_id: u32) -> u32 {
         }
     }
     let new_id: u32 = h.shapes.shapes.len().to_u32()
+    let has_aid: bool = h.shapes.shapes[cur_sh.to_u64()].has_async_id
     h.shapes.shapes.push(Shape {
         id: new_id
         parent: NO_SHAPE
@@ -2344,6 +2321,7 @@ priv fn heap_ensure_dict_shape(mut h: Heap, obj_id: u32) -> u32 {
         entries: move new_entries
         index_map: move idx_map
         enum_flags: 0
+        has_async_id: has_aid
         enum_keys: []
         enum_slots: []
     })
@@ -2541,6 +2519,10 @@ priv fn heap_dict_add(mut h: Heap, obj_id: u32, key: u64, val: Val, attrs: u8) {
     h.shapes.shapes[sh_idx].entries.push(PropEntry { key, slot: slot_u32, attrs })
     h.shapes.shapes[sh_idx].index_map.insert(key, entry_idx)
     h.shapes.shapes[sh_idx].prop_count += 1
+    if h.shapes.async_id_key != NO_PROP_KEY && key == h.shapes.async_id_key {
+        h.shapes.shapes[sh_idx].has_async_id = true
+        h.shapes.has_async_id_shape = true
+    }
     h.shapes.invalidate_enum_cache(sh_id)
     heap_bump_dict_epoch_for(mut h, obj_id)
     set_obj_slot(mut h, obj_id, slot_u32, val)
@@ -4350,6 +4332,7 @@ pub fn Heap.val_to_number_prim(h: Heap, v: Val) -> f64 { val_to_number_prim(h, v
 // Mark-Sweep Garbage Collector
 // ============================================================================
 
+@inline
 @overflow(wrap)
 priv fn gc_mark_obj(mut h: Heap, mut worklist: Vec<u32>, obj_id: u32) {
     if obj_id == NO_OBJ {
@@ -4366,6 +4349,7 @@ priv fn gc_mark_obj(mut h: Heap, mut worklist: Vec<u32>, obj_id: u32) {
     worklist.push(obj_id)
 }
 
+@inline
 @overflow(wrap)
 priv fn gc_mark_str(mut str_marks: Vec<bool>, sid: u32) {
     let idx: u64 = sid.to_u64()
@@ -4374,13 +4358,18 @@ priv fn gc_mark_str(mut str_marks: Vec<bool>, sid: u32) {
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn gc_mark_val(mut h: Heap, mut worklist: Vec<u32>, mut str_marks: Vec<bool>, v: Val) {
-    if v.is_object() {
+    if v.bits < TAG_STRING {
+        return
+    }
+    let tag: u64 = v.bits & TAG_MASK
+    if tag == TAG_OBJECT {
         gc_mark_obj(mut h, mut worklist, v.as_id())
-    } else if v.is_string() {
+    } else if tag == TAG_STRING {
         gc_mark_str(mut str_marks, v.as_id())
-    } else if v.is_symbol() {
+    } else if tag == TAG_SYMBOL {
         let syu: u64 = v.as_id().to_u64()
         if syu < h.gc_sym_marks.len() {
             h.gc_sym_marks[syu] = true
@@ -4536,16 +4525,18 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
             gc_mark_obj(mut h, mut worklist, proto)
 
             // Mark all object slots (covers both inline 4-slot pool and overflow_slots).
-            let slen: u64 = h.slot_len(oidx)
             let il: u8 = h.objects[oidx].inline_slots_len
             if il != INLINE_SLOTS_OVERFLOW {
-                let inl: aorta.jit_ffi.InlineSlots4 = h.inline_slot_pool[oidx]
-                if il >= 1 { gc_mark_val(mut h, mut worklist, mut str_marks, inl.s0) }
-                if il >= 2 { gc_mark_val(mut h, mut worklist, mut str_marks, inl.s1) }
-                if il >= 3 { gc_mark_val(mut h, mut worklist, mut str_marks, inl.s2) }
-                if il >= 4 { gc_mark_val(mut h, mut worklist, mut str_marks, inl.s3) }
+                if il > 0 {
+                    let inl: aorta.jit_ffi.InlineSlots4 = h.inline_slot_pool[oidx]
+                    gc_mark_val(mut h, mut worklist, mut str_marks, inl.s0)
+                    if il >= 2 { gc_mark_val(mut h, mut worklist, mut str_marks, inl.s1) }
+                    if il >= 3 { gc_mark_val(mut h, mut worklist, mut str_marks, inl.s2) }
+                    if il >= 4 { gc_mark_val(mut h, mut worklist, mut str_marks, inl.s3) }
+                }
             } else {
-                for i in 0..slen {
+                let slen_ov: u64 = h.objects[oidx].overflow_slots.len()
+                for i in 0..slen_ov {
                     let sv: Val = h.objects[oidx].overflow_slots[i]
                     gc_mark_val(mut h, mut worklist, mut str_marks, sv)
                 }
@@ -4553,16 +4544,14 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
 
             // Mark AccessorPair getter/setter and symbol keys referenced by shape entries.
             // Immutable non-dict shapes cache whether they contain any symbol or accessor
-            // in `gc_shape_flags` (1 = clean, 2 = has sym/acc) so 99% of live objects skip this loop!
+            // in `gc_shape_flags` (1 = clean, 2 = has sym/acc). Check `gc_shape_flags` BEFORE
+            // touching `h.shapes.shapes[sidx_u]` so 99% of live objects avoid a Shape cache miss!
             let shape_id: u32 = h.objects[oidx].shape_id
             if shape_id != SHAPE_EMPTY {
                 let sidx_u: u64 = shape_id.to_u64()
-                let is_immut: bool = h.shapes.shapes[sidx_u].parent != NO_SHAPE
-                let need_scan: bool = true
-                if is_immut && sidx_u < h.gc_shape_flags.len() && h.gc_shape_flags[sidx_u] == 1 {
-                    need_scan = false
-                }
-                if need_scan {
+                if !(sidx_u < h.gc_shape_flags.len() && h.gc_shape_flags[sidx_u] == 1) {
+                    let is_immut: bool = h.shapes.shapes[sidx_u].parent != NO_SHAPE
+                    let slen: u64 = h.slot_len(oidx)
                     let ec: u64 = h.shapes.shapes[sidx_u].entries.len()
                     let saw_sym_or_acc: bool = false
                     for i in 0..ec {
@@ -5021,13 +5010,18 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
     }
 
     // 4. Sweep unreachable objects onto `free_objects`, release buffers & recycle side-tables, and clear mark bits.
-    let async_id_key_opt: Option<u64> = match h.strings.find_interned_bytes("_asyncId") {
-        .Some(sid) => .Some(prop_key_str(sid))
-        .None => .None
+    let async_id_key_opt: Option<u64> = if h.shapes.has_async_id_shape {
+        .Some(h.shapes.async_id_key)
+    } else {
+        .None
     }
-    let destroyed_key_opt: Option<u64> = match h.strings.find_interned_bytes("_destroyed") {
-        .Some(sid) => .Some(prop_key_str(sid))
-        .None => .None
+    let destroyed_key_opt: Option<u64> = if h.shapes.has_async_id_shape {
+        match h.strings.find_interned_bytes("_destroyed") {
+            .Some(sid) => .Some(prop_key_str(sid))
+            .None => .None
+        }
+    } else {
+        .None
     }
     let live_count: u64 = 0
     let live_elems: u64 = 0
@@ -5037,10 +5031,12 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
         if h.objects[i].alive {
             if h.objects[i].marked {
                 h.objects[i].marked = false
-                h.obj_gen[i] = OBJ_GEN_OLD
-                h.obj_remembered[i] = false
-                if i < h.obj_hot.len() && h.objects[i].hot_valid {
-                    h.obj_hot[i].kind_flags = (h.obj_hot[i].kind_flags | aorta.jit_ffi.OBJ_HOT_FLAG_OLD) & (~aorta.jit_ffi.OBJ_HOT_FLAG_REMEMBERED)
+                if h.obj_gen[i] != OBJ_GEN_OLD || h.obj_remembered[i] {
+                    h.obj_gen[i] = OBJ_GEN_OLD
+                    h.obj_remembered[i] = false
+                    if i < h.obj_hot.len() && h.objects[i].hot_valid {
+                        h.obj_hot[i].kind_flags = (h.obj_hot[i].kind_flags | aorta.jit_ffi.OBJ_HOT_FLAG_OLD) & (~aorta.jit_ffi.OBJ_HOT_FLAG_REMEMBERED)
+                    }
                 }
                 live_count += 1
                 live_elems += h.objects[i].elements.len()
@@ -5115,11 +5111,20 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
             scaled_minor
         }
     }
-    let scaled_major: u64 = live_count / 3
+    // Adaptive major-GC pacing: geometric growth when the live graph is actively expanding
+    // (avoids O(N^2) full-GC thrash on large compilers like tsc), tighter cap in steady-state
+    // so peak RSS stays bounded.
+    let heap_growing: bool = live_count * 10 >= h.prev_major_live_count * 11
+    h.prev_major_live_count = live_count
+    let (scaled_major, major_cap): (u64, u64) = if heap_growing {
+        ((live_count * 3) / 4, 1_572_864)
+    } else {
+        (live_count / 2, 786_432)
+    }
     h.major_gc_threshold = if scaled_major < DEFAULT_MINOR_GC_THRESHOLD {
         DEFAULT_MINOR_GC_THRESHOLD
-    } else if scaled_major > 393216 {
-        393216
+    } else if scaled_major > major_cap {
+        major_cap
     } else {
         scaled_major
     }
@@ -5199,22 +5204,24 @@ priv fn heap_sweep_dead_obj(
     async_id_key_opt: Option<u64>,
     destroyed_key_opt: Option<u64>,
 ) {
-    if async_id_key_opt is .Some(aid_key) && h.objects[i].kind == .Plain && h.objects[i].shape_id != SHAPE_EMPTY {
+    if async_id_key_opt is .Some(aid_key) && h.objects[i].kind == .Plain {
         let sh = h.objects[i].shape_id
-        if h.shapes.find(sh, aid_key) is .Some(ae) && (ae.attrs & ATTR_ACCESSOR) == 0 {
-            let aid_v = read_obj_slot(h, i.to_u32(), ae.slot)
-            if aid_v.is_int32() && aid_v.as_int32() > 0 {
-                let already_dest = false
-                if destroyed_key_opt is .Some(dkey) {
-                    if h.shapes.find(sh, dkey) is .Some(de) && (de.attrs & ATTR_ACCESSOR) == 0 {
-                        let dv = read_obj_slot(h, i.to_u32(), de.slot)
-                        if dv.is_bool() && dv.as_bool() {
-                            already_dest = true
+        if sh != SHAPE_EMPTY && h.shapes.shapes[sh.to_u64()].has_async_id {
+            if h.shapes.find(sh, aid_key) is .Some(ae) && (ae.attrs & ATTR_ACCESSOR) == 0 {
+                let aid_v = read_obj_slot(h, i.to_u32(), ae.slot)
+                if aid_v.is_int32() && aid_v.as_int32() > 0 {
+                    let already_dest = false
+                    if destroyed_key_opt is .Some(dkey) {
+                        if h.shapes.find(sh, dkey) is .Some(de) && (de.attrs & ATTR_ACCESSOR) == 0 {
+                            let dv = read_obj_slot(h, i.to_u32(), de.slot)
+                            if dv.is_bool() && dv.as_bool() {
+                                already_dest = true
+                            }
                         }
                     }
-                }
-                if !already_dest {
-                    h.pending_async_destroys.push(aid_v.as_int32())
+                    if !already_dest {
+                        h.pending_async_destroys.push(aid_v.as_int32())
+                    }
                 }
             }
         }
@@ -5362,9 +5369,11 @@ priv fn heap_sweep_dead_obj(
             }
         }
     }
-    let dead_sh: u32 = h.objects[i].shape_id
-    if dead_sh != SHAPE_EMPTY && dead_sh.to_u64() < h.shapes.shapes.len() && h.shapes.shapes[dead_sh.to_u64()].parent == NO_SHAPE {
-        h.shapes.clear_dict_free_slots(dead_sh)
+    if h.shapes.has_dict_free_slots() {
+        let dead_sh: u32 = h.objects[i].shape_id
+        if dead_sh != SHAPE_EMPTY && dead_sh.to_u64() < h.shapes.shapes.len() && h.shapes.shapes[dead_sh.to_u64()].parent == NO_SHAPE {
+            h.shapes.clear_dict_free_slots(dead_sh)
+        }
     }
     if h.objects[i].dict_ic_watched {
         h.proto_shape_epoch += 1
@@ -5373,35 +5382,56 @@ priv fn heap_sweep_dead_obj(
         }
         h.swept_proto_watched = true
     }
+    // Maintain clean-free-object invariant so `refill_nursery_oids` and `heap_alloc_obj_raw_gen`
+    // can recycle OIDs without touching 5 separate heap Vecs per allocation.
     h.objects[i].alive = false
     h.objects[i].marked = false
+    h.objects[i].extensible = true
     h.objects[i].dict_ic_watched = false
     h.objects[i].shape_id = SHAPE_EMPTY
     h.objects[i].proto = NO_OBJ
+    h.objects[i].kind = .Plain
     h.objects[i].inline_slots_len = 0
-    h.inline_slot_pool[i] = aorta.jit_ffi.InlineSlots4.empty()
-    h.obj_gen[i] = OBJ_GEN_YOUNG
-    h.obj_remembered[i] = false
-    if h.objects[i].overflow_slots.cap() <= 32 {
-        h.objects[i].overflow_slots.clear()
-    } else {
-        h.objects[i].overflow_slots = []
-    }
-    let ecap: u64 = h.objects[i].elements.cap()
-    if ecap <= 64 {
-        h.objects[i].elements.clear()
-    } else if ecap <= 262_144 && ecap >= h.recycled_elems.cap() {
-        h.recycled_elems = std.mem.replace(mut h.objects[i].elements, [])
-    } else {
-        h.objects[i].elements = []
-    }
+    h.objects[i].elements_kind = ELEM_KIND_PACKED_I32
     h.objects[i].array_len = 0
     h.objects[i].extra_id = NO_OBJ
+    h.objects[i].hot_valid = false
+    if i < h.obj_hot.len() {
+        h.obj_hot[i] = aorta.jit_ffi.ObjHot.stale()
+    }
+    if h.obj_gen[i] != OBJ_GEN_YOUNG {
+        h.obj_gen[i] = OBJ_GEN_YOUNG
+    }
+    if h.obj_remembered[i] {
+        h.obj_remembered[i] = false
+    }
+    if i < h.obj_alloc_site.len() && h.obj_alloc_site[i] != 0 {
+        h.obj_alloc_site[i] = 0
+    }
+    let scap: u64 = h.objects[i].overflow_slots.cap()
+    if scap > 0 {
+        if scap <= 32 && h.free_slot_vecs.len() < 4096 {
+            h.objects[i].overflow_slots.clear()
+            h.free_slot_vecs.push(std.mem.replace(mut h.objects[i].overflow_slots, []))
+        } else {
+            h.objects[i].overflow_slots = []
+        }
+    }
+    let ecap: u64 = h.objects[i].elements.cap()
+    if ecap > 0 {
+        if ecap <= 64 && h.free_elem_vecs.len() < 4096 {
+            h.objects[i].elements.clear()
+            h.free_elem_vecs.push(std.mem.replace(mut h.objects[i].elements, []))
+        } else if ecap <= 262_144 && ecap >= h.recycled_elems.cap() {
+            h.recycled_elems = std.mem.replace(mut h.objects[i].elements, [])
+        } else {
+            h.objects[i].elements = []
+        }
+    }
     if h.wasm_fn_meta.len() > 0 {
         let _ = h.wasm_fn_meta.remove(i.to_u32())
     }
     h.free_objects.push(i.to_u32())
-    h.mark_hot_dirty(i.to_u32())
 }
 
 @inline
@@ -5435,27 +5465,29 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
     gc_minor_mark_obj(mut h, mut worklist, h.objects[oidx].proto)
 
     // Trace inline 4-slot pool or overflow_slots.
-    let slen: u64 = h.slot_len(oidx)
     let il: u8 = h.objects[oidx].inline_slots_len
     if il != INLINE_SLOTS_OVERFLOW {
-        let inl: aorta.jit_ffi.InlineSlots4 = h.inline_slot_pool[oidx]
-        if il >= 1 { gc_minor_mark_val(mut h, mut worklist, inl.s0) }
-        if il >= 2 { gc_minor_mark_val(mut h, mut worklist, inl.s1) }
-        if il >= 3 { gc_minor_mark_val(mut h, mut worklist, inl.s2) }
-        if il >= 4 { gc_minor_mark_val(mut h, mut worklist, inl.s3) }
+        if il > 0 {
+            let inl: aorta.jit_ffi.InlineSlots4 = h.inline_slot_pool[oidx]
+            gc_minor_mark_val(mut h, mut worklist, inl.s0)
+            if il >= 2 { gc_minor_mark_val(mut h, mut worklist, inl.s1) }
+            if il >= 3 { gc_minor_mark_val(mut h, mut worklist, inl.s2) }
+            if il >= 4 { gc_minor_mark_val(mut h, mut worklist, inl.s3) }
+        }
     } else {
-        for i in 0..slen {
+        let slen_ov: u64 = h.objects[oidx].overflow_slots.len()
+        for i in 0..slen_ov {
             gc_minor_mark_val(mut h, mut worklist, h.objects[oidx].overflow_slots[i])
         }
     }
 
-    // Trace AccessorPair getter/setter (skipped for 99% of shapes via `gc_shape_flags`).
+    // Trace AccessorPair getter/setter (check `gc_shape_flags` BEFORE touching `h.shapes.shapes[sidx_u]`).
     let shape_id: u32 = h.objects[oidx].shape_id
     if shape_id != SHAPE_EMPTY {
         let sidx_u: u64 = shape_id.to_u64()
-        let is_immut: bool = h.shapes.shapes[sidx_u].parent != NO_SHAPE
-        let need_scan: bool = !(is_immut && sidx_u < h.gc_shape_flags.len() && h.gc_shape_flags[sidx_u] == 1)
-        if need_scan {
+        if !(sidx_u < h.gc_shape_flags.len() && h.gc_shape_flags[sidx_u] == 1) {
+            let is_immut: bool = h.shapes.shapes[sidx_u].parent != NO_SHAPE
+            let slen: u64 = h.slot_len(oidx)
             let ec: u64 = h.shapes.shapes[sidx_u].entries.len()
             let saw_sym_or_acc: bool = false
             for i in 0..ec {
@@ -5903,13 +5935,18 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     }
 
     // 7. Sweep ONLY `h.young_objs`: promote survivors to OLD, recycle dead young objects in O(|young|)!
-    let async_id_key_opt: Option<u64> = match h.strings.find_interned_bytes("_asyncId") {
-        .Some(sid) => .Some(prop_key_str(sid))
-        .None => .None
+    let async_id_key_opt: Option<u64> = if h.shapes.has_async_id_shape {
+        .Some(h.shapes.async_id_key)
+    } else {
+        .None
     }
-    let destroyed_key_opt: Option<u64> = match h.strings.find_interned_bytes("_destroyed") {
-        .Some(sid) => .Some(prop_key_str(sid))
-        .None => .None
+    let destroyed_key_opt: Option<u64> = if h.shapes.has_async_id_shape {
+        match h.strings.find_interned_bytes("_destroyed") {
+            .Some(sid) => .Some(prop_key_str(sid))
+            .None => .None
+        }
+    } else {
+        .None
     }
     let young: Vec<u32> = std.mem.take(mut h.young_objs)
     let promoted: u64 = 0
@@ -5982,7 +6019,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     h.gc_count += 1
     h.nursery_gen_epoch += 1
     h.old_promoted_since_major += promoted
-    if h.minor_gc_threshold < DEFAULT_MINOR_GC_THRESHOLD && (promoted >= 1024 || h.old_promoted_since_major >= 4096) {
+    if h.minor_gc_threshold < DEFAULT_MINOR_GC_THRESHOLD && (promoted >= 1024 || h.old_promoted_since_major >= 4096 || h.minor_gc_count >= 3) {
         h.minor_gc_threshold = DEFAULT_MINOR_GC_THRESHOLD
     }
     if h.old_promoted_since_major >= h.major_gc_threshold {
