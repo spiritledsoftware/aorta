@@ -1851,3 +1851,222 @@ test "round4 pr2: element-heavy escalation and major-GC fast-path plain sweep" {
     assert h.elem_allocs_since_gc == 0
     assert !h.major_gc_pending
 }
+
+test "round5 pr4: fast-path sweep and pool recycling for Plain overflow, Array, and Arguments" {
+    let h = Heap.new()
+    let base_live: u64 = h.live_object_count()
+
+    // 1. Dead >4-slot Plain (overflow_slots <= 32), dense Array (elements <= 64),
+    //    huge-cap Array (elements > 262_144, non-pooled), and Arguments object.
+    let p_ov = h.alloc_plain()
+    for si in 0..6 {
+        let k = prop_key_str(h.strings.intern("p$si"))
+        assert h.set_prop_data(p_ov, k, Val.int32((100 + si).to_i32()), ATTR_DEFAULT)
+    }
+    assert h.objects[p_ov.to_u64()].overflow_slots.cap() > 0
+    assert h.objects[p_ov.to_u64()].overflow_slots.cap() <= FREE_SLOT_VEC_MAX_CAP
+
+    let arr_small = h.alloc_array([Val.int32(1), Val.int32(2), Val.int32(3), Val.int32(4)])
+    assert h.objects[arr_small.to_u64()].elements.cap() <= FREE_ELEM_VEC_MAX_CAP
+
+    let huge_elems: Vec<Val> = Vec.with_capacity<Val>(300_000)
+    huge_elems.push(Val.int32(777))
+    let arr_huge = h.alloc_array(move huge_elems)
+    assert h.objects[arr_huge.to_u64()].elements.cap() >= 300_000
+
+    let args_oid = h.alloc_obj(h.object_proto, .Arguments)
+    h.objects[args_oid.to_u64()].elements.push(Val.int32(11))
+    h.objects[args_oid.to_u64()].elements.push(Val.int32(22))
+    h.objects[args_oid.to_u64()].array_len = 2
+
+    // Populate ObjHot on all four objects to verify 8-byte stale marks on sweep.
+    h.ensure_obj_hot_len(h.objects.len())
+    for oid in [p_ov, arr_small, arr_huge, args_oid] {
+        let u = oid.to_u64()
+        h.objects[u].hot_valid = true
+        h.obj_hot[u].shape_id = 123
+        h.obj_hot[u].kind_flags = aorta.jit_ffi.JIT_OBJ_KIND_ARRAY | aorta.jit_ffi.OBJ_HOT_FLAG_ALIVE
+    }
+
+    assert h.live_object_count() == base_live + 4
+    let slots_pool_before: u64 = h.free_slot_vecs.len()
+    let elems_pool_before: u64 = h.free_elem_vecs.len()
+
+    // Minor GC sweeps all 4 via extended fast path.
+    h.gc_collect_minor([])
+    assert h.live_object_count() == base_live
+    assert h.free_slot_vecs.len() == slots_pool_before + 1
+    // Both arr_small and args_oid are pooled; arr_huge (>262_144) is freed (NOT pooled).
+    assert h.free_elem_vecs.len() == elems_pool_before + 2
+    assert h.recycled_elems.cap() == 0
+
+    for oid in [p_ov, arr_small, arr_huge, args_oid] {
+        let u = oid.to_u64()
+        assert !h.objects[u].alive
+        assert h.objects[u].shape_id == SHAPE_EMPTY
+        assert h.objects[u].kind == .Plain
+        assert h.objects[u].inline_slots_len == 0
+        assert h.objects[u].array_len == 0
+        assert h.objects[u].overflow_slots.cap() == 0
+        assert h.objects[u].elements.cap() == 0
+        assert h.obj_hot[u].shape_id == aorta.jit_ffi.OBJ_HOT_STALE_SHAPE
+        assert h.obj_hot[u].kind_flags == aorta.jit_ffi.JIT_OBJ_KIND_STALE
+        assert (h.obj_hot[u].kind_flags & aorta.jit_ffi.OBJ_HOT_FLAG_ALIVE) == 0
+    }
+
+    // `alloc_obj(..., .Arguments)` does NOT pop `free_elem_vecs` (avoids starving pools when
+    // VM replaces `elements`), while `alloc_array_from_regs` and `take_elem_vec` reuse the
+    // swept `.Arguments` + `.Array` buffers cleanly with ZERO stale elements!
+    let args2 = h.alloc_obj(h.object_proto, .Arguments)
+    assert h.objects[args2.to_u64()].elements.cap() == 0
+    assert h.free_elem_vecs.len() == elems_pool_before + 2
+
+    let reg_vals: Vec<Val> = [Val.int32(55), Val.int32(66)]
+    let arr2 = h.alloc_array_from_regs(reg_vals.view_of(), 0, 2)
+    assert h.objects[arr2.to_u64()].elements.len() == 2
+    assert h.objects[arr2.to_u64()].elements[0] == Val.int32(55)
+    assert h.objects[arr2.to_u64()].elements[1] == Val.int32(66)
+    assert h.free_elem_vecs.len() == elems_pool_before + 1
+
+    let recycled_ev: Vec<Val> = h.take_elem_vec(2)
+    assert recycled_ev.len() == 0
+    assert recycled_ev.cap() >= 2
+    assert h.free_elem_vecs.len() == elems_pool_before
+
+    // Mid-size Array (65..=262_144) is captured into `recycled_elems` on fast-path sweep.
+    let mid_elems: Vec<Val> = Vec.with_capacity<Val>(256)
+    mid_elems.push(Val.int32(9))
+    let arr_mid = h.alloc_array(move mid_elems)
+    assert h.objects[arr_mid.to_u64()].elements.cap() >= 256
+
+    // Reallocating a >4-slot Plain object reuses pooled `free_slot_vecs` with ZERO stale slots!
+    let p_ov2 = h.alloc_plain_with_cap(6)
+    assert h.objects[p_ov2.to_u64()].overflow_slots.len() == 0
+    assert h.objects[p_ov2.to_u64()].overflow_slots.cap() >= 6
+    assert h.free_slot_vecs.len() == slots_pool_before
+
+    // Promote args2, arr2, p_ov2 to OLD (sweeping arr_mid into `recycled_elems`), then sweep via Major GC.
+    h.gc_collect_minor([Val.object(args2), Val.object(arr2), Val.object(p_ov2)])
+    assert !h.objects[arr_mid.to_u64()].alive
+    assert h.recycled_elems.cap() >= 256
+    assert h.obj_gen[args2.to_u64()] == OBJ_GEN_OLD
+    assert h.obj_gen[arr2.to_u64()] == OBJ_GEN_OLD
+    assert h.obj_gen[p_ov2.to_u64()] == OBJ_GEN_OLD
+    h.gc_collect([])
+    assert h.live_object_count() == base_live
+    for oid in [args2, arr2, p_ov2] {
+        let u = oid.to_u64()
+        assert !h.objects[u].alive
+        assert h.obj_gen[u] == OBJ_GEN_YOUNG
+        assert !h.obj_remembered[u]
+        assert h.obj_hot[u].shape_id == aorta.jit_ffi.OBJ_HOT_STALE_SHAPE
+        assert h.obj_hot[u].kind_flags == aorta.jit_ffi.JIT_OBJ_KIND_STALE
+    }
+}
+
+test "round5 pr4: dict_ic_watched prototype sweep bumps dict_epoch and resets full ObjHot" {
+    let h = Heap.new()
+    let proto_oid = h.alloc_plain()
+    let child_oid = h.alloc_obj(proto_oid, .Plain)
+    let pu = proto_oid.to_u64()
+    assert h.objects[pu].dict_ic_watched
+
+    h.ensure_obj_hot_len(h.objects.len())
+    h.objects[pu].hot_valid = true
+    h.obj_hot[pu].shape_id = 42
+    h.obj_hot[pu].proto = h.object_proto
+    h.obj_hot[pu].kind_flags = aorta.jit_ffi.JIT_OBJ_KIND_PLAIN | aorta.jit_ffi.OBJ_HOT_FLAG_ALIVE
+    h.obj_hot[pu].slots_len = 5
+    h.obj_hot[pu].slots_ptr = 0x1234_5678
+
+    let dict_epoch_before: u32 = h.dict_epoch
+    let proto_epoch_before: u32 = h.proto_shape_epoch
+    h.swept_proto_watched = false
+
+    // Sweep both dead child and watched prototype via minor GC.
+    let _ = child_oid
+    h.gc_collect_minor([])
+    assert !h.objects[pu].alive
+    assert h.swept_proto_watched
+    assert h.proto_shape_epoch != proto_epoch_before
+    assert h.dict_epoch != dict_epoch_before
+    assert h.obj_hot[pu].shape_id == aorta.jit_ffi.OBJ_HOT_STALE_SHAPE
+    assert h.obj_hot[pu].proto == aorta.jit_ffi.OBJ_HOT_STALE_PROTO
+    assert h.obj_hot[pu].kind_flags == aorta.jit_ffi.JIT_OBJ_KIND_STALE
+    assert h.obj_hot[pu].slots_len == 0
+    assert h.obj_hot[pu].slots_ptr == 0
+}
+
+test "round5 pr4: refill_nursery_oids maintains power-of-2 arena capacities without overshoot" {
+    let h = Heap.new()
+    let dst: Vec<u32> = []
+    // Perform multiple non-power-of-2 refills and verify all 6 arena Vecs stay power-of-2 aligned.
+    for step in [300u64, 1500u64, 3000u64, 5000u64] {
+        let got: u64 = h.refill_nursery_oids(mut dst, 0, step)
+        assert got == step
+        let ocap: u64 = h.objects.cap()
+        assert ocap >= h.objects.len()
+        // Power-of-2 check: ocap & (ocap - 1) == 0.
+        assert (ocap & (ocap - 1)) == 0
+        assert h.inline_slot_pool.cap() == ocap
+        assert h.obj_gen.cap() == ocap
+        assert h.obj_remembered.cap() == ocap
+        assert h.obj_alloc_site.cap() == ocap
+        assert h.obj_hot.cap() == ocap
+        assert h.obj_hot.len() == h.objects.len()
+        // Leave OIDs unreturned on the first 3 steps to force sustained arena growth.
+        if step == 5000 {
+            h.return_nursery_oids(dst.view_of(), got)
+        }
+    }
+    assert h.free_objects.len() >= 5000
+}
+
+test "round5 pr4: adaptive minor_gc_threshold on high-mortality churn and survivor promotion" {
+    let h = Heap.new()
+    // Pre-commit a 256K OID arena capacity so adaptive threshold has headroom without extra doubling.
+    let pre_dst: Vec<u32> = []
+    let pre_n: u64 = h.refill_nursery_oids(mut pre_dst, 0, 140_000)
+    h.return_nursery_oids(pre_dst.view_of(), pre_n)
+    assert h.objects.cap() == 262_144
+
+    // 1. Startup high-mortality minor GC ramps immediately from 16K to 49K.
+    for _ in 0..17_000 {
+        let _ = h.alloc_plain()
+    }
+    h.gc_collect_minor([])
+    assert h.minor_gc_threshold == DEFAULT_MINOR_GC_THRESHOLD
+
+    // 2. Sustained high-mortality churn grows minor_gc_threshold adaptively up toward 128K
+    //    within committed `objects.cap()` headroom (no extra arena doubling!).
+    let cap_before: u64 = h.objects.cap()
+    for _ in 0..4 {
+        for _ in 0..17_000 {
+            let _ = h.alloc_plain()
+        }
+        h.gc_collect_minor([])
+    }
+    assert h.minor_gc_threshold > DEFAULT_MINOR_GC_THRESHOLD
+    assert h.minor_gc_threshold <= MAX_ADAPTIVE_MINOR_GC_THRESHOLD
+    assert h.objects.cap() == cap_before
+
+    // 3. High-survival batch (>= 25% promoted) steps minor_gc_threshold back down cleanly
+    //    while promoting survivors to OLD and keeping major GC consistent.
+    let peak_thresh: u64 = h.minor_gc_threshold
+    let survivors: Vec<Val> = []
+    for _ in 0..17_000 {
+        let o = h.alloc_plain()
+        survivors.push(Val.object(o))
+    }
+    h.gc_collect_minor(survivors.view_of())
+    assert h.minor_gc_threshold < peak_thresh
+    assert h.minor_gc_threshold >= DEFAULT_MINOR_GC_THRESHOLD
+    assert h.obj_gen[survivors[0].as_id().to_u64()] == OBJ_GEN_OLD
+    assert h.obj_gen[survivors[16_999].as_id().to_u64()] == OBJ_GEN_OLD
+
+    // Major GC retains all survivors and sweeps cleanly when roots are dropped.
+    h.gc_collect(survivors.view_of())
+    assert h.live_object_count() >= 17_000
+    h.gc_collect([])
+    assert h.live_object_count() < 1000
+}
