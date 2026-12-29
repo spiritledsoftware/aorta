@@ -1720,7 +1720,10 @@ static uint64_t aorta_jit_call_native_fast(
         if (oh->shape_id != 0U || (kf & 0x3FFU) != 0x301U || oh->proto != ctx->array_proto_oid) return AORTA_VAL_HOLE;
         uint32_t len = oh->array_len;
         if (len != oh->elems_len) return AORTA_VAL_HOLE;
-        if (argc == 0U) return AORTA_TAG_INT32 | (uint64_t)len;
+        if (argc == 0U) {
+            if (len > 0x7FFFFFFFU) return AORTA_VAL_HOLE;
+            return AORTA_TAG_INT32 | (uint64_t)len;
+        }
         uint64_t new_len = (uint64_t)len + (uint64_t)argc;
         if (new_len > (uint64_t)oh->elems_cap || new_len > 0x7FFFFFFFULL || oh->elems_ptr == 0) return AORTA_VAL_HOLE;
         if ((kf & 0x400U) == 0U) {
@@ -1778,7 +1781,10 @@ static uint64_t aorta_jit_call_native_fast(
         if (oh->shape_id != 0U || (kf & 0x3FFU) != 0x301U || oh->proto != ctx->array_proto_oid) return AORTA_VAL_HOLE;
         uint32_t len = oh->array_len;
         if (len != oh->elems_len) return AORTA_VAL_HOLE;
-        if (argc == 0U) return AORTA_TAG_INT32 | (uint64_t)len;
+        if (argc == 0U) {
+            if (len > 0x7FFFFFFFU) return AORTA_VAL_HOLE;
+            return AORTA_TAG_INT32 | (uint64_t)len;
+        }
         uint64_t new_len = (uint64_t)len + (uint64_t)argc;
         if (new_len > (uint64_t)oh->elems_cap || new_len > 0x7FFFFFFFULL || oh->elems_ptr == 0) return AORTA_VAL_HOLE;
         if ((kf & 0x400U) == 0U) {
@@ -1836,7 +1842,7 @@ static uint64_t aorta_jit_call_native_fast(
         uint32_t oid = (uint32_t)this_val;
         if ((uint64_t)oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
         const AortaObjHotC *oh = &((const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid];
-        if ((oh->kind_flags & 0xFFU) != AORTA_JIT_OBJ_KIND_MAP) return AORTA_VAL_HOLE;
+        if ((oh->kind_flags & 0x2FFU) != (0x200U | AORTA_JIT_OBJ_KIND_MAP) || oh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
         return AORTA_TAG_INT32 | (uint64_t)oh->array_len;
     }
     case 342: // Map/WeakMap.prototype.get
@@ -1846,6 +1852,7 @@ static uint64_t aorta_jit_call_native_fast(
         if ((uint64_t)oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
         const AortaObjHotC *oh = &((const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid];
         uint32_t kind = oh->kind_flags & 0xFFU;
+        if ((oh->kind_flags & 0x200U) == 0U || oh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
         if (kind != AORTA_JIT_OBJ_KIND_MAP && kind != AORTA_JIT_OBJ_KIND_WEAKMAP) return AORTA_VAL_HOLE;
         uint64_t raw_k = (argc >= 1U) ? args[0] : AORTA_VAL_UNDEFINED;
         if (kind == AORTA_JIT_OBJ_KIND_WEAKMAP && ((int64_t)raw_k >> 48) != -4) return AORTA_VAL_HOLE;
@@ -1882,6 +1889,7 @@ static uint64_t aorta_jit_call_native_fast(
         AortaObjHotC *oh = &((AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid];
         uint32_t kf = oh->kind_flags;
         uint32_t kind = kf & 0xFFU;
+        if ((kf & 0x200U) == 0U || oh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
         if (kind != AORTA_JIT_OBJ_KIND_MAP && kind != AORTA_JIT_OBJ_KIND_WEAKMAP) return AORTA_VAL_HOLE;
         uint32_t mask = oh->elems_len;
         if (mask == 0xFFFFFFFFU || oh->elems_ptr == 0 || oh->pad1 == 0) return AORTA_VAL_HOLE;
@@ -1940,7 +1948,7 @@ static uint64_t aorta_jit_call_native_fast(
         uint32_t oid = (uint32_t)this_val;
         if ((uint64_t)oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
         const AortaObjHotC *oh = &((const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid];
-        if ((oh->kind_flags & 0xFFU) != AORTA_JIT_OBJ_KIND_SET) return AORTA_VAL_HOLE;
+        if ((oh->kind_flags & 0x2FFU) != (0x200U | AORTA_JIT_OBJ_KIND_SET) || oh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
         return AORTA_TAG_INT32 | (uint64_t)oh->array_len;
     }
     case 354: { // Set/WeakSet.prototype.has
@@ -1949,6 +1957,7 @@ static uint64_t aorta_jit_call_native_fast(
         if ((uint64_t)oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
         const AortaObjHotC *oh = &((const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid];
         uint32_t kind = oh->kind_flags & 0xFFU;
+        if ((oh->kind_flags & 0x200U) == 0U || oh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
         if (kind != AORTA_JIT_OBJ_KIND_SET && kind != AORTA_JIT_OBJ_KIND_WEAKSET) return AORTA_VAL_HOLE;
         uint64_t raw_v = (argc >= 1U) ? args[0] : AORTA_VAL_UNDEFINED;
         if (kind == AORTA_JIT_OBJ_KIND_WEAKSET && ((int64_t)raw_v >> 48) != -4) return AORTA_VAL_HOLE;
@@ -1979,6 +1988,7 @@ static uint64_t aorta_jit_call_native_fast(
         AortaObjHotC *oh = &((AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[oid];
         uint32_t kf = oh->kind_flags;
         uint32_t kind = kf & 0xFFU;
+        if ((kf & 0x200U) == 0U || oh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
         if (kind != AORTA_JIT_OBJ_KIND_SET && kind != AORTA_JIT_OBJ_KIND_WEAKSET) return AORTA_VAL_HOLE;
         uint32_t mask = oh->elems_len;
         if (mask == 0xFFFFFFFFU || oh->elems_ptr == 0 || oh->pad1 == 0) return AORTA_VAL_HOLE;
@@ -2072,8 +2082,11 @@ static uint64_t aorta_jit_call_native_fast(
         if ((uint64_t)it_oid >= ctx->obj_hot_len || ctx->obj_hot_ptr == 0) return AORTA_VAL_HOLE;
         const AortaObjHotC *objs = (const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr;
         const AortaObjHotC *it_oh = &objs[it_oid];
-        if ((it_oh->kind_flags & 0xFFU) != AORTA_JIT_OBJ_KIND_WEAKMAP || it_oh->pad0_hi != 4U || it_oh->pad1 == 0) return AORTA_VAL_HOLE;
+        if ((it_oh->kind_flags & 0x2FFU) != (0x200U | AORTA_JIT_OBJ_KIND_WEAKMAP)
+            || it_oh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE
+            || it_oh->pad0_hi != 4U || it_oh->pad1 == 0) return AORTA_VAL_HOLE;
         AortaMapEntryC *entries = (AortaMapEntryC *)(uintptr_t)it_oh->pad1;
+        if (entries[0].key != (AORTA_TAG_INT32 | (uint64_t)(uint32_t)-1040)) return AORTA_VAL_HOLE;
         uint64_t fast_meta = entries[3].value;
         if (((int64_t)fast_meta >> 48) != -7) return AORTA_VAL_HOLE;
         uint32_t packed = (uint32_t)fast_meta;
@@ -2085,20 +2098,24 @@ static uint64_t aorta_jit_call_native_fast(
         if ((uint64_t)cur_oid >= ctx->obj_hot_len) return AORTA_VAL_HOLE;
         const AortaObjHotC *cur_oh = &objs[cur_oid];
         uint32_t expected_shape = (packed & 0xFFFFU) - 1U;
-        if ((cur_oh->kind_flags & 0xFFU) != 0U || cur_oh->shape_id != expected_shape) return AORTA_VAL_HOLE;
+        if ((cur_oh->kind_flags & 0x2FFU) != 0x200U || cur_oh->shape_id != expected_shape) return AORTA_VAL_HOLE;
         uint32_t cur_proto = cur_oh->proto;
         if (cur_proto != AORTA_NO_OBJ) {
             uint32_t op_oid = ctx->object_proto_oid;
             if (cur_proto != op_oid || (uint64_t)op_oid >= ctx->obj_hot_len) return AORTA_VAL_HOLE;
             const AortaObjHotC *op_oh = &objs[op_oid];
-            if (op_oh->shape_id != (packed >> 16) || op_oh->proto != AORTA_NO_OBJ) return AORTA_VAL_HOLE;
+            if ((op_oh->kind_flags & 0x200U) == 0U
+                || op_oh->shape_id != (packed >> 16)
+                || op_oh->proto != AORTA_NO_OBJ
+                || op_oh->elems_len != 0U
+                || (ctx->arr_elem_clean & 1U) == 0U) return AORTA_VAL_HOLE;
         }
         uint64_t keys_val = entries[1].value;
         if (((int64_t)keys_val >> 48) != -4) return AORTA_VAL_HOLE;
         uint32_t keys_oid = (uint32_t)keys_val;
         if ((uint64_t)keys_oid >= ctx->obj_hot_len) return AORTA_VAL_HOLE;
         const AortaObjHotC *keys_oh = &objs[keys_oid];
-        if ((keys_oh->kind_flags & 0xFFU) != 1U) return AORTA_VAL_HOLE;
+        if ((keys_oh->kind_flags & 0x2FFU) != 0x201U || keys_oh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE) return AORTA_VAL_HOLE;
         uint64_t idx_val = entries[2].key;
         if (((int64_t)idx_val >> 48) != -7) return AORTA_VAL_HOLE;
         int32_t idx_i = (int32_t)(uint32_t)idx_val;
