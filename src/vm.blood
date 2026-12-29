@@ -596,6 +596,7 @@ pub struct Vm {
     pub jit_all_tpls: Vec<aorta.jit_ffi.JitObjLitTpl>
     pub jit_fn_tpl_base: Vec<u32>
     pub jit_fn_meta: Vec<aorta.jit_ffi.JitFnMeta>
+    pub jit_fn_park_hint: Vec<u8>
     pub jit_stat_bl_ns: u64
     pub jit_stat_comp_ns: u64
     pub jit_stat_call_exits: u64
@@ -895,6 +896,7 @@ priv fn Vm.empty_shell() -> Vm {
         jit_all_tpls: []
         jit_fn_tpl_base: []
         jit_fn_meta: []
+        jit_fn_park_hint: []
         jit_stat_bl_ns: 0
         jit_stat_comp_ns: 0
         jit_stat_call_exits: 0
@@ -1210,6 +1212,7 @@ pub fn Vm.new() -> Vm {
         jit_all_tpls: []
         jit_fn_tpl_base: []
         jit_fn_meta: []
+        jit_fn_park_hint: []
         jit_stat_bl_ns: 0
         jit_stat_comp_ns: 0
         jit_stat_call_exits: 0
@@ -1662,21 +1665,12 @@ priv fn vm_clz32_u32(v: u32) -> i32 {
 }
 
 @inline
-priv fn vm_fn_is_bl_throttled(f: BytecodeFunc) -> bool {
-    // 1. Async/generator functions that actually await/yield unwind out of JIT on every resume.
-    if (f.is_async || f.is_generator) && f.bl_yield_score >= 8 {
-        return true
-    }
-    // 2. Extreme OP_DEFINE_PROP dominated glue functions (e.g. WebAPI/Hono descriptor setup)
-    //    where fn_slow_op bridge overhead exceeds interpreter dispatch. Never throttles OP_NEW!
-    f.bl_yield_score >= 64 && f.bl_yield_score > f.bl_clean_work * 4
+priv fn vm_fn_is_bl_throttled(_f: BytecodeFunc) -> bool {
+    false
 }
 
 @inline
 priv fn vm_fn_worth_interp_jit_entry(f: BytecodeFunc) -> bool {
-    if (f.is_async || f.is_generator) && f.bl_yield_score >= 8 {
-        return false
-    }
     f.backedge_count >= 8
         || f.code.len() >= 16
         || f.has_call_op == 2
@@ -5576,6 +5570,9 @@ priv fn vm_baseline_exec_yielded_op(
                         if !vm.funcs[tfu].is_async && !vm_needs_lazy_call(vm, tfu, cid) && vm_should_dispatch_jit_fn(vm, tfu) {
                             if vm_try_jit_call_regs(mut vm, tfidx, coid, arg_base, argc) is .Some(jres) {
                                 vm.regs[base + a.to_u64()] = jres
+                                if vm.funcs[tfu].call_count >= 1 && (tfu >= vm.jit_baseline_fns.len() || vm.jit_baseline_fns[tfu].is_none()) {
+                                    let _ = vm_ensure_baseline_fn(mut vm, tfu, true)
+                                }
                                 return true
                             }
                         }
@@ -10057,17 +10054,9 @@ priv fn vm_jit_slow_op_dispatch(
 
     // General slow-op handler (`SLOW_OP_TAG_OP = 0`): execute in-frame without leaving JIT!
     vm.jit_slow_op_calls += 1
-    let yop_u8: u8 = vm.funcs[func_idx].code[yield_pc.to_u64()].op()
-    if vm.funcs[func_idx].bl_yield_score < 0x1000_0000u32 {
-        if yop_u8 == OP_AWAIT || yop_u8 == OP_YIELD {
-            vm.funcs[func_idx].bl_yield_score += 8
-        } else if yop_u8 == OP_DEFINE_PROP {
-            vm.funcs[func_idx].bl_yield_score += 2
-        }
-    }
     if vm.trace_jit_stats {
         vm.jit_bl_yields += 1
-        let yop_u: u64 = yop_u8.to_u64()
+        let yop_u: u64 = vm.funcs[func_idx].code[yield_pc.to_u64()].op().to_u64()
         if yop_u < vm.jit_bl_yield_ops.len() {
             vm.jit_bl_yield_ops[yop_u] += 1
         }
@@ -10080,20 +10069,10 @@ priv fn vm_jit_slow_op_dispatch(
             if vm.heap.gc_pending || vm.heap.strings.gc_pending {
                 vm_maybe_gc(mut vm)
             }
-            if cur_nsp == 0 && vm_fn_is_bl_throttled(vm.funcs[func_idx]) {
-                vm_refresh_fn_jit_disp(mut vm, func_idx)
-                vm.jit_slow_op_exit_kind = SLOW_EXIT_FALLBACK_YIELD
-                vm.jit_slow_op_yield_pc = next_pc
-                let _ = vm_slow_op_finish_ctx_ptr(mut vm, ctx_ptr, act_base, top_fidx, 0, 0)
-                return aorta.jit_ffi.SLOW_OP_RET_UNWIND
-            }
             let is_jmp: bool = next_pc != yield_pc + 1
             vm_slow_op_resume_at_ptr(mut vm, ctx_ptr, snap, func_idx, act_base, top_fidx, next_pc, 0, is_jmp)
         }
         .Ok(.None) => {
-            if yop_u8 == OP_AWAIT || yop_u8 == OP_YIELD {
-                vm_refresh_fn_jit_disp(mut vm, func_idx)
-            }
             vm.jit_slow_op_exit_kind = SLOW_EXIT_FALLBACK_YIELD
             vm.jit_slow_op_yield_pc = yield_pc
             let _ = vm_slow_op_finish_ctx_ptr(mut vm, ctx_ptr, act_base, top_fidx, 0, 0)
@@ -10142,6 +10121,16 @@ priv fn vm_run_baseline_frames(
     entry_frame_depth: u64,
     entry_osr_be_pc: u32,
 ) -> Option<Val> needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
+    vm_run_baseline_frames_ex(mut vm, entry_frame_depth, entry_osr_be_pc, false)?
+}
+
+@overflow(wrap)
+priv fn vm_run_baseline_frames_ex(
+    mut vm: Vm,
+    entry_frame_depth: u64,
+    entry_osr_be_pc: u32,
+    allow_no_park: bool,
+) -> Option<Val> needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
     if aorta.jit_ffi.jit_stack_low_headroom() {
         let err = vm.throw_error(vm.heap.range_error_proto, "RangeError", "Maximum call stack size exceeded")
         if !vm_unwind_exception(mut vm, err.value, entry_frame_depth) {
@@ -10150,7 +10139,7 @@ priv fn vm_run_baseline_frames(
         return .None
     }
     vm.jit_bl_active_depth += 1
-    let res = try vm_run_baseline_frames_inner(mut vm, entry_frame_depth, entry_osr_be_pc)
+    let res = try vm_run_baseline_frames_inner(mut vm, entry_frame_depth, entry_osr_be_pc, allow_no_park)
     vm.jit_bl_active_depth -= 1
     if vm.jit_bl_active_depth == 0 {
         vm.jit_shadow_sp = 0
@@ -10170,6 +10159,7 @@ priv fn vm_run_baseline_frames_inner(
     mut vm: Vm,
     entry_frame_depth: u64,
     entry_osr_be_pc: u32,
+    allow_no_park: bool,
 ) -> Option<Val> needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
     let _ = entry_osr_be_pc
     if !vm.jit_enabled || vm.step_limit > 0 || vm.node.process_deadline_ns != 0 {
@@ -10276,6 +10266,7 @@ priv fn vm_run_baseline_frames_inner(
     let cached_has_call_op: bool = false
     let cached_zero_cost_try: bool = false
     let cur_be_budget: u32 = 64
+    let bl_loop_iters: u32 = 0
     let shadow_sp: u64 = 0
     let shadow_pc: u32 = 0
 
@@ -10354,7 +10345,7 @@ priv fn vm_run_baseline_frames_inner(
                 continue
             }
         }
-        if func_idx >= vm.jit_baseline_fns.len() || vm.jit_bl_entry_trampoline == 0 || (shadow_sp == 0 && vm_fn_is_bl_throttled(vm.funcs[func_idx])) {
+        if func_idx >= vm.jit_baseline_fns.len() || vm.jit_bl_entry_trampoline == 0 {
             if shadow_sp > 0 {
                 let _ = vm_materialize_shadow_frames(mut vm, cur_fidx, shadow_sp, shadow_pc)
                 shadow_sp = 0
@@ -10455,7 +10446,43 @@ priv fn vm_run_baseline_frames_inner(
         vm.jit_baseline_ctx[0].ret_val = VAL_UNDEFINED
         vm.jit_slow_op_exit_kind = SLOW_EXIT_NONE
 
-        let status: u64 = vm_call_baseline_parked(mut vm, vm.jit_bl_entry_trampoline, mut ctx_vec)
+        // Adaptive per-function zero-copy fast lane (`jit_fn_park_hint`):
+        //   0 = unknown (probe #1, parked with fn_slow_op ON)
+        //   1 = seen low-yield once (probe #2, parked) -> 2 (NO_PARK)
+        //   2 = NO_PARK: zero-memmove fast lane (<= 20 slow-ops/entry, native_sp == 0;
+        //       eliminates 6x 15.6 KB `Vm` memmove on Array HOF callbacks & short wrappers)
+        //   255 = FORCE_PARK: high-yield or deep-call functions (tsc, prettier, zod, acorn)
+        if func_idx >= vm.jit_fn_park_hint.len() {
+            while vm.jit_fn_park_hint.len() <= func_idx {
+                vm.jit_fn_park_hint.push(0)
+            }
+        }
+        let park_hint: u8 = vm.jit_fn_park_hint[func_idx]
+        let can_skip_park: bool = allow_no_park
+            && park_hint == 2
+            && bl_loop_iters < 21
+            && shadow_sp == 0
+        if allow_no_park && park_hint == 2 && bl_loop_iters >= 21 {
+            vm.jit_fn_park_hint[func_idx] = 255
+        }
+        let status: u64 = if can_skip_park {
+            ctx_vec[0].fn_slow_op = 0
+            aorta.jit_ffi.JitMem.call_baseline(vm.jit_bl_entry_trampoline, mut ctx_vec)
+        } else {
+            let slow_before: u64 = vm.jit_slow_op_calls
+            ctx_vec[0].fn_slow_op = vm.jit_baseline_ctx[0].fn_slow_op
+            let st: u64 = vm_call_baseline_parked(mut vm, vm.jit_bl_entry_trampoline, mut ctx_vec)
+            if allow_no_park && park_hint < 2 && bl_loop_iters == 0 {
+                let slow_delta: u64 = vm.jit_slow_op_calls - slow_before
+                if vm.funcs[func_idx].backedge_count < 8 && ctx_vec[0].native_sp == 0 && slow_delta <= 20 {
+                    vm.jit_fn_park_hint[func_idx] = park_hint + 1
+                } else {
+                    vm.jit_fn_park_hint[func_idx] = 255
+                }
+            }
+            st
+        }
+        bl_loop_iters += 1
 
         // Restore live nursery OID ownership back to `vm.jit_baseline_ctx[0]` (zero 704-byte copy!).
         vm.jit_baseline_ctx[0].nursery_free_len = ctx_vec[0].nursery_free_len
@@ -10528,10 +10555,6 @@ priv fn vm_run_baseline_frames_inner(
                 shadow_sp = 0
                 last_frame_key = 0xFFFF_FFFF_FFFF_FFFF
                 ctx_synced_key = 0xFFFF_FFFF_FFFF_FFFF
-            }
-            if vm_fn_is_bl_throttled(vm.funcs[func_idx]) {
-                vm.frames[cur_fidx].pc = slow_ypc
-                return .None
             }
             let handled_fb: bool = vm_baseline_exec_yielded_op(
                 mut vm, cur_fidx, func_idx, vm.frames[cur_fidx].base_reg, slow_ypc, entry_frame_depth
@@ -10696,13 +10719,6 @@ priv fn vm_run_baseline_frames_inner(
         let ypc: u32 = ctx_vec[0].yield_pc
         let yins_top: Instr = vm.funcs[func_idx].code[ypc.to_u64()]
         let yop_top: u8 = yins_top.op()
-        if vm.funcs[func_idx].bl_yield_score < 0x1000_0000u32 {
-            if yop_top == OP_AWAIT || yop_top == OP_YIELD {
-                vm.funcs[func_idx].bl_yield_score += 8
-            } else if yop_top == OP_DEFINE_PROP {
-                vm.funcs[func_idx].bl_yield_score += 2
-            }
-        }
         if vm.trace_jit_stats {
             vm.jit_bl_yields += 1
             let yop_u: u64 = yop_top.to_u64()
@@ -29202,7 +29218,7 @@ pub fn Vm.call_val_jit(mut vm: Vm, callee: Val, this_val: Val, args: [Val]) -> V
                     let entry_depth = vm.frames.len()
                     vm_push_js_frame(mut vm, fidx, oid, cur_this, Val.undefined(), eff_args, false, 0)?
                     vm.jit_reentry_depth += 1
-                    let br = try vm_run_baseline_frames(mut vm, entry_depth, 0xFFFF_FFFF)
+                    let br = try vm_run_baseline_frames_ex(mut vm, entry_depth, 0xFFFF_FFFF, true)
                     match br {
                         .Ok(.Some(v)) => {
                             vm.jit_reentry_depth -= 1
