@@ -2752,3 +2752,149 @@ test "jit_opt_r5_pr6_megamorphic_mega_cache_probe" {
         assert saw_mega && saw_len
     }
 }
+
+test "jit_opt_r5_pr6_review_regressions" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        // 1. OP_GET_GLOBAL inside inlined method sharing a `this`-property name + global getter/delete + global let TDZ ReferenceError
+        let src_glob: str = "
+            globalThis.sharedName = 10;
+            const holder = {
+                sharedName: 999,
+                undeclProp: 777,
+                readShared(x) { return (sharedName + x) | 0; },
+                readUndecl(flag) { return flag ? undeclProp : this.undeclProp; },
+            };
+            function callShared(h, x) { return h.readShared(x); }
+            function callUndecl(h, flag) { return h.readUndecl(flag); }
+
+            let acc = 0;
+            for (let i = 0; i < 800; i++) {
+                acc = (acc + callShared(holder, i & 7)) | 0;
+                acc = (acc + callUndecl(holder, false)) | 0;
+            }
+            // Undeclared global sharing `this.undeclProp` name MUST throw ReferenceError (never read `this.undeclProp`!)
+            let refErr = 'none';
+            try { callUndecl(holder, true); } catch (e) { refErr = e.name; }
+
+            // Redefine global with accessor getter -> must invalidate epoch and invoke getter
+            let getterHits = 0;
+            Object.defineProperty(globalThis, 'sharedName', {
+                configurable: true,
+                get() { getterHits++; return 500; },
+            });
+            const afterGetter = callShared(holder, 5);
+            delete globalThis.sharedName;
+            let delErr = 'none';
+            try { callShared(holder, 1); } catch (e) { delErr = e.name; }
+
+            // Global lexical TDZ ReferenceError
+            function readTdz(flag) { return flag ? tdzLet : 1; }
+            function callTdz(flag) { return readTdz(flag); }
+            let tdzSum = 0;
+            for (let i = 0; i < 800; i++) tdzSum = (tdzSum + callTdz(false)) | 0;
+            let tdzErr = 'none';
+            try { callTdz(true); } catch (e) { tdzErr = e.name; }
+            let tdzLet = 42;
+            const afterInit = callTdz(true);
+
+            [acc, refErr, afterGetter, getterHits, delErr, tdzSum, tdzErr, afterInit].join('|');
+        "
+        assert opt_eval(src_glob) == opt_eval_no_jit(src_glob)
+        assert opt_eval(src_glob).ends_with("|ReferenceError|505|1|ReferenceError|800|ReferenceError|42")
+
+        // 2. Explicit Rule 2 flush-elision test: local assigned before any snapshot, preserved across 2 sequential calls + post-call deopt & GC
+        {
+            let vm = Vm.new()
+            let src_r2: str = "
+                function allocSink(v) {
+                    const tmp = { a: v, b: v + 1, c: [v, v + 2] };
+                    return (tmp.a + tmp.b + tmp.c[1]) | 0;
+                }
+                function rule2Seq(x, y, triggerDeopt) {
+                    // `k` is a single-valued non-entry local assigned before any call; flushed at c1, elided at c2 & post-call deopt!
+                    const k = (x * 3 + y) | 0;
+                    const c1 = allocSink(x);
+                    const c2 = allocSink(y);
+                    const z = triggerDeopt ? (k + 2147483647) : (k + c1 + c2);
+                    return z + k;
+                }
+                let s = 0;
+                for (let i = 0; i < 700; i++) {
+                    s = (s + rule2Seq(i & 15, (i + 3) & 15, false)) | 0;
+                }
+                const deoptVal = rule2Seq(5, 2, true);
+                String(s) + '|' + String(deoptVal);
+            "
+            let res = try vm.eval_script_jit(src_r2)
+            let got: str = match res {
+                .Ok(v) => {
+                    let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+                    vm.heap.strings.to_utf8(sid)
+                }
+                .Err(e) => "THROW:${vm.format_error(e.value)}"
+            }
+            assert got == opt_eval_no_jit(src_r2)
+            let saw_r2: bool = false
+            for fi in 0..vm.funcs.len() {
+                if vm.heap.strings.to_utf8(vm.funcs[fi].name) == "rule2Seq" {
+                    assert fi < vm.jit_opt_fns.len() && vm.jit_opt_fns[fi].is_some()
+                    let snap: aorta.jit.WarpSnapshot = aorta.jit.WarpSnapshot {
+                        func_idx: fi.to_u32()
+                        code_fb: []
+                        pics: []
+                        call_ics: []
+                        callee_snaps: []
+                        global_wp_epoch: 0
+                        global_obj_shape: 0
+                        dict_epoch: 0
+                        proto_shape_epoch: 0
+                        string_proto_oid: NO_OBJ
+                        object_proto_oid: NO_OBJ
+                        array_proto_oid: NO_OBJ
+                        arr_elem_clean: true
+                        deopt_attempt: 0
+                    }
+                    if aorta.jit.opt_build_ir(vm.funcs.view_of(), vm.funcs[fi], snap) is .Some(g) {
+                        assert g.flush_elided_count >= 2
+                        saw_r2 = true
+                    }
+                }
+            }
+            assert saw_r2
+        }
+
+        // 3. Unmasked OP_MOD (-0 & INT32_MIN % -1), typeof on Proxy/symbol/bigint, and megamorphic null/undefined TypeError
+        let src_edges: str = "
+            function rawMod(a, b) { return a % b; }
+            function kindOf(v) { return typeof v; }
+            function getPropMega(o) { return o.x; }
+            function callMod(a, b) { return rawMod(a, b); }
+            function callKind(v) { return kindOf(v); }
+            function callProp(o) { return getPropMega(o); }
+
+            const shapes = [
+                { x: 1 }, { a: 0, x: 2 }, { a: 0, b: 0, x: 3 },
+                { a: 0, b: 0, c: 0, x: 4 }, { a: 0, b: 0, c: 0, d: 0, x: 5 },
+                { a: 0, b: 0, c: 0, d: 0, e: 0, x: 6 },
+            ];
+            let acc = 0;
+            for (let i = 0; i < 800; i++) {
+                acc = (acc + callMod(i + 1, 5) + callProp(shapes[i % 6])) | 0;
+                if (callKind(shapes[i % 6]) === 'object') acc = (acc + 1) | 0;
+            }
+            const negZeroMod = Object.is(callMod(-4, 2), -0);
+            const minIntMod = Object.is(callMod(-2147483648, -1), -0);
+            const tPxObj = callKind(new Proxy({}, {}));
+            const tPxFn = callKind(new Proxy(function() {}, {}));
+            const tSym = callKind(Symbol('s'));
+            const tBig = callKind(123n);
+            let nullErr = 'none';
+            try { callProp(null); } catch (e) { nullErr = e.name; }
+            let undefErr = 'none';
+            try { callProp(undefined); } catch (e) { undefErr = e.name; }
+            [acc, negZeroMod, minIntMod, tPxObj, tPxFn, tSym, tBig, nullErr, undefErr].join('|');
+        "
+        assert opt_eval(src_edges) == opt_eval_no_jit(src_edges)
+        assert opt_eval(src_edges).ends_with("|true|true|object|function|symbol|bigint|TypeError|TypeError")
+    }
+}
