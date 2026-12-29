@@ -2803,14 +2803,14 @@ static uint64_t aorta_jit_call_native_fast(
         }
         uint64_t slen = (uint64_t)sh->utf16_len;
         if (slen > 0ULL && sh->bytes_ptr == 0ULL) return AORTA_VAL_HOLE;
+        // ES2024 RegExpBuiltinExec always performs ToLength(Get(R, "lastIndex")) even when non-global/non-sticky.
+        if (roh->slots_len < 1U || roh->slots_ptr == 0ULL) return AORTA_VAL_HOLE;
+        uint64_t *li_slot_ptr = (uint64_t *)(uintptr_t)roh->slots_ptr;
+        uint64_t li_val = li_slot_ptr[0];
+        if (((int64_t)li_val >> 48) != -7) return AORTA_VAL_HOLE;
         int g_or_y = ((rflags & 3U) != 0U);
         uint64_t start = 0ULL;
-        uint64_t *li_slot_ptr = NULL;
         if (g_or_y) {
-            if (roh->slots_len < 1U || roh->slots_ptr == 0ULL) return AORTA_VAL_HOLE;
-            li_slot_ptr = (uint64_t *)(uintptr_t)roh->slots_ptr;
-            uint64_t li_val = li_slot_ptr[0];
-            if (((int64_t)li_val >> 48) != -7) return AORTA_VAL_HOLE;
             int32_t li = (int32_t)(uint32_t)li_val;
             start = (li > 0) ? (uint64_t)li : 0ULL;
             if (start > slen) {
