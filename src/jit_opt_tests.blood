@@ -2148,3 +2148,331 @@ test "tier2 round4 pr7 load_elem_dense arguments and plain i32 zero deopts" {
         assert saw_read
     }
 }
+
+test "jit_opt_r5_is_class_ctor_o1" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        let vm = Vm.new()
+        let src: str = "
+            class Base { constructor(x) { this.x = x; } }
+            class Sub extends Base { constructor(x, y) { super(x); this.y = y; } }
+            function normalFn(a) { return a + 1; }
+            let sum = 0;
+            for (let i = 0; i < 600; i++) {
+                const b = new Base(i);
+                const s = new Sub(i, i + 1);
+                sum = (sum + b.x + s.y + normalFn(i)) | 0;
+            }
+            sum;
+        "
+        let res = try vm.eval_script_jit(src)
+        let got: str = match res {
+            .Ok(v) => {
+                let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+                vm.heap.strings.to_utf8(sid)
+            }
+            .Err(e) => "THROW:${vm.format_error(e.value)}"
+        }
+        assert got == opt_eval_no_jit(src)
+        let saw_base: bool = false
+        let saw_sub: bool = false
+        let saw_norm: bool = false
+        for fi in 0..vm.funcs.len() {
+            let nm: str = vm.heap.strings.to_utf8(vm.funcs[fi].name)
+            if nm == "Base" { assert vm.funcs[fi].is_class_ctor; saw_base = true }
+            if nm == "Sub" { assert vm.funcs[fi].is_class_ctor; saw_sub = true }
+            if nm == "normalFn" { assert !vm.funcs[fi].is_class_ctor; saw_norm = true }
+        }
+        assert saw_base && saw_sub && saw_norm
+    }
+}
+
+test "jit_opt_r5_const_remat_and_dead_param_dce" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        let vm = Vm.new()
+        let src: str = "
+            function side(x) { return (x ^ 7) | 0; }
+            function rematLoop(n, unused1, unused2, unused3, unused4) {
+                let acc = 0;
+                let fsum = 0.25;
+                for (let i = 0; i < n; i++) {
+                    const c1 = 0xd800;
+                    const c2 = 1;
+                    const f1 = 1.5;
+                    const s = side(i);
+                    acc = (acc + s + c1 + c2) | 0;
+                    fsum = fsum + f1;
+                }
+                return acc + fsum;
+            }
+            let out = 0;
+            for (let k = 0; k < 2000; k++) {
+                out = rematLoop(64, k, k + 1, k + 2, k + 3);
+            }
+            out;
+        "
+        let res = try vm.eval_script_jit(src)
+        let got: str = match res {
+            .Ok(v) => {
+                let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+                vm.heap.strings.to_utf8(sid)
+            }
+            .Err(e) => "THROW:${vm.format_error(e.value)}"
+        }
+        assert got == opt_eval_no_jit(src)
+        // Verify IR-level invariants: constants get LOC_NONE (rematerialized), unused OPT_PARAMs are DEAD!
+        let saw_remat: bool = false
+        for fi in 0..vm.funcs.len() {
+            let nm: str = vm.heap.strings.to_utf8(vm.funcs[fi].name)
+            if nm == "rematLoop" {
+                assert fi < vm.jit_opt_fns.len() && vm.jit_opt_fns[fi].is_some()
+                assert vm.jit_opt_deopt_count[fi] == 0u8
+                let snap: aorta.jit.WarpSnapshot = aorta.jit.WarpSnapshot {
+                    func_idx: fi.to_u32()
+                    code_fb: []
+                    pics: []
+                    call_ics: []
+                    callee_snaps: []
+                    global_wp_epoch: 0
+                    global_obj_shape: 0
+                    dict_epoch: 0
+                    proto_shape_epoch: 0
+                    string_proto_oid: NO_OBJ
+                    object_proto_oid: NO_OBJ
+                    array_proto_oid: NO_OBJ
+                    arr_elem_clean: true
+                    deopt_attempt: 0
+                }
+                if aorta.jit.opt_build_ir(vm.funcs.view_of(), vm.funcs[fi], snap) is .Some(g) {
+                    let gp: Vec<u8> = [4u8, 5, 6, 7, 8, 9, 10, 11]
+                    let cgp: Vec<u8> = [23u8, 24, 25, 26, 27]
+                    let fp: Vec<u8> = [2u8, 3, 4, 5]
+                    let ra = aorta.jit.opt_allocate_registers(g, gp.view_of(), cgp.view_of(), fp.view_of())
+                    let dead_params: u32 = 0
+                    for oi in 0..g.ops.len() {
+                        let op = g.ops[oi]
+                        if op.opcode == aorta.jit.OPT_CONST_I32 || op.opcode == aorta.jit.OPT_CONST_F64 || op.opcode == aorta.jit.OPT_CONST_VAL {
+                            assert ra.locs[oi].kind == aorta.jit.LOC_NONE
+                        }
+                        if op.opcode == aorta.jit.OPT_PARAM && (op.flags & aorta.jit.OPT_FLAG_DEAD) != 0 {
+                            dead_params += 1
+                        }
+                    }
+                    assert dead_params >= 4
+                }
+                saw_remat = true
+            }
+        }
+        assert saw_remat
+    }
+}
+
+test "jit_opt_r5_ool_caller_save_ic_and_gc" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        let vm = Vm.new()
+        let src: str = "
+            // Keep many live GP + FP locals across inline-fast IC ops, then trigger OOL getter + GC!
+            function heavyRegs(obj, arr, str, a, b, c, d, e, f, g, h, x, y) {
+                const v1 = (a + b) | 0;
+                const v2 = (c + d) | 0;
+                const v3 = (e + f) | 0;
+                const v4 = (g + h) | 0;
+                const v5 = (v1 + v2) | 0;
+                const v6 = (v3 + v4) | 0;
+                const f1 = x * 1.25 + y;
+                const f2 = y * 2.5 - x;
+                const p = obj.val;
+                const el = arr[0];
+                const sl = str.length;
+                obj.out = (v5 + p) | 0;
+                return ((v1 + v2 + v3 + v4 + v5 + v6 + p + el + sl) | 0) + '|' + (f1 + f2);
+            }
+            const o1 = { val: 10, out: 0 };
+            const o2 = { a: 1, val: 20, out: 0 };
+            const arr = [7, 8, 9];
+            let last = '';
+            for (let i = 0; i < 1200; i++) {
+                last = heavyRegs(i & 1 ? o1 : o2, arr, 'hello', i, i+1, i+2, i+3, i+4, i+5, i+6, i+7, 1.5, 2.5);
+            }
+            // Trigger OOL IC miss + getter that allocates heavily (triggers minor GC!)
+            const gcObj = {
+                out: 0,
+                get val() {
+                    let sink = null;
+                    for (let j = 0; j < 400; j++) { sink = { j: j, arr: [j, j + 1] }; }
+                    return sink.j;
+                }
+            };
+            const missRes = heavyRegs(gcObj, { 0: 99 }, 'world!', 1, 2, 3, 4, 5, 6, 7, 8, 3.25, 4.75);
+            last + '::' + missRes + '::' + gcObj.out;
+        "
+        let res = try vm.eval_script_jit(src)
+        let got: str = match res {
+            .Ok(v) => {
+                let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+                vm.heap.strings.to_utf8(sid)
+            }
+            .Err(e) => "THROW:${vm.format_error(e.value)}"
+        }
+        assert got == opt_eval_no_jit(src)
+        let saw_fn: bool = false
+        for fi in 0..vm.funcs.len() {
+            if vm.heap.strings.to_utf8(vm.funcs[fi].name) == "heavyRegs" {
+                assert fi < vm.jit_opt_fns.len() && vm.jit_opt_fns[fi].is_some()
+                assert vm.jit_opt_deopt_count[fi] == 0u8
+                saw_fn = true
+            }
+        }
+        assert saw_fn
+    }
+}
+
+test "jit_opt_r5_poly4_load_store_ic_and_ool_upval_wb" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        let vm = Vm.new()
+        let src: str = "
+            // 1. 4-way polymorphic load & store IC + 5th-shape OOL miss + generational WB
+            function bumpPoly(o, v) {
+                const prev = o.x;
+                o.x = v;
+                return prev;
+            }
+            const s1 = { x: { n: 1 } };
+            const s2 = { a: 1, x: { n: 2 } };
+            const s3 = { a: 1, b: 2, x: { n: 3 } };
+            const s4 = { a: 1, b: 2, c: 3, x: { n: 4 } };
+            const s5 = { a: 1, b: 2, c: 3, d: 4, x: { n: 5 } };
+            const shapes = [s1, s2, s3, s4];
+            let sum = 0;
+            for (let i = 0; i < 1600; i++) {
+                const target = shapes[i & 3];
+                const prev = bumpPoly(target, { n: (i & 63) + 1 });
+                sum = (sum + prev.n) | 0;
+            }
+            const p5 = bumpPoly(s5, { n: 777 });
+            // Trigger minor GC to verify WB kept young `{ n: ... }` objects alive in old `s1..s5`!
+            for (let g = 0; g < 600; g++) { const t = { g: g, z: [g] }; }
+            const afterGc = s1.x.n + s2.x.n + s3.x.n + s4.x.n + s5.x.n + p5.n;
+
+            // 2. OOL closed-upval WB: store young objects into closed upvalues across minor GC
+            function makeCell() {
+                let cell = { v: 0 };
+                function setCell(obj, delta) {
+                    cell = obj;
+                    return (cell.v + delta) | 0;
+                }
+                function getCell() { return cell.v; }
+                return [setCell, getCell];
+            }
+            const pair = makeCell();
+            const setCell = pair[0];
+            const getCell = pair[1];
+            let uvSum = 0;
+            for (let i = 0; i < 9000; i++) {
+                uvSum = (uvSum + setCell({ v: i }, 1)) | 0;
+            }
+            for (let g = 0; g < 600; g++) { const t = { g: g, z: [g, g + 1] }; }
+            sum + '|' + afterGc + '|' + uvSum + '|' + getCell();
+        "
+        let res = try vm.eval_script_jit(src)
+        let got: str = match res {
+            .Ok(v) => {
+                let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+                vm.heap.strings.to_utf8(sid)
+            }
+            .Err(e) => "THROW:${vm.format_error(e.value)}"
+        }
+        assert got == opt_eval_no_jit(src)
+        let saw_poly: bool = false
+        let saw_uv: bool = false
+        for fi in 0..vm.funcs.len() {
+            let nm: str = vm.heap.strings.to_utf8(vm.funcs[fi].name)
+            if nm == "bumpPoly" {
+                assert fi < vm.jit_opt_fns.len() && vm.jit_opt_fns[fi].is_some()
+                assert vm.jit_opt_deopt_count[fi] == 0u8
+                saw_poly = true
+            }
+            if nm == "setCell" {
+                assert fi < vm.jit_opt_fns.len() && vm.jit_opt_fns[fi].is_some()
+                assert vm.jit_opt_deopt_count[fi] == 0u8
+                saw_uv = true
+            }
+        }
+        assert saw_poly && saw_uv
+    }
+}
+
+test "jit_opt_r5_leaf_intrinsics" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        let vm = Vm.new()
+        let src: str = "
+            function scanStr(s) {
+                let sum = 0;
+                for (let i = 0; i < s.length; i++) {
+                    sum = (sum + s.charCodeAt(i)) | 0;
+                }
+                return sum;
+            }
+            function checkNums(v) {
+                return (isNaN(v) ? 1 : 0)
+                    + (isFinite(v) ? 2 : 0)
+                    + (Number.isNaN(v) ? 4 : 0)
+                    + (Number.isFinite(v) ? 8 : 0)
+                    + (Array.isArray(v) ? 16 : 0);
+            }
+            function oobCharCode(s, idx) {
+                return s.charCodeAt(idx);
+            }
+            let asciiSum = 0;
+            for (let i = 0; i < 400; i++) {
+                asciiSum = (asciiSum + scanStr('hello_world_0123456789')) | 0;
+            }
+            // UTF-16 (non-ASCII BMP + surrogate pair)
+            const utf16Sum = scanStr('αβγ😀');
+            // OOB charCodeAt -> NaN, negative -> NaN
+            let oobRes = 0;
+            for (let i = 0; i < 1200; i++) {
+                oobRes = oobCharCode('abc', i < 1190 ? (i % 3) : 99);
+            }
+            const negRes = oobCharCode('abc', -1);
+
+            // isNaN / isFinite / Number.isNaN / Number.isFinite / Array.isArray
+            const inputs = [0, 42, -7, 3.14, NaN, Infinity, -Infinity, '42', 'abc', undefined, null, [], { a: 1 }, new Proxy([], {}), new Proxy({}, {})];
+            let maskSum = 0;
+            for (let r = 0; r < 9000; r++) {
+                maskSum = (maskSum + checkNums(inputs[r % inputs.length])) | 0;
+            }
+            // Revoked Proxy must throw TypeError via OOL fallback
+            const rev = Proxy.revocable([], {});
+            rev.revoke();
+            let revThrew = 0;
+            try { checkNums(rev.proxy); } catch (e) { revThrew = 1; }
+
+            [asciiSum, utf16Sum, String(oobRes), String(negRes), maskSum, revThrew].join('|');
+        "
+        let res = try vm.eval_script_jit(src)
+        let got: str = match res {
+            .Ok(v) => {
+                let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+                vm.heap.strings.to_utf8(sid)
+            }
+            .Err(e) => "THROW:${vm.format_error(e.value)}"
+        }
+        assert got == opt_eval_no_jit(src)
+        let saw_scan: bool = false
+        let saw_chk: bool = false
+        for fi in 0..vm.funcs.len() {
+            let nm: str = vm.heap.strings.to_utf8(vm.funcs[fi].name)
+            if nm == "scanStr" {
+                assert fi < vm.jit_opt_fns.len() && vm.jit_opt_fns[fi].is_some()
+                assert vm.jit_opt_deopt_count[fi] == 0u8
+                saw_scan = true
+            }
+            if nm == "checkNums" {
+                assert fi < vm.jit_opt_fns.len() && vm.jit_opt_fns[fi].is_some()
+                assert vm.jit_opt_deopt_count[fi] == 0u8
+                saw_chk = true
+            }
+        }
+        assert saw_scan && saw_chk
+    }
+}
