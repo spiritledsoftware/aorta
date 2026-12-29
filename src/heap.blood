@@ -12,6 +12,27 @@ pub const HEAP_TAG_WEAKREF: i32 = -1001
 pub const HEAP_TAG_FINALIZATION_REG: i32 = -1002
 pub const NO_PROP_KEY: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
+/// Per-PC allocation site pre-tenuring states (SpiderMonkey `AllocSite` model).
+pub const ALLOC_SITE_UNKNOWN: u8 = 0
+pub const ALLOC_SITE_LONG_LIVED: u8 = 1
+pub const ALLOC_SITE_SHORT_LIVED: u8 = 2
+pub const ALLOC_SITE_ATTENTION: u32 = 200
+pub const ALLOC_SITE_MAX_INVALIDATIONS: u8 = 5
+pub const MAX_ALLOC_SITES: u64 = 2048
+
+/// Compact per-PC allocation site survival tracker for pre-tenuring long-lived AST/graph objects.
+@derive(Copy, Eq)
+pub struct AllocSite {
+    pub state: u8
+    pub invalidations: u8
+    pub alloc_count: u32
+    pub survived_count: u32
+}
+
+pub fn AllocSite.new() -> AllocSite {
+    AllocSite { state: ALLOC_SITE_UNKNOWN, invalidations: 0, alloc_count: 0, survived_count: 0 }
+}
+
 /// Compact arena-indexed heap, runtime object model, and mark-sweep GC for Aorta.
 pub struct Heap {
     pub strings: StringPool
@@ -114,6 +135,10 @@ pub struct Heap {
     pub major_gc_count: u64
     pub nursery_gen_epoch: u32
     pub swept_proto_watched: bool
+    pub alloc_sites: Vec<AllocSite>
+    pub alloc_site_map: Map<u64, u16>
+    pub obj_alloc_site: Vec<u16>
+    pub pretenured_allocs: u64
 
     // Cached intrinsic prototype & global object IDs.
     pub object_proto: u32
@@ -256,6 +281,10 @@ pub fn Heap.empty_shell() -> Heap {
         major_gc_count: 0
         nursery_gen_epoch: 1
         swept_proto_watched: false
+        alloc_sites: []
+        alloc_site_map: Map.new()
+        obj_alloc_site: []
+        pretenured_allocs: 0
         object_proto: NO_OBJ
         function_proto: NO_OBJ
         array_proto: NO_OBJ
@@ -403,6 +432,10 @@ pub fn Heap.new() -> Heap {
         major_gc_count: 0
         nursery_gen_epoch: 1
         swept_proto_watched: false
+        alloc_sites: [AllocSite.new()]
+        alloc_site_map: Map.new()
+        obj_alloc_site: Vec.with_capacity<u16>(64)
+        pretenured_allocs: 0
         object_proto: NO_OBJ
         function_proto: NO_OBJ
         array_proto: NO_OBJ
@@ -790,11 +823,42 @@ pub fn Heap.set_slots_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) {
     h.mark_hot_dirty(oidx.to_u32())
 }
 
+/// Monotonically widens `h.objects[oidx].elements_kind` to accommodate `val` (and mirrors to `ObjHot`).
+@inline
+@overflow(wrap)
+pub fn Heap.widen_elements_kind(mut h: Heap, oidx: u64, val: Val) {
+    let cur: u8 = h.objects[oidx].elements_kind
+    if cur == ELEM_KIND_HOLEY {
+        return
+    }
+    let vk: u8 = elem_kind_for_val(val)
+    if vk > cur {
+        h.objects[oidx].elements_kind = vk
+        if oidx < h.obj_hot.len() && h.objects[oidx].hot_valid {
+            h.obj_hot[oidx].kind_flags = (h.obj_hot[oidx].kind_flags & (~aorta.jit_ffi.OBJ_HOT_ELEM_KIND_MASK))
+                | (vk.to_u32() << aorta.jit_ffi.OBJ_HOT_ELEM_KIND_SHIFT)
+        }
+    }
+}
+
+/// Monotonically marks `h.objects[oidx].elements_kind = ELEM_KIND_HOLEY` (and mirrors to `ObjHot`).
+@inline
+@overflow(wrap)
+pub fn Heap.mark_elements_holey(mut h: Heap, oidx: u64) {
+    if h.objects[oidx].elements_kind != ELEM_KIND_HOLEY {
+        h.objects[oidx].elements_kind = ELEM_KIND_HOLEY
+        if oidx < h.obj_hot.len() && h.objects[oidx].hot_valid {
+            h.obj_hot[oidx].kind_flags = h.obj_hot[oidx].kind_flags | aorta.jit_ffi.OBJ_HOT_ELEM_KIND_HOLEY
+        }
+    }
+}
+
 /// Convenience helper: pushes `val` onto `h.objects[oidx].elements` with generational write barrier.
 @inline
 @overflow(wrap)
 pub fn Heap.push_elem_wb(mut h: Heap, oidx: u64, val: Val) {
     h.write_barrier_idx(oidx, val)
+    h.widen_elements_kind(oidx, val)
     h.objects[oidx].elements.push(val)
 }
 
@@ -803,6 +867,7 @@ pub fn Heap.push_elem_wb(mut h: Heap, oidx: u64, val: Val) {
 @overflow(wrap)
 pub fn Heap.set_elem_wb(mut h: Heap, oidx: u64, idx: u64, val: Val) {
     h.write_barrier_idx(oidx, val)
+    h.widen_elements_kind(oidx, val)
     h.objects[oidx].elements[idx] = val
 }
 
@@ -813,8 +878,34 @@ pub fn Heap.pop_temp_roots(mut h: Heap, saved: u64) {
     }
 }
 
+/// Looks up or lazily registers a per-PC `AllocSite` ID (`0` if table full).
 @overflow(wrap)
-priv fn heap_alloc_obj_raw(mut h: Heap, proto: u32, kind: ObjKind, attach_buf: bool) -> u32 {
+pub fn Heap.get_or_create_alloc_site(mut h: Heap, site_key: u64) -> u16 {
+    let existing: u16 = h.alloc_site_map.get(site_key) catch { NotFound => 0 }
+    if existing != 0 {
+        return existing
+    }
+    if h.alloc_sites.len() == 0 {
+        h.alloc_sites.push(AllocSite.new())
+    }
+    if h.alloc_sites.len() >= MAX_ALLOC_SITES {
+        return 0
+    }
+    let sid: u16 = h.alloc_sites.len().to_u16()
+    h.alloc_sites.push(AllocSite.new())
+    let _ = h.alloc_site_map.insert(site_key, sid)
+    sid
+}
+
+/// Returns `true` when `site_id` has been promoted to `ALLOC_SITE_LONG_LIVED` (pre-tenure directly in `OLD`).
+@inline
+pub fn Heap.alloc_site_pretenure(h: Heap, site_id: u16) -> bool {
+    let su: u64 = site_id.to_u64()
+    site_id != 0 && su < h.alloc_sites.len() && h.alloc_sites[su].state == ALLOC_SITE_LONG_LIVED
+}
+
+@overflow(wrap)
+priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, attach_buf: bool, pretenure: bool, site_id: u16) -> u32 {
     if proto != NO_OBJ && proto.to_u64() < h.objects.len() {
         let pu: u64 = proto.to_u64()
         if !h.objects[pu].dict_ic_watched {
@@ -823,19 +914,30 @@ priv fn heap_alloc_obj_raw(mut h: Heap, proto: u32, kind: ObjKind, attach_buf: b
         }
     }
     h.allocs_since_gc += 1
-    h.young_allocs_since_minor += 1
-    if h.young_allocs_since_minor >= h.minor_gc_threshold {
-        h.minor_gc_pending = true
-        h.gc_pending = true
-    } else if h.free_objects.len() == 0 && h.objects.len() >= 16384 && h.objects.len() + 512 >= h.objects.cap() {
-        if h.young_objs.len() >= 4096 {
-            h.minor_gc_pending = true
-            h.gc_pending = true
-        } else if h.old_promoted_since_major >= 4096 {
+    if pretenure {
+        h.pretenured_allocs += 1
+        h.old_promoted_since_major += 1
+        if h.old_promoted_since_major >= h.major_gc_threshold {
             h.major_gc_pending = true
             h.gc_pending = true
         }
+    } else {
+        h.young_allocs_since_minor += 1
+        if h.young_allocs_since_minor >= h.minor_gc_threshold {
+            h.minor_gc_pending = true
+            h.gc_pending = true
+        } else if h.free_objects.len() == 0 && h.objects.len() >= 16384 && h.objects.len() + 512 >= h.objects.cap() {
+            if h.young_objs.len() >= 4096 {
+                h.minor_gc_pending = true
+                h.gc_pending = true
+            } else if h.old_promoted_since_major >= 4096 {
+                h.major_gc_pending = true
+                h.gc_pending = true
+            }
+        }
     }
+    let gen: u8 = if pretenure { OBJ_GEN_OLD } else { OBJ_GEN_YOUNG }
+    let rec_site: u16 = if pretenure { 0 } else { site_id }
     if h.free_objects.len() > 0 {
         let id: u32 = h.free_objects.pop() catch { NotFound => 0 }
         let idx: u64 = id.to_u64()
@@ -847,10 +949,16 @@ priv fn heap_alloc_obj_raw(mut h: Heap, proto: u32, kind: ObjKind, attach_buf: b
         h.objects[idx].alive = true
         h.objects[idx].dict_ic_watched = false
         h.objects[idx].inline_slots_len = 0
+        h.objects[idx].elements_kind = ELEM_KIND_PACKED_I32
         h.inline_slot_pool[idx] = aorta.jit_ffi.InlineSlots4.empty()
-        h.obj_gen[idx] = OBJ_GEN_YOUNG
+        h.obj_gen[idx] = gen
         h.obj_remembered[idx] = false
-        h.young_objs.push(id)
+        if idx < h.obj_alloc_site.len() {
+            h.obj_alloc_site[idx] = rec_site
+        }
+        if !pretenure {
+            h.young_objs.push(id)
+        }
         if h.objects[idx].overflow_slots.cap() > 0 {
             h.objects[idx].overflow_slots.clear()
             if h.free_slot_vecs.len() < 4096 {
@@ -895,16 +1003,26 @@ priv fn heap_alloc_obj_raw(mut h: Heap, proto: u32, kind: ObjKind, attach_buf: b
         dict_ic_watched: false
         hot_valid: false
         inline_slots_len: 0
+        elements_kind: ELEM_KIND_PACKED_I32
         overflow_slots: []
         elements: move init_elems
         array_len: 0
         extra_id: NO_OBJ
     })
     h.inline_slot_pool.push(aorta.jit_ffi.InlineSlots4.empty())
-    h.obj_gen.push(OBJ_GEN_YOUNG)
+    h.obj_gen.push(gen)
     h.obj_remembered.push(false)
-    h.young_objs.push(id)
+    h.obj_alloc_site.push(rec_site)
+    if !pretenure {
+        h.young_objs.push(id)
+    }
     id
+}
+
+@inline
+@overflow(wrap)
+priv fn heap_alloc_obj_raw(mut h: Heap, proto: u32, kind: ObjKind, attach_buf: bool) -> u32 {
+    heap_alloc_obj_raw_gen(mut h, proto, kind, attach_buf, false, 0)
 }
 
 /// Pre-allocates up to `target_len` unused `oid`s into `dst` (starting at `cur_len`) for native JIT
@@ -928,9 +1046,13 @@ pub fn Heap.refill_nursery_oids(mut h: Heap, mut dst: Vec<u32>, cur_len: u64, ta
             h.objects[idx].hot_valid = false
             h.objects[idx].dict_ic_watched = false
             h.objects[idx].inline_slots_len = 0
+            h.objects[idx].elements_kind = ELEM_KIND_PACKED_I32
             h.inline_slot_pool[idx] = aorta.jit_ffi.InlineSlots4.empty()
             h.obj_gen[idx] = OBJ_GEN_YOUNG
             h.obj_remembered[idx] = false
+            if idx < h.obj_alloc_site.len() {
+                h.obj_alloc_site[idx] = 0
+            }
             if h.objects[idx].overflow_slots.cap() > 0 {
                 h.objects[idx].overflow_slots.clear()
                 if h.free_slot_vecs.len() < 4096 {
@@ -962,6 +1084,7 @@ pub fn Heap.refill_nursery_oids(mut h: Heap, mut dst: Vec<u32>, cur_len: u64, ta
                 dict_ic_watched: false
                 hot_valid: false
                 inline_slots_len: 0
+                elements_kind: ELEM_KIND_PACKED_I32
                 overflow_slots: []
                 elements: []
                 array_len: 0
@@ -970,6 +1093,7 @@ pub fn Heap.refill_nursery_oids(mut h: Heap, mut dst: Vec<u32>, cur_len: u64, ta
             h.inline_slot_pool.push(aorta.jit_ffi.InlineSlots4.empty())
             h.obj_gen.push(OBJ_GEN_YOUNG)
             h.obj_remembered.push(false)
+            h.obj_alloc_site.push(0)
             nid
         }
         dst[n] = id
@@ -1061,28 +1185,62 @@ pub fn Heap.alloc_obj_with_slot_cap(mut h: Heap, proto: u32, kind: ObjKind, cap:
     id
 }
 
-/// Allocates a plain object with pre-computed `shape_id`, populating inline slots (`<= 4`) with zero
-/// heap `Vec` allocation or overflowing cleanly to `overflow_slots` (`> 4`).
+/// Allocates a plain object with pre-computed `shape_id` and per-PC `AllocSite` pre-tenuring.
 @overflow(wrap)
-pub fn Heap.alloc_plain_shaped_from_regs(mut h: Heap, shape_id: u32, regs: [Val], start: u64, count: u64) -> u32 {
-    let id: u32 = heap_alloc_obj_raw(mut h, h.object_proto, .Plain, true)
+pub fn Heap.alloc_plain_shaped_from_regs_at_site(
+    mut h: Heap,
+    shape_id: u32,
+    regs: [Val],
+    start: u64,
+    count: u64,
+    site_id: u16,
+) -> u32 {
+    let pretenure: bool = h.alloc_site_pretenure(site_id)
+    let id: u32 = heap_alloc_obj_raw_gen(mut h, h.object_proto, .Plain, true, pretenure, site_id)
     let idx: u64 = id.to_u64()
     h.objects[idx].shape_id = shape_id
     if count <= INLINE_SLOT_COUNT {
         let inl: aorta.jit_ffi.InlineSlots4 = aorta.jit_ffi.InlineSlots4.empty()
-        if count >= 1 { inl.s0 = regs[start] }
-        if count >= 2 { inl.s1 = regs[start + 1] }
-        if count >= 3 { inl.s2 = regs[start + 2] }
-        if count >= 4 { inl.s3 = regs[start + 3] }
+        if count >= 1 { inl.s0 = regs[start]; if pretenure { h.write_barrier_idx(idx, inl.s0) } }
+        if count >= 2 { inl.s1 = regs[start + 1]; if pretenure { h.write_barrier_idx(idx, inl.s1) } }
+        if count >= 3 { inl.s2 = regs[start + 2]; if pretenure { h.write_barrier_idx(idx, inl.s2) } }
+        if count >= 4 { inl.s3 = regs[start + 3]; if pretenure { h.write_barrier_idx(idx, inl.s3) } }
         h.inline_slot_pool[idx] = inl
         h.objects[idx].inline_slots_len = count.to_u8()
     } else {
         h.spill_inline_slots(idx, count)
         for i in 0..count {
-            h.objects[idx].overflow_slots.push(regs[start + i])
+            let rv: Val = regs[start + i]
+            if pretenure { h.write_barrier_idx(idx, rv) }
+            h.objects[idx].overflow_slots.push(rv)
         }
     }
     id
+}
+
+/// Allocates a plain object with pre-computed `shape_id`, populating inline slots (`<= 4`) with zero
+/// heap `Vec` allocation or overflowing cleanly to `overflow_slots` (`> 4`).
+@overflow(wrap)
+pub fn Heap.alloc_plain_shaped_from_regs(mut h: Heap, shape_id: u32, regs: [Val], start: u64, count: u64) -> u32 {
+    h.alloc_plain_shaped_from_regs_at_site(shape_id, regs, start, count, 0)
+}
+
+/// Allocates a plain object with capacity hint and per-PC `AllocSite` pre-tenuring.
+@overflow(wrap)
+pub fn Heap.alloc_plain_with_cap_at_site(mut h: Heap, cap: u64, site_id: u16) -> u32 {
+    let pretenure: bool = h.alloc_site_pretenure(site_id)
+    let id: u32 = heap_alloc_obj_raw_gen(mut h, h.object_proto, .Plain, true, pretenure, site_id)
+    if cap > INLINE_SLOT_COUNT {
+        h.spill_inline_slots(id.to_u64(), cap)
+    }
+    id
+}
+
+/// Allocates an object with custom `proto`, `kind`, and per-PC `AllocSite` pre-tenuring.
+@overflow(wrap)
+pub fn Heap.alloc_obj_at_site(mut h: Heap, proto: u32, kind: ObjKind, site_id: u16) -> u32 {
+    let pretenure: bool = h.alloc_site_pretenure(site_id)
+    heap_alloc_obj_raw_gen(mut h, proto, kind, true, pretenure, site_id)
 }
 
 /// Allocates a plain object with a single bulk shape and pre-populated slots in O(N).
@@ -1100,8 +1258,33 @@ pub fn Heap.alloc_obj_with_bulk_props(
     id
 }
 
-/// Allocates a dense `Array` initialized with `elems`.
+/// Allocates a dense `Array` initialized with `elems` and exact monotonic `elements_kind`.
 pub fn Heap.alloc_array(mut h: Heap, move elems: Vec<Val>) -> u32 {
+    let len: u32 = elems.len().to_u32()
+    h.elem_allocs_since_gc += elems.len()
+    h.elem_allocs_since_minor += elems.len()
+    if h.elem_allocs_since_minor >= h.elem_gc_threshold {
+        h.minor_gc_pending = true
+        h.gc_pending = true
+    }
+    let ek: u8 = ELEM_KIND_PACKED_I32
+    for i in 0..elems.len() {
+        let vk: u8 = elem_kind_for_val(elems[i])
+        if vk > ek {
+            ek = vk
+            if ek == ELEM_KIND_HOLEY { break }
+        }
+    }
+    let id: u32 = heap_alloc_obj_raw(mut h, h.array_proto, .Array, false)
+    let idx: u64 = id.to_u64()
+    h.objects[idx].elements = move elems
+    h.objects[idx].array_len = len
+    h.objects[idx].elements_kind = ek
+    id
+}
+
+/// Allocates a dense `Array` initialized with `elems` and known `elements_kind` (O(1), no scan).
+pub fn Heap.alloc_array_with_kind(mut h: Heap, move elems: Vec<Val>, elements_kind: u8) -> u32 {
     let len: u32 = elems.len().to_u32()
     h.elem_allocs_since_gc += elems.len()
     h.elem_allocs_since_minor += elems.len()
@@ -1113,6 +1296,35 @@ pub fn Heap.alloc_array(mut h: Heap, move elems: Vec<Val>) -> u32 {
     let idx: u64 = id.to_u64()
     h.objects[idx].elements = move elems
     h.objects[idx].array_len = len
+    h.objects[idx].elements_kind = elements_kind
+    id
+}
+
+/// Allocates a dense `Array` populated directly from `regs[start..start + count]` with `AllocSite` pre-tenuring.
+@overflow(wrap)
+pub fn Heap.alloc_array_from_regs_at_site(mut h: Heap, regs: [Val], start: u64, count: u64, site_id: u16) -> u32 {
+    h.elem_allocs_since_gc += count
+    h.elem_allocs_since_minor += count
+    if h.elem_allocs_since_minor >= h.elem_gc_threshold {
+        h.minor_gc_pending = true
+        h.gc_pending = true
+    }
+    let pretenure: bool = h.alloc_site_pretenure(site_id)
+    let id: u32 = heap_alloc_obj_raw_gen(mut h, h.array_proto, .Array, true, pretenure, site_id)
+    let idx: u64 = id.to_u64()
+    let ek: u8 = ELEM_KIND_PACKED_I32
+    if count > 0 {
+        h.objects[idx].elements.reserve(count)
+        for i in 0..count {
+            let rv: Val = regs[start + i]
+            if pretenure { h.write_barrier_idx(idx, rv) }
+            let vk: u8 = elem_kind_for_val(rv)
+            if vk > ek { ek = vk }
+            h.objects[idx].elements.push(rv)
+        }
+    }
+    h.objects[idx].array_len = count.to_u32()
+    h.objects[idx].elements_kind = ek
     id
 }
 
@@ -1120,28 +1332,17 @@ pub fn Heap.alloc_array(mut h: Heap, move elems: Vec<Val>) -> u32 {
 /// reusing any recycled `elements` Vec capacity on freed `JsObject` slots (zero malloc/free!).
 @overflow(wrap)
 pub fn Heap.alloc_array_from_regs(mut h: Heap, regs: [Val], start: u64, count: u64) -> u32 {
-    h.elem_allocs_since_gc += count
-    h.elem_allocs_since_minor += count
-    if h.elem_allocs_since_minor >= h.elem_gc_threshold {
-        h.minor_gc_pending = true
-        h.gc_pending = true
-    }
-    let id: u32 = h.alloc_obj(h.array_proto, .Array)
-    let idx: u64 = id.to_u64()
-    if count > 0 {
-        h.objects[idx].elements.reserve(count)
-        for i in 0..count {
-            h.objects[idx].elements.push(regs[start + i])
-        }
-    }
-    h.objects[idx].array_len = count.to_u32()
-    id
+    h.alloc_array_from_regs_at_site(regs, start, count, 0)
 }
 
 /// Allocates a sparse `Array` with logical `length = len` and zero backing element storage.
 pub fn Heap.alloc_array_with_len(mut h: Heap, len: u32) -> u32 {
     let id: u32 = h.alloc_obj(h.array_proto, .Array)
-    h.objects[id.to_u64()].array_len = len
+    let idx: u64 = id.to_u64()
+    h.objects[idx].array_len = len
+    if len > 0 {
+        h.objects[idx].elements_kind = ELEM_KIND_HOLEY
+    }
     id
 }
 
@@ -2780,6 +2981,7 @@ pub fn Heap.delete_own_prop(mut h: Heap, obj_id: u32, key: u64) -> bool {
                     let aidx: u64 = arr_idx.to_u64()
                     if aidx < h.objects[oidx].elements.len() {
                         h.objects[oidx].elements[aidx] = Val.hole()
+                        h.mark_elements_holey(oidx)
                     }
                 }
             }
@@ -2809,6 +3011,7 @@ pub fn Heap.delete_own_prop(mut h: Heap, obj_id: u32, key: u64) -> bool {
             let aidx: u64 = arr_idx.to_u64()
             if aidx < h.objects[oidx].elements.len() {
                 h.objects[oidx].elements[aidx] = Val.hole()
+                h.mark_elements_holey(oidx)
             }
         }
     }
@@ -3031,6 +3234,7 @@ pub fn Heap.set_elem_fast(mut h: Heap, obj_id: u32, idx: u32, val: Val) -> bool 
             return false
         }
         h.write_barrier_idx(oidx, val)
+        h.widen_elements_kind(oidx, val)
         h.objects[oidx].elements[i] = val
     } else {
         if !h.objects[oidx].extensible {
@@ -3045,8 +3249,13 @@ pub fn Heap.set_elem_fast(mut h: Heap, obj_id: u32, idx: u32, val: Val) -> bool 
             h.minor_gc_pending = true
             h.gc_pending = true
         }
-        while h.objects[oidx].elements.len() < i {
-            h.objects[oidx].elements.push(Val.hole())
+        if i > cur_len {
+            h.mark_elements_holey(oidx)
+            while h.objects[oidx].elements.len() < i {
+                h.objects[oidx].elements.push(Val.hole())
+            }
+        } else {
+            h.widen_elements_kind(oidx, val)
         }
         h.write_barrier_idx(oidx, val)
         h.objects[oidx].elements.push(val)
@@ -3076,9 +3285,11 @@ pub fn Heap.array_push(mut h: Heap, obj_id: u32, val: Val) -> u32 {
             h.gc_pending = true
         }
         h.write_barrier_idx(oidx, val)
+        h.widen_elements_kind(oidx, val)
         h.objects[oidx].elements.push(val)
     } else if idx < elen {
         h.write_barrier_idx(oidx, val)
+        h.widen_elements_kind(oidx, val)
         h.objects[oidx].elements[idx] = val
     } else if idx - elen <= MAX_DENSE_HOLE_GAP {
         h.elem_allocs_since_gc += (idx - elen) + 1
@@ -3087,6 +3298,7 @@ pub fn Heap.array_push(mut h: Heap, obj_id: u32, val: Val) -> u32 {
             h.minor_gc_pending = true
             h.gc_pending = true
         }
+        h.mark_elements_holey(oidx)
         while h.objects[oidx].elements.len() < idx {
             h.objects[oidx].elements.push(Val.hole())
         }
@@ -3094,6 +3306,7 @@ pub fn Heap.array_push(mut h: Heap, obj_id: u32, val: Val) -> u32 {
         h.objects[oidx].elements.push(val)
     } else {
         // Sparse array tail: store in shape to avoid allocating millions of holes.
+        h.mark_elements_holey(oidx)
         let ks: str = ""
         std.text.push_u64(mut ks, idx)
         let k: u64 = prop_key_str(h.strings.intern(ks))
@@ -3194,6 +3407,9 @@ pub fn Heap.array_set_length(mut h: Heap, obj_id: u32, new_len: u32) {
                 }
             }
         }
+    }
+    if actual_len.to_u64() > h.objects[oidx].elements.len() {
+        h.mark_elements_holey(oidx)
     }
     h.objects[oidx].array_len = actual_len
     h.mark_hot_dirty(obj_id)
@@ -5692,11 +5908,24 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     }
     let young: Vec<u32> = std.mem.take(mut h.young_objs)
     let promoted: u64 = 0
+    let any_site_touched: bool = false
     for yi in 0..young.len() {
         let oid: u32 = young[yi]
         let idx: u64 = oid.to_u64()
         if idx >= h.objects.len() || !h.objects[idx].alive || h.obj_gen[idx] != OBJ_GEN_YOUNG {
             continue
+        }
+        let sid: u16 = if idx < h.obj_alloc_site.len() { h.obj_alloc_site[idx] } else { 0 }
+        if sid != 0 {
+            let su: u64 = sid.to_u64()
+            if su < h.alloc_sites.len() {
+                h.alloc_sites[su].alloc_count += 1
+                if h.objects[idx].marked {
+                    h.alloc_sites[su].survived_count += 1
+                }
+                any_site_touched = true
+            }
+            h.obj_alloc_site[idx] = 0
         }
         if h.objects[idx].marked {
             h.objects[idx].marked = false
@@ -5708,6 +5937,34 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
             promoted += 1
         } else {
             heap_sweep_dead_obj(mut h, idx, async_id_key_opt, destroyed_key_opt)
+        }
+    }
+    if any_site_touched {
+        for si in 1..h.alloc_sites.len() {
+            let ac: u32 = h.alloc_sites[si].alloc_count
+            if ac >= ALLOC_SITE_ATTENTION {
+                let sc: u32 = h.alloc_sites[si].survived_count
+                let high: bool = (sc.to_u64() * 10) >= (ac.to_u64() * 9)
+                let st: u8 = h.alloc_sites[si].state
+                if high {
+                    if st == ALLOC_SITE_UNKNOWN {
+                        h.alloc_sites[si].state = ALLOC_SITE_LONG_LIVED
+                    } else if st == ALLOC_SITE_SHORT_LIVED {
+                        h.alloc_sites[si].state = ALLOC_SITE_UNKNOWN
+                    }
+                } else {
+                    if st == ALLOC_SITE_UNKNOWN {
+                        h.alloc_sites[si].state = ALLOC_SITE_SHORT_LIVED
+                    } else if st == ALLOC_SITE_LONG_LIVED {
+                        if h.alloc_sites[si].invalidations < ALLOC_SITE_MAX_INVALIDATIONS {
+                            h.alloc_sites[si].invalidations += 1
+                        }
+                        h.alloc_sites[si].state = ALLOC_SITE_UNKNOWN
+                    }
+                }
+                h.alloc_sites[si].alloc_count = 0
+                h.alloc_sites[si].survived_count = 0
+            }
         }
     }
     young.clear()
