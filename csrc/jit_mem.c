@@ -3494,10 +3494,8 @@ static uint64_t aorta_jit_alloc_fast(
         }
         if ((meta->flags & AORTA_FN_META_FAST_UPVALS) == 0U) return AORTA_VAL_HOLE;
         uint32_t ucnt = (uint32_t)meta->upval_count;
-        if (ucnt == 0U || ucnt > 4U || ctx->nursery_elem_slab == 0 || ctx->all_regs_ptr == 0) return AORTA_VAL_HOLE;
+        if (ucnt == 0U || ucnt > 4U || ctx->nursery_elem_slab == 0) return AORTA_VAL_HOLE;
         uint64_t cur_regs = (uint64_t)(uintptr_t)src_regs;
-        if (cur_regs < ctx->all_regs_ptr) return AORTA_VAL_HOLE;
-        uint64_t base_reg = (cur_regs - ctx->all_regs_ptr) >> 3;
         uint32_t uids[4];
         const uint32_t *p_uvs = (const uint32_t *)(uintptr_t)ctx->uv_ids_ptr;
         const uint32_t *ou_by_slot = (const uint32_t *)(uintptr_t)ctx->open_upval_by_slot_ptr;
@@ -3506,8 +3504,12 @@ static uint64_t aorta_jit_alloc_fast(
             uint32_t idx = (uint32_t)(packed & 0x7FFFU);
             if ((packed & 0x8000U) == 0U) {
                 if ((uint64_t)idx >= ctx->uv_ids_len || p_uvs == NULL) return AORTA_VAL_HOLE;
-                uids[i] = p_uvs[idx];
+                uint32_t uid = p_uvs[idx];
+                if (uid == AORTA_NO_OBJ) return AORTA_VAL_HOLE;
+                uids[i] = uid;
             } else {
+                if (ctx->all_regs_ptr == 0 || cur_regs < ctx->all_regs_ptr) return AORTA_VAL_HOLE;
+                uint64_t base_reg = (cur_regs - ctx->all_regs_ptr) >> 3;
                 uint64_t slot = base_reg + (uint64_t)idx;
                 if (slot >= (uint64_t)ctx->open_upval_by_slot_len || ou_by_slot == NULL) return AORTA_VAL_HOLE;
                 uint32_t uid = ou_by_slot[slot];
