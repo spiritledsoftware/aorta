@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/spiritledsoftware/aorta.svg)](https://bloodpkg.org/pkg/spiritledsoftware/aorta/)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/aorta-logo-dark.svg" />
