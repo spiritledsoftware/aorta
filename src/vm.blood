@@ -1556,8 +1556,8 @@ priv fn vm_jit_self_binding_ok(vm: Vm, self_name: u32, self_upval_idx: i32, clos
 }
 
 priv const JIT_FN_WARMUP: u32 = 24
-priv const JIT_TIER2_CALL_WARMUP: u32 = 250
-priv const JIT_TIER2_BE_WARMUP: u32 = 400
+priv const JIT_TIER2_CALL_WARMUP: u32 = 80
+priv const JIT_TIER2_BE_WARMUP: u32 = 160
 priv const JIT_TIER2_MAX_DEOPTS: u8 = 4
 priv const JIT_OSR_WARMUP: u16 = 32
 priv const BL_YIELD_THROTTLE: u32 = 64
@@ -5218,7 +5218,7 @@ pub fn vm_ensure_tier2_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_f
     vm_retire_tier2_fn(mut vm, func_idx)
     vm.jit_opt_fns[func_idx] = .Some(move opt)
     vm.jit_opt_compiles += 1
-    vm_promote_hot_callees_tier2(mut vm, func_idx, 150)
+    vm_promote_hot_callees_tier2(mut vm, func_idx, 50)
     true
 }
 
@@ -5250,7 +5250,7 @@ priv fn vm_load_arguments_from_native(mut vm: Vm, nf_idx: u64) -> Val {
     let argc: u64 = nf.argc.to_u64()
     let args_obj: u32 = vm.heap.alloc_obj(vm.heap.object_proto, .Arguments)
     let aidx: u64 = args_obj.to_u64()
-    let elems: Vec<Val> = Vec.with_capacity<Val>(argc)
+    let elems: Vec<Val> = vm.heap.take_elem_vec(argc)
     let arg_start: u64 = nf.arg_vals_start.to_u64()
     for i in 0..argc {
         let v: Val = if arg_start + i < vm.regs.len() { vm.regs[arg_start + i] } else { Val.undefined() }
@@ -5472,8 +5472,10 @@ priv fn vm_fn_is_pure_leaf_getter(func: BytecodeFunc) -> bool {
     if func.is_async
         || func.is_generator
         || func.upval_descs.len() != 0
+        || func.esm_bindings.len() != 0
         || func.has_call_op == 2
         || func.handlers.len() != 0
+        || func.reg_count > 24
     {
         return false
     }
@@ -5726,9 +5728,7 @@ priv fn vm_baseline_update_pic_get(
                                             vm.heap.mark_hot_dirty(proto)
                                         }
                                         if gfu >= vm.jit_baseline_fns.len() || vm.jit_baseline_fns[gfu].is_none() {
-                                            if vm.funcs[gfu].call_count >= 2 {
-                                                let _ = vm_ensure_baseline_fn(mut vm, gfu, false)
-                                            }
+                                            let _ = vm_ensure_baseline_fn(mut vm, gfu, false)
                                         }
                                         vm_mega_sync_epoch(mut vm)
                                         packed = aorta.jit_ffi.PIC_FLAG_ACCESSOR
@@ -6611,8 +6611,36 @@ priv fn vm_baseline_exec_yielded_op(
                     if fn_id == 71 && argc >= 1 && vm.regs[arg_base].is_object() {
                         vm_obj_hot_ensure(mut vm, vm.regs[arg_base].as_id())
                     }
-                    if fn_id == 451 && argc >= 1 && vm.regs[arg_base].is_object() {
-                        vm_obj_hot_ensure(mut vm, vm.regs[arg_base].as_id())
+                    if fn_id == 451 {
+                        if argc >= 1 && vm.regs[arg_base].is_object() {
+                            vm_obj_hot_ensure(mut vm, vm.regs[arg_base].as_id())
+                        }
+                        if vm.promise_ctor != NO_OBJ
+                            && this_v.bits == Val.object(vm.promise_ctor).bits
+                            && vm_is_promise_ctor_unmodified(vm)
+                        {
+                            let arg0: Val = if argc >= 1 { vm.regs[arg_base] } else { Val.undefined() }
+                            if argc >= 1 && vm_is_fast_native_promise(vm, arg0) {
+                                vm.regs[base + a.to_u64()] = arg0
+                                return true
+                            }
+                            if argc == 0 || vm_is_fast_non_thenable(vm, arg0) {
+                                let p: u32 = vm.heap.alloc_promise()
+                                let pid: u64 = vm.heap.objects[p.to_u64()].extra_id.to_u64()
+                                vm.heap.promises[pid].state = .Fulfilled
+                                vm.heap.promises[pid].result = arg0
+                                vm.heap.write_barrier(p, arg0)
+                                vm_obj_hot_sync_one(mut vm, p)
+                                vm.regs[base + a.to_u64()] = Val.object(p)
+                                return true
+                            }
+                        }
+                    }
+                    if fn_id == 37 && argc >= 3 {
+                        if vm_fast_define_property(mut vm, arg_base, argc) is .Some(dpv) {
+                            vm.regs[base + a.to_u64()] = dpv
+                            return true
+                        }
                     }
                     if is_method {
                         if (fn_id == 281 || fn_id == 282 || fn_id == 305 || fn_id == 362
@@ -10302,6 +10330,128 @@ priv fn vm_slow_op_handle_throw_ptr(
     aorta.jit_ffi.SLOW_OP_RET_UNWIND
 }
 
+/// Fast path for `Object.defineProperty(obj, key, desc)` on extensible plain non-watched
+/// objects with plain own-data descriptors (`fn_id == 37`). Falls back to `.None` for all
+/// exotic cases (non-object, non-extensible, non-configurable, accessors, invalid descriptors,
+/// `toid < 64`, `dict_ic_watched`, or polluted `Object.prototype`) so exact ES spec semantics
+/// and `TypeError`s are preserved.
+@overflow(wrap)
+priv fn vm_fast_define_property(mut vm: Vm, arg_base: u64, argc: u32) -> Option<Val> needs { aorta.jit_ffi.JitMem } {
+    if argc < 3 {
+        return .None
+    }
+    let target: Val = vm.regs[arg_base]
+    let key_v: Val = vm.regs[arg_base + 1]
+    let desc_v: Val = vm.regs[arg_base + 2]
+    if !target.is_object() || !desc_v.is_object() {
+        return .None
+    }
+    let key: u64 = if key_v.is_string() {
+        let sid: u32 = key_v.as_id()
+        if vm.heap.strings.parse_array_index(sid).is_some() {
+            return .None
+        }
+        prop_key_str(sid)
+    } else if key_v.is_symbol() {
+        prop_key_sym(key_v.as_id())
+    } else {
+        return .None
+    }
+    let toid: u32 = target.as_id()
+    let toidx: u64 = toid.to_u64()
+    if toid < 64 || toidx >= vm.heap.objects.len() {
+        return .None
+    }
+    if vm.heap.objects[toidx].kind != .Plain
+        || !vm.heap.objects[toidx].extensible
+        || vm.heap.objects[toidx].dict_ic_watched
+    {
+        return .None
+    }
+    let doid: u32 = desc_v.as_id()
+    let doidx: u64 = doid.to_u64()
+    let op_oid: u32 = vm.heap.object_proto
+    if doidx >= vm.heap.objects.len()
+        || vm.heap.objects[doidx].kind != .Plain
+        || vm.heap.objects[doidx].proto != op_oid
+        || vm.heap.objects[op_oid.to_u64()].proto != NO_OBJ
+    {
+        return .None
+    }
+    let op_shape: u32 = vm.heap.objects[op_oid.to_u64()].shape_id
+    if vm.heap.shapes.find(op_shape, prop_key_str(STR_VALUE)).is_some()
+        || vm.heap.shapes.find(op_shape, prop_key_str(STR_WRITABLE)).is_some()
+        || vm.heap.shapes.find(op_shape, prop_key_str(STR_ENUMERABLE)).is_some()
+        || vm.heap.shapes.find(op_shape, prop_key_str(STR_CONFIGURABLE)).is_some()
+        || vm.heap.shapes.find(op_shape, prop_key_str(STR_GET)).is_some()
+        || vm.heap.shapes.find(op_shape, prop_key_str(STR_SET)).is_some()
+    {
+        return .None
+    }
+    let dshape: u32 = vm.heap.objects[doidx].shape_id
+    let dlen: u64 = vm.heap.shapes.shapes[dshape.to_u64()].entries.len()
+    let has_val: bool = false
+    let has_w: bool = false
+    let has_e: bool = false
+    let has_c: bool = false
+    let val: Val = Val.undefined()
+    let writable: bool = false
+    let enumerable: bool = false
+    let configurable: bool = false
+    let k_val: u64 = prop_key_str(STR_VALUE)
+    let k_w: u64 = prop_key_str(STR_WRITABLE)
+    let k_e: u64 = prop_key_str(STR_ENUMERABLE)
+    let k_c: u64 = prop_key_str(STR_CONFIGURABLE)
+    let k_get: u64 = prop_key_str(STR_GET)
+    let k_set: u64 = prop_key_str(STR_SET)
+    for i in 0..dlen {
+        let ent = vm.heap.shapes.shapes[dshape.to_u64()].entries[i]
+        let ek: u64 = ent.key
+        if ek == k_get || ek == k_set {
+            return .None
+        }
+        if ek == k_val || ek == k_w || ek == k_e || ek == k_c {
+            if (ent.attrs & ATTR_ACCESSOR) != 0 {
+                return .None
+            }
+            let sv: Val = vm.heap.get_slot(doidx, ent.slot.to_u64())
+            if ek == k_val {
+                has_val = true
+                val = sv
+            } else if ek == k_w {
+                has_w = true
+                writable = val_to_boolean(vm.heap, sv)
+            } else if ek == k_e {
+                has_e = true
+                enumerable = val_to_boolean(vm.heap, sv)
+            } else {
+                has_c = true
+                configurable = val_to_boolean(vm.heap, sv)
+            }
+        }
+    }
+    if vm.heap.get_own_prop_entry(toid, key) is .Some(existing) {
+        if (existing.attrs & ATTR_CONFIGURABLE) == 0 || (existing.attrs & ATTR_ACCESSOR) != 0 {
+            return .None
+        }
+        let eff_w: bool = if has_w { writable } else { (existing.attrs & ATTR_WRITABLE) != 0 }
+        let eff_e: bool = if has_e { enumerable } else { (existing.attrs & ATTR_ENUMERABLE) != 0 }
+        let eff_c: bool = if has_c { configurable } else { true }
+        let eff_attrs: u8 = (if eff_w { ATTR_WRITABLE } else { 0 })
+            | (if eff_e { ATTR_ENUMERABLE } else { 0 })
+            | (if eff_c { ATTR_CONFIGURABLE } else { 0 })
+        let eff_val: Val = if has_val { val } else { vm.heap.get_slot(toidx, existing.slot.to_u64()) }
+        let _ = vm.heap.define_own_data_prop(toid, key, eff_val, eff_attrs)
+    } else {
+        let new_attrs: u8 = (if has_w && writable { ATTR_WRITABLE } else { 0 })
+            | (if has_e && enumerable { ATTR_ENUMERABLE } else { 0 })
+            | (if has_c && configurable { ATTR_CONFIGURABLE } else { 0 })
+        let _ = vm.heap.define_own_data_prop(toid, key, val, new_attrs)
+    }
+    vm_obj_hot_sync_one(mut vm, toid)
+    .Some(target)
+}
+
 /// Executes a slow bytecode instruction IN-FRAME inside `aorta_jit_slow_op_blood` without
 /// tearing down the native JIT call stack. Returns `.Some(next_pc)` on completion, `.None`
 /// to request a clean unwind to `vm_run_baseline_frames_inner` (`OP_AWAIT`/`OP_YIELD`/etc.),
@@ -10388,6 +10538,35 @@ priv fn vm_jit_slow_op_exec_in_frame(
                                 return .Some(next_pc)
                             }
                         }
+                    } else if !is_ctor_f && !vm.funcs[tfu].is_generator && vm.funcs[tfu].is_async
+                        && vm.jit_enabled && vm.step_limit == 0
+                        && vm.native_depth + vm.jit_reentry_depth + vm.jit_bl_active_depth < 24
+                        && !aorta.jit_ffi.jit_stack_low_headroom()
+                        && !vm_needs_lazy_call(vm, tfu, cid)
+                    {
+                        let entry_depth: u64 = vm.frames.len()
+                        vm_push_js_frame_from_regs(mut vm, tfidx, coid, this_v, Val.undefined(), arg_base, argc, false, 0)?
+                        let _ = vm_ensure_baseline_fn(mut vm, tfu, false)
+                        vm.jit_reentry_depth += 1
+                        let br = try vm_run_baseline_frames_ex(mut vm, entry_depth, 0xFFFF_FFFF, true)
+                        match br {
+                            .Ok(.Some(ares)) => {
+                                vm.jit_reentry_depth -= 1
+                                vm.regs[act_base + a.to_u64()] = ares
+                                return .Some(next_pc)
+                            }
+                            .Ok(.None) => {
+                                let r2 = try vm_run_frames_jit(mut vm, entry_depth)
+                                vm.jit_reentry_depth -= 1
+                                let ares: Val = r2?
+                                vm.regs[act_base + a.to_u64()] = ares
+                                return .Some(next_pc)
+                            }
+                            .Err(e) => {
+                                vm.jit_reentry_depth -= 1
+                                fail e
+                            }
+                        }
                     }
                 } else if ckind == .NativeFn {
                     let nid: u64 = vm.heap.objects[coidx].extra_id.to_u64()
@@ -10398,8 +10577,36 @@ priv fn vm_jit_slow_op_exec_in_frame(
                     if fn_id == 71 && argc >= 1 && vm.regs[arg_base].is_object() {
                         vm_obj_hot_ensure(mut vm, vm.regs[arg_base].as_id())
                     }
-                    if fn_id == 451 && argc >= 1 && vm.regs[arg_base].is_object() {
-                        vm_obj_hot_ensure(mut vm, vm.regs[arg_base].as_id())
+                    if fn_id == 451 {
+                        if argc >= 1 && vm.regs[arg_base].is_object() {
+                            vm_obj_hot_ensure(mut vm, vm.regs[arg_base].as_id())
+                        }
+                        if vm.promise_ctor != NO_OBJ
+                            && this_v.bits == Val.object(vm.promise_ctor).bits
+                            && vm_is_promise_ctor_unmodified(vm)
+                        {
+                            let arg0: Val = if argc >= 1 { vm.regs[arg_base] } else { Val.undefined() }
+                            if argc >= 1 && vm_is_fast_native_promise(vm, arg0) {
+                                vm.regs[act_base + a.to_u64()] = arg0
+                                return .Some(next_pc)
+                            }
+                            if argc == 0 || vm_is_fast_non_thenable(vm, arg0) {
+                                let p: u32 = vm.heap.alloc_promise()
+                                let pid: u64 = vm.heap.objects[p.to_u64()].extra_id.to_u64()
+                                vm.heap.promises[pid].state = .Fulfilled
+                                vm.heap.promises[pid].result = arg0
+                                vm.heap.write_barrier(p, arg0)
+                                vm_obj_hot_sync_one(mut vm, p)
+                                vm.regs[act_base + a.to_u64()] = Val.object(p)
+                                return .Some(next_pc)
+                            }
+                        }
+                    }
+                    if fn_id == 37 && argc >= 3 {
+                        if vm_fast_define_property(mut vm, arg_base, argc) is .Some(dpv) {
+                            vm.regs[act_base + a.to_u64()] = dpv
+                            return .Some(next_pc)
+                        }
                     }
                     if is_method {
                         if (fn_id == 281 || fn_id == 282 || fn_id == 305 || fn_id == 362
@@ -11707,7 +11914,7 @@ priv fn vm_jit_slow_op_dispatch(
         if vm.funcs[func_idx].backedge_count >= JIT_TIER2_BE_WARMUP {
             let _ = vm_ensure_tier2_fn(mut vm, func_idx)
         }
-        vm_promote_hot_callees_tier2(mut vm, func_idx, JIT_TIER2_CALL_WARMUP.to_u16())
+        vm_promote_hot_callees_tier2(mut vm, func_idx, 50)
         vm_refresh_fn_jit_disp(mut vm, func_idx)
         let osr_key: u64 = (func_idx << 32) | yield_pc.to_u64()
         vm.jit_hot_loops_seen.insert(osr_key)
@@ -12665,6 +12872,28 @@ priv fn vm_run_baseline_frames_inner(
                 last_frame_key = 0xFFFF_FFFF_FFFF_FFFF
                 ctx_synced_key = 0xFFFF_FFFF_FFFF_FFFF
             }
+            let fb_ins: Instr = vm.funcs[func_idx].code[slow_ypc.to_u64()]
+            if fb_ins.op() == OP_AWAIT && vm.funcs[func_idx].is_async && !vm.funcs[func_idx].is_generator {
+                vm.frames[cur_fidx].pc = slow_ypc + 1
+                let await_v: Val = vm.regs[vm.frames[cur_fidx].base_reg + fb_ins.b().to_u64()]
+                let sres = try vm_suspend_async_frame(mut vm, cur_fidx, func_idx, await_v, fb_ins.a(), false, 0, 0, entry_frame_depth)
+                match sres {
+                    .Ok(.Some(ret_v)) => {
+                        return .Some(ret_v)
+                    }
+                    .Ok(.None) => {
+                        last_frame_key = 0xFFFF_FFFF_FFFF_FFFF
+                        ctx_synced_key = 0xFFFF_FFFF_FFFF_FFFF
+                        continue
+                    }
+                    .Err(e) => {
+                        last_frame_key = 0xFFFF_FFFF_FFFF_FFFF
+                        ctx_synced_key = 0xFFFF_FFFF_FFFF_FFFF
+                        if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
+                        continue
+                    }
+                }
+            }
             let handled_fb: bool = vm_baseline_exec_yielded_op(
                 mut vm, cur_fidx, func_idx, vm.frames[cur_fidx].base_reg, slow_ypc, entry_frame_depth
             )?
@@ -13109,6 +13338,33 @@ priv fn vm_run_baseline_frames_inner(
                             b_streak = 0
                             b_ops += 1
                             continue
+                        }
+                    }
+                }
+
+                if bop == OP_AWAIT && vm.funcs[func_idx].is_async && !vm.funcs[func_idx].is_generator {
+                    if shadow_sp > 0 {
+                        cur_fidx = vm_materialize_shadow_frames(mut vm, cur_fidx, shadow_sp, burst_pc + 1)
+                        shadow_sp = 0
+                        last_frame_key = 0xFFFF_FFFF_FFFF_FFFF
+                        ctx_synced_key = 0xFFFF_FFFF_FFFF_FFFF
+                    } else {
+                        vm.frames[cur_fidx].pc = burst_pc + 1
+                    }
+                    let await_v: Val = vm.regs[vm.frames[cur_fidx].base_reg + bins.b().to_u64()]
+                    let sres = try vm_suspend_async_frame(mut vm, cur_fidx, func_idx, await_v, bins.a(), false, 0, 0, entry_frame_depth)
+                    match sres {
+                        .Ok(.Some(ret_v)) => {
+                            return .Some(ret_v)
+                        }
+                        .Ok(.None) => {
+                            sync_pc_on_exit = false
+                            break
+                        }
+                        .Err(e) => {
+                            if !vm_unwind_exception(mut vm, e.value, entry_frame_depth) { fail e }
+                            sync_pc_on_exit = false
+                            break
                         }
                     }
                 }
@@ -29328,12 +29584,23 @@ priv fn vm_is_fast_non_thenable(vm: Vm, v: Val) -> bool {
         return false
     }
     let vk: ObjKind = vm.heap.objects[v_oidx].kind
-    if vk == .Plain
-        && vm.heap.objects[v_oidx].proto == vm.heap.object_proto
-        && vm.heap.objects[vm.heap.object_proto.to_u64()].proto == NO_OBJ
-    {
-        return vm.heap.shapes.find(vm.heap.objects[v_oidx].shape_id, prop_key_str(STR_THEN)).is_none()
-            && vm.heap.shapes.find(vm.heap.objects[vm.heap.object_proto.to_u64()].shape_id, prop_key_str(STR_THEN)).is_none()
+    if vk == .Plain {
+        let vp: u32 = vm.heap.objects[v_oidx].proto
+        let op_oid: u32 = vm.heap.object_proto
+        if vm.heap.objects[op_oid.to_u64()].proto == NO_OBJ {
+            if vp == op_oid {
+                return vm.heap.shapes.find(vm.heap.objects[v_oidx].shape_id, prop_key_str(STR_THEN)).is_none()
+                    && vm.heap.shapes.find(vm.heap.objects[op_oid.to_u64()].shape_id, prop_key_str(STR_THEN)).is_none()
+            }
+            if vp != NO_OBJ && vp.to_u64() < vm.heap.objects.len() {
+                let vpu: u64 = vp.to_u64()
+                if vm.heap.objects[vpu].kind == .Plain && vm.heap.objects[vpu].proto == op_oid {
+                    return vm.heap.shapes.find(vm.heap.objects[v_oidx].shape_id, prop_key_str(STR_THEN)).is_none()
+                        && vm.heap.shapes.find(vm.heap.objects[vpu].shape_id, prop_key_str(STR_THEN)).is_none()
+                        && vm.heap.shapes.find(vm.heap.objects[op_oid.to_u64()].shape_id, prop_key_str(STR_THEN)).is_none()
+                }
+            }
+        }
     }
     if vk == .Array
         && vm.heap.objects[v_oidx].proto == vm.heap.array_proto
@@ -31939,14 +32206,18 @@ pub fn Vm.call_val_jit(mut vm: Vm, callee: Val, this_val: Val, args: [Val]) -> V
             if vm.funcs[fu].is_generator {
                 return vm_create_generator(mut vm, fidx, oid, cur_this, eff_args)
             }
-            if !vm.funcs[fu].is_async && !vm_needs_lazy_call(vm, fu, cid) && vm_should_dispatch_jit_fn(vm, fu) {
-                if vm_try_jit_call_slice(mut vm, fidx, oid, eff_args) is .Some(jres) {
-                    return jres
+            if !vm_needs_lazy_call(vm, fu, cid) && (vm.funcs[fu].is_async || vm_should_dispatch_jit_fn(vm, fu)) {
+                if !vm.funcs[fu].is_async {
+                    if vm_try_jit_call_slice(mut vm, fidx, oid, eff_args) is .Some(jres) {
+                        return jres
+                    }
                 }
                 let has_bl: bool = vm_ensure_baseline_fn(mut vm, fu, false)
                 if has_bl
                     && !vm_fn_is_bl_throttled(vm.funcs[fu])
-                    && vm_fn_worth_interp_jit_entry(vm.funcs[fu])
+                    && (vm.funcs[fu].is_async || vm_fn_worth_interp_jit_entry(vm.funcs[fu]))
+                    && vm.native_depth + vm.jit_reentry_depth + vm.jit_bl_active_depth < 24
+                    && !aorta.jit_ffi.jit_stack_low_headroom()
                 {
                     let entry_depth = vm.frames.len()
                     vm_push_js_frame(mut vm, fidx, oid, cur_this, Val.undefined(), eff_args, false, 0)?
@@ -34431,7 +34702,7 @@ priv fn vm_load_arguments(mut vm: Vm, fidx: u64) -> Val {
     let argc = frame.argc.to_u64()
     let args_obj = vm.heap.alloc_obj(vm.heap.object_proto, .Arguments)
     let aidx = args_obj.to_u64()
-    let elems: Vec<Val> = Vec.with_capacity<Val>(argc)
+    let elems: Vec<Val> = vm.heap.take_elem_vec(argc)
     for i in 0..argc {
         elems.push(vm.regs[frame.arg_vals_start + i])
     }
