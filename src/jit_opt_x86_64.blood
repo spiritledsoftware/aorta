@@ -45,6 +45,7 @@ priv const OX_OOL_STRICT_EQ_COLD: u8 = 4
 priv const OX_OOL_SLOW_OP_I32: u8    = 5
 priv const OX_OOL_STORE_IC_SLOW: u8  = 6
 priv const OX_OOL_ELEM_MEGA: u8      = 7
+priv const OX_OOL_UV_WB: u8          = 8
 
 @derive(Copy, Eq)
 priv struct X64OptOolStub {
@@ -116,6 +117,61 @@ priv fn ox_restore_callee_gp(mut asm: aorta.x86_64.X64Asm, regs: [u32], save_off
     }
 }
 
+/// Collect caller-saved GP (`R8, R9, RDI, RSI`) and allocatable FP registers live across `op_id`.
+@overflow(wrap)
+priv fn ox_collect_ool_live_regs(ra: OptRegAllocResult, op_id: u16, is_win64: bool) -> (Vec<u32>, Vec<u32>) {
+    let (gp_mask, fp_mask) = opt_live_regs_across(ra, op_id, true)
+    let gps: Vec<u32> = []
+    let fps: Vec<u32> = []
+    let cand_gp: [u32; 4] = [aorta.x86_64.R8, aorta.x86_64.R9, aorta.x86_64.RDI, aorta.x86_64.RSI]
+    for i in 0..4u64 {
+        let r: u32 = cand_gp[i]
+        if (gp_mask & (1u32 << r)) != 0 { gps.push(r) }
+    }
+    let fp_hi: u32 = if is_win64 { 6 } else { 16 }
+    for f in 2u32..fp_hi {
+        if (fp_mask & (1u32 << f)) != 0 { fps.push(f) }
+    }
+    (move gps, move fps)
+}
+
+/// Push `gps` and `fps` onto RSP (16 B aligned; +32 B Win64 shadow space at `[RSP+0..31]`). Returns bytes subtracted.
+@overflow(wrap)
+priv fn ox_ool_save_regs(mut asm: aorta.x86_64.X64Asm, is_win64: bool, gps: [u32], fps: [u32]) -> u32 {
+    if gps.len() == 0 && fps.len() == 0 { return 0 }
+    let shadow: u32 = if is_win64 { 32 } else { 0 }
+    let raw_bytes: u32 = shadow + (gps.len() + fps.len()).to_u32() * 8
+    let save_bytes: u32 = (raw_bytes + 15) & 0xFFFF_FFF0u32
+    asm.sub_r64_imm32(aorta.x86_64.RSP, save_bytes.to_i32())
+    let off: u32 = shadow
+    for i in 0..gps.len() {
+        asm.mov_mem_r64(aorta.x86_64.RSP, off.to_i32(), gps[i])
+        off += 8
+    }
+    for fi in 0..fps.len() {
+        asm.movsd_mem_xmm(aorta.x86_64.RSP, off.to_i32(), fps[fi])
+        off += 8
+    }
+    save_bytes
+}
+
+/// Restore `gps` and `fps` from RSP and add `save_bytes` back to RSP (preserves `RAX, RCX, RDX`).
+@overflow(wrap)
+priv fn ox_ool_restore_regs(mut asm: aorta.x86_64.X64Asm, is_win64: bool, gps: [u32], fps: [u32], save_bytes: u32) {
+    if save_bytes == 0 { return }
+    let shadow: u32 = if is_win64 { 32 } else { 0 }
+    let off: u32 = shadow
+    for i in 0..gps.len() {
+        asm.mov_r64_mem(gps[i], aorta.x86_64.RSP, off.to_i32())
+        off += 8
+    }
+    for fi in 0..fps.len() {
+        asm.movsd_xmm_mem(fps[fi], aorta.x86_64.RSP, off.to_i32())
+        off += 8
+    }
+    asm.add_r64_imm32(aorta.x86_64.RSP, save_bytes.to_i32())
+}
+
 /// Compact in-frame `fn_slow_op(SLOW_OP_TAG_OP)` helper sharing function-level unwind/ret_undef/jmp_bl tails!
 @overflow(wrap)
 priv fn ox_emit_inline_slow_op(
@@ -131,12 +187,15 @@ priv fn ox_emit_inline_slow_op(
     slow_ret_undef_lbl: aorta.x86_64.Label,
     slow_jmp_bl_lbl: aorta.x86_64.Label,
     deopt_tail_lbl: aorta.x86_64.Label,
+    save_gp: [u32],
+    save_fp: [u32],
 ) {
     let ok_lbl: aorta.x86_64.Label = asm.new_label()
     let no_cb_lbl: aorta.x86_64.Label = asm.new_label()
     asm.mov_r64_mem(OX_A, XBL_CTX, CTX_OFF_FN_SLOW_OP.to_i32())
     asm.test_r64_r64(OX_A, OX_A)
     asm.jcc(.E, no_cb_lbl)
+    let save_bytes: u32 = ox_ool_save_regs(mut asm, is_win64, save_gp, save_fp)
     asm.mov_r32_imm32(OX_D, bc_pc)
     asm.mov_mem_r32(XBL_CTX, CTX_OFF_YIELD_PC.to_i32(), OX_D)
     if is_win64 {
@@ -149,6 +208,7 @@ priv fn ox_emit_inline_slow_op(
         asm.xor_r32_r32(aorta.x86_64.RDX, aorta.x86_64.RDX)
     }
     asm.call_reg(OX_A)
+    ox_ool_restore_regs(mut asm, is_win64, save_gp, save_fp, save_bytes)
     asm.test_r32_r32(OX_A, OX_A)
     asm.jcc(.E, ok_lbl)
     asm.cmp_r32_imm32(OX_A, aorta.jit_ffi.SLOW_OP_RET_UNWIND.to_i32())
@@ -194,19 +254,39 @@ priv fn ox_emit_one_ool_stub(
     deopt_tail_lbl: aorta.x86_64.Label,
 ) {
     asm.bind(st.stub_lbl)
-    if st.kind == OX_OOL_SLOW_OP {
+    let preserve_regs: bool = st.id != NO_SSA && st.id.to_u64() < g.ops.len() && opt_op_is_ool_safepoint(g, g.ops[st.id.to_u64()])
+    let (ool_gps, ool_fps) = if preserve_regs { ox_collect_ool_live_regs(ra, st.id, is_win64) } else { (Vec.new<u32>(), Vec.new<u32>()) }
+    if st.kind == OX_OOL_UV_WB {
+        // Cold OOL closed-upval remembered-set append + overflow (on entry: OX_A=uv_ptr, OX_T1=uid).
+        let wb_ovf: aorta.x86_64.Label = asm.new_label()
+        asm.mov_r32_imm32(OX_D, 1)
+        asm.mov_mem_r32(OX_A, UV_OFF_STACK_SLOT.to_i32(), OX_D)
+        asm.mov_r32_mem(OX_D, XBL_CTX, CTX_OFF_REMEMBERED_UV_LEN.to_i32())
+        asm.cmp_r32_mem(OX_D, XBL_CTX, CTX_OFF_REMEMBERED_UV_CAP.to_i32())
+        asm.jcc(.Ae, wb_ovf)
+        asm.mov_r64_mem(OX_C, XBL_CTX, CTX_OFF_REMEMBERED_UV_PTR.to_i32())
+        asm.mov_sib_r32(OX_C, OX_D, 2, 0, OX_T1)
+        asm.add_r32_imm32(OX_D, 1)
+        asm.mov_mem_r32(XBL_CTX, CTX_OFF_REMEMBERED_UV_LEN.to_i32(), OX_D)
+        asm.jmp(st.ret_lbl)
+        asm.bind(wb_ovf)
+        asm.mov_r32_imm32(OX_D, 1)
+        asm.mov_mem_r32(XBL_CTX, CTX_OFF_REMEMBERED_OVERFLOW.to_i32(), OX_D)
+        asm.jmp(st.ret_lbl)
+    } else if st.kind == OX_OOL_SLOW_OP {
         if st.snap_id != NO_SSA {
             ox_flush_safepoint(mut asm, g, ra, st.snap_id, spill_base)
         }
-        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, st.dst_vreg, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl)
+        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, st.dst_vreg, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl, ool_gps.view_of(), ool_fps.view_of())
         asm.jmp(st.ret_lbl)
     } else if st.kind == OX_OOL_ELEM_MEGA {
         let mega_miss: aorta.x86_64.Label = asm.new_label()
-        if st.snap_id != NO_SSA {
+        if !preserve_regs && st.snap_id != NO_SSA {
             ox_flush_safepoint_filtered(mut asm, g, ra, st.snap_id, spill_base, true)
         }
         ox_load_gp(mut asm, g, ra, OX_T0, st.op0, spill_base)
         ox_load_gp(mut asm, g, ra, OX_T1, st.op1, spill_base)
+        let save_bytes: u32 = ox_ool_save_regs(mut asm, is_win64, ool_gps.view_of(), ool_fps.view_of())
         if is_win64 {
             asm.mov_r64_r64(aorta.x86_64.RCX, XBL_CTX)
             asm.mov_r32_r32(aorta.x86_64.RDX, OX_T0)
@@ -220,6 +300,7 @@ priv fn ox_emit_one_ool_stub(
         }
         asm.mov_r64_mem(OX_A, XBL_CTX, CTX_OFF_FN_MEGA_GET_ELEM.to_i32())
         asm.call_reg(OX_A)
+        ox_ool_restore_regs(mut asm, is_win64, ool_gps.view_of(), ool_fps.view_of(), save_bytes)
         asm.mov_r64_imm64(OX_D, aorta.VAL_HOLE)
         asm.cmp_r64_r64(OX_A, OX_D)
         asm.jcc(.E, mega_miss)
@@ -227,15 +308,19 @@ priv fn ox_emit_one_ool_stub(
         asm.jmp(st.ret_lbl)
         asm.bind(mega_miss)
         if st.snap_id != NO_SSA {
-            ox_flush_safepoint_filtered(mut asm, g, ra, st.snap_id, spill_base, false)
+            if preserve_regs {
+                ox_flush_safepoint(mut asm, g, ra, st.snap_id, spill_base)
+            } else {
+                ox_flush_safepoint_filtered(mut asm, g, ra, st.snap_id, spill_base, false)
+            }
         }
-        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, st.dst_vreg, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl)
+        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, st.dst_vreg, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl, ool_gps.view_of(), ool_fps.view_of())
         asm.jmp(st.ret_lbl)
     } else if st.kind == OX_OOL_SLOW_OP_I32 {
         if st.snap_id != NO_SSA {
             ox_flush_safepoint(mut asm, g, ra, st.snap_id, spill_base)
         }
-        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, aorta.NO_REG, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl)
+        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, aorta.NO_REG, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl, ool_gps.view_of(), ool_fps.view_of())
         let not_i32_lbl: aorta.x86_64.Label = asm.new_label()
         asm.mov_r64_mem(OX_A, XBL_REGS, (st.dst_vreg.to_u32() * 8).to_i32())
         asm.mov_r64_r64(OX_D, OX_A)
@@ -312,13 +397,15 @@ priv fn ox_emit_one_ool_stub(
         asm.lea_r64_disp(OX_T0, XBL_PICS, (st.ic_idx.to_u32() * 64).to_i32())
         let kw: u32 = st.key_id | (if is_len { 0x8000_0000u32 } else { 0u32 })
         asm.mov_r32_imm32(OX_T1, kw)
+        let save_bytes_ld: u32 = ox_ool_save_regs(mut asm, is_win64, ool_gps.view_of(), ool_fps.view_of())
         asm.mov_r64_mem(OX_C, XBL_CTX, CTX_OFF_STUB_LOAD_IC.to_i32())
         asm.call_reg(OX_C)
+        ox_ool_restore_regs(mut asm, is_win64, ool_gps.view_of(), ool_fps.view_of(), save_bytes_ld)
         asm.mov_r64_imm64(OX_D, aorta.VAL_HOLE)
         asm.cmp_r64_r64(OX_A, OX_D)
         asm.jcc(.Ne, ic_ok_lbl)
         ox_flush_safepoint(mut asm, g, ra, st.snap_id, spill_base)
-        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, st.dst_vreg, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl)
+        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, st.dst_vreg, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl, ool_gps.view_of(), ool_fps.view_of())
         asm.jmp(st.ret_lbl)
         asm.bind(ic_ok_lbl)
         ox_store_gp(mut asm, ra, st.id, OX_A, spill_base)
@@ -331,16 +418,19 @@ priv fn ox_emit_one_ool_stub(
         asm.sar_r64_imm(OX_D, 48)
         asm.cmp_r32_imm32(OX_D, -4)
         asm.jcc(.Ne, do_slow_lbl)
-        ox_load_gp(mut asm, g, ra, aorta.x86_64.R9, st.op1, spill_base)
+        ox_load_gp(mut asm, g, ra, OX_D, st.op1, spill_base)
+        let save_bytes_st: u32 = ox_ool_save_regs(mut asm, is_win64, ool_gps.view_of(), ool_fps.view_of())
+        asm.mov_r64_r64(aorta.x86_64.R9, OX_D)
         asm.lea_r64_disp(OX_T0, XBL_PICS, (st.ic_idx.to_u32() * 64).to_i32())
         asm.mov_r32_imm32(OX_T1, st.key_id)
         asm.mov_r64_mem(OX_C, XBL_CTX, CTX_OFF_STUB_STORE_IC.to_i32())
         asm.call_reg(OX_C)
+        ox_ool_restore_regs(mut asm, is_win64, ool_gps.view_of(), ool_fps.view_of(), save_bytes_st)
         asm.test_r64_r64(OX_A, OX_A)
         asm.jcc(.Ne, st_ok_lbl)
         asm.bind(do_slow_lbl)
         ox_flush_safepoint(mut asm, g, ra, st.snap_id, spill_base)
-        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, aorta.NO_REG, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl)
+        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, aorta.NO_REG, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl, ool_gps.view_of(), ool_fps.view_of())
         asm.bind(st_ok_lbl)
         asm.jmp(st.ret_lbl)
     } else if st.kind == OX_OOL_CALL_SLOW {
@@ -349,7 +439,7 @@ priv fn ox_emit_one_ool_stub(
         asm.jcc(.E, do_local_slow)
         asm.jmp(unwind_epilogue)
         asm.bind(do_local_slow)
-        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, st.dst_vreg, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl)
+        ox_emit_inline_slow_op(mut asm, is_win64, st.bc_pc, st.dst_vreg, ra, st.id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl, [], [])
         asm.jmp(st.ret_lbl)
     } else if st.kind == OX_OOL_TO_BOOL_COLD {
         // Cold f64 / BigInt path for OPT_TO_BOOL: OX_A = val
@@ -620,7 +710,22 @@ priv fn ox_load_boxed(
         asm.mov_r64_imm64(dst_r, aorta.VAL_UNDEFINED)
         return
     }
-    let ty: u8 = g.ops[ssa.to_u64()].ty
+    let op: OptOp = g.ops[ssa.to_u64()]
+    let ty: u8 = op.ty
+    if op.opcode == OPT_CONST_I32 {
+        if ty == OPT_TY_BOOL {
+            asm.mov_r64_imm64(dst_r, if op.aux != 0 { aorta.VAL_TRUE } else { aorta.VAL_FALSE })
+        } else {
+            asm.mov_r64_imm64(dst_r, aorta.TAG_INT32 | op.aux.to_u64())
+        }
+        return
+    }
+    if op.opcode == OPT_CONST_F64 {
+        let fv: f64 = g.f64_pool[op.aux.to_u64()]
+        let bits: u64 = if fv.is_nan() { aorta.CANONICAL_NAN_BITS } else { std.f64.to_bits(fv) }
+        asm.mov_r64_imm64(dst_r, bits)
+        return
+    }
     if ty == OPT_TY_I32 {
         ox_load_gp(mut asm, g, ra, dst_r, ssa, spill_base)
         asm.mov_r32_r32(dst_r, dst_r)
@@ -1243,12 +1348,25 @@ pub fn jit_x86_64_compile_opt(
                 ox_store_fp(mut asm, ra, id, OX_F0, spill_base)
             } else if oc == OPT_ADD_I32_OVF || oc == OPT_SUB_I32_OVF {
                 let no_ovf: bool = (g.op_proven_flags[id.to_u64()] & OPT_FLAG_NO_OVERFLOW) != 0
-                ox_load_gp(mut asm, g, ra, OX_A, op.op0, spill_base)
-                ox_load_gp(mut asm, g, ra, OX_D, op.op1, spill_base)
-                if oc == OPT_ADD_I32_OVF {
-                    asm.add_r32_r32(OX_A, OX_D)
+                if op.op1 != NO_SSA && g.ops[op.op1.to_u64()].opcode == OPT_CONST_I32 {
+                    ox_load_gp(mut asm, g, ra, OX_A, op.op0, spill_base)
+                    let imm32: i32 = g.ops[op.op1.to_u64()].aux.to_i32()
+                    if oc == OPT_ADD_I32_OVF {
+                        asm.add_r32_imm32(OX_A, imm32)
+                    } else {
+                        asm.sub_r32_imm32(OX_A, imm32)
+                    }
+                } else if oc == OPT_ADD_I32_OVF && op.op0 != NO_SSA && g.ops[op.op0.to_u64()].opcode == OPT_CONST_I32 {
+                    ox_load_gp(mut asm, g, ra, OX_A, op.op1, spill_base)
+                    asm.add_r32_imm32(OX_A, g.ops[op.op0.to_u64()].aux.to_i32())
                 } else {
-                    asm.sub_r32_r32(OX_A, OX_D)
+                    ox_load_gp(mut asm, g, ra, OX_A, op.op0, spill_base)
+                    ox_load_gp(mut asm, g, ra, OX_D, op.op1, spill_base)
+                    if oc == OPT_ADD_I32_OVF {
+                        asm.add_r32_r32(OX_A, OX_D)
+                    } else {
+                        asm.sub_r32_r32(OX_A, OX_D)
+                    }
                 }
                 if !no_ovf {
                     let did: u64 = op.aux.to_u64()
@@ -1339,8 +1457,12 @@ pub fn jit_x86_64_compile_opt(
                 ox_store_gp(mut asm, ra, id, OX_A, spill_base)
             } else if oc == OPT_CMP_I32 {
                 let r0: u32 = ox_src_gp(mut asm, g, ra, OX_A, op.op0, spill_base)
-                let r1: u32 = ox_src_gp(mut asm, g, ra, OX_D, op.op1, spill_base)
-                asm.cmp_r32_r32(r0, r1)
+                if op.op1 != NO_SSA && g.ops[op.op1.to_u64()].opcode == OPT_CONST_I32 {
+                    asm.cmp_r32_imm32(r0, g.ops[op.op1.to_u64()].aux.to_i32())
+                } else {
+                    let r1: u32 = ox_src_gp(mut asm, g, ra, OX_D, op.op1, spill_base)
+                    asm.cmp_r32_r32(r0, r1)
+                }
                 let cond: aorta.x86_64.Cond = if op.aux == OPT_CMP_EQ { .E }
                     else if op.aux == OPT_CMP_NE { .Ne }
                     else if op.aux == OPT_CMP_LT { .L }
@@ -1724,10 +1846,8 @@ pub fn jit_x86_64_compile_opt(
                 asm.jcc(.Ae, miss_lbl)
                 asm.shl_r64_imm(OX_D, 6)
                 asm.add_r64_r64(OX_D, XBL_OBJS)
-                // Guard `OBJ_HOT_FLAG_ALIVE` (all `shapes_arr[wi]` are guaranteed `!= OBJ_HOT_STALE_SHAPE` by `pic_way_ok`!)
-                asm.mov_r32_mem(OX_C, OX_D, OH_OFF_KIND_FLAGS.to_i32())
-                asm.test_r32_imm32(OX_C, aorta.jit_ffi.OBJ_HOT_FLAG_ALIVE)
-                asm.jcc(.E, miss_lbl)
+                // All `shapes_arr[wi]` are guaranteed `!= NO_SHAPE && != OBJ_HOT_STALE_SHAPE` by `pic_way_ok`,
+                // so a matching `shape_id` implies `OBJ_HOT_FLAG_ALIVE` and non-stale!
                 asm.mov_r32_mem(OX_C, OX_D, OH_OFF_SHAPE_ID.to_i32())
 
                 let shapes_arr: [u32; 4] = [p4.s0, p4.s1, p4.s2, p4.s3]
@@ -1768,9 +1888,8 @@ pub fn jit_x86_64_compile_opt(
                 asm.bind(do_ld_lbl)
                 asm.cmp_r32_mem(OX_T0, OX_D, OH_OFF_SLOTS_LEN.to_i32())
                 asm.jcc(.Ae, miss_lbl)
+                // `slot < slots_len` implies `slots_len >= 1`, which implies `slots_ptr != 0` in `vm_build_obj_hot`.
                 asm.mov_r64_mem(OX_C, OX_D, OH_OFF_SLOTS_PTR.to_i32())
-                asm.test_r64_r64(OX_C, OX_C)
-                asm.jcc(.E, miss_lbl)
                 asm.mov_r64_sib(OX_A, OX_C, OX_T0, 3, 0)
                 asm.mov_r64_imm64(OX_D, aorta.VAL_HOLE)
                 asm.cmp_r64_r64(OX_A, OX_D)
@@ -1937,8 +2056,9 @@ pub fn jit_x86_64_compile_opt(
                 let pm: OptPropMeta = g.prop_metas[op.aux.to_u64()]
                 let ld_done: aorta.x86_64.Label = asm.new_label()
                 let ool_lbl: aorta.x86_64.Label = asm.new_label()
-                if pm.mono_shape != aorta.NO_SHAPE {
-                    // Fast inline monomorphic shape+slot check (zero call to `stub_load_ic` on hit; OOL on miss!)
+                if pm.way_count >= 1 {
+                    // Slim inline 1..4-way own-data shape+slot dispatch (zero call to `stub_load_ic` on hit; OOL on miss!).
+                    // Matching `shape_id` implies `OBJ_HOT_FLAG_ALIVE`, and `slot < slots_len` implies `slots_ptr != 0`.
                     let r_obj: u32 = ox_src_gp(mut asm, g, ra, OX_A, op.op0, spill_base)
                     asm.mov_r64_r64(OX_D, r_obj)
                     asm.sar_r64_imm(OX_D, 48)
@@ -1949,19 +2069,36 @@ pub fn jit_x86_64_compile_opt(
                     asm.jcc(.Ae, ool_lbl)
                     asm.shl_r64_imm(OX_D, 6)
                     asm.add_r64_r64(OX_D, XBL_OBJS)
-                    asm.mov_r32_mem(OX_C, OX_D, OH_OFF_KIND_FLAGS.to_i32())
-                    asm.test_r32_imm32(OX_C, aorta.jit_ffi.OBJ_HOT_FLAG_ALIVE)
-                    asm.jcc(.E, ool_lbl)
                     asm.mov_r32_mem(OX_C, OX_D, OH_OFF_SHAPE_ID.to_i32())
-                    asm.cmp_r32_imm32(OX_C, pm.mono_shape.to_i32())
-                    asm.jcc(.Ne, ool_lbl)
-                    asm.mov_r32_mem(OX_C, OX_D, OH_OFF_SLOTS_LEN.to_i32())
-                    asm.cmp_r32_imm32(OX_C, pm.mono_slot.to_i32())
-                    asm.jcc(.Be, ool_lbl)
-                    asm.mov_r64_mem(OX_C, OX_D, OH_OFF_SLOTS_PTR.to_i32())
-                    asm.test_r64_r64(OX_C, OX_C)
-                    asm.jcc(.E, ool_lbl)
-                    asm.mov_r64_mem(OX_A, OX_C, (pm.mono_slot.to_u32() * 8).to_i32())
+                    if pm.way_count == 1 {
+                        asm.cmp_r32_imm32(OX_C, pm.mono_shape.to_i32())
+                        asm.jcc(.Ne, ool_lbl)
+                        asm.mov_r32_mem(OX_C, OX_D, OH_OFF_SLOTS_LEN.to_i32())
+                        asm.cmp_r32_imm32(OX_C, pm.mono_slot.to_i32())
+                        asm.jcc(.Be, ool_lbl)
+                        asm.mov_r64_mem(OX_C, OX_D, OH_OFF_SLOTS_PTR.to_i32())
+                        asm.mov_r64_mem(OX_A, OX_C, (pm.mono_slot.to_u32() * 8).to_i32())
+                    } else {
+                        let do_ld: aorta.x86_64.Label = asm.new_label()
+                        let shps: [u32; 4] = [pm.mono_shape, pm.s1, pm.s2, pm.s3]
+                        let slts: [u16; 4] = [pm.mono_slot, pm.slot1, pm.slot2, pm.slot3]
+                        let wc: u64 = pm.way_count.to_u64()
+                        for wi in 0..wc {
+                            let next_w: aorta.x86_64.Label = if wi + 1 < wc { asm.new_label() } else { ool_lbl }
+                            asm.cmp_r32_imm32(OX_C, shps[wi].to_i32())
+                            asm.jcc(.Ne, next_w)
+                            asm.mov_r32_imm32(OX_T0, slts[wi].to_u32())
+                            if wi + 1 < wc {
+                                asm.jmp(do_ld)
+                                asm.bind(next_w)
+                            }
+                        }
+                        asm.bind(do_ld)
+                        asm.cmp_r32_mem(OX_T0, OX_D, OH_OFF_SLOTS_LEN.to_i32())
+                        asm.jcc(.Ae, ool_lbl)
+                        asm.mov_r64_mem(OX_C, OX_D, OH_OFF_SLOTS_PTR.to_i32())
+                        asm.mov_r64_sib(OX_A, OX_C, OX_T0, 3, 0)
+                    }
                     asm.mov_r64_imm64(OX_D, aorta.VAL_HOLE)
                     asm.cmp_r64_r64(OX_A, OX_D)
                     asm.jcc(.E, ool_lbl)
@@ -2059,8 +2196,8 @@ pub fn jit_x86_64_compile_opt(
                 let pm: OptPropMeta = g.prop_metas[op.aux.to_u64()]
                 let ool_lbl: aorta.x86_64.Label = asm.new_label()
                 let st_ok: aorta.x86_64.Label = asm.new_label()
-                if pm.mono_shape != aorta.NO_SHAPE {
-                    // Fast inline monomorphic writable own-slot store + generational write barrier!
+                if pm.way_count >= 1 {
+                    // Slim inline 1..4-way writable own-slot store + generational write barrier!
                     ox_load_gp(mut asm, g, ra, OX_A, op.op0, spill_base)
                     asm.mov_r64_r64(OX_D, OX_A)
                     asm.sar_r64_imm(OX_D, 48)
@@ -2071,21 +2208,40 @@ pub fn jit_x86_64_compile_opt(
                     asm.jcc(.Ae, ool_lbl)
                     asm.shl_r64_imm(OX_T0, 6)
                     asm.add_r64_r64(OX_T0, XBL_OBJS)
-                    asm.mov_r32_mem(OX_C, OX_T0, OH_OFF_KIND_FLAGS.to_i32())
-                    asm.test_r32_imm32(OX_C, aorta.jit_ffi.OBJ_HOT_FLAG_ALIVE)
-                    asm.jcc(.E, ool_lbl)
                     asm.mov_r32_mem(OX_C, OX_T0, OH_OFF_SHAPE_ID.to_i32())
-                    asm.cmp_r32_imm32(OX_C, pm.mono_shape.to_i32())
-                    asm.jcc(.Ne, ool_lbl)
-                    asm.mov_r32_mem(OX_C, OX_T0, OH_OFF_SLOTS_LEN.to_i32())
-                    asm.cmp_r32_imm32(OX_C, pm.mono_slot.to_i32())
-                    asm.jcc(.Be, ool_lbl)
-                    asm.mov_r64_mem(OX_D, OX_T0, OH_OFF_SLOTS_PTR.to_i32())
-                    asm.test_r64_r64(OX_D, OX_D)
-                    asm.jcc(.E, ool_lbl)
-                    ox_load_gp(mut asm, g, ra, OX_C, op.op1, spill_base)
-                    asm.mov_mem_r64(OX_D, (pm.mono_slot.to_u32() * 8).to_i32(), OX_C)
-                    ox_emit_wb_obj(mut asm, OX_T0, OX_A, OX_C)
+                    if pm.way_count == 1 {
+                        asm.cmp_r32_imm32(OX_C, pm.mono_shape.to_i32())
+                        asm.jcc(.Ne, ool_lbl)
+                        asm.mov_r32_mem(OX_C, OX_T0, OH_OFF_SLOTS_LEN.to_i32())
+                        asm.cmp_r32_imm32(OX_C, pm.mono_slot.to_i32())
+                        asm.jcc(.Be, ool_lbl)
+                        asm.mov_r64_mem(OX_D, OX_T0, OH_OFF_SLOTS_PTR.to_i32())
+                        ox_load_gp(mut asm, g, ra, OX_C, op.op1, spill_base)
+                        asm.mov_mem_r64(OX_D, (pm.mono_slot.to_u32() * 8).to_i32(), OX_C)
+                        ox_emit_wb_obj(mut asm, OX_T0, OX_A, OX_C)
+                    } else {
+                        let do_st: aorta.x86_64.Label = asm.new_label()
+                        let shps: [u32; 4] = [pm.mono_shape, pm.s1, pm.s2, pm.s3]
+                        let slts: [u16; 4] = [pm.mono_slot, pm.slot1, pm.slot2, pm.slot3]
+                        let wc: u64 = pm.way_count.to_u64()
+                        for wi in 0..wc {
+                            let next_w: aorta.x86_64.Label = if wi + 1 < wc { asm.new_label() } else { ool_lbl }
+                            asm.cmp_r32_imm32(OX_C, shps[wi].to_i32())
+                            asm.jcc(.Ne, next_w)
+                            asm.mov_r32_imm32(OX_D, slts[wi].to_u32())
+                            if wi + 1 < wc {
+                                asm.jmp(do_st)
+                                asm.bind(next_w)
+                            }
+                        }
+                        asm.bind(do_st)
+                        asm.cmp_r32_mem(OX_D, OX_T0, OH_OFF_SLOTS_LEN.to_i32())
+                        asm.jcc(.Ae, ool_lbl)
+                        asm.mov_r64_mem(OX_T1, OX_T0, OH_OFF_SLOTS_PTR.to_i32())
+                        ox_load_gp(mut asm, g, ra, OX_C, op.op1, spill_base)
+                        asm.mov_sib_r64(OX_T1, OX_D, 3, 0, OX_C)
+                        ox_emit_wb_obj(mut asm, OX_T0, OX_A, OX_C)
+                    }
                     asm.bind(st_ok)
                     ool_stubs.push(X64OptOolStub {
                         kind: OX_OOL_STORE_IC_SLOW
@@ -2433,8 +2589,30 @@ pub fn jit_x86_64_compile_opt(
                 asm.jmp(done_uv)
                 asm.bind(is_closed)
                 asm.mov_mem_r64(OX_A, UV_OFF_VAL.to_i32(), OX_T0)
-                ox_emit_wb_uv(mut asm, OX_A, OX_T1, OX_T0)
+                // Fast inline WB filter; move remembered-set append + overflow to cold OOL stub!
+                let wb_ool_lbl: aorta.x86_64.Label = asm.new_label()
+                asm.mov_r64_r64(OX_D, OX_T0)
+                asm.sar_r64_imm(OX_D, 48)
+                asm.cmp_r32_imm32(OX_D, -4)
+                asm.jcc(.Ne, done_uv)
+                asm.mov_r32_mem(OX_D, OX_A, UV_OFF_STACK_SLOT.to_i32())
+                asm.test_r32_r32(OX_D, OX_D)
+                asm.jcc(.E, wb_ool_lbl)
                 asm.bind(done_uv)
+                ool_stubs.push(X64OptOolStub {
+                    kind: OX_OOL_UV_WB
+                    flags: 0
+                    id: NO_SSA
+                    op0: NO_SSA
+                    op1: NO_SSA
+                    snap_id: NO_SSA
+                    dst_vreg: aorta.NO_REG
+                    ic_idx: 0
+                    key_id: 0
+                    bc_pc: 0
+                    stub_lbl: wb_ool_lbl
+                    ret_lbl: done_uv
+                })
                 if has_ool {
                     ool_stubs.push(X64OptOolStub {
                         kind: OX_OOL_SLOW_OP
@@ -2453,6 +2631,182 @@ pub fn jit_x86_64_compile_opt(
                 }
             } else if oc == OPT_CALL_IC || oc == OPT_NEW_IC {
                 let cm: OptCallMeta = g.call_metas[op.aux.to_u64()]
+                let done_call_lbl: aorta.x86_64.Label = asm.new_label()
+                // Inline guarded leaf intrinsics for 1-arg native calls (`charCodeAt`, `isNaN`, `isFinite`, `Array.isArray`).
+                if oc == OPT_CALL_IC && cm.intrinsic_kind != OPT_INTR_NONE && cm.arg0_ssa != NO_SSA {
+                    let intr_slow: aorta.x86_64.Label = asm.new_label()
+                    let intr_true: aorta.x86_64.Label = asm.new_label()
+                    let intr_false: aorta.x86_64.Label = asm.new_label()
+                    let r_cal: u32 = ox_src_gp(mut asm, g, ra, OX_A, op.op0, spill_base)
+                    asm.mov_r64_r64(OX_D, r_cal)
+                    asm.sar_r64_imm(OX_D, 48)
+                    asm.cmp_r32_imm32(OX_D, -4)
+                    asm.jcc(.Ne, intr_slow)
+                    asm.mov_r32_r32(OX_D, r_cal)
+                    asm.cmp_r64_mem(OX_D, XBL_CTX, CTX_OFF_OBJ_HOT_LEN.to_i32())
+                    asm.jcc(.Ae, intr_slow)
+                    asm.shl_r64_imm(OX_D, 6)
+                    asm.add_r64_r64(OX_D, XBL_OBJS)
+                    asm.mov_r32_mem(OX_C, OX_D, OH_OFF_KIND_FLAGS.to_i32())
+                    asm.and_r32_imm32(OX_C, (0xFF | aorta.jit_ffi.OBJ_HOT_FLAG_ALIVE).to_i32())
+                    asm.cmp_r32_imm32(OX_C, (aorta.jit_ffi.JIT_OBJ_KIND_NATIVE_FN | aorta.jit_ffi.OBJ_HOT_FLAG_ALIVE).to_i32())
+                    asm.jcc(.Ne, intr_slow)
+                    asm.mov_r32_mem(OX_C, OX_D, OH_OFF_FUNC_IDX.to_i32())
+                    if cm.intrinsic_kind == OPT_INTR_GLOBAL1 {
+                        let chk_fin: aorta.x86_64.Label = asm.new_label()
+                        asm.cmp_r32_imm32(OX_C, 3) // BI_IS_NAN
+                        asm.jcc(.Ne, chk_fin)
+                        ox_load_gp(mut asm, g, ra, OX_A, cm.arg0_ssa, spill_base)
+                        asm.mov_r64_r64(OX_D, OX_A)
+                        asm.shr_r64_imm(OX_D, 48)
+                        asm.cmp_r32_imm32(OX_D, 0xFFF9)
+                        asm.jcc(.E, intr_false)
+                        asm.cmp_r32_imm32(OX_D, 0xFFF8)
+                        asm.jcc(.Ae, intr_slow)
+                        asm.movq_xmm_r64(OX_F0, OX_A)
+                        asm.ucomisd(OX_F0, OX_F0)
+                        asm.jcc(.P, intr_true)
+                        asm.jmp(intr_false)
+                        asm.bind(chk_fin)
+                        asm.cmp_r32_imm32(OX_C, 4) // BI_IS_FINITE
+                        asm.jcc(.Ne, intr_slow)
+                        ox_load_gp(mut asm, g, ra, OX_A, cm.arg0_ssa, spill_base)
+                        asm.mov_r64_r64(OX_D, OX_A)
+                        asm.shr_r64_imm(OX_D, 48)
+                        asm.cmp_r32_imm32(OX_D, 0xFFF9)
+                        asm.jcc(.E, intr_true)
+                        asm.cmp_r32_imm32(OX_D, 0xFFF8)
+                        asm.jcc(.Ae, intr_slow)
+                        asm.mov_r64_imm64(OX_T0, 0x7FF0_0000_0000_0000u64)
+                        asm.and_r64_r64(OX_A, OX_T0)
+                        asm.cmp_r64_r64(OX_A, OX_T0)
+                        asm.jcc(.E, intr_false)
+                        asm.jmp(intr_true)
+                    } else {
+                        let chk_is_arr: aorta.x86_64.Label = asm.new_label()
+                        let chk_num_nan: aorta.x86_64.Label = asm.new_label()
+                        let chk_num_fin: aorta.x86_64.Label = asm.new_label()
+                        let cca_utf16: aorta.x86_64.Label = asm.new_label()
+                        let cca_nan: aorta.x86_64.Label = asm.new_label()
+                        asm.cmp_r32_imm32(OX_C, 225) // BI_STR_CHAR_CODE_AT
+                        asm.jcc(.Ne, chk_is_arr)
+                        ox_load_gp(mut asm, g, ra, OX_A, op.op1, spill_base)
+                        asm.mov_r64_r64(OX_D, OX_A)
+                        asm.sar_r64_imm(OX_D, 48)
+                        asm.cmp_r32_imm32(OX_D, -5)
+                        asm.jcc(.Ne, intr_slow)
+                        asm.mov_r32_r32(OX_D, OX_A)
+                        asm.cmp_r64_mem(OX_D, XBL_CTX, CTX_OFF_STR_HOT_LEN.to_i32())
+                        asm.jcc(.Ae, intr_slow)
+                        asm.shl_r64_imm(OX_D, 4)
+                        asm.add_r64_mem(OX_D, XBL_CTX, CTX_OFF_STR_HOT_PTR.to_i32())
+                        asm.mov_r32_mem(OX_T0, OX_D, SH_OFF_UTF16_LEN.to_i32())
+                        asm.test_r32_r32(OX_T0, OX_T0)
+                        asm.jcc(.S, intr_slow)
+                        ox_load_gp(mut asm, g, ra, OX_A, cm.arg0_ssa, spill_base)
+                        asm.mov_r64_r64(OX_T1, OX_A)
+                        asm.sar_r64_imm(OX_T1, 48)
+                        asm.cmp_r32_imm32(OX_T1, -7)
+                        asm.jcc(.Ne, intr_slow)
+                        asm.mov_r32_r32(OX_A, OX_A)
+                        asm.cmp_r32_r32(OX_A, OX_T0)
+                        asm.jcc(.Ae, cca_nan)
+                        asm.mov_r32_mem(OX_T1, OX_D, SH_OFF_FLAGS.to_i32())
+                        asm.mov_r64_mem(OX_T0, OX_D, SH_OFF_BYTES_PTR.to_i32())
+                        asm.test_r32_imm32(OX_T1, aorta.jit_ffi.STR_HOT_FLAG_FLAT_ASCII)
+                        asm.jcc(.E, cca_utf16)
+                        asm.movzx_r32_sib8(OX_A, OX_T0, OX_A, 0, 0)
+                        asm.mov_r64_imm64(OX_D, aorta.TAG_INT32)
+                        asm.or_r64_r64(OX_A, OX_D)
+                        ox_store_gp(mut asm, ra, id, OX_A, spill_base)
+                        asm.jmp(done_call_lbl)
+                        asm.bind(cca_utf16)
+                        asm.test_r32_imm32(OX_T1, aorta.jit_ffi.STR_HOT_FLAG_FLAT_UTF16)
+                        asm.jcc(.E, intr_slow)
+                        asm.movzx_r32_sib16(OX_A, OX_T0, OX_A, 1, 0)
+                        asm.mov_r64_imm64(OX_D, aorta.TAG_INT32)
+                        asm.or_r64_r64(OX_A, OX_D)
+                        ox_store_gp(mut asm, ra, id, OX_A, spill_base)
+                        asm.jmp(done_call_lbl)
+                        asm.bind(cca_nan)
+                        asm.mov_r64_imm64(OX_A, aorta.CANONICAL_NAN_BITS)
+                        ox_store_gp(mut asm, ra, id, OX_A, spill_base)
+                        asm.jmp(done_call_lbl)
+
+                        asm.bind(chk_is_arr)
+                        asm.cmp_r32_imm32(OX_C, 171) // BI_ARR_IS_ARRAY
+                        asm.jcc(.Ne, chk_num_nan)
+                        ox_load_gp(mut asm, g, ra, OX_A, cm.arg0_ssa, spill_base)
+                        asm.mov_r64_r64(OX_D, OX_A)
+                        asm.sar_r64_imm(OX_D, 48)
+                        asm.cmp_r32_imm32(OX_D, -4)
+                        asm.jcc(.Ne, intr_false)
+                        asm.mov_r32_r32(OX_D, OX_A)
+                        asm.cmp_r64_mem(OX_D, XBL_CTX, CTX_OFF_OBJ_HOT_LEN.to_i32())
+                        asm.jcc(.Ae, intr_slow)
+                        asm.shl_r64_imm(OX_D, 6)
+                        asm.add_r64_r64(OX_D, XBL_OBJS)
+                        asm.mov_r32_mem(OX_T0, OX_D, OH_OFF_SHAPE_ID.to_i32())
+                        asm.cmp_r32_imm32(OX_T0, aorta.jit_ffi.OBJ_HOT_STALE_SHAPE.to_i32())
+                        asm.jcc(.E, intr_slow)
+                        asm.mov_r32_mem(OX_T0, OX_D, OH_OFF_KIND_FLAGS.to_i32())
+                        asm.and_r32_imm32(OX_T0, 0xFF)
+                        asm.cmp_r32_imm32(OX_T0, aorta.jit_ffi.JIT_OBJ_KIND_PROXY.to_i32())
+                        asm.jcc(.E, intr_slow)
+                        asm.cmp_r32_imm32(OX_T0, aorta.jit_ffi.JIT_OBJ_KIND_ARRAY.to_i32())
+                        asm.jcc(.E, intr_true)
+                        asm.jmp(intr_false)
+
+                        asm.bind(chk_num_nan)
+                        asm.cmp_r32_imm32(OX_C, 86) // BI_NUM_IS_NAN
+                        asm.jcc(.Ne, chk_num_fin)
+                        ox_load_gp(mut asm, g, ra, OX_A, cm.arg0_ssa, spill_base)
+                        asm.mov_r64_r64(OX_D, OX_A)
+                        asm.shr_r64_imm(OX_D, 48)
+                        asm.cmp_r32_imm32(OX_D, 0xFFF8)
+                        asm.jcc(.Ae, intr_false)
+                        asm.movq_xmm_r64(OX_F0, OX_A)
+                        asm.ucomisd(OX_F0, OX_F0)
+                        asm.jcc(.P, intr_true)
+                        asm.jmp(intr_false)
+
+                        asm.bind(chk_num_fin)
+                        asm.cmp_r32_imm32(OX_C, 87) // BI_NUM_IS_FINITE
+                        asm.jcc(.Ne, intr_slow)
+                        ox_load_gp(mut asm, g, ra, OX_A, cm.arg0_ssa, spill_base)
+                        asm.mov_r64_r64(OX_D, OX_A)
+                        asm.shr_r64_imm(OX_D, 48)
+                        asm.cmp_r32_imm32(OX_D, 0xFFF9)
+                        asm.jcc(.E, intr_true)
+                        asm.cmp_r32_imm32(OX_D, 0xFFF8)
+                        asm.jcc(.Ae, intr_false)
+                        asm.mov_r64_imm64(OX_T0, 0x7FF0_0000_0000_0000u64)
+                        asm.and_r64_r64(OX_A, OX_T0)
+                        asm.cmp_r64_r64(OX_A, OX_T0)
+                        asm.jcc(.E, intr_false)
+                        asm.jmp(intr_true)
+                    }
+                    asm.bind(intr_true)
+                    asm.mov_r64_imm64(OX_A, aorta.VAL_TRUE)
+                    ox_store_gp(mut asm, ra, id, OX_A, spill_base)
+                    asm.jmp(done_call_lbl)
+                    asm.bind(intr_false)
+                    asm.mov_r64_imm64(OX_A, aorta.VAL_FALSE)
+                    ox_store_gp(mut asm, ra, id, OX_A, spill_base)
+                    asm.jmp(done_call_lbl)
+                    asm.bind(intr_slow)
+                }
+                // Liveness-filtered callee-save around `stub_call_ic` / `stub_new_ic` (skip dead RBP/R15!).
+                let live_callee_regs: Vec<u32> = []
+                if callee_save_regs.len() > 0 {
+                    let (live_gp_m, _) = opt_live_regs_across(ra, id, false)
+                    for ci in 0..callee_save_regs.len() {
+                        let cr: u32 = callee_save_regs[ci]
+                        if (live_gp_m & (1u32 << cr)) != 0 {
+                            live_callee_regs.push(cr)
+                        }
+                    }
+                }
                 ox_flush_safepoint(mut asm, g, ra, cm.safepoint_id, spill_base)
                 ox_load_gp(mut asm, g, ra, OX_A, op.op0, spill_base)
                 if cm.is_new {
@@ -2461,8 +2815,8 @@ pub fn jit_x86_64_compile_opt(
                         | (cm.dst_vreg.to_u64() << 48)
                     asm.mov_r64_imm64(OX_T0, packed)
                     asm.mov_r32_imm32(OX_T1, cm.call_pc)
-                    if callee_save_regs.len() > 0 {
-                        ox_save_callee_gp(mut asm, callee_save_regs.view_of(), callee_save_off)
+                    if live_callee_regs.len() > 0 {
+                        ox_save_callee_gp(mut asm, live_callee_regs.view_of(), callee_save_off)
                     }
                     asm.mov_r64_mem(OX_D, XBL_CTX, CTX_OFF_STUB_NEW_IC.to_i32())
                     asm.call_reg(OX_D)
@@ -2479,17 +2833,16 @@ pub fn jit_x86_64_compile_opt(
                     asm.mov_r64_imm64(OX_T0, packed)
                     let pc_and_ic: u64 = cm.call_pc.to_u64() | (cm.call_ic_idx.to_u64() << 32)
                     asm.mov_r64_imm64(OX_T1, pc_and_ic)
-                    if callee_save_regs.len() > 0 {
-                        ox_save_callee_gp(mut asm, callee_save_regs.view_of(), callee_save_off)
+                    if live_callee_regs.len() > 0 {
+                        ox_save_callee_gp(mut asm, live_callee_regs.view_of(), callee_save_off)
                     }
                     asm.mov_r64_mem(OX_D, XBL_CTX, CTX_OFF_STUB_CALL_IC.to_i32())
                     asm.call_reg(OX_D)
                 }
-                if callee_save_regs.len() > 0 {
-                    ox_restore_callee_gp(mut asm, callee_save_regs.view_of(), callee_save_off)
+                if live_callee_regs.len() > 0 {
+                    ox_restore_callee_gp(mut asm, live_callee_regs.view_of(), callee_save_off)
                 }
                 let ool_lbl: aorta.x86_64.Label = asm.new_label()
-                let done_call_lbl: aorta.x86_64.Label = asm.new_label()
                 asm.test_r64_r64(OX_A, OX_A)
                 asm.jcc(.Ne, ool_lbl)
                 asm.mov_r64_mem(XBL_REGS, XBL_CTX, CTX_OFF_REGS_PTR.to_i32())
@@ -2574,7 +2927,7 @@ pub fn jit_x86_64_compile_opt(
                 let sid: u16 = op.op1
                 let bc_pc: u32 = op.aux
                 ox_flush_safepoint(mut asm, g, ra, sid, spill_base)
-                ox_emit_inline_slow_op(mut asm, is_win64, bc_pc, dst_r, ra, id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl)
+                ox_emit_inline_slow_op(mut asm, is_win64, bc_pc, dst_r, ra, id, spill_base, baseline_pc_offsets, slow_unwind_lbl, slow_ret_undef_lbl, slow_jmp_bl_lbl, deopt_tail_lbl, [], [])
             } else if oc == OPT_BACKEDGE {
                 let tgt: u16 = op.op0
                 let sid: u16 = op.aux.to_u16()
