@@ -2476,3 +2476,279 @@ test "jit_opt_r5_leaf_intrinsics" {
         assert saw_scan && saw_chk
     }
 }
+
+test "jit_opt_r5_pr6_safepoint_flush_elision" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        let vm = Vm.new()
+        let src: str = "
+            let sideAcc = 0;
+            function addCb(v, idx, scale) {
+                // Allocate transient object to exercise GC/safepoint roots while caller params stay untouched
+                const t = { k: idx, v: v };
+                sideAcc = (sideAcc + t.v * scale) | 0;
+                return (t.v + scale) | 0;
+            }
+            function forEachWork(arr, cb, scale) {
+                let sum = 0;
+                let fsum = 0.5;
+                for (let i = 0; i < arr.length; i++) {
+                    const r = cb(arr[i], i, scale);
+                    sum = (sum + r) | 0;
+                    fsum = fsum + 0.25;
+                }
+                // Sequential calls sharing a single-valued local `tag` (Rule 2 dominated flush elision)
+                const tag = (sum + scale) | 0;
+                const a1 = cb(tag, 0, scale);
+                const a2 = cb(tag, 1, scale);
+                return sum + fsum + a1 + a2 + tag;
+            }
+            function deoptMidLoop(arr, cb, base) {
+                let sum = 0;
+                let flt = 1.5;
+                for (let i = 0; i < arr.length; i++) {
+                    const r = cb(arr[i], i, base);
+                    sum = sum + r;
+                    flt = flt + 0.5;
+                }
+                return sum + flt + base;
+            }
+            // Upvalue-captured variable sanity check
+            let captured = 10;
+            function bumpCaptured(n) { captured = (captured + n) | 0; return captured; }
+            function callWithCaptured(arr, scale) {
+                let s = 0;
+                for (let i = 0; i < arr.length; i++) {
+                    s = (s + bumpCaptured(arr[i] + scale)) | 0;
+                }
+                return s + captured;
+            }
+
+            const xs = [1, 2, 3, 4, 5];
+            let total = 0;
+            for (let k = 0; k < 600; k++) {
+                total += forEachWork(xs, addCb, 3);
+                total += deoptMidLoop(xs, addCb, 2);
+                total = (total + callWithCaptured(xs, 1)) | 0;
+            }
+            // Trigger mid-loop overflow deopt in `deoptMidLoop` while verifying unmodified `base` and modified `sum`/`flt`!
+            const bigArr = [1, 2, 2147483647, 4];
+            const bigRes = deoptMidLoop(bigArr, function(v, i, b) { return v + b; }, 5);
+            [total, sideAcc, bigRes, captured].join('|');
+        "
+        let res = try vm.eval_script_jit(src)
+        let got: str = match res {
+            .Ok(v) => {
+                let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+                vm.heap.strings.to_utf8(sid)
+            }
+            .Err(e) => "THROW:${vm.format_error(e.value)}"
+        }
+        assert got == opt_eval_no_jit(src)
+        let saw_fe: bool = false
+        let saw_elided: bool = false
+        for fi in 0..vm.funcs.len() {
+            let nm: str = vm.heap.strings.to_utf8(vm.funcs[fi].name)
+            if nm == "forEachWork" {
+                assert fi < vm.jit_opt_fns.len() && vm.jit_opt_fns[fi].is_some()
+                saw_fe = true
+                // Build IR directly to verify flush elision fired on unmodified params & dominated calls
+                let snap: aorta.jit.WarpSnapshot = aorta.jit.WarpSnapshot {
+                    func_idx: fi.to_u32()
+                    code_fb: []
+                    pics: []
+                    call_ics: []
+                    callee_snaps: []
+                    global_wp_epoch: 0
+                    global_obj_shape: 0
+                    dict_epoch: 0
+                    proto_shape_epoch: 0
+                    string_proto_oid: NO_OBJ
+                    object_proto_oid: NO_OBJ
+                    array_proto_oid: NO_OBJ
+                    arr_elem_clean: true
+                    deopt_attempt: 0
+                }
+                if aorta.jit.opt_build_ir(vm.funcs.view_of(), vm.funcs[fi], snap) is .Some(g) {
+                    if g.flush_elided_count > 0 {
+                        saw_elided = true
+                    }
+                }
+            }
+        }
+        assert saw_fe && saw_elided
+    }
+}
+
+test "jit_opt_r5_pr6_deep_inline_unlock" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        let vm = Vm.new()
+        let src: str = "
+            var G_OFFSET = 100;
+            function isObj(x) {
+                return typeof x === 'object' && x !== null;
+            }
+            function modBits(a, b) {
+                return (a % b) & 7;
+            }
+            function readVal(o) {
+                return o.val;
+            }
+            function addGlobal(x) {
+                return (G_OFFSET + x) | 0;
+            }
+            function hotDispatch(o, a, b) {
+                const ok = isObj(o) ? 1 : 0;
+                const m = modBits(a, b);
+                const v = ok ? readVal(o) : 0;
+                return (addGlobal(v) + m) | 0;
+            }
+            // 6 distinct shapes to force megamorphic `OP_GET_PROP` inside `readVal`
+            const shapes = [
+                { val: 1 },
+                { a: 0, val: 2 },
+                { a: 0, b: 0, val: 3 },
+                { a: 0, b: 0, c: 0, val: 4 },
+                { a: 0, b: 0, c: 0, d: 0, val: 5 },
+                { a: 0, b: 0, c: 0, d: 0, e: 0, val: 6 },
+            ];
+            let acc = 0;
+            for (let i = 0; i < 900; i++) {
+                acc = (acc + hotDispatch(shapes[i % 6], i + 17, 5)) | 0;
+            }
+            // Edge cases exercising non-deopting `caller_slow_blk` fallbacks:
+            // 1. typeof on callable / null / primitive
+            const rNull = hotDispatch(null, 9, 4);
+            const rPrim = hotDispatch('hi', 9, 4);
+            const rFn = hotDispatch(function() {}, 9, 4);
+            // 2. OP_MOD edge case (b === 0 -> NaN -> |0 => 0)
+            const rMod0 = hotDispatch(shapes[0], 9, 0);
+            // 3. Global mutation invalidating global_wp_epoch
+            G_OFFSET = 250;
+            const rGlob = hotDispatch(shapes[2], 11, 5);
+            // 4. Throwing getter inside inlined megamorphic `readVal`
+            const boomObj = { get val() { throw new Error('inline_boom'); } };
+            let caught = 'none';
+            try { hotDispatch(boomObj, 3, 2); } catch (e) { caught = e.message; }
+            // 5. Prototype getter / inherited property inside inlined `readVal`
+            const protoObj = Object.create({ val: 42 });
+            const rProto = hotDispatch(protoObj, 7, 3);
+            [acc, rNull, rPrim, rFn, rMod0, rGlob, caught, rProto].join('|');
+        "
+        let res = try vm.eval_script_jit(src)
+        let got: str = match res {
+            .Ok(v) => {
+                let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+                vm.heap.strings.to_utf8(sid)
+            }
+            .Err(e) => "THROW:${vm.format_error(e.value)}"
+        }
+        assert got == opt_eval_no_jit(src)
+        let saw_hot: bool = false
+        for fi in 0..vm.funcs.len() {
+            let nm: str = vm.heap.strings.to_utf8(vm.funcs[fi].name)
+            if nm == "hotDispatch" {
+                assert fi < vm.jit_opt_fns.len()
+                let .Some(ofn) = vm.jit_opt_fns[fi] else { assert false; break }
+                assert ofn.inlined_calls >= 2
+                assert vm.jit_opt_deopt_count[fi] == 0u8
+                saw_hot = true
+            }
+        }
+        assert saw_hot
+    }
+}
+
+test "jit_opt_r5_pr6_megamorphic_mega_cache_probe" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        let vm = Vm.new()
+        let src: str = "
+            function sumMega(objs, e1, e2, e3, e4) {
+                let s = 0;
+                for (let i = 0; i < objs.length; i++) {
+                    const o = objs[i];
+                    const v = o.x;
+                    const n = v === undefined ? 0 : v;
+                    // Keep e1..e4 live across megamorphic load (tests OOL caller-saved GP preservation!)
+                    s = (s + n + ((i & 1) === 0 ? e1 + e2 : e3 + e4)) | 0;
+                }
+                return s;
+            }
+            function readLenMega(items) {
+                let s = 0;
+                for (let i = 0; i < items.length; i++) {
+                    s = (s + items[i].length) | 0;
+                }
+                return s;
+            }
+            // 8 distinct shapes -> megamorphic `OPT_LOAD_PROP_IC` (way_count == 0)
+            const objs = [
+                { x: 1 },
+                { a: 0, x: 2 },
+                { a: 0, b: 0, x: 3 },
+                { a: 0, b: 0, c: 0, x: 4 },
+                { a: 0, b: 0, c: 0, d: 0, x: 5 },
+                { a: 0, b: 0, c: 0, d: 0, e: 0, x: 6 },
+                { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, x: 7 },
+                { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, x: 8 },
+            ];
+            const lenItems = [
+                [1, 2, 3],
+                'abcd',
+                { length: 5 },
+                { a: 1, length: 6 },
+                { a: 1, b: 2, length: 7 },
+                { a: 1, b: 2, c: 3, length: 8 },
+                { a: 1, b: 2, c: 3, d: 4, length: 9 },
+            ];
+            let acc = 0;
+            let lacc = 0;
+            for (let k = 0; k < 700; k++) {
+                acc = (acc + sumMega(objs, 10, 20, 30, 40)) | 0;
+                lacc = (lacc + readLenMega(lenItems)) | 0;
+            }
+            // Now test every megamorphic miss / OOL fallback path:
+            // 1. Prototype inherited property
+            const pObj = Object.create({ x: 77 });
+            // 2. Accessor getter
+            const gObj = { get x() { return 88; } };
+            // 3. Dict-mode object (after delete)
+            const dObj = { tmp: 1, x: 55, z: 2 };
+            delete dObj.tmp;
+            // 4. Missing property -> undefined
+            const mObj = { y: 999 };
+            // 5. Freshly allocated / stale ObjHot object
+            const freshObj = { f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7, f8: 8, x: 99 };
+            // 6. Proxy trap
+            const pxObj = new Proxy({ x: 11 }, { get(t, k) { return k === 'x' ? 66 : t[k]; } });
+            // Reuse synced `objs` array so `OPT_LOAD_ARR_LEN` stays in Tier-2 and exercises all 6 megamorphic OOL miss paths with 0 deopts!
+            objs[0] = pObj; objs[1] = gObj; objs[2] = dObj; objs[3] = mObj; objs[4] = freshObj; objs[5] = pxObj;
+            const edgeRes = sumMega(objs, 1, 2, 3, 4);
+            [acc, lacc, edgeRes].join('|');
+        "
+        let res = try vm.eval_script_jit(src)
+        let got: str = match res {
+            .Ok(v) => {
+                let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+                vm.heap.strings.to_utf8(sid)
+            }
+            .Err(e) => "THROW:${vm.format_error(e.value)}"
+        }
+        assert got == opt_eval_no_jit(src)
+        let saw_mega: bool = false
+        let saw_len: bool = false
+        for fi in 0..vm.funcs.len() {
+            let nm: str = vm.heap.strings.to_utf8(vm.funcs[fi].name)
+            if nm == "sumMega" {
+                assert fi < vm.jit_opt_fns.len() && vm.jit_opt_fns[fi].is_some()
+                assert vm.jit_opt_deopt_count[fi] == 0u8
+                saw_mega = true
+            }
+            if nm == "readLenMega" {
+                assert fi < vm.jit_opt_fns.len() && vm.jit_opt_fns[fi].is_some()
+                assert vm.jit_opt_deopt_count[fi] == 0u8
+                saw_len = true
+            }
+        }
+        assert saw_mega && saw_len
+    }
+}
