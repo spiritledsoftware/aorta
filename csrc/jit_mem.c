@@ -277,12 +277,16 @@ static uint32_t aorta_jit_slow_op_c_tramp(uint64_t ctx_ptr, uint32_t yield_pc, u
     if (ctx_ptr == 0) {
         return 2U; // SLOW_OP_RET_UNWIND
     }
-    uint8_t *b = (uint8_t *)(uintptr_t)ctx_ptr;
-    void *cb_ctx = *(void **)(b + 592);
-    bjs_slow_op_cb_t cb = *(bjs_slow_op_cb_t *)(b + 696);
-    if (cb == NULL) {
+    const uint8_t *b = (const uint8_t *)(uintptr_t)ctx_ptr;
+    uint64_t cb_ctx_raw = 0;
+    uint64_t cb_raw = 0;
+    memcpy(&cb_ctx_raw, b + 592, sizeof(cb_ctx_raw));
+    memcpy(&cb_raw, b + 696, sizeof(cb_raw));
+    if (cb_raw == 0) {
         return 2U;
     }
+    bjs_slow_op_cb_t cb = (bjs_slow_op_cb_t)(uintptr_t)cb_raw;
+    void *cb_ctx = (void *)(uintptr_t)cb_ctx_raw;
     return cb(ctx_ptr, yield_pc, op_tag, cb_ctx);
 }
 
@@ -307,12 +311,25 @@ AORTA_NOINLINE uint64_t aorta_jit_call_baseline_cb(
         return 1ULL;
     }
     uint8_t *b = (uint8_t *)ctx;
-    *(void **)(b + 592) = cb_ctx;
-    *(uint64_t *)(b + 600) = (cb != NULL) ? (uint64_t)(uintptr_t)&aorta_jit_slow_op_c_tramp : 0ULL;
-    *(bjs_slow_op_cb_t *)(b + 696) = cb;
+    uint64_t saved_vm_ptr = 0;
+    uint64_t saved_fn_slow_op = 0;
+    uint64_t saved_cb = 0;
+    memcpy(&saved_vm_ptr, b + 592, sizeof(saved_vm_ptr));
+    memcpy(&saved_fn_slow_op, b + 600, sizeof(saved_fn_slow_op));
+    memcpy(&saved_cb, b + 696, sizeof(saved_cb));
+
+    uint64_t new_vm_ptr = (uint64_t)(uintptr_t)cb_ctx;
+    uint64_t new_fn_slow_op = (cb != NULL) ? (uint64_t)(uintptr_t)&aorta_jit_slow_op_c_tramp : 0ULL;
+    uint64_t new_cb = (uint64_t)(uintptr_t)cb;
+    memcpy(b + 592, &new_vm_ptr, sizeof(new_vm_ptr));
+    memcpy(b + 600, &new_fn_slow_op, sizeof(new_fn_slow_op));
+    memcpy(b + 696, &new_cb, sizeof(new_cb));
     AORTA_MEM_BARRIER();
     uint64_t rc = ((bjs_baseline_fn_t)(uintptr_t)fn_addr)(ctx);
     AORTA_MEM_BARRIER();
+    memcpy(b + 592, &saved_vm_ptr, sizeof(saved_vm_ptr));
+    memcpy(b + 600, &saved_fn_slow_op, sizeof(saved_fn_slow_op));
+    memcpy(b + 696, &saved_cb, sizeof(saved_cb));
     return rc;
 }
 
