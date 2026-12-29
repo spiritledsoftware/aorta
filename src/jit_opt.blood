@@ -465,6 +465,7 @@ pub struct OptAllocMeta {
 @derive(Copy, Eq)
 pub struct OptSunkSnap {
     pub snap_id: u16
+    pub alloc_id: u16
     pub target_vreg: u16
     pub kind: u8            // SUNK_KIND_OBJ / SUNK_KIND_ARR / SUNK_KIND_ARGS
     pub field_count: u8
@@ -476,6 +477,7 @@ pub struct OptSunkSnap {
 @derive(Copy, Eq)
 pub struct OptSunkAllocDesc {
     pub deopt_idx: u16
+    pub alloc_id: u16
     pub target_vreg: u16
     pub kind: u8
     pub field_count: u8
@@ -483,6 +485,8 @@ pub struct OptSunkAllocDesc {
     pub scratch_off: u16    // 1-based offset into `CompiledOptFn.sunk_scratch`
     pub fields_off: u32     // offset into `CompiledOptFn.sunk_field_locs`
 }
+
+pub const OPT_MAX_SUNK_SCRATCH_SLOTS: u16 = 64
 
 @derive(Copy, Eq)
 pub struct OptSunkFieldLoc {
@@ -1032,22 +1036,11 @@ priv fn opt_record_snap(
     let sid: u16 = g.state_snaps.len().to_u16()
     let off: u32 = g.state_pairs.len().to_u32()
     let rc: u64 = g.reg_count.to_u64()
-    let base: u64 = yield_pc.to_u64() * 4
-    let has_live: bool = base + 3 < live_in.len()
+    let _ = live_in
     let cnt: u16 = 0
     for r in 0..rc {
         if !vreg_written[r] {
             continue
-        }
-        if has_live {
-            let w: u64 = r >> 6
-            if (live_in[base + w] & (1u64 << (r & 63))) == 0 {
-                // Only prune dead `OP_LOAD_ARGUMENTS` vregs (keep all other vregs conservatively live!)
-                let cur_s: u16 = cur_def[blk.to_u64() * rc + r]
-                if cur_s != NO_SSA && cur_s.to_u64() < g.ops.len() && g.ops[cur_s.to_u64()].opcode == OPT_VIRTUAL_ARGUMENTS {
-                    continue
-                }
-            }
         }
         let ssa: u16 = opt_read_var(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map, blk, r.to_u16(), yield_pc)
         if ssa != NO_SSA {
@@ -2844,12 +2837,8 @@ priv fn opt_build_ssa(
     let ssa_shapes: Vec<u32> = []
     let rec_root: Vec<u32> = [snap.func_idx]
 
-    // Precompute `call_ic_idx`, `vreg_written[r]`, and exact backward bytecode liveness `live_in`
+    // Precompute `call_ic_idx` and `vreg_written[r]`
     let n: u64 = func.code.len()
-    let has_args_op: bool = false
-    for pc_a in 0..n {
-        if func.code[pc_a].op() == aorta.OP_LOAD_ARGUMENTS { has_args_op = true; break }
-    }
     let live_in: Vec<u64> = []
     let pc_to_call_ic: Vec<u32> = Vec.filled<u32>(n, 0)
     let vreg_written: Vec<bool> = Vec.filled<bool>(rc, false)
@@ -4659,7 +4648,12 @@ priv fn opt_encode_ssa_loc(
     let loc: OptRegLoc = ra.locs[ssa.to_u64()]
     let op: OptOp = g.ops[ssa.to_u64()]
     if op.opcode == OPT_CONST_I32 {
-        let idx: u32 = opt_intern_val(mut g, aorta.TAG_INT32 | op.aux.to_u64())
+        let bits: u64 = if op.ty == OPT_TY_BOOL {
+            if op.aux != 0 { aorta.VAL_TRUE } else { aorta.VAL_FALSE }
+        } else {
+            aorta.TAG_INT32 | op.aux.to_u64()
+        }
+        let idx: u32 = opt_intern_val(mut g, bits)
         return .Some((DEOPT_LOC_CONST_VAL, idx))
     }
     if op.opcode == OPT_CONST_F64 {
@@ -4688,15 +4682,18 @@ priv fn opt_encode_ssa_loc(
 }
 
 /// Encodes all `state_snaps` into compact VLQ `deopt_descs` + `deopt_vlq`, plus sunk-alloc descriptors.
+/// Returns `sunk_scratch_slots = 0xFFFF` if any snapshot exceeds `OPT_MAX_SUNK_SCRATCH_SLOTS`.
 @overflow(wrap)
 pub fn opt_encode_deopt_tables(
     mut g: OptGraph,
     ra: OptRegAllocResult,
-) -> (Vec<OptDeoptDesc>, Vec<u8>, Vec<OptSunkAllocDesc>, Vec<OptSunkFieldLoc>) {
+) -> (Vec<OptDeoptDesc>, Vec<u8>, Vec<OptSunkAllocDesc>, Vec<OptSunkFieldLoc>, u64) {
     let descs: Vec<OptDeoptDesc> = Vec.with_capacity<OptDeoptDesc>(g.state_snaps.len())
     let vlq: Vec<u8> = Vec.with_capacity<u8>(g.state_snaps.len() * 12)
     let sunk_descs: Vec<OptSunkAllocDesc> = []
     let sunk_field_locs: Vec<OptSunkFieldLoc> = []
+    let max_scratch_slots: u64 = 0
+    let scratch_overflow: bool = false
     for si in 0..g.state_snaps.len() {
         let sn: OptStateSnap = g.state_snaps[si]
         let off: u32 = vlq.len().to_u32()
@@ -4711,13 +4708,38 @@ pub fn opt_encode_deopt_tables(
             opt_vlq_encode_u32(mut vlq, (idx << 4) | kind.to_u32())
             emitted += 1
         }
-        // Encode any sunk allocations live at this deopt snapshot
+        // Encode any sunk allocations live at this deopt snapshot, deduplicating fields by `alloc_id`
         let scratch_cur: u16 = 1 // slot 0 holds 1-based deopt_idx
+        let desc_start: u64 = sunk_descs.len()
         for ski in 0..g.sunk_snaps.len() {
             let sk: OptSunkSnap = g.sunk_snaps[ski]
             if sk.snap_id != si.to_u16() { continue }
-            let foff: u32 = sunk_field_locs.len().to_u32()
+            let is_alias: bool = false
+            for prev_i in desc_start..sunk_descs.len() {
+                if sunk_descs[prev_i].alloc_id == sk.alloc_id {
+                    is_alias = true
+                    break
+                }
+            }
+            if is_alias {
+                sunk_descs.push(OptSunkAllocDesc {
+                    deopt_idx: si.to_u16()
+                    alloc_id: sk.alloc_id
+                    target_vreg: sk.target_vreg
+                    kind: sk.kind
+                    field_count: 0
+                    shape_id: sk.shape_id
+                    scratch_off: 0
+                    fields_off: 0
+                })
+                continue
+            }
             let fcnt: u8 = sk.field_count
+            if scratch_cur.to_u64() + fcnt.to_u64() > OPT_MAX_SUNK_SCRATCH_SLOTS.to_u64() {
+                scratch_overflow = true
+                break
+            }
+            let foff: u32 = sunk_field_locs.len().to_u32()
             for fi in 0..fcnt.to_u64() {
                 let fs: u16 = g.sunk_snap_fields[sk.fields_off.to_u64() + fi]
                 match opt_encode_ssa_loc(mut g, ra, fs) {
@@ -4730,6 +4752,7 @@ pub fn opt_encode_deopt_tables(
             }
             sunk_descs.push(OptSunkAllocDesc {
                 deopt_idx: si.to_u16()
+                alloc_id: sk.alloc_id
                 target_vreg: sk.target_vreg
                 kind: sk.kind
                 field_count: fcnt
@@ -4738,6 +4761,9 @@ pub fn opt_encode_deopt_tables(
                 fields_off: foff
             })
             scratch_cur += fcnt.to_u16()
+        }
+        if sunk_descs.len() > desc_start && scratch_cur.to_u64() > max_scratch_slots {
+            max_scratch_slots = scratch_cur.to_u64()
         }
         descs.push(OptDeoptDesc {
             yield_pc: sn.yield_pc
@@ -4748,7 +4774,24 @@ pub fn opt_encode_deopt_tables(
             inlined_depth: 0
         })
     }
-    (move descs, move vlq, move sunk_descs, move sunk_field_locs)
+    let final_slots: u64 = if scratch_overflow { 0xFFFF } else { max_scratch_slots }
+    (move descs, move vlq, move sunk_descs, move sunk_field_locs, final_slots)
+}
+
+@overflow(wrap)
+priv fn opt_blk_dominates(g: OptGraph, dom_blk: u16, blk: u16) -> bool {
+    if dom_blk == NO_OPT_BLOCK || blk == NO_OPT_BLOCK { return false }
+    if dom_blk == blk { return true }
+    let cur: u16 = blk
+    let steps: u32 = 0
+    while cur != 0 && cur != NO_OPT_BLOCK && steps < 512 {
+        let next: u16 = g.blocks[cur.to_u64()].idom
+        if next == dom_blk { return true }
+        if next == cur { break }
+        cur = next
+        steps += 1
+    }
+    dom_blk == 0
 }
 
 // ============================================================================
@@ -4786,8 +4829,13 @@ pub fn opt_run_alloc_sinking(
         let pcnt: u16 = func.param_count
         for pc in 0..func.code.len() {
             let ins: aorta.Instr = func.code[pc]
-            let dr: u16 = opt_slow_op_dst_reg(ins.op(), ins.a())
+            let op_p: u8 = ins.op()
+            let dr: u16 = opt_slow_op_dst_reg(op_p, ins.a())
             if dr != aorta.NO_REG && dr < pcnt {
+                any_param_mutated = true
+                break
+            }
+            if (op_p == aorta.OP_ITER_NEXT || op_p == aorta.OP_FOR_IN_NEXT) && ins.b() < pcnt {
                 any_param_mutated = true
                 break
             }
@@ -4809,7 +4857,16 @@ pub fn opt_run_alloc_sinking(
         }
     }
 
-    // Compute whether each SSA op is used by any real live instruction (not just deopt snapshots)
+    // Propagate `ssa_to_alloc` through direct `OPT_CHECK_OBJ(alloc_ssa)` before `has_real_use`
+    for i in 0..nops {
+        let op: OptOp = g.ops[i]
+        if (op.flags & OPT_FLAG_DEAD) == 0 && op.opcode == OPT_CHECK_OBJ && op.op0 != NO_SSA && op.op0.to_u64() < nops {
+            let ai: u16 = ssa_to_alloc[op.op0.to_u64()]
+            if ai != NO_SSA { ssa_to_alloc[i] = ai }
+        }
+    }
+
+    // Compute whether each SSA op is used by any real live instruction OR real safepoint `state_pairs`.
     // Propagate backward through OPT_PHI only when the phi itself has a real use (exact liveness fixpoint).
     let has_real_use: Vec<bool> = Vec.filled<bool>(nops, false)
     for i in 0..nops {
@@ -4826,6 +4883,39 @@ pub fn opt_run_alloc_sinking(
         if oc == OPT_STORE_ELEM_DENSE && op.aux.to_u64() < g.elem_store_metas.len() {
             let vs: u16 = g.elem_store_metas[op.aux.to_u64()].val_ssa
             if vs != NO_SSA && vs.to_u64() < nops { has_real_use[vs.to_u64()] = true }
+        }
+        // Any SSA live at a real safepoint (`OPT_CALL_IC`, `OPT_NEW_IC`, `OPT_SLOW_OP`,
+        // or non-self-eliminated IC) is a real use (never a dead-temp phi!).
+        if oc != OPT_BACKEDGE && oc != OPT_NEW_OBJ_VIRTUAL && oc != OPT_NEW_ARR_VIRTUAL && oc != OPT_VIRTUAL_ARGUMENTS {
+            let skip_self_ic: bool = false
+            if (oc == OPT_LOAD_PROP_IC || oc == OPT_STORE_PROP_IC)
+                && op.op0 != NO_SSA && op.op0.to_u64() < nops && op.aux.to_u64() < g.prop_metas.len()
+            {
+                let ai_self: u16 = ssa_to_alloc[op.op0.to_u64()]
+                if ai_self != NO_SSA {
+                    let am_s: OptAllocMeta = g.alloc_metas[ai_self.to_u64()]
+                    let pm_s: OptPropMeta = g.prop_metas[op.aux.to_u64()]
+                    if am_s.kind == SUNK_KIND_OBJ && opt_alloc_find_key_slot(g, am_s, pm_s.key_id).is_some()
+                        && (oc == OPT_LOAD_PROP_IC || op.block_id == alloc_blk[ai_self.to_u64()])
+                    {
+                        skip_self_ic = true
+                    } else if (am_s.kind == SUNK_KIND_ARR || am_s.kind == SUNK_KIND_ARGS) && oc == OPT_LOAD_PROP_IC && pm_s.is_len {
+                        skip_self_ic = true
+                    }
+                }
+            }
+            if !skip_self_ic {
+                let sid: u16 = opt_op_snap_id(g, op)
+                if sid != NO_SSA && sid.to_u64() < g.state_snaps.len() && g.state_snaps[sid.to_u64()].is_safepoint {
+                    let sn: OptStateSnap = g.state_snaps[sid.to_u64()]
+                    for pi in 0..sn.pairs_len.to_u64() {
+                        let ps: u16 = g.state_pairs[sn.pairs_off.to_u64() + pi].ssa
+                        if ps != NO_SSA && ps.to_u64() < nops {
+                            has_real_use[ps.to_u64()] = true
+                        }
+                    }
+                }
+            }
         }
     }
     for i in 0..g.alloc_init_ssas.len() {
@@ -4853,7 +4943,7 @@ pub fn opt_run_alloc_sinking(
         }
     }
 
-    // Recognize trivial self-loop phis `phi(alloc_ssa, phi)` and snapshot-only dead-temp phis `phi(undef, alloc_ssa)`
+    // Recognize ONLY true dominating self-loop phis `phi(alloc_ssa, phi)` where `alloc_blk` dominates `phi.block_id`.
     let phi_is_trivial_alloc: Vec<bool> = Vec.filled<bool>(nops, false)
     for i in 0..nops {
         let op: OptOp = g.ops[i]
@@ -4863,7 +4953,6 @@ pub fn opt_run_alloc_sinking(
         let cnt: u64 = g.phi_args[poff].to_u64()
         let uniq_ai: u16 = NO_SSA
         let all_ok: bool = true
-        let allow_undef: bool = !has_real_use[i] && func.handlers.len() == 0
         for pi in 0..cnt {
             let av: u16 = g.phi_args[poff + 1 + pi * 2 + 1]
             if av == i.to_u16() { continue }
@@ -4871,13 +4960,11 @@ pub fn opt_run_alloc_sinking(
                 let ai: u16 = ssa_to_alloc[av.to_u64()]
                 if uniq_ai == NO_SSA || uniq_ai == ai { uniq_ai = ai }
                 else { all_ok = false; break }
-            } else if allow_undef {
-                // Dead-temp loop-header phi never read by any live op
             } else {
                 all_ok = false; break
             }
         }
-        if all_ok && uniq_ai != NO_SSA {
+        if all_ok && uniq_ai != NO_SSA && opt_blk_dominates(g, alloc_blk[uniq_ai.to_u64()], op.block_id) {
             ssa_to_alloc[i] = uniq_ai
             phi_is_trivial_alloc[i] = true
         }
@@ -4900,7 +4987,40 @@ pub fn opt_run_alloc_sinking(
         }
     }
 
-    // Escape check 2: walk all live ops & non-backedge safepoints
+    // Track whether any `SUNK_KIND_ARGS` alloc is used by a real op outside its own allocation block.
+    // Single-block `arguments` temps (e.g. `arguments[i]` in a loop) are dead after `OPT_BACKEDGE`
+    // and hold 0 heap fields (zero GC UAF, zero unwind hazard).
+    let args_used_other_blk: Vec<bool> = Vec.filled<bool>(nalloc, false)
+    for i in 0..nops {
+        let op: OptOp = g.ops[i]
+        if (op.flags & OPT_FLAG_DEAD) != 0 { continue }
+        let oc: u8 = op.opcode
+        if oc == OPT_PHI {
+            if !has_real_use[i] { continue }
+            let poff: u64 = op.aux.to_u64()
+            if poff < g.phi_args.len() {
+                let cnt: u64 = g.phi_args[poff].to_u64()
+                for pi in 0..cnt {
+                    let av: u16 = g.phi_args[poff + 1 + pi * 2 + 1]
+                    if av != NO_SSA && av.to_u64() < nops {
+                        let ai_p: u16 = ssa_to_alloc[av.to_u64()]
+                        if ai_p != NO_SSA && g.alloc_metas[ai_p.to_u64()].kind == SUNK_KIND_ARGS {
+                            args_used_other_blk[ai_p.to_u64()] = true
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if opt_op_uses_op0(oc) && op.op0 != NO_SSA && op.op0.to_u64() < nops {
+            let ai0: u16 = ssa_to_alloc[op.op0.to_u64()]
+            if ai0 != NO_SSA && g.alloc_metas[ai0.to_u64()].kind == SUNK_KIND_ARGS && op.block_id != alloc_blk[ai0.to_u64()] {
+                args_used_other_blk[ai0.to_u64()] = true
+            }
+        }
+    }
+
+    // Escape check 2: walk all live ops & safepoints
     for i in 0..nops {
         let op: OptOp = g.ops[i]
         if (op.flags & OPT_FLAG_DEAD) != 0 { continue }
@@ -4925,8 +5045,11 @@ pub fn opt_run_alloc_sinking(
             }
         }
 
-        // Any virtual alloc live at a real safepoint (call / slow-op / non-eliminated IC) must materialize eagerly
-        if self_eliminated_ic_alloc == NO_SSA && oc != OPT_BACKEDGE && oc != OPT_NEW_OBJ_VIRTUAL && oc != OPT_NEW_ARR_VIRTUAL && oc != OPT_VIRTUAL_ARGUMENTS {
+        // Any virtual alloc live at a real safepoint (including OPT_BACKEDGE / call / slow-op / non-eliminated IC)
+        // must materialize eagerly so GC rooting and fallback unwinds remain 100% sound.
+        // Only single-block dead-temp `SUNK_KIND_ARGS` (0 heap fields, never read outside its own block)
+        // is exempt at `OPT_BACKEDGE`.
+        if self_eliminated_ic_alloc == NO_SSA && oc != OPT_NEW_OBJ_VIRTUAL && oc != OPT_NEW_ARR_VIRTUAL && oc != OPT_VIRTUAL_ARGUMENTS {
             let sid: u16 = opt_op_snap_id(g, op)
             if sid != NO_SSA && sid.to_u64() < g.state_snaps.len() && g.state_snaps[sid.to_u64()].is_safepoint {
                 let sn: OptStateSnap = g.state_snaps[sid.to_u64()]
@@ -4935,6 +5058,9 @@ pub fn opt_run_alloc_sinking(
                     if ps != NO_SSA && ps.to_u64() < nops {
                         let ai: u16 = ssa_to_alloc[ps.to_u64()]
                         if ai != NO_SSA {
+                            if oc == OPT_BACKEDGE && g.alloc_metas[ai.to_u64()].kind == SUNK_KIND_ARGS && !args_used_other_blk[ai.to_u64()] {
+                                continue
+                            }
                             escaped[ai.to_u64()] = true
                         }
                     }
@@ -4943,14 +5069,18 @@ pub fn opt_run_alloc_sinking(
         }
 
         if oc == OPT_PHI {
-            if phi_is_trivial_alloc[i] || (!has_real_use[i] && func.handlers.len() == 0) { continue }
+            if phi_is_trivial_alloc[i] { continue }
             let poff: u64 = op.aux.to_u64()
             if poff < g.phi_args.len() {
                 let cnt: u64 = g.phi_args[poff].to_u64()
+                let is_dead_args_only: bool = !has_real_use[i] && func.handlers.len() == 0
                 for pi in 0..cnt {
                     let av: u16 = g.phi_args[poff + 1 + pi * 2 + 1]
                     if av != NO_SSA && av.to_u64() < nops && ssa_to_alloc[av.to_u64()] != NO_SSA {
-                        escaped[ssa_to_alloc[av.to_u64()].to_u64()] = true
+                        let ai_p: u16 = ssa_to_alloc[av.to_u64()]
+                        if !(is_dead_args_only && g.alloc_metas[ai_p.to_u64()].kind == SUNK_KIND_ARGS) {
+                            escaped[ai_p.to_u64()] = true
+                        }
                     }
                 }
             }
@@ -5029,15 +5159,28 @@ pub fn opt_run_alloc_sinking(
         }
     }
 
-    // Fixpoint: if a virtual alloc or an IC on a virtual alloc ends up escaped (materialized as a real safepoint),
-    // any other virtual alloc live in its snapshot must also escape!
+    // Fixpoint:
+    // 1. All `SUNK_KIND_ARGS` ops in a function alias the same activation `arguments` object:
+    //    if ANY escapes (or has 0 uses), ALL `SUNK_KIND_ARGS` in this function must escape!
+    // 2. If a virtual alloc or an IC on a virtual alloc ends up escaped (materialized as a real safepoint),
+    //    any other virtual alloc live in its snapshot must also escape!
     let esc_changed: bool = true
     while esc_changed {
         esc_changed = false
+        let any_args_escaped: bool = false
+        let total_args_uses: u32 = 0
         for ai in 0..nalloc {
-            if !escaped[ai] && g.alloc_metas[ai].kind == SUNK_KIND_ARGS && args_use_cnt[ai] == 0 {
-                escaped[ai] = true
-                esc_changed = true
+            if g.alloc_metas[ai].kind == SUNK_KIND_ARGS {
+                total_args_uses += args_use_cnt[ai]
+                if escaped[ai] { any_args_escaped = true }
+            }
+        }
+        if any_args_escaped || total_args_uses == 0 {
+            for ai in 0..nalloc {
+                if g.alloc_metas[ai].kind == SUNK_KIND_ARGS && !escaped[ai] {
+                    escaped[ai] = true
+                    esc_changed = true
+                }
             }
         }
         for i in 0..nops {
@@ -5086,6 +5229,9 @@ pub fn opt_run_alloc_sinking(
             g.may_call_or_slow = true
             g.slow_op_count += 1
             g.baseline_inline_slow_ops += 1
+            if am.kind == SUNK_KIND_ARGS {
+                g.has_disqualifying_op = true
+            }
         } else {
             g.alloc_metas[ai].is_sunk = true
             g.ops[ssa.to_u64()].flags = OPT_FLAG_SUNK | OPT_FLAG_DEAD
@@ -5109,7 +5255,7 @@ pub fn opt_run_alloc_sinking(
                     let av: u16 = g.phi_args[poff + 1 + pi * 2 + 1]
                     if av != NO_SSA && av.to_u64() < nops {
                         let ai: u16 = ssa_to_alloc[av.to_u64()]
-                        if ai != NO_SSA && g.alloc_metas[ai.to_u64()].is_sunk {
+                        if ai != NO_SSA && g.alloc_metas[ai.to_u64()].is_sunk && g.alloc_metas[ai.to_u64()].kind == SUNK_KIND_ARGS {
                             g.ops[i].flags = OPT_FLAG_SUNK | OPT_FLAG_DEAD
                             break
                         }
@@ -5240,7 +5386,7 @@ pub fn opt_run_alloc_sinking(
                             g.state_pairs[p_idx].ssa = NO_SSA
                         } else if ai != NO_SSA && g.alloc_metas[ai.to_u64()].is_sunk {
                             let am: OptAllocMeta = g.alloc_metas[ai.to_u64()]
-                            if !sn.is_safepoint {
+                            if !sn.is_safepoint && opt_blk_dominates(g, alloc_blk[ai.to_u64()], live_op.block_id) {
                                 let foff: u32 = g.sunk_snap_fields.len().to_u32()
                                 for fi in 0..am.field_count.to_u64() {
                                     let fv: u16 = opt_resolve_alias(aliases.view_of(), cur_fields[ai.to_u64() * OPT_MAX_SUNK_FIELDS + fi])
@@ -5248,6 +5394,7 @@ pub fn opt_run_alloc_sinking(
                                 }
                                 g.sunk_snaps.push(OptSunkSnap {
                                     snap_id: sid
+                                    alloc_id: ai
                                     target_vreg: g.state_pairs[p_idx].vreg
                                     kind: am.kind
                                     field_count: am.field_count
@@ -5500,7 +5647,7 @@ pub fn opt_run_range_analysis(mut g: OptGraph) {
                 let cond_s: u16 = op.op0
                 let t_blk: u16 = op.op1
                 let f_blk: u16 = op.aux.to_u16()
-                if cond_s != NO_SSA && g.ops[cond_s.to_u64()].opcode == OPT_CMP_I32 {
+                if t_blk != f_blk && cond_s != NO_SSA && g.ops[cond_s.to_u64()].opcode == OPT_CMP_I32 {
                     let cop: OptOp = g.ops[cond_s.to_u64()]
                     let x: u16 = cop.op0
                     let y: u16 = cop.op1
