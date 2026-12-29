@@ -1393,7 +1393,8 @@ static uint64_t aorta_jit_mega_get_elem(
             // Symbol key fast path: Symbol.iterator (sym_id == 0) on unmodified Array / Arguments.
             if (key_id != 0U) return AORTA_VAL_HOLE;
             if (kind == 1U) {
-                if (shape != 0U || oh->proto != ctx->array_proto_oid
+                if ((ctx->arr_elem_clean & 8U) == 0U
+                    || shape != 0U || oh->proto != ctx->array_proto_oid
                     || ctx->args_arr_proto_shape == AORTA_NO_SHAPE
                     || (uint64_t)ctx->array_proto_oid >= ctx->obj_hot_len) {
                     return AORTA_VAL_HOLE;
@@ -1404,7 +1405,9 @@ static uint64_t aorta_jit_mega_get_elem(
                     || ap_oh->slots_ptr == 0ULL) {
                     return AORTA_VAL_HOLE;
                 }
-                return ((const uint64_t *)(uintptr_t)ap_oh->slots_ptr)[ctx->args_iter_slot];
+                uint64_t iv = ((const uint64_t *)(uintptr_t)ap_oh->slots_ptr)[ctx->args_iter_slot];
+                if (iv != ctx->args_iter_val) return AORTA_VAL_HOLE;
+                return iv;
             }
             if (kind == AORTA_JIT_OBJ_KIND_ARGUMENTS) {
                 if (shape == AORTA_NO_SHAPE
@@ -2063,7 +2066,8 @@ static AORTA_NOINLINE uint64_t aorta_jit_arr_slice_c(
     const uint64_t *args
 ) {
     if (((int64_t)this_val >> 48) != -4 || argc > 2U) return AORTA_VAL_HOLE;
-    if ((ctx->arr_elem_clean & 1U) == 0U || ctx->obj_hot_ptr == 0ULL) return AORTA_VAL_HOLE;
+    // Require arr_elem_clean (bit 0) AND Blood-verified default Array[Symbol.species] / Array.prototype.constructor (bit 2).
+    if ((ctx->arr_elem_clean & 5U) != 5U || ctx->obj_hot_ptr == 0ULL) return AORTA_VAL_HOLE;
     uint32_t oid = (uint32_t)this_val;
     if ((uint64_t)oid >= ctx->obj_hot_len || (uint64_t)ctx->array_proto_oid >= ctx->obj_hot_len) {
         return AORTA_VAL_HOLE;
@@ -2071,21 +2075,19 @@ static AORTA_NOINLINE uint64_t aorta_jit_arr_slice_c(
     const AortaObjHotC *objs = (const AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr;
     const AortaObjHotC *oh = &objs[oid];
     if (oh->shape_id != 0U
+        || oh->slots_len != 0U
         || (oh->kind_flags & 0x2FFU) != 0x201U
         || oh->proto != ctx->array_proto_oid
         || oh->array_len != oh->elems_len
         || (oh->kind_flags & AORTA_OBJ_HOT_ELEM_KIND_MASK) == AORTA_OBJ_HOT_ELEM_KIND_HOLEY) {
         return AORTA_VAL_HOLE;
     }
-    // Guard Array.prototype.constructor against species / prototype overrides.
+    // Live slot check catches in-place zero-yield JIT writes to Array.prototype.constructor.
     const AortaObjHotC *ap_oh = &objs[ctx->array_proto_oid];
     if ((ap_oh->kind_flags & 0x200U) == 0U
         || ap_oh->shape_id == AORTA_OBJ_HOT_STALE_SHAPE
         || ap_oh->proto != ctx->object_proto_oid
         || ap_oh->slots_len < 1U || ap_oh->slots_ptr == 0ULL) {
-        return AORTA_VAL_HOLE;
-    }
-    if (ctx->args_arr_proto_shape != AORTA_NO_SHAPE && ap_oh->shape_id != ctx->args_arr_proto_shape) {
         return AORTA_VAL_HOLE;
     }
     uint64_t ctor_val = ((const uint64_t *)(uintptr_t)ap_oh->slots_ptr)[0];
