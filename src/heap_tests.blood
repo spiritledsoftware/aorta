@@ -1699,3 +1699,105 @@ test "round3 w4a: generational mark/sweep and adaptive major-GC pacing" {
     assert (h.obj_hot[su].kind_flags & aorta.jit_ffi.OBJ_HOT_FLAG_OLD) != 0
     assert (h.obj_hot[su].kind_flags & aorta.jit_ffi.OBJ_HOT_FLAG_REMEMBERED) == 0
 }
+
+test "round4 pr2: ensure_obj_hot_len power-of-2 alignment and stale fill" {
+    let h = Heap.new()
+    h.ensure_obj_hot_len(100)
+    assert h.obj_hot.len() == 100
+    assert h.obj_hot.cap() == 128
+    assert h.obj_hot[0].shape_id == aorta.jit_ffi.OBJ_HOT_STALE_SHAPE
+    assert h.obj_hot[99].kind_flags == aorta.jit_ffi.JIT_OBJ_KIND_STALE
+
+    // Growing across a non-power-of-2 jump lands on exact power-of-2 capacity (no 1.5x overshoot).
+    h.ensure_obj_hot_len(1500)
+    assert h.obj_hot.len() == 1500
+    assert h.obj_hot.cap() == 2048
+    assert h.obj_hot[1499].shape_id == aorta.jit_ffi.OBJ_HOT_STALE_SHAPE
+    assert h.obj_hot[1499].kind_flags == aorta.jit_ffi.JIT_OBJ_KIND_STALE
+
+    // No-op when target <= current len.
+    h.ensure_obj_hot_len(500)
+    assert h.obj_hot.len() == 1500
+    assert h.obj_hot.cap() == 2048
+}
+
+test "round4 pr2: fast-path plain sweep, OID reuse, obj_hot invalidation and special teardown" {
+    let h = Heap.new()
+    // 1. Plain inline-slot-only objects: one hot_valid, one mark_hot_dirty, one untouched.
+    let p_hot = h.alloc_plain()
+    let p_dirty = h.alloc_plain()
+    let p_cold = h.alloc_plain()
+    let kx = prop_key_str(h.strings.intern("x"))
+    assert h.set_prop_data(p_hot, kx, Val.int32(10), ATTR_DEFAULT)
+    assert h.set_prop_data(p_dirty, kx, Val.int32(20), ATTR_DEFAULT)
+    assert h.set_prop_data(p_cold, kx, Val.int32(30), ATTR_DEFAULT)
+    h.ensure_obj_hot_len(h.objects.len())
+    h.objects[p_hot.to_u64()].hot_valid = true
+    h.obj_hot[p_hot.to_u64()].shape_id = h.objects[p_hot.to_u64()].shape_id
+    h.obj_hot[p_hot.to_u64()].kind_flags = aorta.jit_ffi.JIT_OBJ_KIND_PLAIN
+    h.objects[p_dirty.to_u64()].hot_valid = true
+    h.obj_hot[p_dirty.to_u64()].kind_flags = aorta.jit_ffi.JIT_OBJ_KIND_PLAIN
+    h.mark_hot_dirty(p_dirty)
+    assert !h.objects[p_dirty.to_u64()].hot_valid
+    assert (h.obj_hot[p_dirty.to_u64()].kind_flags & aorta.jit_ffi.OBJ_HOT_KIND_MASK) == aorta.jit_ffi.JIT_OBJ_KIND_PLAIN
+
+    // Sweep via minor GC (fast path with is_minor = true).
+    h.gc_collect_minor([])
+    for oid in [p_hot, p_dirty, p_cold] {
+        let u = oid.to_u64()
+        assert !h.objects[u].alive
+        assert h.objects[u].shape_id == SHAPE_EMPTY
+        assert h.objects[u].inline_slots_len == 0
+        assert h.obj_hot[u].shape_id == aorta.jit_ffi.OBJ_HOT_STALE_SHAPE
+        assert h.obj_hot[u].kind_flags == aorta.jit_ffi.JIT_OBJ_KIND_STALE
+    }
+
+    // Reusing swept OIDs works cleanly with fresh properties.
+    let reused = h.alloc_plain()
+    assert reused == p_hot || reused == p_dirty || reused == p_cold
+    assert h.objects[reused.to_u64()].alive
+    assert h.set_prop_data(reused, kx, Val.int32(99), ATTR_DEFAULT)
+    assert match h.get_prop_raw(reused, kx) {
+        .Some((_, _, v)) => v == Val.int32(99)
+        .None => false
+    }
+
+    // 2. Special ObjKind (ArrayBuffer) + _asyncId teardown still execute on slow path.
+    let ab = h.alloc_buffer(4096)
+    let ab_before = h.live_ab_bytes
+    assert ab_before >= 4096
+    let kaid = prop_key_str(h.strings.intern("_asyncId"))
+    let ar = h.alloc_plain()
+    assert h.set_prop_data(ar, kaid, Val.int32(314), ATTR_DEFAULT)
+    h.gc_collect_minor([Val.object(reused)])
+    assert !h.objects[ab.to_u64()].alive
+    assert h.live_ab_bytes == ab_before - 4096
+    assert !h.objects[ar.to_u64()].alive
+    assert h.pending_async_destroys.len() == 1
+    assert h.pending_async_destroys[0] == 314
+}
+
+test "round4 pr2: ArrayBuffer minor-GC-first pacing and old-gen escalation" {
+    let h = Heap.new()
+    // Short-lived young ArrayBuffers hitting ab_gc_threshold trigger minor GC first (not major GC).
+    let ab1 = h.alloc_buffer(h.ab_gc_threshold)
+    assert h.minor_gc_pending
+    assert !h.major_gc_pending
+    // Minor GC sweeps dead young buffer and clears live_ab_bytes without needing a major GC.
+    h.gc_collect_minor([])
+    assert !h.objects[ab1.to_u64()].alive
+    assert h.live_ab_bytes == 0
+    assert !h.major_gc_pending
+
+    // Retained ArrayBuffer survives minor GC into OLD gen -> escalates to major_gc_pending.
+    let ab2 = h.alloc_buffer(h.ab_gc_threshold)
+    assert h.minor_gc_pending
+    h.gc_collect_minor([Val.object(ab2)])
+    assert h.objects[ab2.to_u64()].alive
+    assert h.obj_gen[ab2.to_u64()] == OBJ_GEN_OLD
+    assert h.major_gc_pending
+    h.gc_collect([Val.object(ab2)])
+    assert h.objects[ab2.to_u64()].alive
+    assert !h.major_gc_pending
+    assert h.ab_gc_threshold >= h.live_ab_bytes * 2
+}
