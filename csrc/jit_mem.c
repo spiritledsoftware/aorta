@@ -271,6 +271,24 @@ uint64_t aorta_jit_raw_slice_ptr(const void *ptr, size_t len) {
 }
 
 typedef uint64_t (*bjs_baseline_fn_t)(void *ctx);
+typedef uint32_t (*bjs_slow_op_cb_t)(uint64_t ctx_ptr, uint32_t yield_pc, uint32_t op_tag, void *cb_ctx);
+
+static uint32_t aorta_jit_slow_op_c_tramp(uint64_t ctx_ptr, uint32_t yield_pc, uint32_t op_tag) {
+    if (ctx_ptr == 0) {
+        return 2U; // SLOW_OP_RET_UNWIND
+    }
+    const uint8_t *b = (const uint8_t *)(uintptr_t)ctx_ptr;
+    uint64_t cb_ctx_raw = 0;
+    uint64_t cb_raw = 0;
+    memcpy(&cb_ctx_raw, b + 592, sizeof(cb_ctx_raw));
+    memcpy(&cb_raw, b + 696, sizeof(cb_raw));
+    if (cb_raw == 0) {
+        return 2U;
+    }
+    bjs_slow_op_cb_t cb = (bjs_slow_op_cb_t)(uintptr_t)cb_raw;
+    void *cb_ctx = (void *)(uintptr_t)cb_ctx_raw;
+    return cb(ctx_ptr, yield_pc, op_tag, cb_ctx);
+}
 
 AORTA_NOINLINE uint64_t aorta_jit_call_baseline(uint64_t fn_addr, void *ctx, size_t ctx_len) {
     if (fn_addr == 0 || ctx == NULL || ctx_len < 1) {
@@ -282,11 +300,76 @@ AORTA_NOINLINE uint64_t aorta_jit_call_baseline(uint64_t fn_addr, void *ctx, siz
     return rc;
 }
 
+AORTA_NOINLINE uint64_t aorta_jit_call_baseline_cb(
+    uint64_t fn_addr,
+    void *ctx,
+    size_t ctx_len,
+    bjs_slow_op_cb_t cb,
+    void *cb_ctx
+) {
+    if (fn_addr == 0 || ctx == NULL || ctx_len < 1) {
+        return 1ULL;
+    }
+    uint8_t *b = (uint8_t *)ctx;
+    uint64_t saved_vm_ptr = 0;
+    uint64_t saved_fn_slow_op = 0;
+    uint64_t saved_cb = 0;
+    memcpy(&saved_vm_ptr, b + 592, sizeof(saved_vm_ptr));
+    memcpy(&saved_fn_slow_op, b + 600, sizeof(saved_fn_slow_op));
+    memcpy(&saved_cb, b + 696, sizeof(saved_cb));
+
+    uint64_t new_vm_ptr = (uint64_t)(uintptr_t)cb_ctx;
+    uint64_t new_fn_slow_op = (cb != NULL) ? (uint64_t)(uintptr_t)&aorta_jit_slow_op_c_tramp : 0ULL;
+    uint64_t new_cb = (uint64_t)(uintptr_t)cb;
+    memcpy(b + 592, &new_vm_ptr, sizeof(new_vm_ptr));
+    memcpy(b + 600, &new_fn_slow_op, sizeof(new_fn_slow_op));
+    memcpy(b + 696, &new_cb, sizeof(new_cb));
+    AORTA_MEM_BARRIER();
+    uint64_t rc = ((bjs_baseline_fn_t)(uintptr_t)fn_addr)(ctx);
+    AORTA_MEM_BARRIER();
+    memcpy(b + 592, &saved_vm_ptr, sizeof(saved_vm_ptr));
+    memcpy(b + 600, &saved_fn_slow_op, sizeof(saved_fn_slow_op));
+    memcpy(b + 696, &saved_cb, sizeof(saved_cb));
+    return rc;
+}
+
 AORTA_NOINLINE void aorta_jit_read_u64_into(uint64_t *dst, size_t dst_len, uint64_t src_addr, uint64_t count) {
     if (count > 0 && dst != NULL && src_addr != 0 && count <= dst_len) {
         AORTA_MEM_BARRIER();
         memcpy(dst, (const void *)(uintptr_t)src_addr, (size_t)count * sizeof(uint64_t));
         AORTA_MEM_BARRIER();
+    }
+}
+
+uint64_t aorta_jit_ctx_read_u64(uint64_t ctx_ptr, uint64_t off) {
+    uint64_t v = 0;
+    memcpy(&v, (const uint8_t *)(uintptr_t)(ctx_ptr + off), sizeof(v));
+    return v;
+}
+
+uint32_t aorta_jit_ctx_read_u32(uint64_t ctx_ptr, uint64_t off) {
+    uint32_t v = 0;
+    memcpy(&v, (const uint8_t *)(uintptr_t)(ctx_ptr + off), sizeof(v));
+    return v;
+}
+
+void aorta_jit_ctx_write_u64(uint64_t ctx_ptr, uint64_t off, uint64_t v) {
+    memcpy((uint8_t *)(uintptr_t)(ctx_ptr + off), &v, sizeof(v));
+}
+
+void aorta_jit_ctx_write_u32(uint64_t ctx_ptr, uint64_t off, uint32_t v) {
+    memcpy((uint8_t *)(uintptr_t)(ctx_ptr + off), &v, sizeof(v));
+}
+
+void aorta_jit_ctx_copy_from_raw(void *dst_ctx, size_t dst_len, uint64_t src_ptr, uint64_t byte_len) {
+    if (dst_ctx != NULL && dst_len >= 1 && src_ptr != 0 && byte_len > 0) {
+        memcpy(dst_ctx, (const void *)(uintptr_t)src_ptr, (size_t)byte_len);
+    }
+}
+
+void aorta_jit_ctx_copy_to_raw(uint64_t dst_ptr, const void *src_ctx, size_t src_len, uint64_t byte_len) {
+    if (dst_ptr != 0 && src_ctx != NULL && src_len >= 1 && byte_len > 0) {
+        memcpy((void *)(uintptr_t)dst_ptr, src_ctx, (size_t)byte_len);
     }
 }
 
