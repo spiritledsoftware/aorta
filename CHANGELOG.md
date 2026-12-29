@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.5.0](https://github.com/spiritledsoftware/aorta/compare/v0.4.0...v0.5.0) (2026-12-29)
+
+
+### Features
+
+* **jit:** arch-neutral 100%-coverage BaselineVal JIT, libm Math OSR, and SOTA hardening (ARM64 + x86_64) ([#42](https://github.com/spiritledsoftware/aorta/issues/42)) ([b228074](https://github.com/spiritledsoftware/aorta/commit/b2280747fb7e403c2085d069e1dfd556ec9c9dcc))
+* **jit:** Tier-2 Optimizing JIT Part 1 — CFG-SSA, Maglev KNA, live-range RegAlloc & 4B VLQ deopt (Round 3 PR B) ([#49](https://github.com/spiritledsoftware/aorta/issues/49)) ([ac1238d](https://github.com/spiritledsoftware/aorta/commit/ac1238dd39618fba157a7671b7825426c80a2a7a))
+* **jit:** Tier-2 Part 2 — JS-to-JS inlining, polymorphic callee splitting & IC fast paths (Round 3 PR C) ([#52](https://github.com/spiritledsoftware/aorta/issues/52)) ([1d7dcbd](https://github.com/spiritledsoftware/aorta/commit/1d7dcbd005d1b78afb4dd45c7cd71886876fcc32))
+* **jit:** Tier-2 Part 3 — allocation sinking, RangeAnalysis BCE & inline dense array/typeof/mod (Round 3 PR D) ([#56](https://github.com/spiritledsoftware/aorta/issues/56)) ([78338f1](https://github.com/spiritledsoftware/aorta/commit/78338f1bcec9d3ec98ebecb76c60df97ab4a4593))
+
+
+### Bug Fixes
+
+* **jit,vm:** fix ajv JIT HOF depth double-count and tsc CJS require GC/JIT stall ([#39](https://github.com/spiritledsoftware/aorta/issues/39)) ([3d9d756](https://github.com/spiritledsoftware/aorta/commit/3d9d756eb354e8bd64a22a191ee04ae855dc1b33))
+
+
+### Performance
+
+* **gc,heap:** Major GC pacing, fast plain-object sweep & obj_hot footprint relief (Round 4 PR 2) ([#61](https://github.com/spiritledsoftware/aorta/issues/61)) ([958333c](https://github.com/spiritledsoftware/aorta/commit/958333c2b7238ecd50bfec5d5d89d9566237fe52))
+* **gc:** O(1) _asyncId sweep guard, nursery refill & major-GC pacing (Round 3 Wave 4A) ([#54](https://github.com/spiritledsoftware/aorta/issues/54)) ([38ecd78](https://github.com/spiritledsoftware/aorta/commit/38ecd78af429a2db27a15ec127bbe4141d319c04))
+* **heap,jit:** ElementsKind, inline JIT nursery alloc & AllocSite pre-tenuring (Round 3 PR E2) ([#53](https://github.com/spiritledsoftware/aorta/issues/53)) ([af7beb0](https://github.com/spiritledsoftware/aorta/commit/af7beb0121ac4399fe693e5aaf7a521ba046c57c))
+* **jit,gc:** inline 4-slot storage, generational GC, zero-yield nursery allocs & O(1) upvalues (Round 3 Wave 1) ([#45](https://github.com/spiritledsoftware/aorta/issues/45)) ([6043981](https://github.com/spiritledsoftware/aorta/commit/60439818f39cd0f49055e40eb312f4e73a2900de))
+* **jit:** add symmetrical ARM64 & x86_64 native RegExp JIT (Round 3 Wave 2A) ([#43](https://github.com/spiritledsoftware/aorta/issues/43)) ([731621d](https://github.com/spiritledsoftware/aorta/commit/731621dec7ea3347f409775db32776c8af0cd971))
+* **jit:** eliminate OP_CALL_METHOD yield storms & C-fast builtins (Round 3 Wave 4B) ([#57](https://github.com/spiritledsoftware/aorta/issues/57)) ([1ecf49a](https://github.com/spiritledsoftware/aorta/commit/1ecf49aa8aa675f23114f8ab8a60462ae728b13a))
+* **jit:** eliminate slow-op ctx copy churn and HOF Vm-parking memmove (Round 3 PR A) ([#50](https://github.com/spiritledsoftware/aorta/issues/50)) ([37fed00](https://github.com/spiritledsoftware/aorta/commit/37fed00dc249b18d2462d75410341aed61870344))
+* **jit:** Round 4 PR 1 — Tier-2 Codegen & RegAlloc Overhaul ([#60](https://github.com/spiritledsoftware/aorta/issues/60)) ([f8f50dc](https://github.com/spiritledsoftware/aorta/commit/f8f50dc28a9c98818adc568b198f20cfe9bbf424))
+* **jit:** slash Tier-2 deopt thrash & add 4-way poly IC/inlining (Round 3 Wave 4D) ([#58](https://github.com/spiritledsoftware/aorta/issues/58)) ([39072b6](https://github.com/spiritledsoftware/aorta/commit/39072b6fcc2a61e78187ef630a8512a282cd7d09))
+* **jit:** zero-stack-map fn_slow_op bridge, 16B EntryFrame Call ABI, CallLinkInfo & shared IC stubs (Round 3 Wave 3A) ([#48](https://github.com/spiritledsoftware/aorta/issues/48)) ([8d0390b](https://github.com/spiritledsoftware/aorta/commit/8d0390b27ecc81fbe798a4de4d53ebedd52068b2))
+* **regexp-jit:** ARM64 NEON nibble-TBL, x86_64 SSE2, Boyer-Moore lookahead & capture fixes (Round 3 Wave 2B) ([#46](https://github.com/spiritledsoftware/aorta/issues/46)) ([903f318](https://github.com/spiritledsoftware/aorta/commit/903f318e84b72b5cc7592d5496f8ddb7768da21b))
+* **regexp,date:** add 128-bit ASCII masks, fused greedy/lazy ops, word-set lookup, and branchless ISO formatting ([#41](https://github.com/spiritledsoftware/aorta/issues/41)) ([41e1a15](https://github.com/spiritledsoftware/aorta/commit/41e1a1505e3059780c458252098a2eb05fef0f80))
+* **regexp,string:** zero-copy SlicedString RegExp, cached rope flatten & expanded JIT (Round 3 Wave 4E) ([#55](https://github.com/spiritledsoftware/aorta/issues/55)) ([09b67c3](https://github.com/spiritledsoftware/aorta/commit/09b67c38228c400e229ca6256ddd40b5f6fe67cc))
+* **runtime,jit:** SlicedString, flat Map/Set, 0-alloc AsyncResume & Shape.enum_keys (Round 3 Wave 2B) ([#47](https://github.com/spiritledsoftware/aorta/issues/47)) ([f37f999](https://github.com/spiritledsoftware/aorta/commit/f37f9999366a0c45aa874b39c3181bf41f28ed3e))
+* **vm,compiler,builtins:** add OP_SWITCH_IMM, ESM binding IC, string IC, MegamorphicCache, and sort JIT ([#40](https://github.com/spiritledsoftware/aorta/issues/40)) ([00eced6](https://github.com/spiritledsoftware/aorta/commit/00eced66732abf2333dbe4b8e402419de1140e0d))
+* **vm,jit:** route getters/HOFs to JIT, zero-cost TRY (-98.2% yields) & OSR exit (Round 3 Wave 4C) ([#59](https://github.com/spiritledsoftware/aorta/issues/59)) ([4f5b22b](https://github.com/spiritledsoftware/aorta/commit/4f5b22be6ace1297e8fa503fb3b2cef44ff0cea2))
+* **vm,llint:** zero-copy Vm parking & 24KB L1i threaded assembly interpreter (Round 3 PR E1) ([#51](https://github.com/spiritledsoftware/aorta/issues/51)) ([79b4955](https://github.com/spiritledsoftware/aorta/commit/79b4955aca9a3cf950ecb88757832fceb7122767))
+
+
+### Documentation
+
+* **site:** clean up slop copy and polish site, docs, and README ([#37](https://github.com/spiritledsoftware/aorta/issues/37)) ([6c12248](https://github.com/spiritledsoftware/aorta/commit/6c122481225293b8f63f4738b453e53f26ded4fc))
+* **site:** front-and-center real-world benchmarks and v0.4.0 updates ([#35](https://github.com/spiritledsoftware/aorta/issues/35)) ([0b981ad](https://github.com/spiritledsoftware/aorta/commit/0b981ad7fffe9a9dc721aba078434023c4cabdb6))
+* **site:** replace private repos with public OSS benchmarks ([#38](https://github.com/spiritledsoftware/aorta/issues/38)) ([fda3593](https://github.com/spiritledsoftware/aorta/commit/fda3593dcba841afa6c771874c13bef6c25d03b2))
+
 ## [0.4.0](https://github.com/spiritledsoftware/aorta/compare/v0.3.0...v0.4.0) (2026-12-27)
 
 
