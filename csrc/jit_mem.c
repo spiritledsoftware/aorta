@@ -991,9 +991,12 @@ typedef struct {
     uint32_t data_desc_shape;        // +1028
     uint32_t data_desc_slots;        // +1032
     uint32_t data_desc_op_shape;     // +1036
+    // Round 7 PR 4: Shared 1 KB Tier-2 deopt sunk_scratch buffer (+1040..+1048)
+    uint64_t sunk_scratch_ptr;       // +1040
 } AortaBaselineCtxC;
 
-_Static_assert(sizeof(AortaBaselineCtxC) == 1040, "AortaBaselineCtxC must be 1040 bytes");
+_Static_assert(sizeof(AortaBaselineCtxC) == 1048, "AortaBaselineCtxC must be 1048 bytes");
+_Static_assert(offsetof(AortaBaselineCtxC, sunk_scratch_ptr) == 1040, "ctx.sunk_scratch_ptr offset");
 _Static_assert(offsetof(AortaBaselineCtxC, call_poly_ptr) == 984, "ctx.call_poly_ptr offset");
 _Static_assert(offsetof(AortaBaselineCtxC, call_poly_len) == 992, "ctx.call_poly_len offset");
 _Static_assert(offsetof(AortaBaselineCtxC, call_poly_cap) == 996, "ctx.call_poly_cap offset");
@@ -1737,6 +1740,59 @@ static uint64_t aorta_jit_mega_set_trans(
     AortaObjCellC *cell = &cells[oid];
     uint32_t shape = cell->shape_id;
     if (shape == AORTA_NO_SHAPE) return 0;
+    // Fast dense Array.prototype.length shrink (`arr.length = n` where `0 <= n <= arr.length`):
+    // Requires clean `shape_id == 0` (guarantees writable `length` & no non-configurable index props),
+    // `ALIVE | EXTENSIBLE | CELL_KIND_ARRAY` & NOT `PROTO_WATCHED`, and non-negative `TAG_INT32` `n <= cell->aux`.
+    if (!trans_only && key_id == 1U && shape == 0U) {
+        uint32_t afl = cell->flags;
+        if ((afl & (AORTA_CELL_FLAG_ALIVE | AORTA_CELL_FLAG_EXTENSIBLE | AORTA_CELL_FLAG_PROTO_WATCHED | AORTA_CELL_KIND_MASK))
+                == (AORTA_CELL_FLAG_ALIVE | AORTA_CELL_FLAG_EXTENSIBLE | AORTA_CELL_KIND_ARRAY)
+            && ((int64_t)val >> 48) == -7) {
+            int32_t ni = (int32_t)(uint32_t)val;
+            if (ni >= 0) {
+                uint32_t n = (uint32_t)ni;
+                if (n <= cell->aux) {
+                    uint32_t bid = cell->bf_id;
+                    if (bid == AORTA_NO_BF) {
+                        cell->aux = n;
+                        return 1;
+                    }
+                    if ((bid & AORTA_BF_LARGE_FLAG) == 0U) {
+                        if (cell->bf_ptr != 0ULL) {
+                            uint64_t *hdr_p = (uint64_t *)(uintptr_t)(cell->bf_ptr - 8ULL);
+                            uint64_t hdr = *hdr_p;
+                            uint32_t elen = aorta_bf_hdr_elems_len(hdr);
+                            if (n < elen) {
+                                *hdr_p = aorta_bf_hdr_pack(
+                                    aorta_bf_hdr_slots_len(hdr),
+                                    aorta_bf_hdr_slots_cap(hdr),
+                                    n,
+                                    aorta_bf_hdr_elems_cap(hdr)
+                                );
+                            }
+                            cell->aux = n;
+                            return 1;
+                        }
+                    } else {
+                        uint32_t lidx = bid & ~AORTA_BF_LARGE_FLAG;
+                        if (ctx->large_bf_hdrs_ptr != 0ULL && lidx < ctx->large_bf_hdrs_len) {
+                            AortaLargeBfHdrC *lh = &((AortaLargeBfHdrC *)(uintptr_t)ctx->large_bf_hdrs_ptr)[lidx];
+                            if (n < lh->elems_len) {
+                                if (ctx->nursery_log_ptr == 0ULL || ctx->nursery_log_len >= ctx->nursery_alloc_cap) {
+                                    return 0;
+                                }
+                                lh->elems_len = n;
+                                ((uint32_t *)(uintptr_t)ctx->nursery_log_ptr)[ctx->nursery_log_len++] = 0xC0000000U | oid;
+                            }
+                            cell->aux = n;
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
     if (!trans_only) {
         const AortaMegaEntryC *me = aorta_mega_find_set_own(ctx, shape, key_id);
         if (me != NULL) {
@@ -3409,32 +3465,58 @@ static AORTA_NOINLINE uint64_t aorta_jit_call_native_fast_cold(
     case 282: // RegExp.prototype.test
         return aorta_jit_regexp_run_c(ctx, fn_id, argc, this_val, args);
     case 451: { // Promise.resolve
-        if (argc < 1U || ((int64_t)args[0] >> 48) != -4) return AORTA_VAL_HOLE;
         if (ctx->promise_ctor_oid == AORTA_NO_OBJ || ctx->promise_proto_oid == AORTA_NO_OBJ
             || ctx->promise_proto_shape == AORTA_NO_SHAPE || ctx->cells_ptr == 0ULL) {
             return AORTA_VAL_HOLE;
         }
         if (this_val != (AORTA_TAG_OBJECT | (uint64_t)ctx->promise_ctor_oid)) return AORTA_VAL_HOLE;
-        uint32_t poid = (uint32_t)args[0];
-        if ((uint64_t)poid >= ctx->cells_len || (uint64_t)ctx->promise_proto_oid >= ctx->cells_len) {
+        if ((uint64_t)ctx->promise_proto_oid >= ctx->cells_len) return AORTA_VAL_HOLE;
+        uint64_t v = (argc >= 1U) ? args[0] : AORTA_VAL_UNDEFINED;
+        if (v == AORTA_VAL_HOLE) return AORTA_VAL_HOLE;
+        AortaObjCellC *cells = (AortaObjCellC *)(uintptr_t)ctx->cells_ptr;
+        int64_t vtag = (int64_t)v >> 48;
+        if (vtag == -4) {
+            uint32_t poid = (uint32_t)v;
+            if ((uint64_t)poid >= ctx->cells_len) return AORTA_VAL_HOLE;
+            const AortaObjCellC *pcell = &cells[poid];
+            if ((pcell->flags & (AORTA_CELL_FLAG_ALIVE | AORTA_CELL_KIND_MASK))
+                    != (AORTA_CELL_FLAG_ALIVE | AORTA_CELL_KIND_PROMISE)
+                || pcell->shape_id != 0U
+                || pcell->proto != ctx->promise_proto_oid) {
+                return AORTA_VAL_HOLE;
+            }
+            const AortaObjCellC *pp_cell = &cells[ctx->promise_proto_oid];
+            uint64_t pp_ctor = 0ULL;
+            if (pp_cell->shape_id != ctx->promise_proto_shape
+                || !aorta_cell_slot_ro(ctx, pp_cell, ctx->promise_ctor_slot, &pp_ctor)
+                || pp_ctor != this_val) {
+                return AORTA_VAL_HOLE;
+            }
+            return v;
+        }
+        // Non-object primitive: allocate a pre-fulfilled Promise ObjCell in nursery (`aux = NO_OBJ`,
+        // fulfilled result stashed in `s[0]`, materialized into `Heap.promises` by `vm_drain_jit_nursery_and_wb`).
+        if (ctx->nursery_free_len == 0U || ctx->nursery_log_len >= ctx->nursery_alloc_cap
+            || ctx->nursery_free_ptr == 0ULL || ctx->nursery_log_ptr == 0ULL) {
             return AORTA_VAL_HOLE;
         }
-        const AortaObjCellC *cells = (const AortaObjCellC *)(uintptr_t)ctx->cells_ptr;
-        const AortaObjCellC *pcell = &cells[poid];
-        if ((pcell->flags & (AORTA_CELL_FLAG_ALIVE | AORTA_CELL_KIND_MASK))
-                != (AORTA_CELL_FLAG_ALIVE | AORTA_CELL_KIND_PROMISE)
-            || pcell->shape_id != 0U
-            || pcell->proto != ctx->promise_proto_oid) {
-            return AORTA_VAL_HOLE;
-        }
-        const AortaObjCellC *pp_cell = &cells[ctx->promise_proto_oid];
-        uint64_t pp_ctor = 0ULL;
-        if (pp_cell->shape_id != ctx->promise_proto_shape
-            || !aorta_cell_slot_ro(ctx, pp_cell, ctx->promise_ctor_slot, &pp_ctor)
-            || pp_ctor != this_val) {
-            return AORTA_VAL_HOLE;
-        }
-        return args[0];
+        uint32_t noid = ((const uint32_t *)(uintptr_t)ctx->nursery_free_ptr)[--ctx->nursery_free_len];
+        ((uint32_t *)(uintptr_t)ctx->nursery_log_ptr)[ctx->nursery_log_len++] = noid;
+        AortaObjCellC *ncell = &cells[noid];
+        ncell->shape_id = 0U;
+        ncell->proto = ctx->promise_proto_oid;
+        ncell->flags = AORTA_CELL_KIND_PROMISE
+            | AORTA_CELL_FLAG_EXTENSIBLE | AORTA_CELL_FLAG_ALIVE
+            | AORTA_CELL_FLAG_FAST_PROTO | AORTA_CELL_FLAG_NO_HAS_INSTANCE;
+        ncell->aux = AORTA_NO_OBJ;
+        ncell->fast_id = 0U;
+        ncell->bf_id = AORTA_NO_BF;
+        ncell->bf_ptr = 0ULL;
+        ncell->s[0] = v;
+        ncell->s[1] = AORTA_VAL_UNDEFINED;
+        ncell->s[2] = AORTA_VAL_UNDEFINED;
+        ncell->s[3] = AORTA_VAL_UNDEFINED;
+        return AORTA_TAG_OBJECT | (uint64_t)noid;
     }
     default:
         return AORTA_VAL_HOLE;
@@ -4670,6 +4752,62 @@ static uint64_t aorta_jit_alloc_args(
     return AORTA_TAG_OBJECT | (uint64_t)oid;
 }
 
+// Cold NOINLINE C-ABI helper for Pillar 5 cold-branch `OPT_MAT_OBJ`:
+// Allocates a 64 B `ObjCell` (plus overflow-only slab `ObjButterfly` if `field_count > 4`)
+// directly from `nursery_free` + `bf_free0..3`/`bf_bump_*`, writes `s[0..3]` and overflow
+// slots `4..field_count-1`, and returns `Val.object(oid)` (or `AORTA_VAL_HOLE` on nursery empty).
+AORTA_NOINLINE uint64_t aorta_jit_new_obj_mat(
+    AortaBaselineCtxC *ctx,
+    uint32_t shape_id,
+    uint32_t field_count,
+    const uint64_t *vals
+) {
+    if (ctx == NULL || ctx->nursery_free_len == 0U || ctx->nursery_log_len >= ctx->nursery_alloc_cap
+        || ctx->nursery_free_ptr == 0ULL || ctx->nursery_log_ptr == 0ULL
+        || ctx->cells_ptr == 0ULL || shape_id == AORTA_NO_SHAPE) {
+        return AORTA_VAL_HOLE;
+    }
+    if (field_count > 0U && vals == NULL) return AORTA_VAL_HOLE;
+    if (field_count > (4U + AORTA_BF_SLAB_MAX_DATA_WORDS)) return AORTA_VAL_HOLE;
+    uint32_t bid = AORTA_NO_BF;
+    uint64_t bptr = 0ULL;
+    uint32_t il_field = field_count;
+    uint32_t bf_flag = 0U;
+    if (field_count > 4U) {
+        uint32_t ov_cnt = field_count - 4U;
+        if (aorta_bf_slab_alloc(ctx, ov_cnt, ov_cnt, 0xFFFFU, 0U, 0U, &bid, &bptr) == 0U) {
+            return AORTA_VAL_HOLE;
+        }
+        memcpy((void *)(uintptr_t)bptr, vals + 4U, (size_t)ov_cnt * sizeof(uint64_t));
+        il_field = AORTA_CELL_INLINE_OVERFLOW;
+        bf_flag = AORTA_CELL_FLAG_HAS_BF;
+    }
+    uint32_t oid = ((const uint32_t *)(uintptr_t)ctx->nursery_free_ptr)[--ctx->nursery_free_len];
+    ((uint32_t *)(uintptr_t)ctx->nursery_log_ptr)[ctx->nursery_log_len++] = oid;
+    AortaObjCellC *cells = (AortaObjCellC *)(uintptr_t)ctx->cells_ptr;
+    AortaObjCellC *cell = &cells[oid];
+    cell->shape_id = shape_id;
+    cell->proto = ctx->object_proto_oid;
+    cell->flags = AORTA_CELL_KIND_PLAIN
+        | AORTA_CELL_FLAG_EXTENSIBLE | AORTA_CELL_FLAG_ALIVE
+        | AORTA_CELL_FLAG_FAST_PROTO | AORTA_CELL_FLAG_NO_HAS_INSTANCE
+        | bf_flag | (il_field << AORTA_CELL_INLINE_LEN_SHIFT);
+    cell->aux = AORTA_NO_OBJ;
+    cell->fast_id = 0U;
+    cell->bf_id = bid;
+    cell->bf_ptr = bptr;
+    if (field_count >= 4U) {
+        cell->s[0] = vals[0];
+        cell->s[1] = vals[1];
+        cell->s[2] = vals[2];
+        cell->s[3] = vals[3];
+    } else {
+        aorta_cell_init_inline_undef(cell);
+        for (uint32_t i = 0; i < field_count; i++) cell->s[i] = vals[i];
+    }
+    return AORTA_TAG_OBJECT | (uint64_t)oid;
+}
+
 uint64_t aorta_jit_helper_addr(uint32_t tag) {
     switch (tag) {
         case 1: return (uint64_t)(uintptr_t)&aorta_jit_mega_set_trans;
@@ -4682,6 +4820,7 @@ uint64_t aorta_jit_helper_addr(uint32_t tag) {
         case 8: return (uint64_t)(uintptr_t)&aorta_jit_new_alloc;
         case 9: return (uint64_t)(uintptr_t)&aorta_jit_alloc_args;
         case 10: return (uint64_t)(uintptr_t)&aorta_jit_str_add_c;
+        case 11: return (uint64_t)(uintptr_t)&aorta_jit_new_obj_mat;
         default: return 0;
     }
 }
