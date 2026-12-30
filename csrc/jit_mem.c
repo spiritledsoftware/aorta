@@ -423,7 +423,6 @@ void aorta_jit_ctx_copy_to_raw(uint64_t dst_ptr, const void *src_ctx, size_t src
 #define AORTA_CELL_FLAG_ALIVE          0x00000040U
 #define AORTA_CELL_FLAG_MARKED         0x00000080U
 #define AORTA_CELL_FLAG_OLD            0x00000100U
-#define AORTA_CELL_FLAG_REMEMBERED     0x00000200U
 #define AORTA_CELL_FLAG_FORWARDED      0x00000400U
 #define AORTA_CELL_FLAG_PROTO_WATCHED  0x00000800U
 #define AORTA_CELL_FLAG_FAST_PROTO     0x00001000U
