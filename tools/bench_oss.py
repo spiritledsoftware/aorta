@@ -126,12 +126,13 @@ WORKLOADS = [
 ]
 
 IS_MACOS = platform.system() == "Darwin"
-TIME_CMD = ["/usr/bin/time", "-l"] if IS_MACOS else ["/usr/bin/time", "-v"]
+HAS_USR_BIN_TIME = os.path.isfile("/usr/bin/time") and os.access("/usr/bin/time", os.X_OK)
+TIME_CMD = (["/usr/bin/time", "-l"] if IS_MACOS else ["/usr/bin/time", "-v"]) if HAS_USR_BIN_TIME else []
 
 
 def resolve_binary(name: str, explicit: str | None = None) -> str | None:
     if explicit:
-        return os.path.realpath(explicit) if os.path.exists(explicit) else None
+        return os.path.realpath(explicit) if (os.path.isfile(explicit) and os.access(explicit, os.X_OK)) else None
     # Prefer mise which to bypass shim latency completely
     if shutil.which("mise"):
         try:
@@ -173,6 +174,16 @@ def get_system_info() -> dict:
             info["ram_gb"] = round(mem / (1024 ** 3), 1)
             ver = subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip()
             info["os"] = f"macOS {ver}"
+        except Exception:
+            pass
+    elif os.path.isfile("/proc/meminfo"):
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fp:
+                for line in fp:
+                    if line.startswith("MemTotal:"):
+                        kb = int(line.split()[1])
+                        info["ram_gb"] = round(kb / (1024 ** 2), 1)
+                        break
         except Exception:
             pass
     return info
@@ -259,12 +270,22 @@ def setup_opencode_repo() -> None:
         print("[setup] installing @types/node for opencode-adaptive-thinking", flush=True)
         npm = shutil.which("npm")
         bun = shutil.which("bun")
+        errors = []
+        installed = False
         if npm:
-            subprocess.run([npm, "install", "--no-audit", "--no-fund", "--no-save", "@types/node"], cwd=OPENCODE_REPO, check=True)
-        elif bun:
-            subprocess.run([bun, "add", "--no-save", "@types/node"], cwd=OPENCODE_REPO, check=True)
-        else:
-            raise RuntimeError("cannot install @types/node: neither npm nor bun found")
+            r = subprocess.run([npm, "install", "--no-audit", "--no-fund", "--no-save", "@types/node"], cwd=OPENCODE_REPO)
+            if r.returncode == 0:
+                installed = True
+            else:
+                errors.append(f"npm rc={r.returncode}")
+        if not installed and bun:
+            r = subprocess.run([bun, "add", "--no-save", "@types/node"], cwd=OPENCODE_REPO)
+            if r.returncode == 0:
+                installed = True
+            else:
+                errors.append(f"bun rc={r.returncode}")
+        if not installed:
+            raise RuntimeError(f"cannot install @types/node: {', '.join(errors) or 'neither npm nor bun found'}")
 
 
 def run_setup() -> None:
@@ -338,11 +359,13 @@ def parse_rss_mb(stderr_text: str) -> float:
     return 0.0
 
 
-_TIME_NOISE = (
-    "real", "user", "sys", "maximum resident", "peak memory footprint",
-    "instructions retired", "cycles elapsed", "voluntary", "involuntary",
-    "page reclaims", "page faults", "swaps", "block ", "messages", "signals",
-    "context switches", "average shared", "average unshared", "average",
+_MACOS_TIME_LINE = re.compile(
+    r"^\s*\d+(?:\.\d+)?\s+(?:real|user|sys|maximum resident|average|page|swaps|block|messages|signals|voluntary|involuntary|instructions|cycles|peak memory)\b",
+    re.IGNORECASE,
+)
+_LINUX_TIME_LINE = re.compile(
+    r"^\s*(?:Command being timed|User time|System time|Percent of CPU|Elapsed \(wall clock\)|Average|Maximum resident|Major|Minor|Voluntary|Involuntary|Swaps|File system|Socket|Signals|Page size|Exit status)\b.*:",
+    re.IGNORECASE,
 )
 
 
@@ -352,9 +375,7 @@ def clean_error_lines(stderr_text: str) -> list[str]:
         s = line.strip()
         if not s:
             continue
-        if re.match(r"^\s*\d+\s+", line):
-            continue
-        if any(k in line.lower() for k in _TIME_NOISE):
+        if _MACOS_TIME_LINE.match(line) or _LINUX_TIME_LINE.match(line):
             continue
         if s.startswith("[jit-stats]"):
             continue
@@ -447,7 +468,7 @@ def fmt_mb(v: float | None) -> str:
 
 
 def print_startup_table(startup: dict, selected: list[str]) -> None:
-    print("\n### Empty Startup (`-e \"\"`)")
+    print('\n### Empty Startup (`-e ";"`)')
     print("")
     print("| Runtime | Median ms | Peak RSS MB |")
     print("| :--- | ---: | ---: |")
@@ -627,15 +648,18 @@ def main() -> int:
         print(f"Parity  : node         {versions.get('node', get_version('node', bins['node'])):22s} ({bins['node']})")
     print(f"Workloads ({len(workloads)}): {', '.join(w['id'] for w in workloads)}")
 
-    # Empty startup measurement.
+    if not HAS_USR_BIN_TIME:
+        print("Warning : /usr/bin/time not found; peak RSS will be reported as 0.0 MB", file=sys.stderr)
+
+    # Empty startup measurement (use ";" so Bun initializes JS rather than printing CLI help).
     startup_runs = max(1, args.runs)
     startup = {}
     for rt in selected:
-        cmd = runtime_cmd(rt, bins, args.trace_jit_stats) + ["-e", ""]
+        cmd = runtime_cmd(rt, bins, args.trace_jit_stats) + ["-e", ";"]
         r = measure(cmd, REPO_ROOT, startup_runs, timeout=30, capture_jit_stats=args.trace_jit_stats and rt.startswith("aorta"))
         startup[rt] = {
             "ok": r["ok"],
-            "ms": round(r.get("ms", 0.0), 2) if r.get("ok") else round(r.get("ms", 0.0), 2),
+            "ms": round(r.get("ms", 0.0), 2),
             "rss_mb": round(r.get("rss_mb", 0.0), 2),
         }
         if not r["ok"]:
@@ -675,7 +699,6 @@ def main() -> int:
             row["runtimes"][rt] = entry
 
             if res["ok"]:
-                prev = row.get("_stdout_samples", {}).get(rt)
                 row.setdefault("_stdout_samples", {})[rt] = list(res.get("stdout_bytes", []))
                 print(f"  {rt:12s}: {entry['ms']:8.1f} ms | {entry['rss_mb']:6.1f} MB | out={entry.get('stdout', '')[:70]}", flush=True)
                 if args.trace_jit_stats and rt.startswith("aorta"):
@@ -685,11 +708,11 @@ def main() -> int:
                 failures.append(f"{w['id']} [{rt}]: {entry['err']}")
                 print(f"  {rt:12s}: FAIL ({entry['err']})", flush=True)
 
-        # Determine Node stdout reference (run node once if not selected).
+        # Determine Node stdout reference (run node once only if node was not in selected runtimes).
         ref_samples = None
         if "node" in row.get("_stdout_samples", {}):
             ref_samples = row["_stdout_samples"]["node"]
-        else:
+        elif "node" not in selected:
             ref = measure_node_reference(w, node_cmd)
             if ref["ok"]:
                 ref_samples = ref["stdout_bytes"]
@@ -718,13 +741,13 @@ def main() -> int:
             row["stdout_match"] = False
             row["status"] = "FAIL"
 
-        # Compute per-workload ratios.
+        # Compute per-workload ratios only when stdout parity matched.
         rts = row["runtimes"]
         ao = rts.get("aorta", {})
         nj = rts.get("aorta_nojit", {})
         bun = rts.get("bun", {})
         node = rts.get("node", {})
-        if ao.get("ok") and rt_ok(row, "aorta"):
+        if row["stdout_match"] and ao.get("ok"):
             if bun.get("ok") and bun["ms"] > 0:
                 row["ratios"]["aorta_vs_bun"] = bun["ms"] / max(ao["ms"], 0.05)
             if node.get("ok") and node["ms"] > 0:
@@ -739,7 +762,7 @@ def main() -> int:
     # Summary over valid rows (all selected runtimes succeeded and parity matched).
     valid_rows = [r for r in rows if r["status"] == "ok"]
 
-    def collect_ratio(a: str, b: str, invert: bool = False) -> list[float]:
+    def collect_ratio(a: str, b: str) -> list[float]:
         vals = []
         for r in valid_rows:
             ra = r["runtimes"].get(a, {})
@@ -817,10 +840,6 @@ def main() -> int:
         return 1
     print("\nAll selected runtimes passed with byte-for-byte stdout parity.")
     return 0
-
-
-def rt_ok(row: dict, rt: str) -> bool:
-    return row["runtimes"].get(rt, {}).get("ok", False)
 
 
 if __name__ == "__main__":

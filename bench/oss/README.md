@@ -75,7 +75,7 @@ setup assets to exist and fail loudly if any are missing.
   (no parallel benchmarking interference). Medians are reported for wall time and
   peak RSS; `--runs` controls normal workloads and `--tsc-runs` controls `rw01`.
 - **Timing and memory:** `/usr/bin/time -l` on macOS and `/usr/bin/time -v` on
-  Linux capture wall time (ms) and peak RSS (MB). Empty startup (`-e ""`) is
+  Linux capture wall time (ms) and peak RSS (MB). Empty startup (`-e ";"`) is
   measured separately per selected runtime.
 - **Strict stdout parity:** every run of every selected runtime is compared
   byte-for-byte against Node.js stdout for the same workload (Node is invoked as
