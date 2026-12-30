@@ -805,7 +805,7 @@ typedef struct {
     uint64_t saved_esm_ptr;    // +56
 } AortaJitNativeFrameC;
 
-// Full view of JitBaselineCtx matching exact byte offsets in `src/jit_ffi.blood` (984 bytes).
+// Full view of JitBaselineCtx matching exact byte offsets in `src/jit_ffi.blood` (1,048 bytes).
 typedef struct {
     uint64_t regs_ptr;           // +0
     uint64_t all_regs_ptr;       // +8
@@ -882,13 +882,12 @@ typedef struct {
     uint32_t large_bf_hdrs_len;   // +456
     uint32_t nursery_gen_epoch;   // +460
     uint64_t closure_hot_ptr;     // +464
-    uint64_t remembered_old_ptr;  // +472
-    uint32_t remembered_old_len;  // +480
-    uint32_t remembered_old_cap;  // +484
-    uint32_t remembered_overflow; // +488
-    uint32_t remembered_uv_len;   // +492
-    uint64_t remembered_uv_ptr;   // +496
-    uint32_t remembered_uv_cap;   // +504
+    uint64_t card_table_ptr;      // +472 (&vm.heap.card_table[0], 1B per 16 ObjCells)
+    uint64_t uv_card_table_ptr;   // +480 (&vm.heap.uv_card_table[0], 1B per 16 Upvalues)
+    uint32_t nursery_oid_cur;     // +488 (reserved 0 in PR 1)
+    uint32_t nursery_oid_end;     // +492 (reserved 0 in PR 1)
+    uint64_t bf_nursery_ptr;      // +496 (reserved 0 in PR 1)
+    uint32_t bf_nursery_word;     // +504 (reserved 0 in PR 1)
     uint32_t args_shape_strict;   // +508
     uint32_t args_shape_sloppy;   // +512
     uint32_t args_arr_proto_shape;// +516
@@ -1020,7 +1019,13 @@ _Static_assert(offsetof(AortaBaselineCtxC, bf_active_chunk) == 444, "ctx.bf_acti
 _Static_assert(offsetof(AortaBaselineCtxC, large_bf_hdrs_ptr) == 448, "ctx.large_bf_hdrs_ptr offset");
 _Static_assert(offsetof(AortaBaselineCtxC, large_bf_hdrs_len) == 456, "ctx.large_bf_hdrs_len offset");
 _Static_assert(offsetof(AortaBaselineCtxC, closure_hot_ptr) == 464, "ctx.closure_hot_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, remembered_old_ptr) == 472, "ctx.remembered_old_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, card_table_ptr) == 472, "ctx.card_table_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, uv_card_table_ptr) == 480, "ctx.uv_card_table_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, nursery_oid_cur) == 488, "ctx.nursery_oid_cur offset");
+_Static_assert(offsetof(AortaBaselineCtxC, nursery_oid_end) == 492, "ctx.nursery_oid_end offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_nursery_ptr) == 496, "ctx.bf_nursery_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_nursery_word) == 504, "ctx.bf_nursery_word offset");
+_Static_assert(offsetof(AortaBaselineCtxC, args_shape_strict) == 508, "ctx.args_shape_strict offset");
 _Static_assert(offsetof(AortaBaselineCtxC, map_hot_ptr) == 872, "ctx.map_hot_ptr offset");
 _Static_assert(offsetof(AortaBaselineCtxC, set_hot_ptr) == 880, "ctx.set_hot_ptr offset");
 _Static_assert(offsetof(AortaBaselineCtxC, regexp_hot_ptr) == 888, "ctx.regexp_hot_ptr offset");
@@ -1646,15 +1651,10 @@ static inline int aorta_mega_trans_proto_ok(
 }
 
 static AORTA_ALWAYS_INLINE void aorta_jit_wb_obj(AortaBaselineCtxC *ctx, AortaObjCellC *cell, uint32_t oid, uint64_t val) {
-    if (((int64_t)val >> 48) != -4) return;
-    uint32_t fl = cell->flags;
-    if ((fl & (AORTA_CELL_FLAG_OLD | AORTA_CELL_FLAG_REMEMBERED)) == AORTA_CELL_FLAG_OLD) {
-        cell->flags = fl | AORTA_CELL_FLAG_REMEMBERED;
-        if (ctx->remembered_old_len < ctx->remembered_old_cap && ctx->remembered_old_ptr != 0) {
-            ((uint32_t *)(uintptr_t)ctx->remembered_old_ptr)[ctx->remembered_old_len++] = oid;
-        } else {
-            ctx->remembered_overflow = 1U;
-        }
+    // 4-tag heap-ref check: TAG_STRING (-5), TAG_OBJECT (-4), TAG_SYMBOL (-3), TAG_BIGINT (-2)
+    if ((uint64_t)(((int64_t)val >> 48) + 5) > 3ULL) return;
+    if ((cell->flags & AORTA_CELL_FLAG_OLD) != 0U && ctx->card_table_ptr != 0ULL) {
+        ((uint8_t *)(uintptr_t)ctx->card_table_ptr)[oid >> 4] = 1U;
     }
 }
 

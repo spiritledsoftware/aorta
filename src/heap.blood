@@ -13,6 +13,14 @@ pub const HEAP_TAG_WEAKREF: i32 = -1001
 pub const HEAP_TAG_FINALIZATION_REG: i32 = -1002
 pub const NO_PROP_KEY: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
+/// Flat byte card-table constants (1 byte per 16 ObjCells / 16 Upvalues; 0 = clean, != 0 = dirty).
+pub const CARD_SHIFT: u64 = 4
+pub const CARD_CELLS: u64 = 16
+pub const CARD_CLEAN: u8 = 0
+pub const CARD_DIRTY: u8 = 1
+pub const CARD_TABLE_INIT_LEN: u64 = 262_144  // 256 KiB covering 4,194,304 ObjCells
+pub const UV_CARD_TABLE_INIT_LEN: u64 = 65_536 // 64 KiB covering 1,048,576 Upvalues
+
 /// Per-PC allocation site pre-tenuring states (SpiderMonkey `AllocSite` model).
 pub const ALLOC_SITE_UNKNOWN: u8 = 0
 pub const ALLOC_SITE_LONG_LIVED: u8 = 1
@@ -138,11 +146,13 @@ pub struct Heap {
     pub sparse_ab_bytes: Map<u64, u8>
     pub sparse_ab_next_gen: u32
     pub err_stack_states: Map<u32, u32>
+    pub young_err_stack_oids: Vec<u32>
+    priv err_stack_tracked_len: u64
     pub regexp_statics_mid: u32
     pub gc_temp_roots: Vec<Val>
     pub young_objs: Vec<u32>
-    pub remembered_old: Vec<u32>
-    pub remembered_upvals: Vec<u32>
+    pub card_table: Vec<u8>
+    pub uv_card_table: Vec<u8>
     pub weak_container_oids: Vec<u32>
     pub freed_iter_ids: Vec<u32>
     pub young_allocs_since_minor: u64
@@ -312,11 +322,13 @@ pub fn Heap.empty_shell() -> Heap {
         sparse_ab_bytes: Map.new()
         sparse_ab_next_gen: 1
         err_stack_states: Map.new()
+        young_err_stack_oids: []
+        err_stack_tracked_len: 0
         regexp_statics_mid: NO_OBJ
         gc_temp_roots: []
         young_objs: []
-        remembered_old: []
-        remembered_upvals: []
+        card_table: []
+        uv_card_table: []
         weak_container_oids: []
         freed_iter_ids: []
         young_allocs_since_minor: 0
@@ -486,11 +498,13 @@ pub fn Heap.new() -> Heap {
         sparse_ab_bytes: Map.new()
         sparse_ab_next_gen: 1
         err_stack_states: Map.new()
+        young_err_stack_oids: []
+        err_stack_tracked_len: 0
         regexp_statics_mid: NO_OBJ
         gc_temp_roots: []
         young_objs: Vec.with_capacity<u32>(256)
-        remembered_old: Vec.with_capacity<u32>(256)
-        remembered_upvals: Vec.with_capacity<u32>(64)
+        card_table: Vec.filled<u8>(CARD_TABLE_INIT_LEN, CARD_CLEAN)
+        uv_card_table: Vec.filled<u8>(UV_CARD_TABLE_INIT_LEN, CARD_CLEAN)
         weak_container_oids: []
         freed_iter_ids: []
         young_allocs_since_minor: 0
@@ -651,21 +665,54 @@ pub fn val_is_heap_ref(v: Val) -> bool {
     tag >= -5 && tag <= -2
 }
 
-/// Records an `OBJ_GEN_OLD` object in `Heap.remembered_old` if not already remembered.
+/// Ensures `card_table` covers every valid `oid < objects.cap()` and `uv_card_table` covers
+/// every valid `uid < upvalues.cap()`, guaranteeing zero out-of-bounds or overflow ever.
+@overflow(wrap)
+pub fn Heap.ensure_card_table_cap(mut h: Heap) {
+    let obj_cap: u64 = if h.objects.cap() > h.objects.len() { h.objects.cap() } else { h.objects.len() }
+    let need_cards: u64 = (obj_cap + 15) >> 4
+    if need_cards > h.card_table.len() {
+        let target: u64 = ((need_cards + 16_383) / 16_384) * 16_384
+        if target < CARD_TABLE_INIT_LEN {
+            target = CARD_TABLE_INIT_LEN
+        }
+        let grow: u64 = target - h.card_table.len()
+        h.card_table.reserve(grow)
+        for _ in 0..grow {
+            h.card_table.push(CARD_CLEAN)
+        }
+    }
+    let uv_cap: u64 = if h.upvalues.cap() > h.upvalues.len() { h.upvalues.cap() } else { h.upvalues.len() }
+    let need_uv_cards: u64 = (uv_cap + 15) >> 4
+    if need_uv_cards > h.uv_card_table.len() {
+        let target_uv: u64 = ((need_uv_cards + 4_095) / 4_096) * 4_096
+        if target_uv < UV_CARD_TABLE_INIT_LEN {
+            target_uv = UV_CARD_TABLE_INIT_LEN
+        }
+        let grow_uv: u64 = target_uv - h.uv_card_table.len()
+        h.uv_card_table.reserve(grow_uv)
+        for _ in 0..grow_uv {
+            h.uv_card_table.push(CARD_CLEAN)
+        }
+    }
+}
+
+/// Marks `oid`'s card dirty if `oid` is an `OBJ_GEN_OLD` object (zero `ObjCell.flags` RMW, zero overflow!).
 @inline
 @overflow(wrap)
 pub fn Heap.remember_old_obj(mut h: Heap, oid: u32) {
     let oidx: u64 = oid.to_u64()
     if oidx < h.objects.len() {
-        let fl: u32 = h.objects[oidx].flags
-        if (fl & (CELL_FLAG_OLD | CELL_FLAG_REMEMBERED)) == CELL_FLAG_OLD {
-            h.objects[oidx].flags = fl | CELL_FLAG_REMEMBERED
-            h.remembered_old.push(oid)
+        if (h.objects[oidx].flags & CELL_FLAG_OLD) != 0 {
+            let cidx: u64 = oidx >> 4
+            if cidx < h.card_table.len() {
+                h.card_table[cidx] = CARD_DIRTY
+            }
         }
     }
 }
 
-/// Generational write barrier for storing `val` into `obj_id` (zero cost for numbers/booleans/null/undef).
+/// Generational write barrier for storing `val` into `obj_id` (4-tag heap-ref check, zero cost for primitives).
 @inline
 @overflow(wrap)
 pub fn Heap.write_barrier(mut h: Heap, obj_id: u32, val: Val) {
@@ -679,26 +726,40 @@ pub fn Heap.write_barrier(mut h: Heap, obj_id: u32, val: Val) {
 @overflow(wrap)
 pub fn Heap.write_barrier_idx(mut h: Heap, oidx: u64, val: Val) {
     if val_is_heap_ref(val) && oidx < h.objects.len() {
-        let fl: u32 = h.objects[oidx].flags
-        if (fl & (CELL_FLAG_OLD | CELL_FLAG_REMEMBERED)) == CELL_FLAG_OLD {
-            h.objects[oidx].flags = fl | CELL_FLAG_REMEMBERED
-            h.remembered_old.push(oidx.to_u32())
+        if (h.objects[oidx].flags & CELL_FLAG_OLD) != 0 {
+            let cidx: u64 = oidx >> 4
+            if cidx < h.card_table.len() {
+                h.card_table[cidx] = CARD_DIRTY
+            }
         }
     }
 }
 
-/// Generational write barrier for mutating a closed `Upvalue` with a reference-bearing value.
-/// Uses `Upvalue.stack_slot` (unused while `is_open == 0`) as the O(1) dedup remembered flag.
+/// Generational write barrier for mutating a closed `Upvalue` with a heap-ref value (`tag in -5..-2`).
+/// Marks `uv_card_table[uid >> 4] = CARD_DIRTY` (zero `Upvalue.stack_slot` write, zero overflow!).
 @inline
 @overflow(wrap)
 pub fn Heap.remember_closed_upval(mut h: Heap, uid: u32, val: Val) {
-    if val.is_object() {
+    if val_is_heap_ref(val) {
         let u: u64 = uid.to_u64()
-        if u < h.upvalues.len() && h.upvalues[u].is_open == 0 && h.upvalues[u].stack_slot == 0 {
-            h.upvalues[u].stack_slot = 1
-            h.remembered_upvals.push(uid)
+        if u < h.upvalues.len() && h.upvalues[u].is_open == 0 {
+            let cidx: u64 = u >> 4
+            if cidx >= h.uv_card_table.len() {
+                h.ensure_card_table_cap()
+            }
+            if cidx < h.uv_card_table.len() {
+                h.uv_card_table[cidx] = CARD_DIRTY
+            }
         }
     }
+}
+
+/// Associates `err_oid` with lazy stack `state_oid` and tracks `err_oid` in `young_err_stack_oids`
+/// so Minor GC never scans old `err_stack_states` entries.
+pub fn Heap.set_err_stack_state(mut h: Heap, err_oid: u32, state_oid: u32) {
+    h.err_stack_states.insert(err_oid, state_oid)
+    h.young_err_stack_oids.push(err_oid)
+    h.err_stack_tracked_len = h.err_stack_states.len()
 }
 
 /// Registers a `WeakMap`, `WeakSet`, `WeakRef`, or `FinalizationRegistry` for minor-GC ephemeron pruning.
@@ -1839,7 +1900,11 @@ pub fn Heap.obj_gen(h: Heap, oidx: u64) -> u8 {
 
 @inline
 pub fn Heap.obj_remembered(h: Heap, oidx: u64) -> bool {
-    h.objects[oidx].is_remembered()
+    let cidx: u64 = oidx >> 4
+    oidx < h.objects.len()
+        && h.objects[oidx].is_old()
+        && cidx < h.card_table.len()
+        && h.card_table[cidx] != CARD_CLEAN
 }
 
 @inline
@@ -2400,6 +2465,7 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, _attach_b
     if cur_len == h.objects.cap() {
         let want_cap: u64 = heap_reserve_arena_cap(cur_len + 1, 524_288, 4_194_304)
         h.objects.reserve(want_cap - cur_len)
+        h.ensure_card_table_cap()
     }
     let id: u32 = cur_len.to_u32()
     let init_flags: u32 = base_flags | (if fp_ok && cur_len >= 64 { CELL_FLAG_FAST_PROTO } else { 0 })
@@ -2525,6 +2591,7 @@ pub fn Heap.refill_nursery_oids(mut h: Heap, mut dst: Vec<u32>, cur_len: u64, ta
             let want_cap: u64 = heap_reserve_arena_cap(target_obj_len, 524_288, 4_194_304)
             if target_obj_len > h.objects.cap() {
                 h.objects.reserve(want_cap - cur_obj_len)
+                h.ensure_card_table_cap()
             }
             let fc: ObjCell = ObjCell.free_cell()
             let next_id: u32 = cur_obj_len.to_u32()
@@ -2901,6 +2968,7 @@ pub fn Heap.alloc_upvalue(mut h: Heap, uv: Upvalue) -> u32 {
         let want_uv: u64 = heap_reserve_arena_cap(cur_uv + 1, 65_536, 1_048_576)
         if want_uv > h.upvalues.cap() {
             h.upvalues.reserve(want_uv - cur_uv)
+            h.ensure_card_table_cap()
         }
     }
     let id: u32 = cur_uv.to_u32()
@@ -4475,6 +4543,12 @@ pub fn Heap.define_own_accessor(
         return false
     }
     let key: u64 = normalize_prop_key_mut(mut h, key)
+    if key == prop_key_str(STR_STACK) && h.err_stack_states.len() > 0 {
+        if h.err_stack_states.lookup(obj_id) is .Some(_) {
+            h.young_err_stack_oids.push(obj_id)
+            h.err_stack_tracked_len = h.err_stack_states.len()
+        }
+    }
     let acc_attrs: u8 = (attrs & (ATTR_ENUMERABLE | ATTR_CONFIGURABLE)) | ATTR_ACCESSOR
     let old_shape: u32 = h.objects[oidx].shape_id
     // Preserve smart sloppy/strict Function.prototype.caller/.arguments installed by init_builtins
@@ -6616,6 +6690,8 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
             let _ = h.err_stack_states.remove(dead_errs[di])
         }
     }
+    h.young_err_stack_oids.clear()
+    h.err_stack_tracked_len = h.err_stack_states.len()
 
     // 3.4. Prune dead WeakMap and WeakSet entries before sweep (prevents stale ID collisions).
     // Pin `active_iters` during the scan so `map_delete`/`set_delete` never compacts mid-loop,
@@ -6860,16 +6936,11 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
         }
     }
 
-    // Clear generational tracking lists after full major collection (all survivors are now OLD).
-    // Reset `stack_slot = 0` on ALL closed upvalues (handles `remembered_uv` overflow without stuck bits!).
+    // Clear generational tracking lists and flat byte card tables after full major collection
+    // (all survivors are now OLD, so no OLD->YOUNG edges remain).
     h.young_objs.clear()
-    h.remembered_old.clear()
-    for ui in 0..h.upvalues.len() {
-        if h.upvalues[ui].is_open == 0 {
-            h.upvalues[ui].stack_slot = 0
-        }
-    }
-    h.remembered_upvals.clear()
+    clear_card_range(mut h.card_table, h.objects.len())
+    clear_card_range(mut h.uv_card_table, h.upvalues.len())
     if h.weak_container_oids.len() > 0 {
         let ww: u64 = 0
         for wi in 0..h.weak_container_oids.len() {
@@ -7567,7 +7638,38 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
     }
 }
 
-/// Runs a fast generational Minor GC in O(|roots| + |remembered_old| + |young|), collecting dead
+/// Fast 8-byte word-skip clearing of `cards[0..min((elem_count + 15) >> 4, cards.len())]`.
+@overflow(wrap)
+priv fn clear_card_range(mut cards: Vec<u8>, elem_count: u64) {
+    let end: u64 = (elem_count + 15) >> 4
+    if end > cards.len() {
+        end = cards.len()
+    }
+    let ci: u64 = 0
+    while ci + 8 <= end {
+        if (cards[ci] | cards[ci + 1] | cards[ci + 2] | cards[ci + 3]
+            | cards[ci + 4] | cards[ci + 5] | cards[ci + 6] | cards[ci + 7]) != 0
+        {
+            cards[ci] = CARD_CLEAN
+            cards[ci + 1] = CARD_CLEAN
+            cards[ci + 2] = CARD_CLEAN
+            cards[ci + 3] = CARD_CLEAN
+            cards[ci + 4] = CARD_CLEAN
+            cards[ci + 5] = CARD_CLEAN
+            cards[ci + 6] = CARD_CLEAN
+            cards[ci + 7] = CARD_CLEAN
+        }
+        ci += 8
+    }
+    while ci < end {
+        if cards[ci] != CARD_CLEAN {
+            cards[ci] = CARD_CLEAN
+        }
+        ci += 1
+    }
+}
+
+/// Runs a fast generational Minor GC in O(|roots| + |dirty_cards| + |young|), collecting dead
 /// young objects and promoting surviving young objects to `OBJ_GEN_OLD`.
 @overflow(wrap)
 pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
@@ -7623,60 +7725,189 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         gc_minor_mark_val(mut h, mut worklist, h.gc_temp_roots[i])
     }
 
-    // 3. Trace closed upvalues mutated with object references since last GC.
-    let rem_uvs: Vec<u32> = std.mem.take(mut h.remembered_upvals)
-    for ui in 0..rem_uvs.len() {
-        let uid: u64 = rem_uvs[ui].to_u64()
-        if uid < h.upvalues.len() && h.upvalues[uid].is_open == 0 {
-            h.upvalues[uid].stack_slot = 0
-            gc_minor_mark_val(mut h, mut worklist, h.upvalues[uid].val)
+    // 2.5. Snapshot young + dirty-card weak containers BEFORE Step 4 clears `card_table`!
+    // Untouched old WeakMap/WeakSet/WeakRef/FinalizationRegistry containers hold zero young refs
+    // and are skipped completely in Steps 5 & 6 (eliminates O(old weak entries) minor-GC leak).
+    let active_weak_oids: Vec<u32> = []
+    let has_young_or_dead_weak: bool = false
+    if h.weak_container_oids.len() > 0 {
+        let obj_len_w: u64 = h.objects.len()
+        let ct_len_w: u64 = h.card_table.len()
+        for wi in 0..h.weak_container_oids.len() {
+            let woid: u32 = h.weak_container_oids[wi]
+            let wu: u64 = woid.to_u64()
+            if wu >= obj_len_w || !h.objects[wu].alive() {
+                has_young_or_dead_weak = true
+                continue
+            }
+            if !h.objects[wu].is_old() {
+                has_young_or_dead_weak = true
+                active_weak_oids.push(woid)
+            } else {
+                let cidx: u64 = wu >> 4
+                if cidx < ct_len_w && h.card_table[cidx] != CARD_CLEAN {
+                    active_weak_oids.push(woid)
+                }
+            }
         }
     }
-    rem_uvs.clear()
-    h.remembered_upvals = move rem_uvs
 
-    // 4. Trace old->young remembered set.
-    let rem_old: Vec<u32> = std.mem.take(mut h.remembered_old)
-    for ri in 0..rem_old.len() {
-        let roid: u32 = rem_old[ri]
-        let ridx: u64 = roid.to_u64()
-        if ridx >= h.objects.len() { continue }
-        let rfl: u32 = h.objects[ridx].flags
-        h.objects[ridx].flags = rfl & (~CELL_FLAG_REMEMBERED)
-        if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) != (CELL_FLAG_ALIVE | CELL_FLAG_OLD) { continue }
-        gc_minor_trace_obj(mut h, mut worklist, ridx)
+    // 3. Scan dirty closed-upvalue cards (`uv_card_table`) with 8-card word-skip.
+    let uv_len: u64 = h.upvalues.len()
+    let uv_cards_end: u64 = (uv_len + 15) >> 4
+    if uv_cards_end > h.uv_card_table.len() {
+        uv_cards_end = h.uv_card_table.len()
     }
-    rem_old.clear()
-    h.remembered_old = move rem_old
+    let uci: u64 = 0
+    while uci + 8 <= uv_cards_end {
+        if (h.uv_card_table[uci] | h.uv_card_table[uci + 1] | h.uv_card_table[uci + 2] | h.uv_card_table[uci + 3]
+            | h.uv_card_table[uci + 4] | h.uv_card_table[uci + 5] | h.uv_card_table[uci + 6] | h.uv_card_table[uci + 7]) == 0
+        {
+            uci += 8
+            continue
+        }
+        for k in 0..8u64 {
+            let c: u64 = uci + k
+            if h.uv_card_table[c] != CARD_CLEAN {
+                h.uv_card_table[c] = CARD_CLEAN
+                let u_start: u64 = c << 4
+                let u_end: u64 = u_start + 16
+                if u_end > uv_len { u_end = uv_len }
+                let still_has_young_uv: bool = false
+                for uid in u_start..u_end {
+                    if h.upvalues[uid].is_open == 0 {
+                        gc_minor_mark_val(mut h, mut worklist, h.upvalues[uid].val)
+                    }
+                }
+                // PR 2 age-2 tenuring hook: re-dirty card if any target stays YOUNG after minor GC.
+                if still_has_young_uv {
+                    h.uv_card_table[c] = CARD_DIRTY
+                }
+            }
+        }
+        uci += 8
+    }
+    while uci < uv_cards_end {
+        if h.uv_card_table[uci] != CARD_CLEAN {
+            h.uv_card_table[uci] = CARD_CLEAN
+            let u_start: u64 = uci << 4
+            let u_end: u64 = u_start + 16
+            if u_end > uv_len { u_end = uv_len }
+            let still_has_young_uv: bool = false
+            for uid in u_start..u_end {
+                if h.upvalues[uid].is_open == 0 {
+                    gc_minor_mark_val(mut h, mut worklist, h.upvalues[uid].val)
+                }
+            }
+            if still_has_young_uv {
+                h.uv_card_table[uci] = CARD_DIRTY
+            }
+        }
+        uci += 1
+    }
 
-    // 5. Young graph traversal + err_stack_states + WeakMap ephemeron fixpoint.
+    // 4. Scan dirty object cards (`card_table`) with 8-card word-skip.
+    let obj_len_c: u64 = h.objects.len()
+    let cards_end: u64 = (obj_len_c + 15) >> 4
+    if cards_end > h.card_table.len() {
+        cards_end = h.card_table.len()
+    }
+    let ci: u64 = 0
+    while ci + 8 <= cards_end {
+        if (h.card_table[ci] | h.card_table[ci + 1] | h.card_table[ci + 2] | h.card_table[ci + 3]
+            | h.card_table[ci + 4] | h.card_table[ci + 5] | h.card_table[ci + 6] | h.card_table[ci + 7]) == 0
+        {
+            ci += 8
+            continue
+        }
+        for k in 0..8u64 {
+            let c: u64 = ci + k
+            if h.card_table[c] != CARD_CLEAN {
+                h.card_table[c] = CARD_CLEAN
+                let o_start: u64 = c << 4
+                let o_end: u64 = o_start + 16
+                if o_end > obj_len_c { o_end = obj_len_c }
+                let still_has_young_card: bool = false
+                for ridx in o_start..o_end {
+                    let rfl: u32 = h.objects[ridx].flags
+                    if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
+                        gc_minor_trace_obj(mut h, mut worklist, ridx)
+                    }
+                }
+                // PR 2 age-2 tenuring hook: re-dirty card if any edge still points to a YOUNG survivor.
+                if still_has_young_card {
+                    h.card_table[c] = CARD_DIRTY
+                }
+            }
+        }
+        ci += 8
+    }
+    while ci < cards_end {
+        if h.card_table[ci] != CARD_CLEAN {
+            h.card_table[ci] = CARD_CLEAN
+            let o_start: u64 = ci << 4
+            let o_end: u64 = o_start + 16
+            if o_end > obj_len_c { o_end = obj_len_c }
+            let still_has_young_card: bool = false
+            for ridx in o_start..o_end {
+                let rfl: u32 = h.objects[ridx].flags
+                if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
+                    gc_minor_trace_obj(mut h, mut worklist, ridx)
+                }
+            }
+            if still_has_young_card {
+                h.card_table[ci] = CARD_DIRTY
+            }
+        }
+        ci += 1
+    }
+
+    // Defensive sync if a caller inserted directly into `err_stack_states` bypassing `set_err_stack_state`
+    // and `define_own_accessor` (never fires during normal VM execution).
+    if h.err_stack_states.len() != h.err_stack_tracked_len {
+        let ks = h.err_stack_states.keys_view()
+        let vs = h.err_stack_states.values_view()
+        for esi in 0..ks.len() {
+            let e_oid: u32 = ks[esi]
+            let e_idx: u64 = e_oid.to_u64()
+            let s_idx: u64 = vs[esi].to_u64()
+            let e_young_or_dead: bool = e_idx >= h.objects.len() || !h.objects[e_idx].alive() || !h.objects[e_idx].is_old()
+            let s_young: bool = s_idx < h.objects.len() && h.objects[s_idx].alive() && !h.objects[s_idx].is_old()
+            if e_young_or_dead || s_young {
+                h.young_err_stack_oids.push(e_oid)
+            }
+        }
+        h.err_stack_tracked_len = h.err_stack_states.len()
+    }
+
+    // 5. Young graph traversal + young_err_stack_oids + active WeakMap ephemeron fixpoint.
     loop {
         while worklist.len() > 0 {
             let oid: u32 = worklist.pop() catch { NotFound => break }
             gc_minor_trace_obj(mut h, mut worklist, oid.to_u64())
         }
         let extra_marked: bool = false
-        if h.err_stack_states.len() > 0 {
-            let ks = h.err_stack_states.keys_view()
-            let vs = h.err_stack_states.values_view()
-            for esi in 0..ks.len() {
-                let e_idx: u64 = ks[esi].to_u64()
+        if h.young_err_stack_oids.len() > 0 {
+            for esi in 0..h.young_err_stack_oids.len() {
+                let e_oid: u32 = h.young_err_stack_oids[esi]
+                let e_idx: u64 = e_oid.to_u64()
                 if e_idx < h.objects.len() && h.objects[e_idx].alive()
                     && (h.objects[e_idx].is_old() || h.objects[e_idx].marked())
                 {
-                    let st_oid: u32 = vs[esi]
-                    let s_idx: u64 = st_oid.to_u64()
-                    if s_idx < h.objects.len() && h.objects[s_idx].alive()
-                        && !h.objects[s_idx].is_old() && !h.objects[s_idx].marked()
-                    {
-                        gc_minor_mark_obj(mut h, mut worklist, st_oid)
-                        extra_marked = true
+                    if h.err_stack_states.lookup(e_oid) is .Some(st_oid) {
+                        let s_idx: u64 = st_oid.to_u64()
+                        if s_idx < h.objects.len() && h.objects[s_idx].alive()
+                            && !h.objects[s_idx].is_old() && !h.objects[s_idx].marked()
+                        {
+                            gc_minor_mark_obj(mut h, mut worklist, st_oid)
+                            extra_marked = true
+                        }
                     }
                 }
             }
         }
-        for wi in 0..h.weak_container_oids.len() {
-            let woid: u32 = h.weak_container_oids[wi]
+        for wi in 0..active_weak_oids.len() {
+            let woid: u32 = active_weak_oids[wi]
             let wu: u64 = woid.to_u64()
             if wu >= h.objects.len() || !h.objects[wu].alive() { continue }
             if !h.objects[wu].is_old() && !h.objects[wu].marked() { continue }
@@ -7711,22 +7942,19 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         }
     }
 
-    // 6. Prune dead young entries from err_stack_states & weak containers before sweeping young IDs.
-    if h.err_stack_states.len() > 0 {
-        let dead_errs: Vec<u32> = []
-        let ks = h.err_stack_states.keys_view()
-        for esi in 0..ks.len() {
-            let e_oid = ks[esi]
-            let e_idx = e_oid.to_u64()
+    // 6. Prune dead young entries from err_stack_states (via young_err_stack_oids) & active weak containers.
+    if h.young_err_stack_oids.len() > 0 {
+        for esi in 0..h.young_err_stack_oids.len() {
+            let e_oid: u32 = h.young_err_stack_oids[esi]
+            let e_idx: u64 = e_oid.to_u64()
             if e_idx >= h.objects.len() || !h.objects[e_idx].alive()
                 || (!h.objects[e_idx].is_old() && !h.objects[e_idx].marked())
             {
-                dead_errs.push(e_oid)
+                let _ = h.err_stack_states.remove(e_oid)
             }
         }
-        for di in 0..dead_errs.len() {
-            let _ = h.err_stack_states.remove(dead_errs[di])
-        }
+        h.young_err_stack_oids.clear()
+        h.err_stack_tracked_len = h.err_stack_states.len()
     }
     if h.pending_finalizations.len() > 0 {
         let kept_pf: Vec<(u32, u64)> = []
@@ -7741,15 +7969,12 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         }
         h.pending_finalizations = move kept_pf
     }
-    if h.weak_container_oids.len() > 0 {
-        let w_write: u64 = 0
-        for wi in 0..h.weak_container_oids.len() {
-            let woid: u32 = h.weak_container_oids[wi]
+    if active_weak_oids.len() > 0 {
+        for wi in 0..active_weak_oids.len() {
+            let woid: u32 = active_weak_oids[wi]
             let wu: u64 = woid.to_u64()
             if wu >= h.objects.len() || !h.objects[wu].alive() { continue }
             if !h.objects[wu].is_old() && !h.objects[wu].marked() { continue }
-            h.weak_container_oids[w_write] = woid
-            w_write += 1
             let wk: ObjKind = h.objects[wu].kind()
             let ex: u64 = h.objects[wu].aux.to_u64()
             if wk == .WeakMap && ex < h.maps.len() {
@@ -7856,6 +8081,17 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                     }
                 }
             }
+        }
+    }
+    if has_young_or_dead_weak && h.weak_container_oids.len() > 0 {
+        let w_write: u64 = 0
+        for wi in 0..h.weak_container_oids.len() {
+            let woid: u32 = h.weak_container_oids[wi]
+            let wu: u64 = woid.to_u64()
+            if wu >= h.objects.len() || !h.objects[wu].alive() { continue }
+            if !h.objects[wu].is_old() && !h.objects[wu].marked() { continue }
+            h.weak_container_oids[w_write] = woid
+            w_write += 1
         }
         h.weak_container_oids.truncate(w_write)
     }
