@@ -21,6 +21,12 @@ pub const CARD_DIRTY: u8 = 1
 pub const CARD_TABLE_INIT_LEN: u64 = 262_144  // 256 KiB covering 4,194,304 ObjCells
 pub const UV_CARD_TABLE_INIT_LEN: u64 = 65_536 // 64 KiB covering 1,048,576 Upvalues
 
+/// Multi-age tenuring & copying young `ObjButterfly` nursery constants (Round 8 PR 2).
+pub const GC_TENURE_AGE: u32 = 2
+pub const BF_NURSERY_MAX_CHUNKS: u64 = 8      // 2 MB max before triggering minor GC
+pub const BF_NURSERY_TO_CAP_CHUNKS: u64 = 4   // 1 MB survivor cap (overflow promotes immediately to OLD)
+pub const BF_NURSERY_KEEP_CHUNKS: u64 = 2     // Keep at most 2 chunks per space after minor GC
+
 /// Per-PC allocation site pre-tenuring states (SpiderMonkey `AllocSite` model).
 pub const ALLOC_SITE_UNKNOWN: u8 = 0
 pub const ALLOC_SITE_LONG_LIVED: u8 = 1
@@ -56,6 +62,10 @@ pub struct Heap {
     pub free_bf_chunk_ids: Vec<u32>
     pub bf_bump_chunk: u32
     pub bf_bump_word: u32
+    pub bf_nursery_from_chunks: Vec<u32>
+    pub bf_nursery_to_chunks: Vec<u32>
+    pub bf_nursery_chunk: u32
+    pub bf_nursery_word: u32
     pub large_bfs: Vec<LargeButterfly>
     pub large_bf_hdrs: Vec<aorta.jit_ffi.LargeBfHdr>
     pub bf_large_dirty: bool
@@ -230,8 +240,12 @@ pub fn Heap.empty_shell() -> Heap {
         bf_unpinned_oids: []
         bf_free_lists: []
         free_bf_chunk_ids: []
-        bf_bump_chunk: 0
+        bf_bump_chunk: NO_BF
         bf_bump_word: 0
+        bf_nursery_from_chunks: []
+        bf_nursery_to_chunks: []
+        bf_nursery_chunk: NO_BF
+        bf_nursery_word: 0
         large_bfs: []
         large_bf_hdrs: []
         bf_large_dirty: false
@@ -406,8 +420,12 @@ pub fn Heap.new() -> Heap {
         bf_unpinned_oids: []
         bf_free_lists: init_bf_free_lists()
         free_bf_chunk_ids: []
-        bf_bump_chunk: 0
+        bf_bump_chunk: NO_BF
         bf_bump_word: 0
+        bf_nursery_from_chunks: []
+        bf_nursery_to_chunks: []
+        bf_nursery_chunk: NO_BF
+        bf_nursery_word: 0
         large_bfs: []
         large_bf_hdrs: []
         bf_large_dirty: false
@@ -627,6 +645,9 @@ pub fn Heap.notify_proto_mutated(mut h: Heap, oid: u32) {
     let oidx: u64 = oid.to_u64()
     if oidx < h.objects.len() {
         let fl: u32 = h.objects[oidx].flags
+        if (fl & CELL_KIND_MASK) == CELL_KIND_REGEXP && (fl & CELL_FLAG_OLD) != 0 {
+            h.remember_old_obj(oid)
+        }
         if (fl & CELL_FLAG_PROTO_WATCHED) != 0 {
             let _ = h.shapes.fire_watchpoint(h.objects[oidx].shape_id)
             h.proto_shape_epoch += 1
@@ -873,36 +894,62 @@ priv fn bf_deposit_chunk_tail(mut h: Heap, cur_c: u32) {
     h.bf_bump_word = tw.to_u32()
 }
 
-/// Allocates a raw slab butterfly block (`1 + bf_class_data_words(cls)` words) from `bf_free_lists[cls]` or bump chunk.
+/// Allocates or reuses a 256 KB `bf_chunks` backing chunk (zero-initialized to `Val.undefined()`).
+@overflow(wrap)
+priv fn bf_alloc_new_chunk(mut h: Heap) -> Option<u32> {
+    if h.free_bf_chunk_ids.len() > 0 {
+        let reused_c: u32 = h.free_bf_chunk_ids.pop() catch { NotFound => 0 }
+        let ru: u64 = reused_c.to_u64()
+        h.bf_chunks[ru] = Vec.filled<Val>(BF_CHUNK_WORDS, Val.undefined())
+        if ru < h.bf_chunk_ptrs.len() {
+            h.bf_chunk_ptrs[ru] = 0
+        }
+        h.bf_chunk_ptrs_dirty = true
+        return .Some(reused_c)
+    }
+    if h.bf_chunks.len() >= 65_536 {
+        return .None
+    }
+    let c_id: u32 = h.bf_chunks.len().to_u32()
+    h.bf_chunks.push(Vec.filled<Val>(BF_CHUNK_WORDS, Val.undefined()))
+    h.bf_chunk_ptrs.push(0)
+    h.bf_chunk_ptrs_dirty = true
+    .Some(c_id)
+}
+
+/// Releases a single 256 KB `bf_chunks` backing chunk back to `free_bf_chunk_ids`.
+@inline
+priv fn bf_release_chunk_id(mut h: Heap, cid: u32) {
+    let cu: u64 = cid.to_u64()
+    if cu < h.bf_chunks.len() && h.bf_chunks[cu].len() > 0 {
+        h.bf_chunks[cu] = []
+        if cu < h.bf_chunk_ptrs.len() {
+            h.bf_chunk_ptrs[cu] = 0
+        }
+        h.free_bf_chunk_ids.push(cid)
+    }
+}
+
+/// Allocates a raw old-gen slab butterfly block (`1 + bf_class_data_words(cls)` words) from `bf_free_lists[cls]` or bump chunk.
 @overflow(wrap)
 priv fn bf_alloc_slab_raw(mut h: Heap, cls: u64) -> u32 {
     if cls < h.bf_free_lists.len() && h.bf_free_lists[cls].len() > 0 {
         return h.bf_free_lists[cls].pop() catch { NotFound => NO_BF }
     }
     let block_words: u64 = 1 + bf_class_data_words(cls)
-    if h.bf_chunks.len() == 0 || h.bf_bump_word.to_u64() + block_words > BF_CHUNK_WORDS {
-        // Carve largest fitting tail blocks from current chunk onto free lists before advancing.
-        if h.bf_chunks.len() > 0 {
+    let need_old_chunk: bool = h.bf_bump_chunk == NO_BF
+        || h.bf_chunks.len() == 0
+        || h.bf_bump_chunk.to_u64() >= h.bf_chunks.len()
+        || h.bf_chunks[h.bf_bump_chunk.to_u64()].len() != BF_CHUNK_WORDS
+        || h.bf_bump_word.to_u64() + block_words > BF_CHUNK_WORDS
+    if need_old_chunk {
+        if h.bf_bump_chunk != NO_BF
+            && h.bf_bump_chunk.to_u64() < h.bf_chunks.len()
+            && h.bf_chunks[h.bf_bump_chunk.to_u64()].len() == BF_CHUNK_WORDS
+        {
             bf_deposit_chunk_tail(mut h, h.bf_bump_chunk)
         }
-        let new_c: u32 = if h.free_bf_chunk_ids.len() > 0 {
-            let reused_c: u32 = h.free_bf_chunk_ids.pop() catch { NotFound => 0 }
-            let ru: u64 = reused_c.to_u64()
-            h.bf_chunks[ru] = Vec.filled<Val>(BF_CHUNK_WORDS, Val.undefined())
-            if ru < h.bf_chunk_ptrs.len() {
-                h.bf_chunk_ptrs[ru] = 0
-            }
-            reused_c
-        } else {
-            if h.bf_chunks.len() >= 65_536 {
-                return NO_BF
-            }
-            let c_id: u32 = h.bf_chunks.len().to_u32()
-            h.bf_chunks.push(Vec.filled<Val>(BF_CHUNK_WORDS, Val.undefined()))
-            h.bf_chunk_ptrs.push(0)
-            c_id
-        }
-        h.bf_chunk_ptrs_dirty = true
+        let .Some(new_c) = bf_alloc_new_chunk(mut h) else { return NO_BF }
         h.bf_bump_chunk = new_c
         h.bf_bump_word = 0
     }
@@ -910,6 +957,66 @@ priv fn bf_alloc_slab_raw(mut h: Heap, cls: u64) -> u32 {
     let woff: u32 = h.bf_bump_word
     h.bf_bump_word = (woff.to_u64() + block_words).to_u32()
     (c << BF_CHUNK_SHIFT) | (woff & BF_WORD_OFF_MASK)
+}
+
+/// Bump-allocates a raw slab butterfly block (`1 + bf_class_data_words(cls)` words) inside the
+/// copying young `bf_nursery_from` semi-space (zero free-list pop, O(1) dead reset on Minor GC!).
+@overflow(wrap)
+priv fn bf_alloc_slab_nursery(mut h: Heap, cls: u64) -> u32 {
+    let block_words: u64 = 1 + bf_class_data_words(cls)
+    let need_chunk: bool = h.bf_nursery_chunk == NO_BF
+        || h.bf_nursery_chunk.to_u64() >= h.bf_chunks.len()
+        || h.bf_chunks[h.bf_nursery_chunk.to_u64()].len() != BF_CHUNK_WORDS
+        || h.bf_nursery_word.to_u64() + block_words > BF_CHUNK_WORDS
+    if need_chunk {
+        let .Some(new_c) = bf_alloc_new_chunk(mut h) else { return NO_BF }
+        h.bf_nursery_from_chunks.push(new_c)
+        h.bf_nursery_chunk = new_c
+        h.bf_nursery_word = 0
+        if h.bf_nursery_from_chunks.len() >= BF_NURSERY_MAX_CHUNKS {
+            h.minor_gc_pending = true
+            h.gc_pending = true
+        }
+    }
+    let c: u32 = h.bf_nursery_chunk
+    let woff: u32 = h.bf_nursery_word
+    h.bf_nursery_word = (woff.to_u64() + block_words).to_u32()
+    (c << BF_CHUNK_SHIFT) | (woff & BF_WORD_OFF_MASK)
+}
+
+/// Allocates a slab butterfly block for `h.objects[oidx]`: young cells bump into `bf_nursery_from`,
+/// while `OLD` cells continue using 10-class `bf_free_lists` + old `bf_chunks`.
+@inline
+@overflow(wrap)
+priv fn bf_alloc_slab_for_obj(mut h: Heap, oidx: u64, cls: u64) -> (u32, bool) {
+    if (h.objects[oidx].flags & CELL_FLAG_OLD) == 0 {
+        let bid: u32 = bf_alloc_slab_nursery(mut h, cls)
+        if bid != NO_BF {
+            return (bid, true)
+        }
+    }
+    (bf_alloc_slab_raw(mut h, cls), false)
+}
+
+/// Ensures an active `bf_nursery_from` chunk exists with at least `min_words` free words so
+/// JIT / C-ABI young butterfly bump allocation succeeds without yielding.
+@overflow(wrap)
+pub fn Heap.bf_ensure_nursery_headroom(mut h: Heap, min_words: u64) {
+    if h.bf_nursery_chunk != NO_BF
+        && h.bf_nursery_chunk.to_u64() < h.bf_chunks.len()
+        && h.bf_chunks[h.bf_nursery_chunk.to_u64()].len() == BF_CHUNK_WORDS
+        && h.bf_nursery_word.to_u64() + min_words <= BF_CHUNK_WORDS
+    {
+        return
+    }
+    let .Some(new_c) = bf_alloc_new_chunk(mut h) else { return }
+    h.bf_nursery_from_chunks.push(new_c)
+    h.bf_nursery_chunk = new_c
+    h.bf_nursery_word = 0
+    if h.bf_nursery_from_chunks.len() >= BF_NURSERY_MAX_CHUNKS {
+        h.minor_gc_pending = true
+        h.gc_pending = true
+    }
 }
 
 /// Marks `Heap.large_bf_hdrs[lidx]` dirty so `vm_pin_jit_tables` refreshes `slots_ptr`/`elems_ptr`.
@@ -961,38 +1068,24 @@ pub fn Heap.sync_large_bf_len(mut h: Heap, lidx: u64) {
     }
 }
 
-/// Ensures an active 256 KB butterfly bump chunk exists with at least `min_words` free words
-/// so JIT / C-ABI can bump-allocate slab butterflies directly with zero yields.
+/// Ensures an active 256 KB old-gen butterfly bump chunk exists with at least `min_words` free words
+/// so JIT / C-ABI can bump-allocate old-gen slab butterflies directly with zero yields.
 @overflow(wrap)
 pub fn Heap.bf_ensure_active_chunk_headroom(mut h: Heap, min_words: u64) {
-    if h.bf_chunks.len() > 0
+    if h.bf_bump_chunk != NO_BF
         && h.bf_bump_chunk.to_u64() < h.bf_chunks.len()
         && h.bf_chunks[h.bf_bump_chunk.to_u64()].len() == BF_CHUNK_WORDS
         && h.bf_bump_word.to_u64() + min_words <= BF_CHUNK_WORDS
     {
         return
     }
-    if h.bf_chunks.len() > 0 {
+    if h.bf_bump_chunk != NO_BF
+        && h.bf_bump_chunk.to_u64() < h.bf_chunks.len()
+        && h.bf_chunks[h.bf_bump_chunk.to_u64()].len() == BF_CHUNK_WORDS
+    {
         bf_deposit_chunk_tail(mut h, h.bf_bump_chunk)
     }
-    let new_c: u32 = if h.free_bf_chunk_ids.len() > 0 {
-        let reused_c: u32 = h.free_bf_chunk_ids.pop() catch { NotFound => 0 }
-        let ru: u64 = reused_c.to_u64()
-        h.bf_chunks[ru] = Vec.filled<Val>(BF_CHUNK_WORDS, Val.undefined())
-        if ru < h.bf_chunk_ptrs.len() {
-            h.bf_chunk_ptrs[ru] = 0
-        }
-        reused_c
-    } else {
-        if h.bf_chunks.len() >= 65_536 {
-            return
-        }
-        let c_id: u32 = h.bf_chunks.len().to_u32()
-        h.bf_chunks.push(Vec.filled<Val>(BF_CHUNK_WORDS, Val.undefined()))
-        h.bf_chunk_ptrs.push(0)
-        c_id
-    }
-    h.bf_chunk_ptrs_dirty = true
+    let .Some(new_c) = bf_alloc_new_chunk(mut h) else { return }
     h.bf_bump_chunk = new_c
     h.bf_bump_word = 0
 }
@@ -1058,12 +1151,17 @@ priv fn bf_free_raw(mut h: Heap, bf_id: u32) {
     }
 }
 
-/// Attaches a slab butterfly handle `bf_id` onto `h.objects[oidx]` and updates `bf_ptr` (or queues pinning).
+/// Attaches a slab butterfly handle `bf_id` onto `h.objects[oidx]`, sets/clears `CELL_FLAG_NURSERY_BF`,
+/// and updates `bf_ptr` (or queues pinning).
 @inline
 @overflow(wrap)
-priv fn bf_attach_slab(mut h: Heap, oidx: u64, bf_id: u32) {
+priv fn bf_attach_slab_gen(mut h: Heap, oidx: u64, bf_id: u32, is_nursery: bool) {
     h.objects[oidx].bf_id = bf_id
-    h.objects[oidx].flags = h.objects[oidx].flags | CELL_FLAG_HAS_BF
+    if is_nursery {
+        h.objects[oidx].flags = h.objects[oidx].flags | CELL_FLAG_HAS_BF | CELL_FLAG_NURSERY_BF
+    } else {
+        h.objects[oidx].flags = (h.objects[oidx].flags | CELL_FLAG_HAS_BF) & (~CELL_FLAG_NURSERY_BF)
+    }
     let c: u64 = (bf_id >> BF_CHUNK_SHIFT).to_u64()
     let woff: u64 = (bf_id & BF_WORD_OFF_MASK).to_u64()
     if c < h.bf_chunk_ptrs.len() && h.bf_chunk_ptrs[c] != 0 {
@@ -1073,6 +1171,91 @@ priv fn bf_attach_slab(mut h: Heap, oidx: u64, bf_id: u32) {
         h.bf_chunk_ptrs_dirty = true
         h.bf_unpinned_oids.push(oidx.to_u32())
     }
+}
+
+/// Evacuates a `CELL_FLAG_NURSERY_BF` slab butterfly on `h.objects[oidx]` into old-gen `bf_chunks`
+/// (clearing `CELL_FLAG_NURSERY_BF`), updating `bf_id` and `bf_ptr` in place.
+@overflow(wrap)
+priv fn bf_evacuate_to_old(mut h: Heap, oidx: u64) {
+    let old_bf: u32 = h.objects[oidx].bf_id
+    if old_bf == NO_BF || (old_bf & BF_LARGE_FLAG) != 0 {
+        h.objects[oidx].flags = h.objects[oidx].flags & (~CELL_FLAG_NURSERY_BF)
+        return
+    }
+    let sc: u64 = (old_bf >> BF_CHUNK_SHIFT).to_u64()
+    let sw: u64 = (old_bf & BF_WORD_OFF_MASK).to_u64()
+    let hdr: Val = h.bf_chunks[sc][sw]
+    let data_words: u64 = bf_hdr_slots_cap(hdr) + bf_hdr_elems_cap(hdr)
+    let cls: u64 = bf_size_class(data_words) ?? 9
+    let new_bf: u32 = bf_alloc_slab_raw(mut h, cls)
+    if new_bf == NO_BF {
+        return
+    }
+    let dc: u64 = (new_bf >> BF_CHUNK_SHIFT).to_u64()
+    let dw: u64 = (new_bf & BF_WORD_OFF_MASK).to_u64()
+    let total_words: u64 = 1 + data_words
+    for wi in 0..total_words {
+        let v: Val = h.bf_chunks[sc][sw + wi]
+        h.bf_chunks[dc][dw + wi] = v
+    }
+    bf_attach_slab_gen(mut h, oidx, new_bf, false)
+}
+
+/// Evacuates a `CELL_FLAG_NURSERY_BF` slab butterfly on `h.objects[oidx]` into `bf_nursery_to_chunks`.
+/// Returns `true` on success, or `false` if `bf_nursery_to_chunks` would exceed the 1 MB survivor cap
+/// (`BF_NURSERY_TO_CAP_CHUNKS = 4`), signalling the caller to promote the object to `OLD` immediately!
+@overflow(wrap)
+priv fn bf_nursery_evacuate_to_space(
+    mut h: Heap,
+    oidx: u64,
+    mut to_idx: u64,
+    mut to_word: u32,
+) -> bool {
+    let old_bf: u32 = h.objects[oidx].bf_id
+    if old_bf == NO_BF || (old_bf & BF_LARGE_FLAG) != 0 {
+        return true
+    }
+    let sc: u64 = (old_bf >> BF_CHUNK_SHIFT).to_u64()
+    let sw: u64 = (old_bf & BF_WORD_OFF_MASK).to_u64()
+    let hdr: Val = h.bf_chunks[sc][sw]
+    let total_words: u64 = 1 + bf_hdr_slots_cap(hdr) + bf_hdr_elems_cap(hdr)
+    let need_chunk: bool = to_idx >= h.bf_nursery_to_chunks.len()
+        || h.bf_nursery_to_chunks[to_idx].to_u64() >= h.bf_chunks.len()
+        || h.bf_chunks[h.bf_nursery_to_chunks[to_idx].to_u64()].len() != BF_CHUNK_WORDS
+        || to_word.to_u64() + total_words > BF_CHUNK_WORDS
+    if need_chunk {
+        let next_idx: u64 = if to_idx < h.bf_nursery_to_chunks.len() && to_word > 0 {
+            to_idx + 1
+        } else {
+            to_idx
+        }
+        if next_idx >= BF_NURSERY_TO_CAP_CHUNKS {
+            return false
+        }
+        if next_idx < h.bf_nursery_to_chunks.len() {
+            let cid: u32 = h.bf_nursery_to_chunks[next_idx]
+            if cid.to_u64() >= h.bf_chunks.len() || h.bf_chunks[cid.to_u64()].len() != BF_CHUNK_WORDS {
+                let .Some(fresh) = bf_alloc_new_chunk(mut h) else { return false }
+                h.bf_nursery_to_chunks[next_idx] = fresh
+            }
+        } else {
+            let .Some(fresh) = bf_alloc_new_chunk(mut h) else { return false }
+            h.bf_nursery_to_chunks.push(fresh)
+        }
+        to_idx = next_idx
+        to_word = 0
+    }
+    let dst_cid: u32 = h.bf_nursery_to_chunks[to_idx]
+    let dc: u64 = dst_cid.to_u64()
+    let dw: u64 = to_word.to_u64()
+    for wi in 0..total_words {
+        let v: Val = h.bf_chunks[sc][sw + wi]
+        h.bf_chunks[dc][dw + wi] = v
+    }
+    to_word = (dw + total_words).to_u32()
+    let new_bf: u32 = (dst_cid << BF_CHUNK_SHIFT) | (dw.to_u32() & BF_WORD_OFF_MASK)
+    bf_attach_slab_gen(mut h, oidx, new_bf, true)
+    true
 }
 
 /// Returns `(slots_len, slots_cap, elems_len, elems_cap)` for `h.objects[oidx]`'s butterfly (or all zeros if none).
@@ -1145,7 +1328,7 @@ priv fn bf_ensure_cap(mut h: Heap, oidx: u64, need_slots_cap: u64, need_elems_ca
         } else {
             (want_scap, data_words - want_scap)
         }
-        let new_bf: u32 = bf_alloc_slab_raw(mut h, cls)
+        let (new_bf, is_nursery): (u32, bool) = bf_alloc_slab_for_obj(mut h, oidx, cls)
         if new_bf != NO_BF {
             let nc: u64 = (new_bf >> BF_CHUNK_SHIFT).to_u64()
             let nwoff: u64 = (new_bf & BF_WORD_OFF_MASK).to_u64()
@@ -1161,9 +1344,11 @@ priv fn bf_ensure_cap(mut h: Heap, oidx: u64, need_slots_cap: u64, need_elems_ca
                     let v: Val = h.bf_chunks[oc][owoff + 1 + cur_scap + i]
                     h.bf_chunks[nc][nwoff + 1 + new_scap + i] = v
                 }
-                bf_free_raw(mut h, old_bf)
+                if (h.objects[oidx].flags & CELL_FLAG_NURSERY_BF) == 0 {
+                    bf_free_raw(mut h, old_bf)
+                }
             }
-            bf_attach_slab(mut h, oidx, new_bf)
+            bf_attach_slab_gen(mut h, oidx, new_bf, is_nursery)
             used_slab = true
         }
     }
@@ -1179,12 +1364,14 @@ priv fn bf_ensure_cap(mut h: Heap, oidx: u64, need_slots_cap: u64, need_elems_ca
             for i in 0..cur_elen {
                 new_elems.push(h.bf_chunks[oc][owoff + 1 + cur_scap + i])
             }
-            bf_free_raw(mut h, old_bf)
+            if (h.objects[oidx].flags & CELL_FLAG_NURSERY_BF) == 0 {
+                bf_free_raw(mut h, old_bf)
+            }
         }
         let new_bf: u32 = bf_alloc_large_raw(mut h, move new_slots, move new_elems)
         h.objects[oidx].bf_id = new_bf
         h.objects[oidx].bf_ptr = 0
-        h.objects[oidx].flags = h.objects[oidx].flags | CELL_FLAG_HAS_BF
+        h.objects[oidx].flags = (h.objects[oidx].flags | CELL_FLAG_HAS_BF) & (~CELL_FLAG_NURSERY_BF)
     }
     if mark_dirty {
         h.notify_proto_mutated(oidx.to_u32())
@@ -1211,12 +1398,14 @@ pub fn Heap.osr_promote_large(mut h: Heap, oidx: u64, _spill_inline: bool) -> u6
         for i in 0..cur_elen {
             new_elems.push(h.bf_chunks[oc][owoff + 1 + cur_scap + i])
         }
-        bf_free_raw(mut h, old_bf)
+        if (h.objects[oidx].flags & CELL_FLAG_NURSERY_BF) == 0 {
+            bf_free_raw(mut h, old_bf)
+        }
     }
     let new_bf: u32 = bf_alloc_large_raw(mut h, move new_slots, move new_elems)
     h.objects[oidx].bf_id = new_bf
     h.objects[oidx].bf_ptr = 0
-    h.objects[oidx].flags = h.objects[oidx].flags | CELL_FLAG_HAS_BF
+    h.objects[oidx].flags = (h.objects[oidx].flags | CELL_FLAG_HAS_BF) & (~CELL_FLAG_NURSERY_BF)
     h.notify_proto_mutated(oidx.to_u32())
     (new_bf & (~BF_LARGE_FLAG)).to_u64()
 }
@@ -1696,10 +1885,12 @@ pub fn Heap.set_slots_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) {
         if bid != NO_BF {
             let (_, _, cur_elen, cur_ecap): (u64, u64, u64, u64) = bf_dims(h, oidx)
             if cur_elen == 0 && cur_ecap == 0 {
-                bf_free_raw(mut h, bid)
+                if (h.objects[oidx].flags & CELL_FLAG_NURSERY_BF) == 0 {
+                    bf_free_raw(mut h, bid)
+                }
                 h.objects[oidx].bf_id = NO_BF
                 h.objects[oidx].bf_ptr = 0
-                h.objects[oidx].flags = h.objects[oidx].flags & (~CELL_FLAG_HAS_BF)
+                h.objects[oidx].flags = h.objects[oidx].flags & (~(CELL_FLAG_HAS_BF | CELL_FLAG_NURSERY_BF))
             } else if (bid & BF_LARGE_FLAG) != 0 {
                 let lidx: u64 = (bid & (~BF_LARGE_FLAG)).to_u64()
                 h.large_bfs[lidx].slots.clear()
@@ -1762,12 +1953,14 @@ pub fn Heap.set_slots_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) {
                 for i in 0..cur_elen {
                     new_elems.push(h.bf_chunks[oc][owoff + 1 + oscap + i])
                 }
-                bf_free_raw(mut h, old_bf)
+                if (h.objects[oidx].flags & CELL_FLAG_NURSERY_BF) == 0 {
+                    bf_free_raw(mut h, old_bf)
+                }
             }
             let new_bf: u32 = bf_alloc_large_raw(mut h, move ov_vec, move new_elems)
             h.objects[oidx].bf_id = new_bf
             h.objects[oidx].bf_ptr = 0
-            h.objects[oidx].flags = h.objects[oidx].flags | CELL_FLAG_HAS_BF
+            h.objects[oidx].flags = (h.objects[oidx].flags | CELL_FLAG_HAS_BF) & (~CELL_FLAG_NURSERY_BF)
         }
     }
     h.notify_proto_mutated(oidx.to_u32())
@@ -2225,10 +2418,12 @@ pub fn Heap.elem_set_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) {
         if old_bf != NO_BF {
             let (cur_slen, cur_scap, _, _): (u64, u64, u64, u64) = bf_dims(h, oidx)
             if cur_slen == 0 && cur_scap == 0 && h.objects[oidx].inline_len() != INLINE_SLOTS_OVERFLOW {
-                bf_free_raw(mut h, old_bf)
+                if (h.objects[oidx].flags & CELL_FLAG_NURSERY_BF) == 0 {
+                    bf_free_raw(mut h, old_bf)
+                }
                 h.objects[oidx].bf_id = NO_BF
                 h.objects[oidx].bf_ptr = 0
-                h.objects[oidx].flags = h.objects[oidx].flags & (~CELL_FLAG_HAS_BF)
+                h.objects[oidx].flags = h.objects[oidx].flags & (~(CELL_FLAG_HAS_BF | CELL_FLAG_NURSERY_BF))
             } else {
                 h.elem_truncate_raw(oidx, 0)
             }
@@ -2269,12 +2464,14 @@ pub fn Heap.elem_set_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) {
                 for i in 0..cur_slen {
                     new_slots.push(h.bf_chunks[oc][owoff + 1 + i])
                 }
-                bf_free_raw(mut h, old_bf)
+                if (h.objects[oidx].flags & CELL_FLAG_NURSERY_BF) == 0 {
+                    bf_free_raw(mut h, old_bf)
+                }
             }
             let new_bf: u32 = bf_alloc_large_raw(mut h, move new_slots, move vals)
             h.objects[oidx].bf_id = new_bf
             h.objects[oidx].bf_ptr = 0
-            h.objects[oidx].flags = h.objects[oidx].flags | CELL_FLAG_HAS_BF
+            h.objects[oidx].flags = (h.objects[oidx].flags | CELL_FLAG_HAS_BF) & (~CELL_FLAG_NURSERY_BF)
         }
     }
     h.objects[oidx].set_elements_kind(ek)
@@ -2784,14 +2981,14 @@ pub fn Heap.alloc_array(mut h: Heap, move elems: Vec<Val>) -> u32 {
         if n <= BF_SLAB_MAX_DATA_WORDS {
             let cls: u64 = bf_size_class(n) ?? 9
             let ecap: u64 = bf_class_data_words(cls)
-            let new_bf: u32 = bf_alloc_slab_raw(mut h, cls)
+            let (new_bf, is_nursery): (u32, bool) = bf_alloc_slab_for_obj(mut h, idx, cls)
             let c: u64 = (new_bf >> BF_CHUNK_SHIFT).to_u64()
             let woff: u64 = (new_bf & BF_WORD_OFF_MASK).to_u64()
             h.bf_chunks[c][woff] = bf_hdr_pack(0, 0, n.to_u16(), ecap.to_u16())
             for i in 0..n {
                 h.bf_chunks[c][woff + 1 + i] = elems[i]
             }
-            bf_attach_slab(mut h, idx, new_bf)
+            bf_attach_slab_gen(mut h, idx, new_bf, is_nursery)
         } else {
             let new_bf: u32 = bf_alloc_large_raw(mut h, [], move elems)
             h.objects[idx].bf_id = new_bf
@@ -2820,14 +3017,14 @@ pub fn Heap.alloc_array_with_kind(mut h: Heap, move elems: Vec<Val>, elements_ki
         if n <= BF_SLAB_MAX_DATA_WORDS {
             let cls: u64 = bf_size_class(n) ?? 9
             let ecap: u64 = bf_class_data_words(cls)
-            let new_bf: u32 = bf_alloc_slab_raw(mut h, cls)
+            let (new_bf, is_nursery): (u32, bool) = bf_alloc_slab_for_obj(mut h, idx, cls)
             let c: u64 = (new_bf >> BF_CHUNK_SHIFT).to_u64()
             let woff: u64 = (new_bf & BF_WORD_OFF_MASK).to_u64()
             h.bf_chunks[c][woff] = bf_hdr_pack(0, 0, n.to_u16(), ecap.to_u16())
             for i in 0..n {
                 h.bf_chunks[c][woff + 1 + i] = elems[i]
             }
-            bf_attach_slab(mut h, idx, new_bf)
+            bf_attach_slab_gen(mut h, idx, new_bf, is_nursery)
         } else {
             let new_bf: u32 = bf_alloc_large_raw(mut h, [], move elems)
             h.objects[idx].bf_id = new_bf
@@ -2857,7 +3054,7 @@ pub fn Heap.alloc_array_from_regs_at_site(mut h: Heap, regs: [Val], start: u64, 
         if count <= BF_SLAB_MAX_DATA_WORDS {
             let cls: u64 = bf_size_class(count) ?? 9
             let ecap: u64 = bf_class_data_words(cls)
-            let new_bf: u32 = bf_alloc_slab_raw(mut h, cls)
+            let (new_bf, is_nursery): (u32, bool) = bf_alloc_slab_for_obj(mut h, idx, cls)
             let c: u64 = (new_bf >> BF_CHUNK_SHIFT).to_u64()
             let woff: u64 = (new_bf & BF_WORD_OFF_MASK).to_u64()
             h.bf_chunks[c][woff] = bf_hdr_pack(0, 0, count.to_u16(), ecap.to_u16())
@@ -2868,7 +3065,7 @@ pub fn Heap.alloc_array_from_regs_at_site(mut h: Heap, regs: [Val], start: u64, 
                 if vk > ek { ek = vk }
                 h.bf_chunks[c][woff + 1 + i] = rv
             }
-            bf_attach_slab(mut h, idx, new_bf)
+            bf_attach_slab_gen(mut h, idx, new_bf, is_nursery)
         } else {
             let elems: Vec<Val> = Vec.with_capacity<Val>(count)
             for i in 0..count {
@@ -3809,7 +4006,11 @@ pub fn Heap.alloc_proxy(mut h: Heap, target: u32, handler: u32) -> u32 {
 }
 
 /// Allocates a unique `Symbol` primitive handle (`SymId`).
+/// Promotes any young `desc` string to old so Minor GC never needs to scan `Heap.symbols`.
 pub fn Heap.alloc_symbol(mut h: Heap, desc: Option<u32>) -> u32 {
+    if desc is .Some(dsid) {
+        h.strings.promote_to_old(dsid)
+    }
     let id: u32 = h.symbols.len().to_u32()
     h.symbols.push(JsSymbol { desc })
     id
@@ -6186,7 +6387,11 @@ priv fn gc_reset_bool_vec(mut v: Vec<bool>, len: u64) {
 priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32], sweep_upvals: bool) {
     let worklist: Vec<u32> = std.mem.take(mut h.gc_worklist)
     worklist.clear()
-    let sweep_strings: bool = h.strings.ephemeral_count > 0 || h.strings.live_rope_count > 0 || h.strings.live_slice_count > 0 || h.strings.gc_pending
+    let sweep_strings: bool = h.strings.ephemeral_count > 0
+        || h.strings.live_rope_count > 0
+        || h.strings.live_slice_count > 0
+        || h.strings.gc_pending
+        || h.strings.young_sids.len() > 0
     let str_marks: Vec<bool> = std.mem.take(mut h.gc_str_marks)
     if sweep_strings {
         gc_reset_bool_vec(mut str_marks, h.strings.items.len())
@@ -6855,13 +7060,16 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
     let objs_len: u64 = h.objects.len()
     let has_dict_free: bool = h.shapes.has_dict_free_slots()
     let has_wasm_meta: bool = h.wasm_fn_meta.len() > 0
-    let n_bf_chunks: u64 = h.bf_chunks.len()
-    let bf_chunk_live: Vec<bool> = if n_bf_chunks > 1 { Vec.filled<bool>(n_bf_chunks, false) } else { [] }
     for i in 0..objs_len {
         let fl: u32 = h.objects[i].flags
         if (fl & CELL_FLAG_ALIVE) != 0 {
             if (fl & CELL_FLAG_MARKED) != 0 {
-                let nfl: u32 = (fl | CELL_FLAG_OLD) & (~(CELL_FLAG_MARKED | CELL_FLAG_REMEMBERED))
+                if (fl & CELL_FLAG_NURSERY_BF) != 0 {
+                    bf_evacuate_to_old(mut h, i)
+                }
+                let fl_ev: u32 = h.objects[i].flags
+                let nfl: u32 = (fl_ev | CELL_FLAG_OLD)
+                    & (~(CELL_FLAG_MARKED | CELL_FLAG_REMEMBERED | CELL_GC_AGE_MASK | CELL_FLAG_NURSERY_BF))
                 h.objects[i].flags = nfl
                 let ku_l: u32 = nfl & CELL_KIND_MASK
                 if (ku_l == CELL_KIND_PLAIN || ku_l == CELL_KIND_ARRAY || ku_l == CELL_KIND_ARGUMENTS)
@@ -6871,15 +7079,6 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
                 }
                 live_count += 1
                 live_elems += h.elem_len(i)
-                if n_bf_chunks > 1 {
-                    let lbid: u32 = h.objects[i].bf_id
-                    if lbid != NO_BF && (lbid & BF_LARGE_FLAG) == 0 {
-                        let lbc: u64 = (lbid >> BF_CHUNK_SHIFT).to_u64()
-                        if lbc < n_bf_chunks {
-                            bf_chunk_live[lbc] = true
-                        }
-                    }
-                }
                 if ku_l == CELL_KIND_ARRAY_BUFFER {
                     let ab_extra = h.objects[i].aux
                     if ab_extra != NO_OBJ {
@@ -6902,18 +7101,59 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
         }
     }
 
-    // Release completely empty 256 KB butterfly slab chunks (other than the active bump chunk)
-    // and recycle their chunk IDs without exhausting the 65,536-chunk cap.
+    // Reset both copying `bf_nursery` spaces after Major GC (all live nursery butterflies were evacuated to old).
+    // Keep at most 1 clean `from` chunk ready (word = 0) and return all other nursery chunks to `free_bf_chunk_ids`.
     let freed_bf_chunks: u64 = 0
+    if h.bf_nursery_from_chunks.len() > 1 {
+        for ci in 1..h.bf_nursery_from_chunks.len() {
+            bf_release_chunk_id(mut h, h.bf_nursery_from_chunks[ci])
+            freed_bf_chunks += 1
+        }
+        h.bf_nursery_from_chunks.truncate(1)
+    }
+    if h.bf_nursery_to_chunks.len() > 0 {
+        for ci in 0..h.bf_nursery_to_chunks.len() {
+            bf_release_chunk_id(mut h, h.bf_nursery_to_chunks[ci])
+            freed_bf_chunks += 1
+        }
+        h.bf_nursery_to_chunks.clear()
+    }
+    if h.bf_nursery_from_chunks.len() > 0 {
+        h.bf_nursery_chunk = h.bf_nursery_from_chunks[0]
+        h.bf_nursery_word = 0
+    } else {
+        h.bf_nursery_chunk = NO_BF
+        h.bf_nursery_word = 0
+    }
+
+    // Release completely empty 256 KB old-gen butterfly slab chunks (other than the active bump & kept nursery chunk)
+    // and recycle their chunk IDs without exhausting the 65,536-chunk cap.
+    let n_bf_chunks: u64 = h.bf_chunks.len()
     if n_bf_chunks > 1 {
-        let bump_c: u64 = h.bf_bump_chunk.to_u64()
-        for ci in 0..n_bf_chunks {
-            if ci != bump_c && !bf_chunk_live[ci] && h.bf_chunks[ci].len() > 0 {
-                h.bf_chunks[ci] = []
-                if ci < h.bf_chunk_ptrs.len() {
-                    h.bf_chunk_ptrs[ci] = 0
+        let bf_chunk_live: Vec<bool> = Vec.filled<bool>(n_bf_chunks, false)
+        if h.bf_bump_chunk != NO_BF && h.bf_bump_chunk.to_u64() < n_bf_chunks {
+            bf_chunk_live[h.bf_bump_chunk.to_u64()] = true
+        }
+        for ni in 0..h.bf_nursery_from_chunks.len() {
+            let ncid: u64 = h.bf_nursery_from_chunks[ni].to_u64()
+            if ncid < n_bf_chunks {
+                bf_chunk_live[ncid] = true
+            }
+        }
+        for i in 0..objs_len {
+            if (h.objects[i].flags & CELL_FLAG_ALIVE) != 0 {
+                let lbid: u32 = h.objects[i].bf_id
+                if lbid != NO_BF && (lbid & BF_LARGE_FLAG) == 0 {
+                    let lbc: u64 = (lbid >> BF_CHUNK_SHIFT).to_u64()
+                    if lbc < n_bf_chunks {
+                        bf_chunk_live[lbc] = true
+                    }
                 }
-                h.free_bf_chunk_ids.push(ci.to_u32())
+            }
+        }
+        for ci in 0..n_bf_chunks {
+            if !bf_chunk_live[ci] && h.bf_chunks[ci].len() > 0 {
+                bf_release_chunk_id(mut h, ci.to_u32())
                 freed_bf_chunks += 1
             }
         }
@@ -6939,6 +7179,8 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
     // Clear generational tracking lists and flat byte card tables after full major collection
     // (all survivors are now OLD, so no OLD->YOUNG edges remain).
     h.young_objs.clear()
+    h.young_err_stack_oids.clear()
+    h.err_stack_tracked_len = h.err_stack_states.len()
     clear_card_range(mut h.card_table, h.objects.len())
     clear_card_range(mut h.uv_card_table, h.upvalues.len())
     if h.weak_container_oids.len() > 0 {
@@ -7054,7 +7296,8 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
             let heap_str_floor: u64 = live_str_bytes + str_headroom
             if h.strings.ephemeral_gc_threshold < heap_str_floor {
                 h.strings.ephemeral_gc_threshold = heap_str_floor
-                h.strings.gc_pending = h.strings.live_ephemeral_bytes >= h.strings.ephemeral_gc_threshold
+                h.strings.old_gc_pending = h.strings.live_ephemeral_bytes >= h.strings.ephemeral_gc_threshold
+                h.strings.gc_pending = h.strings.old_gc_pending || h.strings.young_gc_pending
             }
         }
     }
@@ -7136,7 +7379,7 @@ priv fn heap_sweep_dead_obj(
                 }
             }
         }
-        if dead_bf != NO_BF {
+        if dead_bf != NO_BF && (fl & CELL_FLAG_NURSERY_BF) == 0 {
             bf_free_raw(mut h, dead_bf)
         }
         h.objects[i] = ObjCell.free_cell()
@@ -7355,7 +7598,7 @@ priv fn heap_sweep_dead_obj(
         }
         h.swept_proto_watched = true
     }
-    if dead_bf != NO_BF {
+    if dead_bf != NO_BF && (fl & CELL_FLAG_NURSERY_BF) == 0 {
         bf_free_raw(mut h, dead_bf)
     }
     // Maintain clean-free-cell invariant (`shape_id = NO_SHAPE`, `bf_id = NO_BF`, `bf_ptr = 0`, `flags = CELL_KIND_FREE`).
@@ -7366,36 +7609,91 @@ priv fn heap_sweep_dead_obj(
     h.free_objects.push(i.to_u32())
 }
 
+/// Marks a young string `sid` during Minor GC (`STR_FLAG_MINOR_MARKED`), pushing Rope/SlicedString
+/// nodes onto `str_wl` for transitive young child marking. O(1) no-op for non-young/interned strings.
 @inline
 @overflow(wrap)
-priv fn gc_minor_mark_obj(mut h: Heap, mut worklist: Vec<u32>, obj_id: u32) {
-    if obj_id == NO_OBJ {
+priv fn gc_minor_mark_str(mut h: Heap, mut str_wl: Vec<u32>, sid: u32) {
+    if sid == NO_STR {
         return
+    }
+    let su: u64 = sid.to_u64()
+    if su >= h.strings.items.len() {
+        return
+    }
+    if (h.strings.items[su].meta & STR_META_YOUNG) == 0 {
+        return
+    }
+    if su < h.strings.flags.len() && (h.strings.flags[su] & STR_FLAG_MINOR_MARKED) == 0 {
+        h.strings.flags[su] = h.strings.flags[su] | STR_FLAG_MINOR_MARKED
+        if h.strings.items[su].left != NO_STR {
+            str_wl.push(sid)
+        }
+    }
+}
+
+/// Marks a young object during Minor GC and returns `true` iff `obj_id` is a live `YOUNG` cell
+/// with `age < GC_TENURE_AGE` (eligible to stay `YOUNG` after this Minor GC — even if already marked!).
+@inline
+@overflow(wrap)
+priv fn gc_minor_mark_obj(mut h: Heap, mut worklist: Vec<u32>, obj_id: u32) -> bool {
+    if obj_id == NO_OBJ {
+        return false
     }
     let idx: u64 = obj_id.to_u64()
     if idx >= h.objects.len() {
-        return
+        return false
     }
     let fl: u32 = h.objects[idx].flags
-    if (fl & CELL_FLAG_ALIVE) == 0 || (fl & (CELL_FLAG_OLD | CELL_FLAG_MARKED)) != 0 {
-        return
+    if (fl & CELL_FLAG_ALIVE) == 0 || (fl & CELL_FLAG_OLD) != 0 {
+        return false
     }
-    h.objects[idx].flags = fl | CELL_FLAG_MARKED
-    worklist.push(obj_id)
+    if (fl & CELL_FLAG_MARKED) == 0 {
+        h.objects[idx].flags = fl | CELL_FLAG_MARKED
+        worklist.push(obj_id)
+    }
+    ((fl & CELL_GC_AGE_MASK) >> CELL_GC_AGE_SHIFT) < GC_TENURE_AGE
 }
 
+/// Marks a young object or young string value during Minor GC; returns `true` iff `v` references
+/// a live `YOUNG` object eligible to stay `YOUNG` (`age < GC_TENURE_AGE`).
 @inline
 @overflow(wrap)
-priv fn gc_minor_mark_val(mut h: Heap, mut worklist: Vec<u32>, v: Val) {
-    if v.is_object() {
-        gc_minor_mark_obj(mut h, mut worklist, v.as_id())
+priv fn gc_minor_mark_val(mut h: Heap, mut worklist: Vec<u32>, mut str_wl: Vec<u32>, v: Val) -> bool {
+    if v.bits < TAG_STRING {
+        return false
     }
+    let tag: u64 = v.bits & TAG_MASK
+    if tag == TAG_OBJECT {
+        return gc_minor_mark_obj(mut h, mut worklist, v.as_id())
+    }
+    if tag == TAG_STRING {
+        gc_minor_mark_str(mut h, mut str_wl, v.as_id())
+    }
+    false
 }
 
-/// Traces all outgoing object references of `oidx` during Minor GC (marking ONLY young targets).
+/// Returns `true` iff `v` is a live `YOUNG` object with `age < GC_TENURE_AGE` (eligible to stay `YOUNG`).
+@inline
 @overflow(wrap)
-priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
-    gc_minor_mark_obj(mut h, mut worklist, h.objects[oidx].proto)
+priv fn val_is_staying_young_obj(h: Heap, v: Val) -> bool {
+    if !v.is_object() {
+        return false
+    }
+    let idx: u64 = v.as_id().to_u64()
+    if idx >= h.objects.len() {
+        return false
+    }
+    let fl: u32 = h.objects[idx].flags
+    (fl & CELL_FLAG_ALIVE) != 0 && (fl & CELL_FLAG_OLD) == 0 && ((fl & CELL_GC_AGE_MASK) >> CELL_GC_AGE_SHIFT) < GC_TENURE_AGE
+}
+
+/// Traces all outgoing object & young-string references of `oidx` during Minor GC.
+/// Returns `true` iff any outgoing edge references a live `YOUNG` object with `age < GC_TENURE_AGE`
+/// (used by dirty-card scanning to keep `OLD -> still-YOUNG` cards dirty across multi-age cycles).
+@overflow(wrap)
+priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, mut str_wl: Vec<u32>, oidx: u64) -> bool {
+    let has_staying_young: bool = gc_minor_mark_obj(mut h, mut worklist, h.objects[oidx].proto)
 
     // Trace inline `s0..s3` ALWAYS (note: `il == 5` >= 4!) PLUS overflow butterfly when `il == 5`.
     let il: u8 = h.objects[oidx].inline_len()
@@ -7404,10 +7702,10 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
         let s1: Val = h.objects[oidx].s1
         let s2: Val = h.objects[oidx].s2
         let s3: Val = h.objects[oidx].s3
-        gc_minor_mark_val(mut h, mut worklist, s0)
-        if il >= 2 { gc_minor_mark_val(mut h, mut worklist, s1) }
-        if il >= 3 { gc_minor_mark_val(mut h, mut worklist, s2) }
-        if il >= 4 { gc_minor_mark_val(mut h, mut worklist, s3) }
+        if gc_minor_mark_val(mut h, mut worklist, mut str_wl, s0) { has_staying_young = true }
+        if il >= 2 && gc_minor_mark_val(mut h, mut worklist, mut str_wl, s1) { has_staying_young = true }
+        if il >= 3 && gc_minor_mark_val(mut h, mut worklist, mut str_wl, s2) { has_staying_young = true }
+        if il >= 4 && gc_minor_mark_val(mut h, mut worklist, mut str_wl, s3) { has_staying_young = true }
     }
     if il == INLINE_SLOTS_OVERFLOW {
         let bid_s: u32 = h.objects[oidx].bf_id
@@ -7416,14 +7714,18 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
                 let lidx_s: u64 = (bid_s & (~BF_LARGE_FLAG)).to_u64()
                 let slen_ov: u64 = h.large_bfs[lidx_s].slots.len()
                 for i in 0..slen_ov {
-                    gc_minor_mark_val(mut h, mut worklist, h.large_bfs[lidx_s].slots[i])
+                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.large_bfs[lidx_s].slots[i]) {
+                        has_staying_young = true
+                    }
                 }
             } else {
                 let cs: u64 = (bid_s >> BF_CHUNK_SHIFT).to_u64()
                 let woffs: u64 = (bid_s & BF_WORD_OFF_MASK).to_u64()
                 let slen_ov: u64 = bf_hdr_slots_len(h.bf_chunks[cs][woffs])
                 for i in 0..slen_ov {
-                    gc_minor_mark_val(mut h, mut worklist, h.bf_chunks[cs][woffs + 1 + i])
+                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.bf_chunks[cs][woffs + 1 + i]) {
+                        has_staying_young = true
+                    }
                 }
             }
         }
@@ -7452,8 +7754,8 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
                         let aid: u64 = sv.as_int32().to_u32().to_u64()
                         if aid < h.accessors.len() {
                             let pair: AccessorPair = h.accessors[aid]
-                            gc_minor_mark_val(mut h, mut worklist, pair.getter)
-                            gc_minor_mark_val(mut h, mut worklist, pair.setter)
+                            if gc_minor_mark_val(mut h, mut worklist, mut str_wl, pair.getter) { has_staying_young = true }
+                            if gc_minor_mark_val(mut h, mut worklist, mut str_wl, pair.setter) { has_staying_young = true }
                         }
                     }
                 }
@@ -7474,7 +7776,9 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
             let lidx_e: u64 = (bid_e & (~BF_LARGE_FLAG)).to_u64()
             let elen: u64 = h.large_bfs[lidx_e].elems.len()
             for i in 0..elen {
-                gc_minor_mark_val(mut h, mut worklist, h.large_bfs[lidx_e].elems[i])
+                if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.large_bfs[lidx_e].elems[i]) {
+                    has_staying_young = true
+                }
             }
         } else {
             let ce: u64 = (bid_e >> BF_CHUNK_SHIFT).to_u64()
@@ -7484,17 +7788,19 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
             if elen > 0 {
                 let scape: u64 = bf_hdr_slots_cap(hdre)
                 for i in 0..elen {
-                    gc_minor_mark_val(mut h, mut worklist, h.bf_chunks[ce][woffe + 1 + scape + i])
+                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.bf_chunks[ce][woffe + 1 + scape + i]) {
+                        has_staying_young = true
+                    }
                 }
             }
         }
     }
 
-    // Trace specialized side-table references.
+    // Trace specialized side-table references (objects + young strings).
     let ku_t: u32 = h.objects[oidx].kind_u32()
     if ku_t == CELL_KIND_ITERATOR {
         if h.objects[oidx].fast_id != 0xFFFF_FFFFu32 && h.objects[oidx].aux != NO_OBJ {
-            gc_minor_mark_obj(mut h, mut worklist, h.objects[oidx].aux)
+            if gc_minor_mark_obj(mut h, mut worklist, h.objects[oidx].aux) { has_staying_young = true }
         }
     }
     let okind_t: ObjKind = obj_kind_from_u32(ku_t)
@@ -7505,33 +7811,54 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
             .Function => {
                 if h.wasm_fn_meta.len() > 0 {
                     if h.wasm_fn_meta.lookup(oidx.to_u32()) is .Some((w_inst, _)) {
-                        gc_minor_mark_obj(mut h, mut worklist, w_inst)
+                        if gc_minor_mark_obj(mut h, mut worklist, w_inst) { has_staying_young = true }
                     }
                 }
                 if ex < h.closures.len() {
-                    gc_minor_mark_obj(mut h, mut worklist, h.closures[ex].home_obj)
+                    if gc_minor_mark_obj(mut h, mut worklist, h.closures[ex].home_obj) { has_staying_young = true }
+                    gc_minor_mark_str(mut h, mut str_wl, h.closures[ex].name)
                     let ulen: u64 = h.closure_uv_len(ex)
                     for i in 0..ulen {
                         let uvid: u64 = h.closure_uv_get(ex, i).to_u64()
                         if uvid < h.upvalues.len() && h.upvalues[uvid].is_open == 0 {
-                            gc_minor_mark_val(mut h, mut worklist, h.upvalues[uvid].val)
+                            if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.upvalues[uvid].val) {
+                                has_staying_young = true
+                            }
                         }
                     }
                 }
             }
+            .NativeFn => {
+                if ex < h.native_fns.len() {
+                    gc_minor_mark_str(mut h, mut str_wl, h.native_fns[ex].name)
+                }
+            }
             .BoundFn => {
                 if ex < h.bound_fns.len() {
-                    gc_minor_mark_obj(mut h, mut worklist, h.bound_fns[ex].target)
-                    gc_minor_mark_val(mut h, mut worklist, h.bound_fns[ex].this_arg)
+                    if gc_minor_mark_obj(mut h, mut worklist, h.bound_fns[ex].target) { has_staying_young = true }
+                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.bound_fns[ex].this_arg) { has_staying_young = true }
                     let alen: u64 = h.bound_fns[ex].args.len()
                     for i in 0..alen {
-                        gc_minor_mark_val(mut h, mut worklist, h.bound_fns[ex].args[i])
+                        if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.bound_fns[ex].args[i]) {
+                            has_staying_young = true
+                        }
                     }
                 }
             }
             .Error => {
                 if ex < h.errors.len() {
-                    gc_minor_mark_val(mut h, mut worklist, h.errors[ex].cause)
+                    let ed: ErrorData = h.errors[ex]
+                    gc_minor_mark_str(mut h, mut str_wl, ed.kind_name)
+                    gc_minor_mark_str(mut h, mut str_wl, ed.message)
+                    gc_minor_mark_str(mut h, mut str_wl, ed.stack)
+                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, ed.cause) { has_staying_young = true }
+                }
+            }
+            .RegExp => {
+                if ex < h.regexps.len() {
+                    let rd: JsRegExpData = h.regexps[ex]
+                    gc_minor_mark_str(mut h, mut str_wl, rd.pattern)
+                    gc_minor_mark_str(mut h, mut str_wl, rd.flags)
                 }
             }
             .Map => {
@@ -7540,8 +7867,8 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
                     for i in 0..mlen {
                         let me: MapEntry = h.maps[ex].entries[i]
                         if !me.deleted {
-                            gc_minor_mark_val(mut h, mut worklist, me.key)
-                            gc_minor_mark_val(mut h, mut worklist, me.value)
+                            if gc_minor_mark_val(mut h, mut worklist, mut str_wl, me.key) { has_staying_young = true }
+                            if gc_minor_mark_val(mut h, mut worklist, mut str_wl, me.value) { has_staying_young = true }
                         }
                     }
                 }
@@ -7554,11 +7881,15 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
                         if tag_i == HEAP_TAG_WEAKREF {
                             // WeakRef target handled via `weak_container_oids`.
                         } else if tag_i == HEAP_TAG_FINALIZATION_REG {
-                            gc_minor_mark_val(mut h, mut worklist, h.maps[ex].entries[0].value)
+                            if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.maps[ex].entries[0].value) {
+                                has_staying_young = true
+                            }
                             let fi: u64 = 1
                             while fi + 1 < mlen {
                                 if !h.maps[ex].entries[fi].deleted {
-                                    gc_minor_mark_val(mut h, mut worklist, h.maps[ex].entries[fi + 1].value)
+                                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.maps[ex].entries[fi + 1].value) {
+                                        has_staying_young = true
+                                    }
                                 }
                                 fi += 2
                             }
@@ -7567,8 +7898,8 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
                             for i in 0..mlen {
                                 let me: MapEntry = h.maps[ex].entries[i]
                                 if !me.deleted {
-                                    gc_minor_mark_val(mut h, mut worklist, me.key)
-                                    gc_minor_mark_val(mut h, mut worklist, me.value)
+                                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, me.key) { has_staying_young = true }
+                                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, me.value) { has_staying_young = true }
                                 }
                             }
                         }
@@ -7582,40 +7913,40 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
                     for i in 0..slen_s {
                         let sv: Val = h.sets[ex].entries[i]
                         if !sv.is_hole() {
-                            gc_minor_mark_val(mut h, mut worklist, sv)
+                            if gc_minor_mark_val(mut h, mut worklist, mut str_wl, sv) { has_staying_young = true }
                         }
                     }
                 }
             }
             .TypedArray => {
                 if ex < h.typed_arrays.len() {
-                    gc_minor_mark_obj(mut h, mut worklist, h.typed_arrays[ex].buffer_obj)
+                    if gc_minor_mark_obj(mut h, mut worklist, h.typed_arrays[ex].buffer_obj) { has_staying_young = true }
                 }
             }
             .DataView => {
                 if ex < h.data_views.len() {
-                    gc_minor_mark_obj(mut h, mut worklist, h.data_views[ex].buffer_obj)
+                    if gc_minor_mark_obj(mut h, mut worklist, h.data_views[ex].buffer_obj) { has_staying_young = true }
                 }
             }
             .Promise => {
                 if ex < h.promises.len() {
-                    gc_minor_mark_val(mut h, mut worklist, h.promises[ex].result)
+                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.promises[ex].result) { has_staying_young = true }
                     let rtag: u8 = h.promises[ex].reaction_tag
                     if rtag == PROM_REACT_SINGLE {
                         let r: PromiseReaction = h.promises[ex].single_reaction
                         if r.kind == REACTION_KIND_JS {
-                            gc_minor_mark_val(mut h, mut worklist, r.on_fulfilled)
-                            gc_minor_mark_val(mut h, mut worklist, r.on_rejected)
-                            gc_minor_mark_obj(mut h, mut worklist, r.child_promise)
+                            if gc_minor_mark_val(mut h, mut worklist, mut str_wl, r.on_fulfilled) { has_staying_young = true }
+                            if gc_minor_mark_val(mut h, mut worklist, mut str_wl, r.on_rejected) { has_staying_young = true }
+                            if gc_minor_mark_obj(mut h, mut worklist, r.child_promise) { has_staying_young = true }
                         }
                     } else if rtag == PROM_REACT_VEC {
                         let rlen: u64 = h.promises[ex].reactions.len()
                         for i in 0..rlen {
                             let r: PromiseReaction = h.promises[ex].reactions[i]
                             if r.kind == REACTION_KIND_JS {
-                                gc_minor_mark_val(mut h, mut worklist, r.on_fulfilled)
-                                gc_minor_mark_val(mut h, mut worklist, r.on_rejected)
-                                gc_minor_mark_obj(mut h, mut worklist, r.child_promise)
+                                if gc_minor_mark_val(mut h, mut worklist, mut str_wl, r.on_fulfilled) { has_staying_young = true }
+                                if gc_minor_mark_val(mut h, mut worklist, mut str_wl, r.on_rejected) { has_staying_young = true }
+                                if gc_minor_mark_obj(mut h, mut worklist, r.child_promise) { has_staying_young = true }
                             }
                         }
                     }
@@ -7624,18 +7955,19 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, oidx: u64) {
             .Proxy => {
                 if ex < h.proxies.len() {
                     let p: JsProxy = h.proxies[ex]
-                    gc_minor_mark_obj(mut h, mut worklist, p.target)
-                    gc_minor_mark_obj(mut h, mut worklist, p.handler)
+                    if gc_minor_mark_obj(mut h, mut worklist, p.target) { has_staying_young = true }
+                    if gc_minor_mark_obj(mut h, mut worklist, p.handler) { has_staying_young = true }
                 }
             }
             .BoxedBool | .BoxedNum | .BoxedStr | .BoxedSym | .BoxedBigInt => {
                 if ex < h.boxed.len() {
-                    gc_minor_mark_val(mut h, mut worklist, h.boxed[ex].value)
+                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.boxed[ex].value) { has_staying_young = true }
                 }
             }
             _ => {}
         }
     }
+    has_staying_young
 }
 
 /// Fast 8-byte word-skip clearing of `cards[0..min((elem_count + 15) >> 4, cards.len())]`.
@@ -7669,16 +8001,25 @@ priv fn clear_card_range(mut cards: Vec<u8>, elem_count: u64) {
     }
 }
 
-/// Runs a fast generational Minor GC in O(|roots| + |dirty_cards| + |young|), collecting dead
-/// young objects and promoting surviving young objects to `OBJ_GEN_OLD`.
+/// Runs a fast generational Minor GC in O(|roots| + |dirty_cards| + |young| + |young_sids|):
+/// - Multi-age tenuring (`age 0 -> 1 -> 2 -> OLD`, `GC_TENURE_AGE = 2`) with dirty-card re-dirtying
+///   and promoted-`OLD -> still-YOUNG` card dirtying.
+/// - Copying `bf_nursery_from -> bf_nursery_to` (or old `bf_chunks` on promotion/overflow) with O(1) dead reset.
+/// - Single-gen copying `str_nursery` 2-pass evacuation (`SlicedString`-safe) decoupling young strings from Major GC.
 @overflow(wrap)
 pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     h.swept_proto_watched = false
-    if h.young_objs.len() == 0 {
+    if h.young_objs.len() == 0 && h.strings.young_sids.len() == 0 {
+        if h.bf_nursery_from_chunks.len() > 0 {
+            h.bf_nursery_word = 0
+        }
         h.young_allocs_since_minor = 0
         h.elem_allocs_since_minor = 0
         h.ab_allocs_since_gc = 0
-        if h.live_ab_bytes >= h.ab_gc_threshold || h.elem_allocs_since_gc >= h.elem_gc_threshold {
+        if h.live_ab_bytes >= h.ab_gc_threshold
+            || h.elem_allocs_since_gc >= h.elem_gc_threshold
+            || h.strings.old_gc_pending
+        {
             h.major_gc_pending = true
         }
         h.minor_gc_pending = false
@@ -7687,42 +8028,51 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     }
     let worklist: Vec<u32> = std.mem.take(mut h.gc_worklist)
     worklist.clear()
+    let str_wl: Vec<u32> = std.mem.take(mut h.gc_str_worklist)
+    str_wl.clear()
 
-    // 1. Intrinsic prototypes & global_obj (instant no-op once promoted to OLD).
-    gc_minor_mark_obj(mut h, mut worklist, h.object_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.function_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.array_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.string_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.number_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.boolean_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.symbol_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.bigint_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.regexp_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.date_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.error_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.type_error_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.range_error_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.ref_error_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.syntax_error_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.uri_error_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.eval_error_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.map_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.set_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.promise_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.generator_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.array_buffer_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.typed_array_proto)
-    gc_minor_mark_obj(mut h, mut worklist, h.global_obj)
+    // 1. Intrinsic prototypes, global_obj & RegExp static match map (young string safety).
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.object_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.function_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.array_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.string_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.number_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.boolean_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.symbol_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.bigint_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.regexp_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.date_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.error_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.type_error_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.range_error_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.ref_error_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.syntax_error_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.uri_error_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.eval_error_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.map_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.set_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.promise_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.generator_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.array_buffer_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.typed_array_proto)
+    let _ = gc_minor_mark_obj(mut h, mut worklist, h.global_obj)
+    if h.regexp_statics_mid != NO_OBJ {
+        let rmid: u64 = h.regexp_statics_mid.to_u64()
+        if rmid < h.maps.len() && h.maps[rmid].entries.len() >= 2 {
+            let _ = gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.maps[rmid].entries[0].value)
+            let _ = gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.maps[rmid].entries[1].key)
+        }
+    }
 
     // 2. Mark root values, kept WeakRef objects, and temp roots.
     for i in 0..roots.len() {
-        gc_minor_mark_val(mut h, mut worklist, roots[i])
+        let _ = gc_minor_mark_val(mut h, mut worklist, mut str_wl, roots[i])
     }
     for i in 0..h.kept_objects.len() {
-        gc_minor_mark_obj(mut h, mut worklist, h.kept_objects[i])
+        let _ = gc_minor_mark_obj(mut h, mut worklist, h.kept_objects[i])
     }
     for i in 0..h.gc_temp_roots.len() {
-        gc_minor_mark_val(mut h, mut worklist, h.gc_temp_roots[i])
+        let _ = gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.gc_temp_roots[i])
     }
 
     // 2.5. Snapshot young + dirty-card weak containers BEFORE Step 4 clears `card_table`!
@@ -7753,6 +8103,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     }
 
     // 3. Scan dirty closed-upvalue cards (`uv_card_table`) with 8-card word-skip.
+    // Invariant 1: re-dirty card if any closed upvalue still points to a staying-YOUNG object (`age < GC_TENURE_AGE`).
     let uv_len: u64 = h.upvalues.len()
     let uv_cards_end: u64 = (uv_len + 15) >> 4
     if uv_cards_end > h.uv_card_table.len() {
@@ -7776,10 +8127,11 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                 let still_has_young_uv: bool = false
                 for uid in u_start..u_end {
                     if h.upvalues[uid].is_open == 0 {
-                        gc_minor_mark_val(mut h, mut worklist, h.upvalues[uid].val)
+                        if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.upvalues[uid].val) {
+                            still_has_young_uv = true
+                        }
                     }
                 }
-                // PR 2 age-2 tenuring hook: re-dirty card if any target stays YOUNG after minor GC.
                 if still_has_young_uv {
                     h.uv_card_table[c] = CARD_DIRTY
                 }
@@ -7796,7 +8148,9 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
             let still_has_young_uv: bool = false
             for uid in u_start..u_end {
                 if h.upvalues[uid].is_open == 0 {
-                    gc_minor_mark_val(mut h, mut worklist, h.upvalues[uid].val)
+                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, h.upvalues[uid].val) {
+                        still_has_young_uv = true
+                    }
                 }
             }
             if still_has_young_uv {
@@ -7807,6 +8161,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     }
 
     // 4. Scan dirty object cards (`card_table`) with 8-card word-skip.
+    // Invariant 1: re-dirty card if any OLD object in card `c` still points to a staying-YOUNG object (`age < GC_TENURE_AGE`).
     let obj_len_c: u64 = h.objects.len()
     let cards_end: u64 = (obj_len_c + 15) >> 4
     if cards_end > h.card_table.len() {
@@ -7831,10 +8186,11 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                 for ridx in o_start..o_end {
                     let rfl: u32 = h.objects[ridx].flags
                     if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
-                        gc_minor_trace_obj(mut h, mut worklist, ridx)
+                        if gc_minor_trace_obj(mut h, mut worklist, mut str_wl, ridx) {
+                            still_has_young_card = true
+                        }
                     }
                 }
-                // PR 2 age-2 tenuring hook: re-dirty card if any edge still points to a YOUNG survivor.
                 if still_has_young_card {
                     h.card_table[c] = CARD_DIRTY
                 }
@@ -7852,7 +8208,9 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
             for ridx in o_start..o_end {
                 let rfl: u32 = h.objects[ridx].flags
                 if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
-                    gc_minor_trace_obj(mut h, mut worklist, ridx)
+                    if gc_minor_trace_obj(mut h, mut worklist, mut str_wl, ridx) {
+                        still_has_young_card = true
+                    }
                 }
             }
             if still_has_young_card {
@@ -7884,7 +8242,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     loop {
         while worklist.len() > 0 {
             let oid: u32 = worklist.pop() catch { NotFound => break }
-            gc_minor_trace_obj(mut h, mut worklist, oid.to_u64())
+            let _ = gc_minor_trace_obj(mut h, mut worklist, mut str_wl, oid.to_u64())
         }
         let extra_marked: bool = false
         if h.young_err_stack_oids.len() > 0 {
@@ -7899,7 +8257,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                         if s_idx < h.objects.len() && h.objects[s_idx].alive()
                             && !h.objects[s_idx].is_old() && !h.objects[s_idx].marked()
                         {
-                            gc_minor_mark_obj(mut h, mut worklist, st_oid)
+                            let _ = gc_minor_mark_obj(mut h, mut worklist, st_oid)
                             extra_marked = true
                         }
                     }
@@ -7926,13 +8284,17 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                 } else {
                     true
                 }
-                if key_alive && me.value.is_object() {
-                    let vid: u64 = me.value.as_id().to_u64()
-                    if vid < h.objects.len() && h.objects[vid].alive()
-                        && !h.objects[vid].is_old() && !h.objects[vid].marked()
-                    {
-                        gc_minor_mark_obj(mut h, mut worklist, me.value.as_id())
-                        extra_marked = true
+                if key_alive {
+                    if me.value.is_object() {
+                        let vid: u64 = me.value.as_id().to_u64()
+                        if vid < h.objects.len() && h.objects[vid].alive()
+                            && !h.objects[vid].is_old() && !h.objects[vid].marked()
+                        {
+                            let _ = gc_minor_mark_obj(mut h, mut worklist, me.value.as_id())
+                            extra_marked = true
+                        }
+                    } else if me.value.is_string() {
+                        gc_minor_mark_str(mut h, mut str_wl, me.value.as_id())
                     }
                 }
             }
@@ -7942,8 +8304,24 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         }
     }
 
-    // 6. Prune dead young entries from err_stack_states (via young_err_stack_oids) & active weak containers.
+    // 5.5. Transitively mark young Rope children & SlicedString parents from `str_wl`.
+    while str_wl.len() > 0 {
+        let cur: u32 = str_wl.pop() catch { NotFound => break }
+        let cu: u64 = cur.to_u64()
+        let l: u32 = h.strings.items[cu].left
+        if l != NO_STR {
+            gc_minor_mark_str(mut h, mut str_wl, l)
+            let r: u32 = h.strings.items[cu].right
+            if (r & STR_SLICE_BIT) == 0 {
+                gc_minor_mark_str(mut h, mut str_wl, r)
+            }
+        }
+    }
+
+    // 6. Prune dead young entries from err_stack_states (keeping surviving staying-young errors/states!)
+    //    & active weak containers (re-dirtying OLD weak containers that still hold staying-young targets!).
     if h.young_err_stack_oids.len() > 0 {
+        let next_young_errs: Vec<u32> = []
         for esi in 0..h.young_err_stack_oids.len() {
             let e_oid: u32 = h.young_err_stack_oids[esi]
             let e_idx: u64 = e_oid.to_u64()
@@ -7951,9 +8329,23 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                 || (!h.objects[e_idx].is_old() && !h.objects[e_idx].marked())
             {
                 let _ = h.err_stack_states.remove(e_oid)
+            } else {
+                let e_stays_young: bool = !h.objects[e_idx].is_old() && h.objects[e_idx].gc_age() < GC_TENURE_AGE
+                let s_stays_young: bool = false
+                if h.err_stack_states.lookup(e_oid) is .Some(st_oid) {
+                    let s_idx: u64 = st_oid.to_u64()
+                    if s_idx < h.objects.len() && h.objects[s_idx].alive()
+                        && !h.objects[s_idx].is_old() && h.objects[s_idx].gc_age() < GC_TENURE_AGE
+                    {
+                        s_stays_young = true
+                    }
+                }
+                if e_stays_young || s_stays_young {
+                    next_young_errs.push(e_oid)
+                }
             }
         }
-        h.young_err_stack_oids.clear()
+        h.young_err_stack_oids = move next_young_errs
         h.err_stack_tracked_len = h.err_stack_states.len()
     }
     if h.pending_finalizations.len() > 0 {
@@ -7970,6 +8362,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         h.pending_finalizations = move kept_pf
     }
     if active_weak_oids.len() > 0 {
+        let ct_len_w2: u64 = h.card_table.len()
         for wi in 0..active_weak_oids.len() {
             let woid: u32 = active_weak_oids[wi]
             let wu: u64 = woid.to_u64()
@@ -7977,6 +8370,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
             if !h.objects[wu].is_old() && !h.objects[wu].marked() { continue }
             let wk: ObjKind = h.objects[wu].kind()
             let ex: u64 = h.objects[wu].aux.to_u64()
+            let weak_keeps_young: bool = false
             if wk == .WeakMap && ex < h.maps.len() {
                 let mlen: u64 = h.maps[ex].entries.len()
                 if mlen > 0 && h.maps[ex].entries[0].key.is_int32() {
@@ -7989,6 +8383,8 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                                 && !h.objects[tid].is_old() && !h.objects[tid].marked()
                             {
                                 h.maps[ex].entries[0].value = Val.undefined()
+                            } else if val_is_staying_young_obj(h, tgt) {
+                                weak_keeps_young = true
                             }
                         }
                     } else if tag_i == HEAP_TAG_FINALIZATION_REG {
@@ -8007,6 +8403,8 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                                             h.maps[ex].entries[fi].value = Val.undefined()
                                             h.maps[ex].entries[fi + 1].key = Val.int32(1)
                                             h.pending_finalizations.push((woid, fi))
+                                        } else if val_is_staying_young_obj(h, tgt) {
+                                            weak_keeps_young = true
                                         }
                                     }
                                 }
@@ -8017,7 +8415,12 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                                         && !h.objects[tok_id].is_old() && !h.objects[tok_id].marked()
                                     {
                                         h.maps[ex].entries[fi].key = Val.undefined()
+                                    } else if val_is_staying_young_obj(h, tok) {
+                                        weak_keeps_young = true
                                     }
+                                }
+                                if val_is_staying_young_obj(h, h.maps[ex].entries[fi + 1].value) {
+                                    weak_keeps_young = true
                                 }
                             }
                             fi += 2
@@ -8041,7 +8444,11 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                                     h.maps[ex].entries[i].key = Val.undefined()
                                     h.maps[ex].entries[i].value = Val.undefined()
                                 }
+                                continue
                             }
+                        }
+                        if val_is_staying_young_obj(h, me.key) || val_is_staying_young_obj(h, me.value) {
+                            weak_keeps_young = true
                         }
                     }
                     h.map_release_iter(ex)
@@ -8068,7 +8475,11 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                                 && !h.objects[vid].is_old() && !h.objects[vid].marked()
                             {
                                 let _ = h.set_delete(woid, sv)
+                                continue
                             }
+                        }
+                        if val_is_staying_young_obj(h, sv) {
+                            weak_keeps_young = true
                         }
                     }
                     h.set_release_iter(ex)
@@ -8079,6 +8490,13 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                         heap_compact_set(mut h, ex)
                         h.notify_proto_mutated(woid)
                     }
+                }
+            }
+            // Invariant 3: Old weak container still holding any staying-YOUNG key/value/target stays dirty!
+            if weak_keeps_young && h.objects[wu].is_old() {
+                let wcidx: u64 = wu >> 4
+                if wcidx < ct_len_w2 {
+                    h.card_table[wcidx] = CARD_DIRTY
                 }
             }
         }
@@ -8096,7 +8514,10 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         h.weak_container_oids.truncate(w_write)
     }
 
-    // 7. Sweep ONLY `h.young_objs`: promote survivors to OLD, recycle dead young objects in O(|young|)!
+    // 7. Sweep ONLY `h.young_objs` with Multi-Age Tenuring (`0 -> 1 -> 2 -> OLD`) & copying `bf_nursery`:
+    //    - Survivors with `age < 2`: age += 1, evacuate `CELL_FLAG_NURSERY_BF` to `bf_nursery_to` (or overflow-promote).
+    //    - Survivors with `age >= 2`: promote to OLD, evacuate `CELL_FLAG_NURSERY_BF` to old `bf_chunks`.
+    //    - Dead young cells: skip `bf_free_raw` completely when `CELL_FLAG_NURSERY_BF` is set!
     let async_id_key_opt: Option<u64> = if h.shapes.has_async_id_shape {
         .Some(h.shapes.async_id_key)
     } else {
@@ -8111,8 +8532,12 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         .None
     }
     let young: Vec<u32> = std.mem.take(mut h.young_objs)
+    let next_young: Vec<u32> = []
+    let promoted_oids: Vec<u32> = []
     let promoted: u64 = 0
     let any_site_touched: bool = false
+    let to_idx: u64 = 0
+    let to_word: u32 = 0
     let objs_len_m: u64 = h.objects.len()
     let has_dict_free_m: bool = h.shapes.has_dict_free_slots()
     let has_wasm_meta_m: bool = h.wasm_fn_meta.len() > 0
@@ -8132,24 +8557,124 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         } else {
             0
         }
-        if sid != 0 {
-            let su: u64 = sid.to_u64()
-            if su < h.alloc_sites.len() {
-                h.alloc_sites[su].alloc_count += 1
-                if (fl & CELL_FLAG_MARKED) != 0 {
-                    h.alloc_sites[su].survived_count += 1
-                }
-                any_site_touched = true
-            }
-            h.objects[idx].fast_id = 0
-        }
         if (fl & CELL_FLAG_MARKED) != 0 {
-            h.objects[idx].flags = (fl | CELL_FLAG_OLD) & (~(CELL_FLAG_MARKED | CELL_FLAG_REMEMBERED))
-            promoted += 1
+            let age: u32 = (fl & CELL_GC_AGE_MASK) >> CELL_GC_AGE_SHIFT
+            let has_nur_bf: bool = (fl & CELL_FLAG_NURSERY_BF) != 0
+            let stay_young: bool = false
+            if age < GC_TENURE_AGE {
+                if !has_nur_bf {
+                    stay_young = true
+                } else if bf_nursery_evacuate_to_space(mut h, idx, mut to_idx, mut to_word) {
+                    stay_young = true
+                }
+            }
+            if stay_young {
+                let fl2: u32 = h.objects[idx].flags
+                h.objects[idx].flags = (fl2 + (1u32 << CELL_GC_AGE_SHIFT)) & (~(CELL_FLAG_MARKED | CELL_FLAG_REMEMBERED))
+                next_young.push(oid)
+            } else {
+                if sid != 0 {
+                    let su: u64 = sid.to_u64()
+                    if su < h.alloc_sites.len() {
+                        h.alloc_sites[su].alloc_count += 1
+                        h.alloc_sites[su].survived_count += 1
+                        any_site_touched = true
+                    }
+                    h.objects[idx].fast_id = 0
+                }
+                if has_nur_bf {
+                    bf_evacuate_to_old(mut h, idx)
+                }
+                let fl2: u32 = h.objects[idx].flags
+                h.objects[idx].flags = (fl2 | CELL_FLAG_OLD)
+                    & (~(CELL_FLAG_MARKED | CELL_FLAG_REMEMBERED | CELL_GC_AGE_MASK | CELL_FLAG_NURSERY_BF))
+                promoted += 1
+                promoted_oids.push(oid)
+            }
         } else {
+            if sid != 0 {
+                let su: u64 = sid.to_u64()
+                if su < h.alloc_sites.len() {
+                    h.alloc_sites[su].alloc_count += 1
+                    any_site_touched = true
+                }
+                h.objects[idx].fast_id = 0
+            }
             heap_sweep_dead_obj(mut h, idx, async_id_key_opt, destroyed_key_opt, has_dict_free_m, has_wasm_meta_m, true)
         }
     }
+
+    // Invariant 2: Any newly promoted OLD cell might hold an edge to a still-YOUNG survivor in `next_young`.
+    if next_young.len() > 0 && promoted_oids.len() > 0 {
+        let ct_len_p: u64 = h.card_table.len()
+        for pi in 0..promoted_oids.len() {
+            let pcidx: u64 = promoted_oids[pi].to_u64() >> 4
+            if pcidx < ct_len_p {
+                h.card_table[pcidx] = CARD_DIRTY
+            }
+        }
+    }
+
+    // Swap `bf_nursery_from_chunks <-> bf_nursery_to_chunks`, reset old `from` cursor, and release excess chunks (> 2).
+    if h.bf_nursery_from_chunks.len() > 0 || h.bf_nursery_to_chunks.len() > 0 {
+        let used_to_chunks: u64 = if to_word > 0 { to_idx + 1 } else if to_idx > 0 { to_idx } else { 0 }
+        let old_from: Vec<u32> = std.mem.take(mut h.bf_nursery_from_chunks)
+        let old_to: Vec<u32> = std.mem.take(mut h.bf_nursery_to_chunks)
+        let next_from: Vec<u32> = []
+        let next_to: Vec<u32> = []
+        if used_to_chunks > 0 {
+            for ci in 0..used_to_chunks {
+                next_from.push(old_to[ci])
+            }
+            for ci in used_to_chunks..old_to.len() {
+                if next_to.len() < BF_NURSERY_KEEP_CHUNKS {
+                    next_to.push(old_to[ci])
+                } else {
+                    bf_release_chunk_id(mut h, old_to[ci])
+                }
+            }
+            for ci in 0..old_from.len() {
+                if next_to.len() < BF_NURSERY_KEEP_CHUNKS {
+                    next_to.push(old_from[ci])
+                } else {
+                    bf_release_chunk_id(mut h, old_from[ci])
+                }
+            }
+            h.bf_nursery_chunk = next_from[used_to_chunks - 1]
+            h.bf_nursery_word = to_word
+        } else {
+            for ci in 0..old_from.len() {
+                if next_from.len() == 0 {
+                    next_from.push(old_from[ci])
+                } else if next_to.len() < BF_NURSERY_KEEP_CHUNKS {
+                    next_to.push(old_from[ci])
+                } else {
+                    bf_release_chunk_id(mut h, old_from[ci])
+                }
+            }
+            for ci in 0..old_to.len() {
+                if next_to.len() < BF_NURSERY_KEEP_CHUNKS {
+                    next_to.push(old_to[ci])
+                } else {
+                    bf_release_chunk_id(mut h, old_to[ci])
+                }
+            }
+            if next_from.len() > 0 {
+                h.bf_nursery_chunk = next_from[0]
+            } else {
+                h.bf_nursery_chunk = NO_BF
+            }
+            h.bf_nursery_word = 0
+        }
+        h.bf_nursery_from_chunks = move next_from
+        h.bf_nursery_to_chunks = move next_to
+    }
+
+    // 8. Sweep copying ephemeral `str_nursery` in 2 passes (O(|young_sids|), decoupled from Major GC!).
+    if h.strings.young_sids.len() > 0 {
+        h.strings.sweep_minor_young()
+    }
+
     if any_site_touched {
         for si in 1..h.alloc_sites.len() {
             let ac: u32 = h.alloc_sites[si].alloc_count
@@ -8179,9 +8704,10 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         }
     }
     let young_count: u64 = young.len()
-    young.clear()
-    h.young_objs = move young
+    let survived_count: u64 = promoted + next_young.len()
+    h.young_objs = move next_young
     h.gc_worklist = move worklist
+    h.gc_str_worklist = move str_wl
 
     h.young_allocs_since_minor = 0
     h.elem_allocs_since_minor = 0
@@ -8191,10 +8717,10 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     h.nursery_gen_epoch += 1
     h.old_promoted_since_major += promoted
     if h.minor_gc_threshold < DEFAULT_MINOR_GC_THRESHOLD
-        && (promoted >= 1024
+        && (survived_count >= 1024
             || h.old_promoted_since_major >= 4096
             || h.minor_gc_count >= 3
-            || (young_count >= STARTUP_MINOR_GC_THRESHOLD && promoted * 10 <= young_count))
+            || (young_count >= STARTUP_MINOR_GC_THRESHOLD && survived_count * 10 <= young_count))
     {
         h.minor_gc_threshold = DEFAULT_MINOR_GC_THRESHOLD
     } else if h.minor_gc_threshold >= DEFAULT_MINOR_GC_THRESHOLD && young_count >= STARTUP_MINOR_GC_THRESHOLD {
@@ -8215,10 +8741,10 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         } else {
             DEFAULT_MINOR_GC_THRESHOLD
         }
-        if promoted * 10 <= young_count {
+        if survived_count * 10 <= young_count {
             let grown: u64 = (h.minor_gc_threshold * 3) / 2
             h.minor_gc_threshold = if grown > adaptive_cap { adaptive_cap } else { grown }
-        } else if promoted * 4 >= young_count {
+        } else if survived_count * 4 >= young_count {
             let shrunk: u64 = (h.minor_gc_threshold * 3) / 4
             let clamped_lo: u64 = if shrunk < DEFAULT_MINOR_GC_THRESHOLD { DEFAULT_MINOR_GC_THRESHOLD } else { shrunk }
             h.minor_gc_threshold = if clamped_lo > adaptive_cap { adaptive_cap } else { clamped_lo }
@@ -8229,6 +8755,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     if h.old_promoted_since_major >= h.major_gc_threshold
         || h.live_ab_bytes >= h.ab_gc_threshold
         || h.elem_allocs_since_gc / 4 >= h.elem_gc_threshold
+        || h.strings.old_gc_pending
     {
         h.major_gc_pending = true
     }
@@ -8242,8 +8769,9 @@ pub fn Heap.should_gc(h: Heap) -> bool {
 }
 
 /// Returns `true` when a full major GC (rather than a fast minor GC) is needed.
+/// Ephemeral young-string pressure (`strings.young_gc_pending`) triggers Minor GC, NOT Major GC!
 pub fn Heap.should_major_gc(h: Heap) -> bool {
-    h.major_gc_pending || (h.gc_pending && !h.minor_gc_pending) || h.strings.gc_pending
+    h.major_gc_pending || (h.gc_pending && !h.minor_gc_pending) || h.strings.old_gc_pending
 }
 
 /// Counts the number of currently alive objects in `Heap.objects`.

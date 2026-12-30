@@ -66,18 +66,23 @@ pub const MAX_JS_STRING_LEN: u64 = 268_435_440
 priv const ROPE_MIN_LEN: u64 = 64
 priv const ROPE_COALESCE_MAX: u64 = 32
 
-priv const STR_FLAG_PINNED: u8 = 1
-priv const STR_FLAG_INTERNED: u8 = 2
-priv const STR_FLAG_FREE: u8 = 4
-priv const STR_FLAG_PINNED_INTERNED: u8 = 3
-priv const STR_FLAG_ROPE_CHILD: u8 = 8
+pub const STR_FLAG_PINNED: u8 = 1
+pub const STR_FLAG_INTERNED: u8 = 2
+pub const STR_FLAG_FREE: u8 = 4
+pub const STR_FLAG_PINNED_INTERNED: u8 = 3
+pub const STR_FLAG_ROPE_CHILD: u8 = 8
+pub const STR_FLAG_MINOR_MARKED: u8 = 16
 
 pub const STR_META_ASCII: u32 = 0x8000_0000
 pub const STR_META_IN_CHUNK: u32 = 0x4000_0000
-pub const STR_META_AUX_MASK: u32 = 0x3FFF_FFFF
-pub const STR_META_NO_AUX: u32 = 0x3FFF_FFFF
+pub const STR_META_YOUNG: u32 = 0x2000_0000
+pub const STR_META_AUX_MASK: u32 = 0x1FFF_FFFF
+pub const STR_META_NO_AUX: u32 = 0x1FFF_FFFF
 pub const STR_CHUNK_BYTES: u64 = 262_144
 pub const STR_CHUNK_MAX_LEN: u64 = 128
+pub const STR_NURSERY_BYTE_THRESHOLD: u64 = 2_097_152
+pub const STR_NURSERY_COUNT_THRESHOLD: u64 = 16_384
+pub const STR_NURSERY_KEEP_CHUNKS: u64 = 2
 
 /// Compact 48-byte ECMAScript string with a 256 KB chunked ASCII fast path, side-pooled UTF-16
 /// storage for non-ASCII strings, lazy Rope (`ConsString`) nodes, and zero-copy `SlicedString` views.
@@ -110,6 +115,11 @@ pub fn JsString.in_chunk(s: JsString) -> bool {
 }
 
 @inline
+pub fn JsString.is_young(s: JsString) -> bool {
+    (s.meta & STR_META_YOUNG) != 0
+}
+
+@inline
 pub fn JsString.chunk_idx(s: JsString) -> u32 {
     s.meta & STR_META_AUX_MASK
 }
@@ -135,7 +145,7 @@ pub struct StringPool {
     pub items: Vec<JsString>
     priv slots: Vec<u32>
     priv intern_count: u32
-    priv flags: Vec<u8>
+    pub flags: Vec<u8>
     priv free_ids: Vec<u32>
     priv recycled_large_bytes: Vec<Vec<u8>>
     pub utf16_pool: Vec<Vec<u16>>
@@ -149,6 +159,14 @@ pub struct StringPool {
     priv str_bump_off: u32
     priv intern_bump_chunk: u32
     priv intern_bump_off: u32
+    pub str_nursery_chunks: Vec<u32>
+    priv str_nursery_active_idx: u64
+    priv str_nursery_chunk: u32
+    priv str_nursery_off: u32
+    pub young_sids: Vec<u32>
+    pub young_str_bytes: u64
+    pub young_gc_pending: bool
+    pub old_gc_pending: bool
     pub freed_chunks_last_sweep: u64
     pub live_ephemeral_bytes: u64
     pub ephemeral_gc_threshold: u64
@@ -225,7 +243,7 @@ pub fn StringPool.set_utf16(mut pool: StringPool, sid: u32, move u16s: Vec<u16>)
             pool.utf16_pool[old_uid.to_u64()] = []
             pool.free_utf16_ids.push(old_uid)
         }
-        pool.items[idx].meta = (pool.items[idx].meta & (STR_META_ASCII | STR_META_IN_CHUNK)) | STR_META_NO_AUX
+        pool.items[idx].meta = (pool.items[idx].meta & (STR_META_ASCII | STR_META_IN_CHUNK | STR_META_YOUNG)) | STR_META_NO_AUX
         return
     }
     if old_uid != STR_META_NO_AUX {
@@ -233,7 +251,7 @@ pub fn StringPool.set_utf16(mut pool: StringPool, sid: u32, move u16s: Vec<u16>)
         return
     }
     let uid: u32 = alloc_utf16_slot(mut pool, move u16s)
-    pool.items[idx].meta = uid
+    pool.items[idx].meta = (pool.items[idx].meta & STR_META_YOUNG) | uid
 }
 
 @inline
@@ -243,7 +261,7 @@ pub fn StringPool.clear_utf16(mut pool: StringPool, sid: u32) {
     if old_uid != STR_META_NO_AUX {
         pool.utf16_pool[old_uid.to_u64()] = []
         pool.free_utf16_ids.push(old_uid)
-        pool.items[idx].meta = (pool.items[idx].meta & (STR_META_ASCII | STR_META_IN_CHUNK)) | STR_META_NO_AUX
+        pool.items[idx].meta = (pool.items[idx].meta & (STR_META_ASCII | STR_META_IN_CHUNK | STR_META_YOUNG)) | STR_META_NO_AUX
     }
 }
 
@@ -338,6 +356,79 @@ priv fn alloc_str_chunk_bytes(mut pool: StringPool, b: [u8], is_intern: bool) ->
     let _ = std.slice.copy_bytes(mut pool.str_chunks[c].slice_mut(off, off + n), b)
     pool.str_bump_off = (off + n).to_u32()
     .Some((pool.str_bump_chunk, off.to_u32()))
+}
+
+/// Bump-allocates `b.len()` contiguous bytes (`1 <= len <= STR_CHUNK_MAX_LEN`) inside the
+/// copying young `str_nursery_chunks` stream (reclaimed in O(1) on Minor GC!).
+@overflow(wrap)
+priv fn alloc_str_nursery_bytes(mut pool: StringPool, b: [u8]) -> Option<(u32, u32)> {
+    let n: u64 = b.len()
+    if n == 0 || n > STR_CHUNK_MAX_LEN {
+        return .None
+    }
+    let need_chunk: bool = pool.str_nursery_chunk == NO_STR
+        || pool.str_nursery_chunk.to_u64() >= pool.str_chunks.len()
+        || pool.str_chunks[pool.str_nursery_chunk.to_u64()].len() != STR_CHUNK_BYTES
+        || pool.str_nursery_off.to_u64() + n > STR_CHUNK_BYTES
+    if need_chunk {
+        if pool.str_nursery_chunk != NO_STR && pool.str_nursery_active_idx + 1 < pool.str_nursery_chunks.len() {
+            pool.str_nursery_active_idx += 1
+            let cid: u32 = pool.str_nursery_chunks[pool.str_nursery_active_idx]
+            if cid.to_u64() < pool.str_chunks.len() && pool.str_chunks[cid.to_u64()].len() == STR_CHUNK_BYTES {
+                pool.str_nursery_chunk = cid
+                pool.str_nursery_off = 0
+            } else {
+                let .Some(new_cid) = alloc_new_str_chunk(mut pool) else { return .None }
+                pool.str_nursery_chunks[pool.str_nursery_active_idx] = new_cid
+                pool.str_nursery_chunk = new_cid
+                pool.str_nursery_off = 0
+            }
+        } else {
+            let .Some(cid) = alloc_new_str_chunk(mut pool) else { return .None }
+            pool.str_nursery_active_idx = pool.str_nursery_chunks.len()
+            pool.str_nursery_chunks.push(cid)
+            pool.str_nursery_chunk = cid
+            pool.str_nursery_off = 0
+        }
+    }
+    let c: u64 = pool.str_nursery_chunk.to_u64()
+    let off: u64 = pool.str_nursery_off.to_u64()
+    let _ = std.slice.copy_bytes(mut pool.str_chunks[c].slice_mut(off, off + n), b)
+    pool.str_nursery_off = (off + n).to_u32()
+    .Some((pool.str_nursery_chunk, off.to_u32()))
+}
+
+@inline
+@overflow(wrap)
+priv fn note_young_str(mut pool: StringPool, sid: u32, cost: u64) {
+    pool.young_sids.push(sid)
+    pool.young_str_bytes += cost
+    if pool.young_str_bytes >= STR_NURSERY_BYTE_THRESHOLD
+        || pool.young_sids.len() >= STR_NURSERY_COUNT_THRESHOLD
+    {
+        pool.young_gc_pending = true
+        pool.gc_pending = true
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn note_ephemeral_growth(mut pool: StringPool, is_young: bool, delta_bytes: u64) {
+    if is_young {
+        pool.young_str_bytes += delta_bytes
+        if pool.young_str_bytes >= STR_NURSERY_BYTE_THRESHOLD
+            || pool.young_sids.len() >= STR_NURSERY_COUNT_THRESHOLD
+        {
+            pool.young_gc_pending = true
+            pool.gc_pending = true
+        }
+    } else {
+        pool.live_ephemeral_bytes += delta_bytes
+        if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
+            pool.old_gc_pending = true
+            pool.gc_pending = true
+        }
+    }
 }
 
 @inline
@@ -618,38 +709,32 @@ pub fn StringPool.commit_nursery_slice(
     pool.items[idx].hash = 0
     pool.items[idx].left = root_pid
     pool.items[idx].right = STR_SLICE_BIT | abs_off
-    pool.items[idx].meta = (if is_ascii { STR_META_ASCII } else { 0 }) | STR_META_NO_AUX
+    pool.items[idx].meta = (if is_ascii { STR_META_ASCII } else { 0 }) | STR_META_YOUNG | STR_META_NO_AUX
     set_item_flag(mut pool, idx, 0)
-    pool.live_ephemeral_bytes += 64
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
     pool.ephemeral_count += 1
     pool.live_slice_count += 1
+    note_young_str(mut pool, sid, 64)
     (root_pid, abs_off)
 }
 
 /// Commits a C-nursery inline ASCII string (<= 31 bytes) into `pool.items[sid]`,
-/// bump-allocating directly into the 256 KB `str_chunks` arena (zero per-string malloc!).
+/// bump-allocating directly into the copying young `str_nursery_chunks` arena (zero per-string malloc!).
 @overflow(wrap)
 pub fn StringPool.commit_nursery_inline_ascii(mut pool: StringPool, sid: u32, b: [u8]) {
     let idx: u64 = sid.to_u64()
     let blen: u64 = b.len()
     pool.clear_utf16(sid)
     if blen >= 1 && blen <= STR_CHUNK_MAX_LEN {
-        if alloc_str_chunk_bytes(mut pool, b, false) is .Some((cidx, off)) {
+        if alloc_str_nursery_bytes(mut pool, b) is .Some((cidx, off)) {
             pool.items[idx].bytes = []
             pool.items[idx].utf16_len = blen.to_u32()
             pool.items[idx].hash = 0
             pool.items[idx].left = NO_STR
             pool.items[idx].right = off
-            pool.items[idx].meta = STR_META_ASCII | STR_META_IN_CHUNK | cidx
+            pool.items[idx].meta = STR_META_ASCII | STR_META_IN_CHUNK | STR_META_YOUNG | cidx
             set_item_flag(mut pool, idx, 0)
-            pool.live_ephemeral_bytes += ephemeral_byte_cost(blen, 0)
-            if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-                pool.gc_pending = true
-            }
             pool.ephemeral_count += 1
+            note_young_str(mut pool, sid, ephemeral_byte_cost(blen, 0))
             return
         }
     }
@@ -658,13 +743,10 @@ pub fn StringPool.commit_nursery_inline_ascii(mut pool: StringPool, sid: u32, b:
     pool.items[idx].hash = 0
     pool.items[idx].left = NO_STR
     pool.items[idx].right = NO_STR
-    pool.items[idx].meta = STR_META_ASCII | STR_META_NO_AUX
+    pool.items[idx].meta = STR_META_ASCII | STR_META_YOUNG | STR_META_NO_AUX
     set_item_flag(mut pool, idx, 0)
-    pool.live_ephemeral_bytes += ephemeral_byte_cost(blen, 0)
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
     pool.ephemeral_count += 1
+    note_young_str(mut pool, sid, ephemeral_byte_cost(blen, 0))
 }
 
 @overflow(wrap)
@@ -778,6 +860,14 @@ pub fn StringPool.empty_shell() -> StringPool {
         str_bump_off: 0
         intern_bump_chunk: NO_STR
         intern_bump_off: 0
+        str_nursery_chunks: []
+        str_nursery_active_idx: 0
+        str_nursery_chunk: NO_STR
+        str_nursery_off: 0
+        young_sids: []
+        young_str_bytes: 0
+        young_gc_pending: false
+        old_gc_pending: false
         freed_chunks_last_sweep: 0
         live_ephemeral_bytes: 0
         ephemeral_gc_threshold: STARTUP_EPHEMERAL_STR_GC_THRESHOLD
@@ -813,6 +903,14 @@ pub fn StringPool.new() -> StringPool {
         str_bump_off: 0
         intern_bump_chunk: NO_STR
         intern_bump_off: 0
+        str_nursery_chunks: []
+        str_nursery_active_idx: 0
+        str_nursery_chunk: NO_STR
+        str_nursery_off: 0
+        young_sids: []
+        young_str_bytes: 0
+        young_gc_pending: false
+        old_gc_pending: false
         freed_chunks_last_sweep: 0
         live_ephemeral_bytes: 0
         ephemeral_gc_threshold: STARTUP_EPHEMERAL_STR_GC_THRESHOLD
@@ -1074,6 +1172,8 @@ priv fn rope_bytes_readonly(pool: StringPool, id: u32) -> Vec<u8> {
 @overflow(wrap)
 priv fn flatten_slice_inner(mut pool: StringPool, id: u32) {
     let iu: u64 = id.to_u64()
+    let young_bit: u32 = pool.items[iu].meta & STR_META_YOUNG
+    let is_young: bool = young_bit != 0
     let parent_id: u32 = pool.items[iu].left
     let pu: u64 = parent_id.to_u64()
     let off: u64 = (pool.items[iu].right & STR_SLICE_OFF_MASK).to_u64()
@@ -1082,20 +1182,22 @@ priv fn flatten_slice_inner(mut pool: StringPool, id: u32) {
         if slen >= 1 && slen <= STR_CHUNK_MAX_LEN {
             let tmp: [u8; 128] = [0; 128]
             let _ = std.slice.copy_bytes(mut tmp[0..slen], pool.str_bytes_u64(pu)[off..off + slen])
-            if alloc_str_chunk_bytes(mut pool, tmp[0..slen], false) is .Some((cidx, coff)) {
+            let chunk_res: Option<(u32, u32)> = if is_young {
+                alloc_str_nursery_bytes(mut pool, tmp[0..slen])
+            } else {
+                alloc_str_chunk_bytes(mut pool, tmp[0..slen], false)
+            }
+            if chunk_res is .Some((cidx, coff)) {
                 pool.clear_utf16(id)
                 pool.items[iu].bytes = []
                 pool.items[iu].left = NO_STR
                 pool.items[iu].right = coff
-                pool.items[iu].meta = STR_META_ASCII | STR_META_IN_CHUNK | cidx
+                pool.items[iu].meta = STR_META_ASCII | STR_META_IN_CHUNK | young_bit | cidx
                 pool.mark_str_hot_dirty(id)
                 if pool.live_slice_count > 0 {
                     pool.live_slice_count -= 1
                 }
-                pool.live_ephemeral_bytes = pool.live_ephemeral_bytes.saturating_sub(64) + slen
-                if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-                    pool.gc_pending = true
-                }
+                note_ephemeral_growth(mut pool, is_young, slen)
                 return
             }
         }
@@ -1107,15 +1209,12 @@ priv fn flatten_slice_inner(mut pool: StringPool, id: u32) {
         pool.items[iu].bytes = move out
         pool.items[iu].left = NO_STR
         pool.items[iu].right = NO_STR
-        pool.items[iu].meta = STR_META_ASCII | STR_META_NO_AUX
+        pool.items[iu].meta = STR_META_ASCII | young_bit | STR_META_NO_AUX
         pool.mark_str_hot_dirty(id)
         if pool.live_slice_count > 0 {
             pool.live_slice_count -= 1
         }
-        pool.live_ephemeral_bytes = pool.live_ephemeral_bytes.saturating_sub(64) + slen
-        if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-            pool.gc_pending = true
-        }
+        note_ephemeral_growth(mut pool, is_young, slen)
         return
     }
     let src_u16 = pool.str_utf16_u64(pu)[off..off + slen]
@@ -1146,16 +1245,13 @@ priv fn flatten_slice_inner(mut pool: StringPool, id: u32) {
     pool.items[iu].bytes = move wtf8
     pool.items[iu].left = NO_STR
     pool.items[iu].right = NO_STR
-    pool.items[iu].meta = STR_META_NO_AUX
+    pool.items[iu].meta = young_bit | STR_META_NO_AUX
     pool.set_utf16(id, move u16_out)
     pool.mark_str_hot_dirty(id)
     if pool.live_slice_count > 0 {
         pool.live_slice_count -= 1
     }
-    pool.live_ephemeral_bytes = pool.live_ephemeral_bytes.saturating_sub(64) + wlen + slen * 2
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
+    note_ephemeral_growth(mut pool, is_young, wlen + slen * 2)
 }
 
 /// Iteratively flattens a Rope (`ConsString`) node in place, clearing its child references
@@ -1167,6 +1263,8 @@ priv fn flatten_rope_inner(mut pool: StringPool, id: u32) {
         flatten_slice_inner(mut pool, id)
         return
     }
+    let young_bit: u32 = pool.items[iu].meta & STR_META_YOUNG
+    let is_young: bool = young_bit != 0
     let total_len: u64 = pool.items[iu].utf16_len.to_u64()
     let is_ascii: bool = pool.items[iu].is_ascii()
     let stack: Vec<u32> = Vec.with_capacity<u32>(64)
@@ -1202,20 +1300,22 @@ priv fn flatten_rope_inner(mut pool: StringPool, id: u32) {
                     }
                 }
             }
-            if alloc_str_chunk_bytes(mut pool, tmp[0..total_len], false) is .Some((cidx, coff)) {
+            let chunk_res: Option<(u32, u32)> = if is_young {
+                alloc_str_nursery_bytes(mut pool, tmp[0..total_len])
+            } else {
+                alloc_str_chunk_bytes(mut pool, tmp[0..total_len], false)
+            }
+            if chunk_res is .Some((cidx, coff)) {
                 pool.clear_utf16(id)
                 pool.items[iu].bytes = []
                 pool.items[iu].left = NO_STR
                 pool.items[iu].right = coff
-                pool.items[iu].meta = STR_META_ASCII | STR_META_IN_CHUNK | cidx
+                pool.items[iu].meta = STR_META_ASCII | STR_META_IN_CHUNK | young_bit | cidx
                 pool.mark_str_hot_dirty(id)
                 if pool.live_rope_count > 0 {
                     pool.live_rope_count -= 1
                 }
-                pool.live_ephemeral_bytes = pool.live_ephemeral_bytes.saturating_sub(64) + total_len
-                if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-                    pool.gc_pending = true
-                }
+                note_ephemeral_growth(mut pool, is_young, total_len)
                 return
             }
         }
@@ -1253,15 +1353,12 @@ priv fn flatten_rope_inner(mut pool: StringPool, id: u32) {
         pool.items[iu].bytes = move out
         pool.items[iu].left = NO_STR
         pool.items[iu].right = NO_STR
-        pool.items[iu].meta = STR_META_ASCII | STR_META_NO_AUX
+        pool.items[iu].meta = STR_META_ASCII | young_bit | STR_META_NO_AUX
         pool.mark_str_hot_dirty(id)
         if pool.live_rope_count > 0 {
             pool.live_rope_count -= 1
         }
-        pool.live_ephemeral_bytes = pool.live_ephemeral_bytes.saturating_sub(64) + total_len
-        if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-            pool.gc_pending = true
-        }
+        note_ephemeral_growth(mut pool, is_young, total_len)
         return
     }
     let u16_out: Vec<u16> = Vec.with_capacity<u16>(total_len)
@@ -1310,16 +1407,13 @@ priv fn flatten_rope_inner(mut pool: StringPool, id: u32) {
     pool.items[iu].bytes = move wtf8
     pool.items[iu].left = NO_STR
     pool.items[iu].right = NO_STR
-    pool.items[iu].meta = STR_META_NO_AUX
+    pool.items[iu].meta = young_bit | STR_META_NO_AUX
     pool.set_utf16(id, move u16_out)
     pool.mark_str_hot_dirty(id)
     if pool.live_rope_count > 0 {
         pool.live_rope_count -= 1
     }
-    pool.live_ephemeral_bytes = pool.live_ephemeral_bytes.saturating_sub(64) + wlen + total_len * 2
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
+    note_ephemeral_growth(mut pool, is_young, wlen + total_len * 2)
 }
 
 /// Flattens `id` in place if it is a Rope (`ConsString`) or `SlicedString`. O(1) inline no-op for flat strings.
@@ -1559,22 +1653,28 @@ pub fn StringPool.ensure_interned(mut pool: StringPool, sid: u32) -> u32 {
     }
     let was_ephemeral: bool = idx < pool.flags.len() && (pool.flags[idx] & (STR_FLAG_PINNED | STR_FLAG_FREE)) == 0
     if was_ephemeral {
+        let was_young: bool = pool.items[idx].is_young()
         let blen: u64 = pool.str_bytes_u64(idx).len()
         let ulen_u16: u64 = if pool.items[idx].is_ascii() { 0 } else { pool.str_utf16_u64(idx).len() }
         let cost: u64 = ephemeral_byte_cost(blen, ulen_u16)
-        if pool.live_ephemeral_bytes >= cost {
-            pool.live_ephemeral_bytes -= cost
+        if was_young {
+            pool.young_str_bytes = pool.young_str_bytes.saturating_sub(cost)
         } else {
-            pool.live_ephemeral_bytes = 0
+            if pool.live_ephemeral_bytes >= cost {
+                pool.live_ephemeral_bytes -= cost
+            } else {
+                pool.live_ephemeral_bytes = 0
+            }
+            if pool.live_ephemeral_bytes < pool.ephemeral_gc_threshold {
+                pool.old_gc_pending = false
+                pool.gc_pending = pool.young_gc_pending
+            }
         }
         if pool.ephemeral_count > 0 {
             pool.ephemeral_count -= 1
         }
-        if pool.live_ephemeral_bytes < pool.ephemeral_gc_threshold {
-            pool.gc_pending = false
-        }
         // Relocate ephemeral chunked bytes into the immortal `intern_bump_chunk` stream so
-        // interning an ephemeral string never pins a 256 KB ephemeral chunk across GC sweeps.
+        // interning an ephemeral string never pins a 256 KB ephemeral/nursery chunk across GC sweeps.
         if pool.items[idx].in_chunk() && blen >= 1 && blen <= STR_CHUNK_MAX_LEN {
             let tmp: [u8; 128] = [0; 128]
             let _ = std.slice.copy_bytes(mut tmp[0..blen], pool.str_bytes_u64(idx))
@@ -1582,7 +1682,15 @@ pub fn StringPool.ensure_interned(mut pool: StringPool, sid: u32) -> u32 {
                 pool.items[idx].right = coff
                 pool.items[idx].meta = STR_META_ASCII | STR_META_IN_CHUNK | cidx
                 pool.mark_str_hot_dirty(sid)
+            } else {
+                let owned: Vec<u8> = copy_slice_to_vec(tmp[0..blen])
+                pool.items[idx].bytes = move owned
+                pool.items[idx].right = NO_STR
+                pool.items[idx].meta = STR_META_ASCII | STR_META_NO_AUX
+                pool.mark_str_hot_dirty(sid)
             }
+        } else {
+            pool.items[idx].meta = pool.items[idx].meta & (~STR_META_YOUNG)
         }
     }
     set_item_flag(mut pool, idx, STR_FLAG_PINNED_INTERNED)
@@ -1708,20 +1816,18 @@ priv fn alloc_rope(mut pool: StringPool, left: u32, right: u32, utf16_len: u32, 
     if ru < pool.flags.len() && (pool.flags[ru] & (STR_FLAG_PINNED | STR_FLAG_FREE)) == 0 {
         pool.flags[ru] = pool.flags[ru] | STR_FLAG_ROPE_CHILD
     }
-    pool.live_ephemeral_bytes += 64
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
     pool.ephemeral_count += 1
     pool.live_rope_count += 1
-    alloc_item(mut pool, JsString {
+    let sid: u32 = alloc_item(mut pool, JsString {
         bytes: []
         hash: 0
         utf16_len
         left
         right
-        meta: (if is_ascii { STR_META_ASCII } else { 0 }) | STR_META_NO_AUX
+        meta: (if is_ascii { STR_META_ASCII } else { 0 }) | STR_META_YOUNG | STR_META_NO_AUX
     }, 0)
+    note_young_str(mut pool, sid, 64)
+    sid
 }
 
 priv fn alloc_ephemeral_ascii_vec(mut pool: StringPool, move bytes: Vec<u8>) -> u32 {
@@ -1730,23 +1836,21 @@ priv fn alloc_ephemeral_ascii_vec(mut pool: StringPool, move bytes: Vec<u8>) -> 
         return STR_EMPTY
     }
     let ulen: u32 = blen.to_u32()
-    pool.live_ephemeral_bytes += ephemeral_byte_cost(blen, 0)
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
     pool.ephemeral_count += 1
-    alloc_item(mut pool, JsString {
+    let sid: u32 = alloc_item(mut pool, JsString {
         bytes: move bytes
         hash: 0
         utf16_len: ulen
         left: NO_STR
         right: NO_STR
-        meta: STR_META_ASCII | STR_META_NO_AUX
+        meta: STR_META_ASCII | STR_META_YOUNG | STR_META_NO_AUX
     }, 0)
+    note_young_str(mut pool, sid, ephemeral_byte_cost(blen, 0))
+    sid
 }
 
 /// Allocates a GC-sweepable ephemeral ASCII string (skips `wyhash` and `slots`),
-/// bump-allocating `1..=128`-byte strings directly into the 256 KB `str_chunks` arena (zero malloc!)
+/// bump-allocating `1..=128`-byte strings directly into the copying young `str_nursery_chunks` arena (zero malloc!)
 /// and recycling large buffers whenever available.
 @overflow(wrap)
 pub fn StringPool.alloc_ephemeral_ascii(mut pool: StringPool, b: [u8]) -> u32 {
@@ -1755,21 +1859,20 @@ pub fn StringPool.alloc_ephemeral_ascii(mut pool: StringPool, b: [u8]) -> u32 {
         return STR_EMPTY
     }
     let ulen: u32 = blen.to_u32()
-    pool.live_ephemeral_bytes += ephemeral_byte_cost(blen, 0)
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
+    let cost: u64 = ephemeral_byte_cost(blen, 0)
     pool.ephemeral_count += 1
     if blen <= STR_CHUNK_MAX_LEN {
-        if alloc_str_chunk_bytes(mut pool, b, false) is .Some((cidx, coff)) {
-            return alloc_item(mut pool, JsString {
+        if alloc_str_nursery_bytes(mut pool, b) is .Some((cidx, coff)) {
+            let sid: u32 = alloc_item(mut pool, JsString {
                 bytes: []
                 hash: 0
                 utf16_len: ulen
                 left: NO_STR
                 right: coff
-                meta: STR_META_ASCII | STR_META_IN_CHUNK | cidx
+                meta: STR_META_ASCII | STR_META_IN_CHUNK | STR_META_YOUNG | cidx
             }, 0)
+            note_young_str(mut pool, sid, cost)
+            return sid
         }
     }
     if blen > 512 && pool.recycled_large_bytes.len() > 0 {
@@ -1792,25 +1895,29 @@ pub fn StringPool.alloc_ephemeral_ascii(mut pool: StringPool, b: [u8]) -> u32 {
                 std.mem.replace(mut pool.recycled_large_bytes[match_idx], move tail)
             }
             write_bytes_into_vec(mut buf, b)
-            return alloc_item(mut pool, JsString {
+            let sid: u32 = alloc_item(mut pool, JsString {
                 bytes: move buf
                 hash: 0
                 utf16_len: ulen
                 left: NO_STR
                 right: NO_STR
-                meta: STR_META_ASCII | STR_META_NO_AUX
+                meta: STR_META_ASCII | STR_META_YOUNG | STR_META_NO_AUX
             }, 0)
+            note_young_str(mut pool, sid, cost)
+            return sid
         }
     }
     let owned: Vec<u8> = copy_slice_to_ephemeral_vec(b)
-    alloc_item(mut pool, JsString {
+    let sid: u32 = alloc_item(mut pool, JsString {
         bytes: move owned
         hash: 0
         utf16_len: ulen
         left: NO_STR
         right: NO_STR
-        meta: STR_META_ASCII | STR_META_NO_AUX
+        meta: STR_META_ASCII | STR_META_YOUNG | STR_META_NO_AUX
     }, 0)
+    note_young_str(mut pool, sid, cost)
+    sid
 }
 
 /// Allocates a GC-sweepable ephemeral UTF-8/WTF-8 byte slice (skips `wyhash` and `slots`).
@@ -1834,20 +1941,19 @@ pub fn StringPool.alloc_ephemeral_bytes(mut pool: StringPool, b: [u8]) -> u32 {
     } else {
         copy_slice_to_vec(b)
     }
-    pool.live_ephemeral_bytes += ephemeral_byte_cost(owned.len(), utf16.len())
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
+    let cost: u64 = ephemeral_byte_cost(owned.len(), utf16.len())
     pool.ephemeral_count += 1
     let uid: u32 = alloc_utf16_slot(mut pool, move utf16)
-    alloc_item(mut pool, JsString {
+    let sid: u32 = alloc_item(mut pool, JsString {
         bytes: move owned
         hash: 0
         utf16_len: ulen
         left: NO_STR
         right: NO_STR
-        meta: uid
+        meta: STR_META_YOUNG | uid
     }, 0)
+    note_young_str(mut pool, sid, cost)
+    sid
 }
 
 /// Allocates a GC-sweepable ephemeral UTF-8 string (skips `wyhash` and `slots`).
@@ -1922,20 +2028,19 @@ priv fn alloc_utf16_slice(mut pool: StringPool, units: [u16], always_intern: boo
         u16_copy.push(units[i])
     }
     let ulen: u32 = u16_copy.len().to_u32()
-    pool.live_ephemeral_bytes += ephemeral_byte_cost(wtf8.len(), u16_copy.len())
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
+    let cost: u64 = ephemeral_byte_cost(wtf8.len(), u16_copy.len())
     pool.ephemeral_count += 1
     let uid: u32 = alloc_utf16_slot(mut pool, move u16_copy)
-    alloc_item(mut pool, JsString {
+    let sid: u32 = alloc_item(mut pool, JsString {
         bytes: move wtf8
         hash: 0
         utf16_len: ulen
         left: NO_STR
         right: NO_STR
-        meta: uid
+        meta: STR_META_YOUNG | uid
     }, 0)
+    note_young_str(mut pool, sid, cost)
+    sid
 }
 
 /// Returns `true` if string `id` is a live ephemeral (un-interned, un-pinned) string.
@@ -1979,9 +2084,10 @@ priv fn promote_chunked_ascii_for_append(mut pool: StringPool, sid: u32, add_len
         owned.push(pool.str_chunks[c][off + i])
         i += 1
     }
+    let young_bit: u32 = pool.items[idx].meta & STR_META_YOUNG
     pool.items[idx].bytes = move owned
     pool.items[idx].right = NO_STR
-    pool.items[idx].meta = STR_META_ASCII | STR_META_NO_AUX
+    pool.items[idx].meta = STR_META_ASCII | young_bit | STR_META_NO_AUX
     pool.mark_str_hot_dirty(sid)
 }
 
@@ -2057,10 +2163,7 @@ pub fn StringPool.append_in_place(mut pool: StringPool, a: u32, b: u32) -> bool 
         pool.items[au].utf16_len = (alen + blen).to_u32()
         pool.items[au].hash = 0
         pool.mark_str_hot_dirty(a)
-        pool.live_ephemeral_bytes += blen
-        if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-            pool.gc_pending = true
-        }
+        note_ephemeral_growth(mut pool, pool.items[au].is_young(), blen)
         return true
     }
     if !a_ascii && b_ascii {
@@ -2089,10 +2192,7 @@ pub fn StringPool.append_in_place(mut pool: StringPool, a: u32, b: u32) -> bool 
         pool.items[au].utf16_len = (alen + blen).to_u32()
         pool.items[au].hash = 0
         pool.mark_str_hot_dirty(a)
-        pool.live_ephemeral_bytes += blen * 3
-        if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-            pool.gc_pending = true
-        }
+        note_ephemeral_growth(mut pool, pool.items[au].is_young(), blen * 3)
         return true
     }
     if a_ascii && !b_ascii {
@@ -2114,15 +2214,13 @@ pub fn StringPool.append_in_place(mut pool: StringPool, a: u32, b: u32) -> bool 
             let ch: u8 = pool.items[bu].bytes[i]
             pool.items[au].bytes.push(ch)
         }
+        let young_bit: u32 = pool.items[au].meta & STR_META_YOUNG
         let new_uid: u32 = alloc_utf16_slot(mut pool, move u16_buf)
-        pool.items[au].meta = new_uid
+        pool.items[au].meta = young_bit | new_uid
         pool.items[au].utf16_len = (alen + blen).to_u32()
         pool.items[au].hash = 0
         pool.mark_str_hot_dirty(a)
-        pool.live_ephemeral_bytes += alen * 2 + b_blen + blen * 2
-        if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-            pool.gc_pending = true
-        }
+        note_ephemeral_growth(mut pool, young_bit != 0, alen * 2 + b_blen + blen * 2)
         return true
     }
     // Both non-ASCII: check boundary surrogate merge before direct WTF-8 + UTF-16 append.
@@ -2154,10 +2252,7 @@ pub fn StringPool.append_in_place(mut pool: StringPool, a: u32, b: u32) -> bool 
     pool.items[au].utf16_len = (alen + blen).to_u32()
     pool.items[au].hash = 0
     pool.mark_str_hot_dirty(a)
-    pool.live_ephemeral_bytes += b_blen + blen * 2
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
+    note_ephemeral_growth(mut pool, pool.items[au].is_young(), b_blen + blen * 2)
     true
 }
 
@@ -2185,10 +2280,7 @@ pub fn StringPool.append_i32_in_place(mut pool: StringPool, a: u32, n: i32) -> b
         pool.items[au].utf16_len = (alen + nlen).to_u32()
         pool.items[au].hash = 0
         pool.mark_str_hot_dirty(a)
-        pool.live_ephemeral_bytes += nlen
-        if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-            pool.gc_pending = true
-        }
+        note_ephemeral_growth(mut pool, pool.items[au].is_young(), nlen)
         return true
     }
     let a_uid: u32 = pool.items[au].utf16_id()
@@ -2206,10 +2298,7 @@ pub fn StringPool.append_i32_in_place(mut pool: StringPool, a: u32, n: i32) -> b
     pool.items[au].utf16_len = (alen + nlen).to_u32()
     pool.items[au].hash = 0
     pool.mark_str_hot_dirty(a)
-    pool.live_ephemeral_bytes += nlen * 3
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
+    note_ephemeral_growth(mut pool, pool.items[au].is_young(), nlen * 3)
     true
 }
 
@@ -2357,20 +2446,19 @@ pub fn StringPool.concat(mut pool: StringPool, a: u32, b: u32) -> u32 {
             let units: Vec<u16> = Vec.with_capacity<u16>(total)
             for i in 0..alen { units.push(ua[i]) }
             for i in 0..blen { units.push(ub[i]) }
-            pool.live_ephemeral_bytes += ephemeral_byte_cost(combined_b.len(), total)
-            if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-                pool.gc_pending = true
-            }
+            let cost: u64 = ephemeral_byte_cost(combined_b.len(), total)
             pool.ephemeral_count += 1
             let uid: u32 = alloc_utf16_slot(mut pool, move units)
-            return alloc_item(mut pool, JsString {
+            let sid: u32 = alloc_item(mut pool, JsString {
                 bytes: move combined_b
                 hash: 0
                 utf16_len: total.to_u32()
                 left: NO_STR
                 right: NO_STR
-                meta: uid
+                meta: STR_META_YOUNG | uid
             }, 0)
+            note_young_str(mut pool, sid, cost)
+            return sid
         }
     }
 
@@ -2546,20 +2634,18 @@ pub fn StringPool.slice_utf16(mut pool: StringPool, id: u32, start: u64, end: u6
         if pu < pool.flags.len() && (pool.flags[pu] & (STR_FLAG_PINNED | STR_FLAG_FREE)) == 0 {
             pool.flags[pu] = pool.flags[pu] | STR_FLAG_ROPE_CHILD
         }
-        pool.live_ephemeral_bytes += 64
-        if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-            pool.gc_pending = true
-        }
         pool.ephemeral_count += 1
         pool.live_slice_count += 1
-        return alloc_item(mut pool, JsString {
+        let sid: u32 = alloc_item(mut pool, JsString {
             bytes: []
             hash: 0
             utf16_len: slice_len.to_u32()
             left: parent_id
             right: STR_SLICE_BIT | abs_s.to_u32()
-            meta: (if parent_ascii { STR_META_ASCII } else { 0 }) | STR_META_NO_AUX
+            meta: (if parent_ascii { STR_META_ASCII } else { 0 }) | STR_META_YOUNG | STR_META_NO_AUX
         }, 0)
+        note_young_str(mut pool, sid, 64)
+        return sid
     }
 
     // Eager-copy path for short slices (< SLICE_MIN_LEN) or leak-guarded slices.
@@ -2615,56 +2701,295 @@ pub fn StringPool.slice_utf16(mut pool: StringPool, id: u32, start: u64, end: u6
         dst_u16[i] = src_u16[i]
     }
     let wtf8: Vec<u8> = std.utf16.utf16_to_wtf8(u16_copy.view_of())
-    pool.live_ephemeral_bytes += ephemeral_byte_cost(wtf8.len(), slice_len)
-    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
-        pool.gc_pending = true
-    }
+    let cost: u64 = ephemeral_byte_cost(wtf8.len(), slice_len)
     pool.ephemeral_count += 1
     let uid: u32 = alloc_utf16_slot(mut pool, move u16_copy)
-    alloc_item(mut pool, JsString {
+    let sid: u32 = alloc_item(mut pool, JsString {
         bytes: move wtf8
         hash: 0
         utf16_len: slice_len.to_u32()
         left: NO_STR
         right: NO_STR
-        meta: uid
+        meta: STR_META_YOUNG | uid
     }, 0)
+    note_young_str(mut pool, sid, cost)
+    sid
 }
 
-/// Sweeps unmarked ephemeral strings, recycling `utf16_pool` slots for dead non-ASCII strings,
-/// releasing completely empty non-active 256 KB `str_chunks`, and dropping dead `bytes` buffers.
+/// Evacuates a single flat `in_chunk` young string from `str_nursery` into old `str_chunks`
+/// (clearing `STR_META_YOUNG`), updating `JsString.meta`/`right` and `str_hot[sid]` in place.
+@overflow(wrap)
+priv fn evacuate_young_flat_chunk_str(mut pool: StringPool, sid: u32) {
+    let su: u64 = sid.to_u64()
+    let blen: u64 = pool.items[su].utf16_len.to_u64()
+    if blen >= 1 && blen <= STR_CHUNK_MAX_LEN {
+        let tmp: [u8; 128] = [0; 128]
+        let _ = std.slice.copy_bytes(mut tmp[0..blen], pool.str_bytes_u64(su))
+        if alloc_str_chunk_bytes(mut pool, tmp[0..blen], false) is .Some((new_c, new_off)) {
+            pool.items[su].right = new_off
+            pool.items[su].meta = STR_META_ASCII | STR_META_IN_CHUNK | new_c
+            if su < pool.str_hot.len() && pool.str_hot[su].utf16_len != aorta.jit_ffi.STR_HOT_STALE_LEN {
+                let ncu: u64 = new_c.to_u64()
+                if ncu < pool.str_chunk_ptrs.len() && pool.str_chunk_ptrs[ncu] != 0 {
+                    pool.str_hot[su].bytes_ptr = pool.str_chunk_ptrs[ncu] + new_off.to_u64()
+                } else {
+                    pool.mark_str_hot_dirty(sid)
+                }
+            }
+            return
+        }
+        let owned: Vec<u8> = copy_slice_to_vec(tmp[0..blen])
+        pool.items[su].bytes = move owned
+        pool.items[su].right = NO_STR
+        pool.items[su].meta = STR_META_ASCII | STR_META_NO_AUX
+        pool.mark_str_hot_dirty(sid)
+        return
+    }
+    pool.items[su].meta = pool.items[su].meta & (~STR_META_YOUNG)
+}
+
+/// Refreshes `str_hot[slice_sid].bytes_ptr` after its flat ASCII chunked parent was evacuated.
+@inline
+@overflow(wrap)
+priv fn refresh_slice_str_hot(mut pool: StringPool, slice_sid: u32) {
+    let su: u64 = slice_sid.to_u64()
+    if su >= pool.str_hot.len() || pool.str_hot[su].utf16_len == aorta.jit_ffi.STR_HOT_STALE_LEN {
+        return
+    }
+    let pu: u64 = pool.items[su].left.to_u64()
+    if pu < pool.items.len() && pool.items[pu].left == NO_STR && pool.items[pu].is_ascii() && pool.items[pu].in_chunk() {
+        let slice_off: u64 = (pool.items[su].right & STR_SLICE_OFF_MASK).to_u64()
+        let pc: u64 = pool.items[pu].chunk_idx().to_u64()
+        let poff: u64 = pool.items[pu].chunk_off().to_u64()
+        if pc < pool.str_chunk_ptrs.len() && pool.str_chunk_ptrs[pc] != 0 {
+            pool.str_hot[su].bytes_ptr = pool.str_chunk_ptrs[pc] + poff + slice_off
+        } else {
+            pool.mark_str_hot_dirty(slice_sid)
+        }
+    }
+}
+
+/// Resets `str_nursery_chunks` in O(1), keeping at most `keep_limit` chunks ready and returning excess chunks to `free_str_chunk_ids`.
+@overflow(wrap)
+priv fn reset_str_nursery_chunks(mut pool: StringPool, keep_limit: u64) {
+    let n: u64 = pool.str_nursery_chunks.len()
+    if n > keep_limit {
+        for ci in keep_limit..n {
+            let cid: u32 = pool.str_nursery_chunks[ci]
+            let cu: u64 = cid.to_u64()
+            if cu < pool.str_chunks.len() && pool.str_chunks[cu].len() > 0 {
+                pool.str_chunks[cu] = []
+                if cu < pool.str_chunk_ptrs.len() {
+                    pool.str_chunk_ptrs[cu] = 0
+                }
+                pool.free_str_chunk_ids.push(cid)
+            }
+        }
+        pool.str_nursery_chunks.truncate(keep_limit)
+    }
+    pool.str_nursery_active_idx = 0
+    pool.str_nursery_off = 0
+    if pool.str_nursery_chunks.len() > 0 {
+        pool.str_nursery_chunk = pool.str_nursery_chunks[0]
+    } else {
+        pool.str_nursery_chunk = NO_STR
+    }
+}
+
+/// Immediately promotes `sid` (and any young Rope/SlicedString children) out of `str_nursery`
+/// into old-gen string storage so long-lived raw-`sid` caches/symbols can never dangle across Minor GC.
+@overflow(wrap)
+pub fn StringPool.promote_to_old(mut pool: StringPool, sid: u32) {
+    if sid == NO_STR {
+        return
+    }
+    let su0: u64 = sid.to_u64()
+    if su0 >= pool.items.len() || !pool.items[su0].is_young() {
+        return
+    }
+    let stack: Vec<u32> = [sid]
+    let promoted_slices: Vec<u32> = []
+    while stack.len() > 0 {
+        let cur: u32 = stack.pop() catch { NotFound => break }
+        let cu: u64 = cur.to_u64()
+        if cu >= pool.items.len() || !pool.items[cu].is_young() {
+            continue
+        }
+        if (pool.flags[cu] & (STR_FLAG_PINNED | STR_FLAG_FREE)) != 0 {
+            pool.items[cu].meta = pool.items[cu].meta & (~STR_META_YOUNG)
+            continue
+        }
+        let l: u32 = pool.items[cu].left
+        if l != NO_STR {
+            let r: u32 = pool.items[cu].right
+            pool.items[cu].meta = pool.items[cu].meta & (~STR_META_YOUNG)
+            pool.young_str_bytes = pool.young_str_bytes.saturating_sub(64)
+            pool.live_ephemeral_bytes += 64
+            if (r & STR_SLICE_BIT) != 0 {
+                promoted_slices.push(cur)
+                stack.push(l)
+            } else {
+                stack.push(l)
+                stack.push(r)
+            }
+        } else {
+            let blen: u64 = pool.str_bytes_u64(cu).len()
+            let ulen_u16: u64 = if pool.items[cu].is_ascii() { 0 } else { pool.str_utf16_u64(cu).len() }
+            let cost: u64 = ephemeral_byte_cost(blen, ulen_u16)
+            if pool.items[cu].in_chunk() {
+                evacuate_young_flat_chunk_str(mut pool, cur)
+            } else {
+                pool.items[cu].meta = pool.items[cu].meta & (~STR_META_YOUNG)
+            }
+            pool.young_str_bytes = pool.young_str_bytes.saturating_sub(cost)
+            pool.live_ephemeral_bytes += cost
+        }
+    }
+    for si in 0..promoted_slices.len() {
+        refresh_slice_str_hot(mut pool, promoted_slices[si])
+    }
+    if pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold {
+        pool.old_gc_pending = true
+        pool.gc_pending = true
+    }
+}
+
+/// 2-pass Minor GC sweeper for `young_sids`:
+/// - Pass 1 evacuates surviving flat `in_chunk` young strings out of `str_nursery_chunks` into old `str_chunks`
+///   and frees dead young `sid`s in O(|young_sids|).
+/// - Pass 2 refreshes `str_hot[slice_sid].bytes_ptr` for surviving `SlicedString`s whose parents moved.
+/// - Resets `str_nursery_chunks` in O(1), keeping at most 2 chunks and decoupling young churn from Major GC!
+@overflow(wrap)
+pub fn StringPool.sweep_minor_young(mut pool: StringPool) {
+    let young: Vec<u32> = std.mem.take(mut pool.young_sids)
+    let live_slices: Vec<u32> = []
+    let n_items: u64 = pool.items.len()
+    let flen: u64 = pool.flags.len()
+    // Pass 1: Evacuate surviving flat young strings to old `str_chunks`, promote surviving ropes/slices, free dead young strings.
+    for yi in 0..young.len() {
+        let sid: u32 = young[yi]
+        let su: u64 = sid.to_u64()
+        if su >= n_items || su >= flen {
+            continue
+        }
+        let fl: u8 = pool.flags[su]
+        if (fl & STR_FLAG_FREE) != 0 || !pool.items[su].is_young() {
+            if (fl & STR_FLAG_MINOR_MARKED) != 0 {
+                pool.flags[su] = fl & (~STR_FLAG_MINOR_MARKED)
+            }
+            continue
+        }
+        let is_marked: bool = (fl & STR_FLAG_MINOR_MARKED) != 0
+        pool.flags[su] = fl & (~STR_FLAG_MINOR_MARKED)
+        if is_marked {
+            let l: u32 = pool.items[su].left
+            if l == NO_STR {
+                let blen: u64 = pool.str_bytes_u64(su).len()
+                let ulen_u16: u64 = if pool.items[su].is_ascii() { 0 } else { pool.str_utf16_u64(su).len() }
+                if pool.items[su].in_chunk() {
+                    evacuate_young_flat_chunk_str(mut pool, sid)
+                } else {
+                    pool.items[su].meta = pool.items[su].meta & (~STR_META_YOUNG)
+                }
+                pool.live_ephemeral_bytes += ephemeral_byte_cost(blen, ulen_u16)
+            } else {
+                pool.items[su].meta = pool.items[su].meta & (~STR_META_YOUNG)
+                pool.live_ephemeral_bytes += 64
+                if (pool.items[su].right & STR_SLICE_BIT) != 0 {
+                    live_slices.push(sid)
+                }
+            }
+        } else {
+            // Dead young string: recycle sid & non-chunk heap buffers (skip chunk bytes — reset in O(1)!).
+            if pool.ephemeral_count > 0 {
+                pool.ephemeral_count -= 1
+            }
+            if pool.items[su].left != NO_STR {
+                if (pool.items[su].right & STR_SLICE_BIT) != 0 {
+                    if pool.live_slice_count > 0 { pool.live_slice_count -= 1 }
+                } else {
+                    if pool.live_rope_count > 0 { pool.live_rope_count -= 1 }
+                }
+            }
+            if !pool.items[su].in_chunk() {
+                let uid: u32 = pool.items[su].utf16_id()
+                if uid != STR_META_NO_AUX {
+                    let uu: u64 = uid.to_u64()
+                    if uu < pool.utf16_pool.len() {
+                        pool.utf16_pool[uu] = []
+                        pool.free_utf16_ids.push(uid)
+                    }
+                }
+                let bcap: u64 = pool.items[su].bytes.cap()
+                if bcap > 512 && bcap <= 262_144 && uid == STR_META_NO_AUX && pool.recycled_large_bytes.len() < 8 {
+                    pool.recycled_large_bytes.push(std.mem.replace(mut pool.items[su].bytes, []))
+                } else if bcap > 0 {
+                    pool.items[su].bytes = []
+                }
+            }
+            pool.items[su].utf16_len = 0
+            pool.items[su].hash = 0
+            pool.items[su].left = NO_STR
+            pool.items[su].right = NO_STR
+            pool.items[su].meta = STR_META_ASCII | STR_META_NO_AUX
+            pool.flags[su] = STR_FLAG_FREE
+            if su < pool.str_hot.len() {
+                pool.str_hot[su].bytes_ptr = 0
+                pool.str_hot[su].utf16_len = aorta.jit_ffi.STR_HOT_STALE_LEN
+                pool.str_hot[su].flags = 0
+            }
+            pool.free_ids.push(sid)
+        }
+    }
+    // Pass 2: Refresh `str_hot[slice_sid].bytes_ptr` for surviving SlicedStrings whose flat parent moved.
+    for si in 0..live_slices.len() {
+        refresh_slice_str_hot(mut pool, live_slices[si])
+    }
+    // O(1) reset of `str_nursery_chunks`, returning excess chunks (> 2) to `free_str_chunk_ids`.
+    reset_str_nursery_chunks(mut pool, STR_NURSERY_KEEP_CHUNKS)
+    young.clear()
+    pool.young_sids = move young
+    pool.young_str_bytes = 0
+    pool.young_gc_pending = false
+    pool.old_gc_pending = pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold
+    pool.gc_pending = pool.old_gc_pending
+}
+
+/// Sweeps unmarked ephemeral strings, evacuating any surviving `STR_META_YOUNG` strings out of
+/// `str_nursery_chunks`, recycling `utf16_pool` slots for dead non-ASCII strings, releasing
+/// completely empty non-active 256 KB `str_chunks`, and dropping dead `bytes` buffers.
 @overflow(wrap)
 pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
     let n_items: u64 = pool.items.len()
     let flen: u64 = pool.flags.len()
     let mlen: u64 = marks.len()
-    let n_chunks: u64 = pool.str_chunks.len()
-    let chunk_live: Vec<bool> = if n_chunks > 0 { Vec.filled<bool>(n_chunks, false) } else { [] }
+    let live_slices: Vec<u32> = []
     let live_bytes: u64 = 0
     let live_cnt: u64 = 0
     let live_ropes: u64 = 0
-    let live_slices: u64 = 0
+    let live_slices_cnt: u64 = 0
     for i in 0..n_items {
         let fl: u8 = if i < flen { pool.flags[i] } else { STR_FLAG_PINNED }
         if (fl & STR_FLAG_FREE) != 0 {
             continue
         }
+        if (fl & STR_FLAG_MINOR_MARKED) != 0 && i < flen {
+            pool.flags[i] = fl & (~STR_FLAG_MINOR_MARKED)
+        }
         let is_pinned: bool = (fl & STR_FLAG_PINNED) != 0
         let is_live: bool = is_pinned || (i < mlen && marks[i])
         if is_live {
-            if n_chunks > 0 {
-                if pool.items[i].in_chunk() {
-                    let ci: u64 = pool.items[i].chunk_idx().to_u64()
-                    if ci < n_chunks {
-                        chunk_live[ci] = true
+            if !is_pinned && pool.items[i].is_young() {
+                if pool.items[i].left == NO_STR {
+                    if pool.items[i].in_chunk() {
+                        evacuate_young_flat_chunk_str(mut pool, i.to_u32())
+                    } else {
+                        pool.items[i].meta = pool.items[i].meta & (~STR_META_YOUNG)
                     }
-                } else if pool.items[i].left != NO_STR && (pool.items[i].right & STR_SLICE_BIT) != 0 {
-                    let pu: u64 = pool.items[i].left.to_u64()
-                    if pu < n_items && pool.items[pu].in_chunk() {
-                        let ci: u64 = pool.items[pu].chunk_idx().to_u64()
-                        if ci < n_chunks {
-                            chunk_live[ci] = true
-                        }
+                } else {
+                    pool.items[i].meta = pool.items[i].meta & (~STR_META_YOUNG)
+                    if (pool.items[i].right & STR_SLICE_BIT) != 0 {
+                        live_slices.push(i.to_u32())
                     }
                 }
             }
@@ -2672,7 +2997,7 @@ pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
                 if pool.items[i].left != NO_STR {
                     live_bytes += 64
                     if (pool.items[i].right & STR_SLICE_BIT) != 0 {
-                        live_slices += 1
+                        live_slices_cnt += 1
                     } else {
                         live_ropes += 1
                     }
@@ -2712,8 +3037,46 @@ pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
             pool.free_ids.push(i.to_u32())
         }
     }
+    for si in 0..live_slices.len() {
+        refresh_slice_str_hot(mut pool, live_slices[si])
+    }
+    reset_str_nursery_chunks(mut pool, 1)
+    pool.young_sids.clear()
+    pool.young_str_bytes = 0
+    pool.young_gc_pending = false
+
+    // Compute live chunks AFTER evacuating young strings & resetting `str_nursery_chunks` so
+    // newly allocated old chunks are accounted for and kept nursery chunks are never double-freed.
+    let n_chunks: u64 = pool.str_chunks.len()
     let freed_chunks: u64 = 0
     if n_chunks > 0 {
+        let chunk_live: Vec<bool> = Vec.filled<bool>(n_chunks, false)
+        for ci in 0..pool.str_nursery_chunks.len() {
+            let ncid: u64 = pool.str_nursery_chunks[ci].to_u64()
+            if ncid < n_chunks {
+                chunk_live[ncid] = true
+            }
+        }
+        for i in 0..n_items {
+            let fl: u8 = if i < flen { pool.flags[i] } else { STR_FLAG_PINNED }
+            if (fl & STR_FLAG_FREE) != 0 {
+                continue
+            }
+            if pool.items[i].in_chunk() {
+                let ci: u64 = pool.items[i].chunk_idx().to_u64()
+                if ci < n_chunks {
+                    chunk_live[ci] = true
+                }
+            } else if pool.items[i].left != NO_STR && (pool.items[i].right & STR_SLICE_BIT) != 0 {
+                let pu: u64 = pool.items[i].left.to_u64()
+                if pu < n_items && pool.items[pu].in_chunk() {
+                    let ci: u64 = pool.items[pu].chunk_idx().to_u64()
+                    if ci < n_chunks {
+                        chunk_live[ci] = true
+                    }
+                }
+            }
+        }
         let bump_c: u64 = pool.str_bump_chunk.to_u64()
         let intern_c: u64 = pool.intern_bump_chunk.to_u64()
         for ci in 0..n_chunks {
@@ -2737,7 +3100,7 @@ pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
     pool.live_ephemeral_bytes = live_bytes
     pool.ephemeral_count = live_cnt
     pool.live_rope_count = live_ropes
-    pool.live_slice_count = live_slices
+    pool.live_slice_count = live_slices_cnt
     pool.ephemeral_gc_count += 1
     // Keep small/short-lived scripts lean (1.5 MB), ramping to 8 MB -> 16 MB on sustained string churn!
     let base_thresh: u64 = if pool.ephemeral_gc_count >= 16 {
@@ -2760,7 +3123,8 @@ pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
     } else {
         base_thresh
     }
-    pool.gc_pending = pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold
+    pool.old_gc_pending = pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold
+    pool.gc_pending = pool.old_gc_pending
 }
 
 /// Returns the UTF-16 code unit at index `idx`, or `.None` if out of range.
