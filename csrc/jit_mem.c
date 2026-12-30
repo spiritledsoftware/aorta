@@ -2637,7 +2637,7 @@ static AORTA_NOINLINE uint64_t aorta_jit_call_native_fast_cold(
         oh->array_len = 0U;
         oh->func_idx = AORTA_NO_OBJ;
         oh->slots_len = 0U;
-        oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 5);
+        oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 6);
         oh->elems_ptr = 0ULL;
         oh->elems_len = 0U;
         oh->elems_cap = 0U;
@@ -2660,7 +2660,7 @@ static AORTA_NOINLINE uint64_t aorta_jit_call_native_fast_cold(
         if (!aorta_jit_iter_step_c(ctx, (uint32_t)this_val, &val, &done)) return AORTA_VAL_HOLE;
         uint32_t roid = ((const uint32_t *)(uintptr_t)ctx->nursery_free_ptr)[--ctx->nursery_free_len];
         ((uint32_t *)(uintptr_t)ctx->nursery_log_ptr)[ctx->nursery_log_len++] = roid;
-        uint64_t *islots = (uint64_t *)(uintptr_t)(ctx->nursery_inline_ptr + ((uint64_t)roid << 5));
+        uint64_t *islots = (uint64_t *)(uintptr_t)(ctx->nursery_inline_ptr + ((uint64_t)roid << 6));
         islots[0] = val;
         islots[1] = done ? AORTA_VAL_TRUE : AORTA_VAL_FALSE;
         AortaObjHotC *roh = &((AortaObjHotC *)(uintptr_t)ctx->obj_hot_ptr)[roid];
@@ -3406,7 +3406,7 @@ static uint64_t aorta_jit_alloc_fast(
         uint32_t oid = ((const uint32_t *)(uintptr_t)ctx->nursery_free_ptr)[--ctx->nursery_free_len];
         ((uint32_t *)(uintptr_t)ctx->nursery_log_ptr)[ctx->nursery_log_len++] = oid;
         if (cnt <= 4U) {
-            uint64_t *dst = (uint64_t *)(uintptr_t)(ctx->nursery_inline_ptr + ((uint64_t)oid << 5));
+            uint64_t *dst = (uint64_t *)(uintptr_t)(ctx->nursery_inline_ptr + ((uint64_t)oid << 6));
             for (uint32_t i = 0; i < cnt; i++) dst[i] = src_regs[i];
             sptr = (uint64_t)(uintptr_t)dst;
         }
@@ -3457,7 +3457,7 @@ static uint64_t aorta_jit_alloc_fast(
         oh->array_len = cnt;
         oh->func_idx = AORTA_NO_OBJ;
         oh->slots_len = 0U;
-        oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 5);
+        oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 6);
         oh->elems_ptr = (uint64_t)(uintptr_t)edst;
         oh->elems_len = cnt;
         oh->elems_cap = cap;
@@ -3483,7 +3483,7 @@ static uint64_t aorta_jit_alloc_fast(
             oh->array_len = 0U;
             oh->func_idx = cfidx;
             oh->slots_len = 0U;
-            oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 5);
+            oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 6);
             oh->elems_ptr = 0ULL;
             oh->elems_len = 0U;
             oh->elems_cap = 0U;
@@ -3535,7 +3535,7 @@ static uint64_t aorta_jit_alloc_fast(
         oh->array_len = 0U;
         oh->func_idx = cfidx;
         oh->slots_len = 0U;
-        oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 5);
+        oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 6);
         oh->elems_ptr = (uint64_t)(uintptr_t)udst;
         oh->elems_len = ucnt;
         oh->elems_cap = ucnt;
@@ -3555,7 +3555,7 @@ static uint64_t aorta_jit_alloc_fast(
     oh->array_len = 0U;
     oh->func_idx = AORTA_NO_OBJ;
     oh->slots_len = 0U;
-    oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 5);
+    oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 6);
     oh->elems_ptr = 0ULL;
     oh->elems_len = 0U;
     oh->elems_cap = 0U;
@@ -3616,7 +3616,7 @@ static uint64_t aorta_jit_new_alloc(
     oh->array_len = 0U;
     oh->func_idx = AORTA_NO_OBJ;
     oh->slots_len = 0U;
-    oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 5);
+    oh->slots_ptr = ctx->nursery_inline_ptr + ((uint64_t)oid << 6);
     oh->elems_ptr = 0ULL;
     oh->elems_len = 0U;
     oh->elems_cap = 0U;
@@ -3680,7 +3680,7 @@ static uint64_t aorta_jit_alloc_args(
     }
     uint32_t oid = ((const uint32_t *)(uintptr_t)ctx->nursery_free_ptr)[--ctx->nursery_free_len];
     ((uint32_t *)(uintptr_t)ctx->nursery_log_ptr)[ctx->nursery_log_len++] = oid;
-    uint64_t *islots = (uint64_t *)(uintptr_t)(ctx->nursery_inline_ptr + ((uint64_t)oid << 5));
+    uint64_t *islots = (uint64_t *)(uintptr_t)(ctx->nursery_inline_ptr + ((uint64_t)oid << 6));
     islots[0] = AORTA_TAG_INT32 | (uint64_t)argc;
     islots[1] = ctx->args_iter_val;
     uint32_t slen = 2U;
