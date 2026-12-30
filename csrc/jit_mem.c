@@ -1742,10 +1742,10 @@ static uint64_t aorta_jit_mega_set_trans(
     if (shape == AORTA_NO_SHAPE) return 0;
     // Fast dense Array.prototype.length shrink (`arr.length = n` where `0 <= n <= arr.length`):
     // Requires clean `shape_id == 0` (guarantees writable `length` & no non-configurable index props),
-    // `ALIVE | EXTENSIBLE | CELL_KIND_ARRAY`, and non-negative `TAG_INT32` `n <= cell->aux`.
+    // `ALIVE | EXTENSIBLE | CELL_KIND_ARRAY` & NOT `PROTO_WATCHED`, and non-negative `TAG_INT32` `n <= cell->aux`.
     if (!trans_only && key_id == 1U && shape == 0U) {
         uint32_t afl = cell->flags;
-        if ((afl & (AORTA_CELL_FLAG_ALIVE | AORTA_CELL_FLAG_EXTENSIBLE | AORTA_CELL_KIND_MASK))
+        if ((afl & (AORTA_CELL_FLAG_ALIVE | AORTA_CELL_FLAG_EXTENSIBLE | AORTA_CELL_FLAG_PROTO_WATCHED | AORTA_CELL_KIND_MASK))
                 == (AORTA_CELL_FLAG_ALIVE | AORTA_CELL_FLAG_EXTENSIBLE | AORTA_CELL_KIND_ARRAY)
             && ((int64_t)val >> 48) == -7) {
             int32_t ni = (int32_t)(uint32_t)val;
