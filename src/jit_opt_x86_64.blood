@@ -1279,10 +1279,25 @@ pub fn jit_x86_64_compile_opt(
     is_win64: bool,
     tpl_base: u32,
 ) -> Option<CompiledOptFn> needs { aorta.jit_ffi.JitMem } {
-    let _ = tpl_base
     let .Some(g) = opt_build_ir(funcs, func, snapshot) else {
         return .None
     }
+    jit_x86_64_compile_opt_graph(mut pool, move g, baseline_entry_addr, baseline_pc_offsets, is_win64, snapshot.deopt_attempt, tpl_base, 0, 0)
+}
+
+@overflow(wrap)
+pub fn jit_x86_64_compile_opt_graph(
+    mut pool: aorta.arm64.JitPool,
+    move g: OptGraph,
+    baseline_entry_addr: u64,
+    baseline_pc_offsets: [u32],
+    is_win64: bool,
+    deopt_attempt: u8,
+    tpl_base: u32,
+    slice_hdr_pc: u32,
+    slice_be_pc: u32,
+) -> Option<CompiledOptFn> needs { aorta.jit_ffi.JitMem } {
+    let _ = tpl_base
     let abi: aorta.x86_64.Abi = aorta.x86_64.Abi.from_win64(is_win64)
 
     // 4 caller-saved GP regs (R8, R9, RDI, RSI) + 2 callee-saved GP regs (RBP, R15, saved/restored around JS calls!).
@@ -1305,8 +1320,6 @@ pub fn jit_x86_64_compile_opt(
     let ra: OptRegAllocResult = opt_allocate_registers(g, gp_pool.view_of(), callee_gp_pool.view_of(), fp_pool.view_of())
     let (deopt_descs, deopt_vlq, sunk_descs, sunk_field_locs, sunk_scratch_slots) = opt_encode_deopt_tables(mut g, ra)
     if sunk_scratch_slots == 0xFFFF { return .None }
-    let sunk_scratch: Vec<u64> = if sunk_scratch_slots > 0 { Vec.filled<u64>(sunk_scratch_slots, 0) } else { [] }
-    let sunk_scratch_addr: u64 = if sunk_scratch.len() > 0 { aorta.jit_ffi.JitMem.u64_slice_ptr(sunk_scratch.view_of()) } else { 0 }
 
     let callee_save_regs: Vec<u32> = []
     for ci in 0..callee_gp_pool.len() {
@@ -1364,6 +1377,7 @@ pub fn jit_x86_64_compile_opt(
     let slow_ret_undef_lbl: aorta.x86_64.Label = asm.new_label()
     let slow_jmp_bl_lbl: aorta.x86_64.Label = asm.new_label()
     let deopt_tail_lbl: aorta.x86_64.Label = asm.new_label()
+    let osr_exit_tail_lbl: aorta.x86_64.Label = asm.new_label()
     let switch_fixups: Vec<X64OptSwitchFixup> = []
     let be_poll_stubs: Vec<X64OptBePollStub> = []
     let ool_stubs: Vec<X64OptOolStub> = []
@@ -1378,11 +1392,12 @@ pub fn jit_x86_64_compile_opt(
     // --- Emit RPO Basic Blocks ---
     for ri in 0..g.rpo_order.len() {
         let blk: u16 = g.rpo_order[ri]
+        if g.blocks[blk.to_u64()].is_osr_entry { continue }
         asm.bind(blk_lbls[blk.to_u64()])
         let b: OptBlock = g.blocks[blk.to_u64()]
         let off: u64 = b.ops_off.to_u64()
         let len: u64 = b.ops_len.to_u64()
-        let next_rpo_blk: u16 = if ri + 1 < g.rpo_order.len() { g.rpo_order[ri + 1] } else { NO_OPT_BLOCK }
+        let next_rpo_blk: u16 = if ri + 1 < g.rpo_order.len() && !g.blocks[g.rpo_order[ri + 1].to_u64()].is_osr_entry { g.rpo_order[ri + 1] } else { NO_OPT_BLOCK }
         let skip_fused_br: bool = false
 
         for oi in 0..len {
@@ -1404,6 +1419,40 @@ pub fn jit_x86_64_compile_opt(
             } else if oc == OPT_STORE_VREG {
                 ox_load_boxed(mut asm, g, ra, OX_A, op.op1, spill_base)
                 asm.mov_mem_r64(XBL_REGS, (op.op0.to_u32() * 8).to_i32(), OX_A)
+            } else if oc == OPT_MAT_OBJ {
+                // Cold-branch `aorta_jit_new_obj_mat(ctx, shape_id, field_count, vals)` materialization!
+                let mm: OptMatMeta = g.mat_metas[op.aux.to_u64()]
+                let did: u64 = mm.deopt_id.to_u64()
+                deopt_used[did] = true
+                asm.mov_r64_mem(OX_T0, XBL_CTX, CTX_OFF_SUNK_SCRATCH_PTR.to_i32())
+                asm.test_r64_r64(OX_T0, OX_T0)
+                asm.jcc(.E, deopt_lbls[did])
+                for mfi in 0..mm.field_count.to_u64() {
+                    let fssa: u16 = g.mat_field_ssas[mm.fields_off.to_u64() + mfi]
+                    ox_load_boxed(mut asm, g, ra, OX_A, fssa, spill_base)
+                    asm.mov_r64_mem(OX_T0, XBL_CTX, CTX_OFF_SUNK_SCRATCH_PTR.to_i32())
+                    asm.mov_mem_r64(OX_T0, (mfi * 8).to_i32(), OX_A)
+                }
+                let (m_gps, m_fps) = ox_collect_ool_live_regs(ra, id, is_win64)
+                let save_b: u32 = ox_ool_save_regs(mut asm, is_win64, m_gps.view_of(), m_fps.view_of())
+                if is_win64 {
+                    asm.mov_r64_r64(aorta.x86_64.RCX, XBL_CTX)
+                    asm.mov_r32_imm32(aorta.x86_64.RDX, mm.shape_id)
+                    asm.mov_r32_imm32(aorta.x86_64.R8, mm.field_count.to_u32())
+                    asm.mov_r64_mem(aorta.x86_64.R9, XBL_CTX, CTX_OFF_SUNK_SCRATCH_PTR.to_i32())
+                } else {
+                    asm.mov_r64_r64(aorta.x86_64.RDI, XBL_CTX)
+                    asm.mov_r32_imm32(aorta.x86_64.RSI, mm.shape_id)
+                    asm.mov_r32_imm32(aorta.x86_64.RDX, mm.field_count.to_u32())
+                    asm.mov_r64_mem(aorta.x86_64.RCX, XBL_CTX, CTX_OFF_SUNK_SCRATCH_PTR.to_i32())
+                }
+                asm.mov_r64_imm64(OX_A, aorta.jit_ffi.jit_new_obj_mat_addr())
+                asm.call_reg(OX_A)
+                ox_ool_restore_regs(mut asm, is_win64, m_gps.view_of(), m_fps.view_of(), save_b)
+                asm.mov_r64_imm64(OX_D, aorta.VAL_HOLE)
+                asm.cmp_r64_r64(OX_A, OX_D)
+                asm.jcc(.E, deopt_lbls[did])
+                ox_store_gp(mut asm, ra, id, OX_A, spill_base)
             } else if oc == OPT_CONST_I32 {
                 if ra.locs[id.to_u64()].kind != LOC_NONE {
                     let dst: u32 = ox_dest_gp(ra, id)
@@ -4157,6 +4206,129 @@ pub fn jit_x86_64_compile_opt(
     asm.add_r64_imm32(aorta.x86_64.RSP, local_bytes.to_i32())
     asm.ret()
 
+    // --- Pillar 3b: Cold Post-Epilogue Tier-2 OSR Entry Stubs (0 L1i bytes on normal pc==0 entry!) ---
+    let osr_entry_offs: Vec<u64> = Vec.with_capacity<u64>(g.osr_plans.len())
+    for opi in 0..g.osr_plans.len() {
+        let plan: OptOsrPlan = g.osr_plans[opi]
+        let ob: OptBlock = g.blocks[plan.osr_blk.to_u64()]
+        let osr_off_bytes: u64 = asm.code.len()
+        osr_entry_offs.push(osr_off_bytes)
+        asm.bind(blk_lbls[plan.osr_blk.to_u64()])
+        // Execute identical Tier-2 prologue (16 B alignment + Win64/SysV cap)
+        if local_bytes > 4096 {
+            asm.sub_rsp_probed(abi, local_bytes)
+        } else {
+            asm.sub_r64_imm32(aorta.x86_64.RSP, local_bytes.to_i32())
+        }
+        let o_off: u64 = ob.ops_off.to_u64()
+        let o_len: u64 = ob.ops_len.to_u64()
+        for oi in 0..o_len {
+            let oid: u16 = g.block_ops[o_off + oi]
+            let oop: OptOp = g.ops[oid.to_u64()]
+            if (oop.flags & OPT_FLAG_DEAD) != 0 { continue }
+            let ooc: u8 = oop.opcode
+            if ooc == OPT_PARAM {
+                let dst: u32 = ox_dest_gp(ra, oid)
+                asm.mov_r64_mem(dst, XBL_REGS, (oop.op0.to_u32() * 8).to_i32())
+                ox_store_gp(mut asm, ra, oid, dst, spill_base)
+            } else if ooc == OPT_THIS {
+                let dst: u32 = ox_dest_gp(ra, oid)
+                asm.mov_r64_mem(dst, XBL_CTX, CTX_OFF_THIS_VAL.to_i32())
+                ox_store_gp(mut asm, ra, oid, dst, spill_base)
+            } else if ooc == OPT_CONST_I32 {
+                if ra.locs[oid.to_u64()].kind != LOC_NONE {
+                    let dst: u32 = ox_dest_gp(ra, oid)
+                    asm.mov_r32_i32(dst, oop.aux.to_i32())
+                    ox_store_gp(mut asm, ra, oid, dst, spill_base)
+                }
+            } else if ooc == OPT_CONST_F64 {
+                if ra.locs[oid.to_u64()].kind != LOC_NONE {
+                    let bits: u64 = std.f64.to_bits(g.f64_pool[oop.aux.to_u64()])
+                    asm.mov_r64_imm64(OX_A, bits)
+                    asm.movq_xmm_r64(OX_F0, OX_A)
+                    ox_store_fp(mut asm, ra, oid, OX_F0, spill_base)
+                }
+            } else if ooc == OPT_CONST_VAL {
+                if ra.locs[oid.to_u64()].kind != LOC_NONE {
+                    let dst: u32 = ox_dest_gp(ra, oid)
+                    asm.mov_r64_imm64(dst, g.val_pool[oop.aux.to_u64()])
+                    ox_store_gp(mut asm, ra, oid, dst, spill_base)
+                }
+            } else if ooc == OPT_CHECK_I32 {
+                let did: u64 = oop.aux.to_u64()
+                deopt_used[did] = true
+                let src: u32 = ox_src_gp(mut asm, g, ra, OX_A, oop.op0, spill_base)
+                asm.mov_r64_r64(OX_D, src)
+                asm.shr_r64_imm(OX_D, 48)
+                asm.cmp_r32_imm32(OX_D, 0xFFF9)
+                asm.jcc(.Ne, deopt_lbls[did])
+                let dst: u32 = ox_dest_gp(ra, oid)
+                asm.movsxd_r64_r32(dst, src)
+                ox_store_gp(mut asm, ra, oid, dst, spill_base)
+            } else if ooc == OPT_CHECK_NUMBER_TO_F64 {
+                let did: u64 = oop.aux.to_u64()
+                deopt_used[did] = true
+                let src: u32 = ox_src_gp(mut asm, g, ra, OX_A, oop.op0, spill_base)
+                let df: u32 = OX_F0
+                let is_i32_lbl: aorta.x86_64.Label = asm.new_label()
+                let done_lbl: aorta.x86_64.Label = asm.new_label()
+                asm.mov_r64_r64(OX_D, src)
+                asm.shr_r64_imm(OX_D, 48)
+                asm.cmp_r32_imm32(OX_D, 0xFFF9)
+                asm.jcc(.E, is_i32_lbl)
+                asm.cmp_r32_imm32(OX_D, 0xFFF8)
+                asm.jcc(.A, deopt_lbls[did])
+                asm.movq_xmm_r64(df, src)
+                asm.jmp(done_lbl)
+                asm.bind(is_i32_lbl)
+                asm.cvtsi2sd_r32(df, src)
+                asm.bind(done_lbl)
+                ox_store_fp(mut asm, ra, oid, df, spill_base)
+            } else if ooc == OPT_CHECK_OBJ {
+                let did: u64 = oop.aux.to_u64()
+                deopt_used[did] = true
+                let src: u32 = ox_src_gp(mut asm, g, ra, OX_A, oop.op0, spill_base)
+                asm.mov_r64_r64(OX_D, src)
+                asm.shr_r64_imm(OX_D, 48)
+                asm.cmp_r32_imm32(OX_D, 0xFFFC)
+                asm.jcc(.Ne, deopt_lbls[did])
+                let dst: u32 = ox_dest_gp(ra, oid)
+                if dst != src { asm.mov_r64_r64(dst, src) }
+                ox_store_gp(mut asm, ra, oid, dst, spill_base)
+            } else if ooc == OPT_CHECK_STR {
+                let did: u64 = oop.aux.to_u64()
+                deopt_used[did] = true
+                let src: u32 = ox_src_gp(mut asm, g, ra, OX_A, oop.op0, spill_base)
+                asm.mov_r64_r64(OX_D, src)
+                asm.shr_r64_imm(OX_D, 48)
+                asm.cmp_r32_imm32(OX_D, 0xFFFB)
+                asm.jcc(.Ne, deopt_lbls[did])
+                let dst: u32 = ox_dest_gp(ra, oid)
+                if dst != src { asm.mov_r64_r64(dst, src) }
+                ox_store_gp(mut asm, ra, oid, dst, spill_base)
+            } else if ooc == OPT_BOX_I32 || ooc == OPT_BOX_F64 || ooc == OPT_BOX_BOOL {
+                let dst: u32 = ox_dest_gp(ra, oid)
+                ox_load_boxed(mut asm, g, ra, dst, oop.op0, spill_base)
+                ox_store_gp(mut asm, ra, oid, dst, spill_base)
+            } else if ooc == OPT_CHECK_BOUNDS {
+                let did: u64 = oop.aux.to_u64()
+                deopt_used[did] = true
+                let ri_b: u32 = ox_src_gp(mut asm, g, ra, OX_A, oop.op0, spill_base)
+                let rl_b: u32 = ox_src_gp(mut asm, g, ra, OX_D, oop.op1, spill_base)
+                asm.cmp_r32_r32(ri_b, rl_b)
+                asm.jcc(.Ae, deopt_lbls[did])
+            } else if ooc == OPT_I32_TO_F64 {
+                let src: u32 = ox_src_gp(mut asm, g, ra, OX_A, oop.op0, spill_base)
+                asm.cvtsi2sd_r32(OX_F0, src)
+                ox_store_fp(mut asm, ra, oid, OX_F0, spill_base)
+            } else if ooc == OPT_JMP {
+                let tgt: u16 = oop.op0
+                ox_emit_phi_moves(mut asm, g, ra, plan.osr_blk, tgt, spill_base, phi_tmp_off)
+                asm.jmp(blk_lbls[tgt.to_u64()])
+            }
+        }
+    }
+
     // --- Shared Cold Slow-Op Exits (emitted ONCE per function!) ---
     asm.bind(slow_unwind_lbl)
     asm.mov_r32_imm32(OX_A, aorta.jit_ffi.BASELINE_STATUS_SLOW_UNWIND)
@@ -4213,11 +4385,11 @@ pub fn jit_x86_64_compile_opt(
         if is_win64 {
             asm.mov_r64_r64(aorta.x86_64.RCX, XBL_CTX)
             asm.mov_r32_imm32(aorta.x86_64.RDX, bs.be_pc)
-            asm.mov_r32_imm32(aorta.x86_64.R8, SLOW_OP_TAG_BACKEDGE)
+            asm.mov_r32_imm32(aorta.x86_64.R8, SLOW_OP_TAG_OPT_BACKEDGE)
         } else {
             asm.mov_r64_r64(aorta.x86_64.RDI, XBL_CTX)
             asm.mov_r32_imm32(aorta.x86_64.RSI, bs.be_pc)
-            asm.mov_r32_imm32(aorta.x86_64.RDX, SLOW_OP_TAG_BACKEDGE)
+            asm.mov_r32_imm32(aorta.x86_64.RDX, SLOW_OP_TAG_OPT_BACKEDGE)
         }
         asm.call_reg(OX_A)
         asm.cmp_r32_imm32(OX_A, aorta.jit_ffi.SLOW_OP_RET_UNWIND.to_i32())
@@ -4292,62 +4464,66 @@ pub fn jit_x86_64_compile_opt(
             }
             asm.mov_mem_r64(XBL_REGS, (e.vreg.to_u32() * 8).to_i32(), OX_A)
         }
-        // Materialize sunk-allocation field values into `sunk_scratch` for `vm_tier2_deopt_handler`!
-        if sunk_scratch_addr != 0 {
-            let has_sunk: bool = false
+        // Materialize sunk-allocation field values into shared `ctx.sunk_scratch_ptr (+1040)` for `vm_tier2_deopt_handler`!
+        let has_sunk: bool = false
+        for si in 0..sunk_descs.len() {
+            if sunk_descs[si].deopt_idx == di.to_u16() { has_sunk = true; break }
+        }
+        if has_sunk {
+            let skip_sunk: aorta.x86_64.Label = asm.new_label()
+            asm.mov_r64_mem(OX_T0, XBL_CTX, CTX_OFF_SUNK_SCRATCH_PTR.to_i32())
+            asm.test_r64_r64(OX_T0, OX_T0)
+            asm.jcc(.E, skip_sunk)
+            asm.mov_r32_imm32(OX_A, di.to_u32() + 1)
+            asm.mov_mem_r64(OX_T0, 0, OX_A)
             for si in 0..sunk_descs.len() {
-                if sunk_descs[si].deopt_idx == di.to_u16() { has_sunk = true; break }
-            }
-            if has_sunk {
-                asm.mov_r64_imm64(OX_T0, sunk_scratch_addr)
-                asm.mov_r32_imm32(OX_A, di.to_u32() + 1)
-                asm.mov_mem_r64(OX_T0, 0, OX_A)
-                for si in 0..sunk_descs.len() {
-                    let sd: OptSunkAllocDesc = sunk_descs[si]
-                    if sd.deopt_idx != di.to_u16() { continue }
-                    for fi in 0..sd.field_count.to_u64() {
-                        let fl: OptSunkFieldLoc = sunk_field_locs[sd.fields_off.to_u64() + fi]
-                        if fl.loc_kind == DEOPT_LOC_GP_I32 {
-                            asm.mov_r32_r32(OX_A, fl.loc_idx)
-                            asm.mov_r64_imm64(OX_D, aorta.TAG_INT32)
-                            asm.or_r64_r64(OX_A, OX_D)
-                        } else if fl.loc_kind == DEOPT_LOC_GP_BOOL {
-                            asm.mov_r64_r64(OX_A, fl.loc_idx)
-                            asm.mov_r64_imm64(OX_D, aorta.VAL_FALSE)
-                            asm.or_r64_r64(OX_A, OX_D)
-                        } else if fl.loc_kind == DEOPT_LOC_GP_VAL {
-                            asm.mov_r64_r64(OX_A, fl.loc_idx)
-                        } else if fl.loc_kind == DEOPT_LOC_FP_F64 {
-                            ox_box_f64(mut asm, OX_A, fl.loc_idx)
-                        } else if fl.loc_kind == DEOPT_LOC_SPILL_I32 {
-                            asm.mov_r32_mem(OX_A, aorta.x86_64.RSP, (spill_base + fl.loc_idx * 8).to_i32())
-                            asm.mov_r64_imm64(OX_D, aorta.TAG_INT32)
-                            asm.or_r64_r64(OX_A, OX_D)
-                        } else if fl.loc_kind == DEOPT_LOC_SPILL_BOOL {
-                            asm.mov_r64_mem(OX_A, aorta.x86_64.RSP, (spill_base + fl.loc_idx * 8).to_i32())
-                            asm.mov_r64_imm64(OX_D, aorta.VAL_FALSE)
-                            asm.or_r64_r64(OX_A, OX_D)
-                        } else if fl.loc_kind == DEOPT_LOC_SPILL_F64 {
-                            asm.movsd_xmm_mem(OX_F0, aorta.x86_64.RSP, (spill_base + fl.loc_idx * 8).to_i32())
-                            ox_box_f64(mut asm, OX_A, OX_F0)
-                        } else if fl.loc_kind == DEOPT_LOC_SPILL_VAL {
-                            asm.mov_r64_mem(OX_A, aorta.x86_64.RSP, (spill_base + fl.loc_idx * 8).to_i32())
-                        } else if fl.loc_kind == DEOPT_LOC_CONST_I32 {
-                            asm.mov_r64_imm64(OX_A, aorta.TAG_INT32 | fl.loc_idx.to_u64())
-                        } else if fl.loc_kind == DEOPT_LOC_CONST_F64 {
-                            let fv: f64 = g.f64_pool[fl.loc_idx.to_u64()]
-                            let bits: u64 = if fv.is_nan() { aorta.CANONICAL_NAN_BITS } else { std.f64.to_bits(fv) }
-                            asm.mov_r64_imm64(OX_A, bits)
-                        } else if fl.loc_kind == DEOPT_LOC_CONST_VAL {
-                            asm.mov_r64_imm64(OX_A, g.val_pool[fl.loc_idx.to_u64()])
-                        } else {
-                            continue
-                        }
-                        let soff: i32 = ((sd.scratch_off.to_u32() + fi.to_u32()) * 8).to_i32()
-                        asm.mov_mem_r64(OX_T0, soff, OX_A)
+                let sd: OptSunkAllocDesc = sunk_descs[si]
+                if sd.deopt_idx != di.to_u16() { continue }
+                for fi in 0..sd.field_count.to_u64() {
+                    let fl: OptSunkFieldLoc = sunk_field_locs[sd.fields_off.to_u64() + fi]
+                    if fl.loc_kind == DEOPT_LOC_SUNK_REF {
+                        asm.mov_r64_imm64(OX_A, SUNK_REF_SENTINEL_TAG | fl.loc_idx.to_u64())
+                    } else if fl.loc_kind == DEOPT_LOC_GP_I32 {
+                        asm.mov_r32_r32(OX_A, fl.loc_idx)
+                        asm.mov_r64_imm64(OX_D, aorta.TAG_INT32)
+                        asm.or_r64_r64(OX_A, OX_D)
+                    } else if fl.loc_kind == DEOPT_LOC_GP_BOOL {
+                        asm.mov_r64_r64(OX_A, fl.loc_idx)
+                        asm.mov_r64_imm64(OX_D, aorta.VAL_FALSE)
+                        asm.or_r64_r64(OX_A, OX_D)
+                    } else if fl.loc_kind == DEOPT_LOC_GP_VAL {
+                        asm.mov_r64_r64(OX_A, fl.loc_idx)
+                    } else if fl.loc_kind == DEOPT_LOC_FP_F64 {
+                        ox_box_f64(mut asm, OX_A, fl.loc_idx)
+                    } else if fl.loc_kind == DEOPT_LOC_SPILL_I32 {
+                        asm.mov_r32_mem(OX_A, aorta.x86_64.RSP, (spill_base + fl.loc_idx * 8).to_i32())
+                        asm.mov_r64_imm64(OX_D, aorta.TAG_INT32)
+                        asm.or_r64_r64(OX_A, OX_D)
+                    } else if fl.loc_kind == DEOPT_LOC_SPILL_BOOL {
+                        asm.mov_r64_mem(OX_A, aorta.x86_64.RSP, (spill_base + fl.loc_idx * 8).to_i32())
+                        asm.mov_r64_imm64(OX_D, aorta.VAL_FALSE)
+                        asm.or_r64_r64(OX_A, OX_D)
+                    } else if fl.loc_kind == DEOPT_LOC_SPILL_F64 {
+                        asm.movsd_xmm_mem(OX_F0, aorta.x86_64.RSP, (spill_base + fl.loc_idx * 8).to_i32())
+                        ox_box_f64(mut asm, OX_A, OX_F0)
+                    } else if fl.loc_kind == DEOPT_LOC_SPILL_VAL {
+                        asm.mov_r64_mem(OX_A, aorta.x86_64.RSP, (spill_base + fl.loc_idx * 8).to_i32())
+                    } else if fl.loc_kind == DEOPT_LOC_CONST_I32 {
+                        asm.mov_r64_imm64(OX_A, aorta.TAG_INT32 | fl.loc_idx.to_u64())
+                    } else if fl.loc_kind == DEOPT_LOC_CONST_F64 {
+                        let fv: f64 = g.f64_pool[fl.loc_idx.to_u64()]
+                        let bits: u64 = if fv.is_nan() { aorta.CANONICAL_NAN_BITS } else { std.f64.to_bits(fv) }
+                        asm.mov_r64_imm64(OX_A, bits)
+                    } else if fl.loc_kind == DEOPT_LOC_CONST_VAL {
+                        asm.mov_r64_imm64(OX_A, g.val_pool[fl.loc_idx.to_u64()])
+                    } else {
+                        continue
                     }
+                    let soff: i32 = ((sd.scratch_off.to_u32() + fi.to_u32()) * 8).to_i32()
+                    asm.mov_mem_r64(OX_T0, soff, OX_A)
                 }
             }
+            asm.bind(skip_sunk)
         }
         let ypc: u32 = desc.yield_pc.to_u32()
         let roff: u32 = if ypc.to_u64() < baseline_pc_offsets.len() { baseline_pc_offsets[ypc.to_u64()] } else { 0 }
@@ -4355,7 +4531,11 @@ pub fn jit_x86_64_compile_opt(
         asm.mov_mem_r32(XBL_CTX, CTX_OFF_YIELD_PC.to_i32(), OX_D)
         asm.mov_r32_imm32(OX_C, roff)
         asm.mov_mem_r32(XBL_CTX, CTX_OFF_RESUME_OFF.to_i32(), OX_C)
-        asm.jmp(deopt_tail_lbl)
+        if desc.reason == DEOPT_REASON_OSR_EXIT && !has_sunk {
+            asm.jmp(osr_exit_tail_lbl)
+        } else {
+            asm.jmp(deopt_tail_lbl)
+        }
     }
 
     // --- Shared Cold Deopt Tail: notify VM (`SLOW_OP_TAG_DEOPT`) & tail-jump straight to Baseline! ---
@@ -4386,6 +4566,7 @@ pub fn jit_x86_64_compile_opt(
     asm.mov_r64_mem(XBL_OBJS, XBL_CTX, CTX_OFF_CELLS_PTR.to_i32())
     asm.mov_r64_mem(XBL_PICS, XBL_CTX, CTX_OFF_PICS_PTR.to_i32())
     asm.bind(skip_cb)
+    asm.bind(osr_exit_tail_lbl)
     asm.add_r64_imm32(aorta.x86_64.RSP, local_bytes.to_i32())
     asm.mov_r64_imm64(OX_A, baseline_entry_addr)
     asm.jmp_reg(OX_A)
@@ -4421,6 +4602,25 @@ pub fn jit_x86_64_compile_opt(
     let fast_entry_addr: u64 = pool.alloc_fn(bytes.view_of()) catch {
         aorta.arm64.AsmErr { .. } => return .None
     }
+    let osr_entries: Vec<OptOsrEntry> = []
+    if g.is_osr_slice {
+        osr_entries.push(OptOsrEntry {
+            header_pc: slice_hdr_pc
+            backedge_pc: slice_be_pc
+            entry_addr: fast_entry_addr
+            deopt_attempt
+        })
+    } else {
+        for opi in 0..g.osr_plans.len() {
+            let plan: OptOsrPlan = g.osr_plans[opi]
+            osr_entries.push(OptOsrEntry {
+                header_pc: plan.header_pc
+                backedge_pc: plan.backedge_pc
+                entry_addr: fast_entry_addr + osr_entry_offs[opi]
+                deopt_attempt
+            })
+        }
+    }
 
     .Some(CompiledOptFn {
         fast_entry_addr
@@ -4437,6 +4637,6 @@ pub fn jit_x86_64_compile_opt(
         deopt_vlq: move deopt_vlq
         deopt_descs: move deopt_descs
         sunk_descs: move sunk_descs
-        sunk_scratch: move sunk_scratch
+        osr_entries: move osr_entries
     })
 }
