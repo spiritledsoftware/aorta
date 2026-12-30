@@ -785,7 +785,7 @@ typedef struct {
     uint64_t saved_esm_ptr;    // +56
 } AortaJitNativeFrameC;
 
-// Full view of JitBaselineCtx matching exact byte offsets in `src/jit_ffi.blood` (928 bytes).
+// Full view of JitBaselineCtx matching exact byte offsets in `src/jit_ffi.blood` (984 bytes).
 typedef struct {
     uint64_t regs_ptr;           // +0
     uint64_t all_regs_ptr;       // +8
@@ -938,7 +938,7 @@ typedef struct {
     uint32_t promise_ctor_oid;       // +860
     uint32_t promise_proto_shape;    // +864
     uint32_t promise_ctor_slot;      // +868
-    // Round 6 PR C: Side-hot table pointers & lengths (+872..+928)
+    // Round 6 PR C: Side-hot table pointers & lengths (+872..+924)
     uint64_t map_hot_ptr;            // +872
     uint64_t set_hot_ptr;            // +880
     uint64_t regexp_hot_ptr;         // +888
@@ -948,10 +948,20 @@ typedef struct {
     uint32_t set_hot_len;            // +912
     uint32_t regexp_hot_len;         // +916
     uint32_t dates_len;              // +920
-    uint32_t pad_r6;                 // +924
+    // Round 6 PR E1: Slab chunk pointer table & hot free-lists (cls 0..3) (+924..+984)
+    uint32_t bf_chunk_ptrs_len;      // +924
+    uint64_t bf_chunk_ptrs_ptr;      // +928
+    uint64_t bf_free0_ptr;           // +936
+    uint64_t bf_free1_ptr;           // +944
+    uint64_t bf_free2_ptr;           // +952
+    uint64_t bf_free3_ptr;           // +960
+    uint32_t bf_free0_len;           // +968
+    uint32_t bf_free1_len;           // +972
+    uint32_t bf_free2_len;           // +976
+    uint32_t bf_free3_len;           // +980
 } AortaBaselineCtxC;
 
-_Static_assert(sizeof(AortaBaselineCtxC) == 928, "AortaBaselineCtxC must be 928 bytes");
+_Static_assert(sizeof(AortaBaselineCtxC) == 984, "AortaBaselineCtxC must be 984 bytes");
 _Static_assert(offsetof(AortaBaselineCtxC, cells_ptr) == 16, "ctx.cells_ptr offset");
 _Static_assert(offsetof(AortaBaselineCtxC, cells_len) == 24, "ctx.cells_len offset");
 _Static_assert(offsetof(AortaBaselineCtxC, bf_bump_ptr) == 272, "ctx.bf_bump_ptr offset");
@@ -974,6 +984,16 @@ _Static_assert(offsetof(AortaBaselineCtxC, map_hot_len) == 908, "ctx.map_hot_len
 _Static_assert(offsetof(AortaBaselineCtxC, set_hot_len) == 912, "ctx.set_hot_len offset");
 _Static_assert(offsetof(AortaBaselineCtxC, regexp_hot_len) == 916, "ctx.regexp_hot_len offset");
 _Static_assert(offsetof(AortaBaselineCtxC, dates_len) == 920, "ctx.dates_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_chunk_ptrs_len) == 924, "ctx.bf_chunk_ptrs_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_chunk_ptrs_ptr) == 928, "ctx.bf_chunk_ptrs_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free0_ptr) == 936, "ctx.bf_free0_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free1_ptr) == 944, "ctx.bf_free1_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free2_ptr) == 952, "ctx.bf_free2_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free3_ptr) == 960, "ctx.bf_free3_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free0_len) == 968, "ctx.bf_free0_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free1_len) == 972, "ctx.bf_free1_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free2_len) == 976, "ctx.bf_free2_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free3_len) == 980, "ctx.bf_free3_len offset");
 
 // Reads property slot `slot` from `cell`: slots `0..3` ALWAYS live in `cell->s[0..3]`
 // (even when `inline_len == 5`), and slots `>= 4` live in overflow butterfly at `slot - 4`.
@@ -1069,8 +1089,25 @@ static AORTA_ALWAYS_INLINE int aorta_cell_elems_ro(
     return 1;
 }
 
-// Bump-allocates a slab `ObjButterfly` (classes 0..6: 4..256 data words + 1 header word) directly
-// in `ctx->bf_bump_ptr`. Returns data_words on success, 0 on failure (chunk full or >256 words).
+// 10-class slab `ObjButterfly` lookup table matching `src/heap.blood` (`bf_size_class` / `bf_class_data_words`).
+static const uint16_t AORTA_BF_CLASS_WORDS[10] = { 2U, 4U, 6U, 8U, 12U, 16U, 32U, 64U, 128U, 256U };
+
+static AORTA_ALWAYS_INLINE uint32_t aorta_bf_size_class_c(uint32_t need_words) {
+    if (need_words <= 2U) return 0U;
+    if (need_words <= 4U) return 1U;
+    if (need_words <= 6U) return 2U;
+    if (need_words <= 8U) return 3U;
+    if (need_words <= 12U) return 4U;
+    if (need_words <= 16U) return 5U;
+    if (need_words <= 32U) return 6U;
+    if (need_words <= 64U) return 7U;
+    if (need_words <= 128U) return 8U;
+    return 9U;
+}
+
+// Allocates a slab `ObjButterfly` (classes 0..9: 2, 4, 6, 8, 12, 16, 32, 64, 128, 256 data words + 1 header word),
+// popping recycled blocks from `bf_free_lists[0..3]` first before falling back to `ctx->bf_bump_ptr`.
+// Returns data_words on success, 0 on failure (chunk full or >256 words).
 static AORTA_ALWAYS_INLINE uint32_t aorta_bf_slab_alloc(
     AortaBaselineCtxC *ctx,
     uint32_t need_words,
@@ -1081,16 +1118,47 @@ static AORTA_ALWAYS_INLINE uint32_t aorta_bf_slab_alloc(
     uint32_t *out_bf_id,
     uint64_t *out_bf_ptr
 ) {
-    if (need_words > AORTA_BF_SLAB_MAX_DATA_WORDS || ctx->bf_bump_ptr == 0ULL) return 0U;
-    uint32_t data_words = 4U;
-    while (data_words < need_words) data_words <<= 1;
+    if (need_words > AORTA_BF_SLAB_MAX_DATA_WORDS) return 0U;
+    uint32_t cls = aorta_bf_size_class_c(need_words);
+    uint32_t data_words = (uint32_t)AORTA_BF_CLASS_WORDS[cls];
+    uint32_t eff_scap = (slots_cap == 0xFFFFU) ? data_words : slots_cap;
+    uint32_t eff_ecap = (elems_cap == 0xFFFFU) ? (data_words - eff_scap) : elems_cap;
+
+    // Fast path: pop recycled block from hot free-lists (classes 0..3) before bumping!
+    if (cls < 4U && ctx->bf_chunk_ptrs_ptr != 0ULL) {
+        uint64_t fl_ptr = 0ULL;
+        uint32_t *fl_len_p = NULL;
+        switch (cls) {
+            case 0U: fl_ptr = ctx->bf_free0_ptr; fl_len_p = &ctx->bf_free0_len; break;
+            case 1U: fl_ptr = ctx->bf_free1_ptr; fl_len_p = &ctx->bf_free1_len; break;
+            case 2U: fl_ptr = ctx->bf_free2_ptr; fl_len_p = &ctx->bf_free2_len; break;
+            default: fl_ptr = ctx->bf_free3_ptr; fl_len_p = &ctx->bf_free3_len; break;
+        }
+        uint32_t fl_len = *fl_len_p;
+        if (fl_len > 0U && fl_ptr != 0ULL) {
+            uint32_t bf_id = ((const uint32_t *)(uintptr_t)fl_ptr)[fl_len - 1U];
+            uint32_t chunk_idx = bf_id >> AORTA_BF_CHUNK_SHIFT;
+            if (chunk_idx < ctx->bf_chunk_ptrs_len) {
+                uint64_t cptr = ((const uint64_t *)(uintptr_t)ctx->bf_chunk_ptrs_ptr)[chunk_idx];
+                if (cptr != 0ULL) {
+                    *fl_len_p = fl_len - 1U;
+                    uint32_t woff = bf_id & 0x7FFFU;
+                    uint64_t *hdr_ptr = ((uint64_t *)(uintptr_t)cptr) + woff;
+                    *hdr_ptr = aorta_bf_hdr_pack(slots_len, eff_scap, elems_len, eff_ecap);
+                    *out_bf_id = bf_id;
+                    *out_bf_ptr = (uint64_t)(uintptr_t)(hdr_ptr + 1);
+                    return data_words;
+                }
+            }
+        }
+    }
+
+    if (ctx->bf_bump_ptr == 0ULL) return 0U;
     uint32_t total = data_words + 1U;
     uint32_t woff = ctx->bf_bump_word;
     if ((uint64_t)woff + (uint64_t)total > (uint64_t)ctx->bf_bump_limit) return 0U;
     ctx->bf_bump_word = woff + total;
     uint64_t *hdr_ptr = ((uint64_t *)(uintptr_t)ctx->bf_bump_ptr) + woff;
-    uint32_t eff_scap = (slots_cap == 0xFFFFU) ? data_words : slots_cap;
-    uint32_t eff_ecap = (elems_cap == 0xFFFFU) ? (data_words - eff_scap) : elems_cap;
     *hdr_ptr = aorta_bf_hdr_pack(slots_len, eff_scap, elems_len, eff_ecap);
     *out_bf_id = (ctx->bf_active_chunk << AORTA_BF_CHUNK_SHIFT) | woff;
     *out_bf_ptr = (uint64_t)(uintptr_t)(hdr_ptr + 1);
@@ -1186,7 +1254,7 @@ static AORTA_ALWAYS_INLINE uint64_t aorta_jit_alloc_pair_c(
     }
     uint32_t bid = AORTA_NO_BF;
     uint64_t bptr = 0ULL;
-    if (aorta_bf_slab_alloc(ctx, 4U, 0U, 0U, 2U, 4U, &bid, &bptr) == 0U) {
+    if (aorta_bf_slab_alloc(ctx, 2U, 0U, 0U, 2U, 2U, &bid, &bptr) == 0U) {
         return AORTA_VAL_HOLE;
     }
     uint64_t *edst = (uint64_t *)(uintptr_t)bptr;
@@ -1686,12 +1754,12 @@ static uint64_t aorta_jit_mega_set_trans(
             aorta_jit_wb_obj(ctx, cell, oid, val);
             return 1;
         }
-        // 4->5 property transition: allocate Class 0 (4 overflow slots = 5 words = 40 B) with ZERO copy of `s[0..3]`!
+        // 4->5 property transition: allocate Class 0 (2 overflow slots = 3 words = 24 B) with ZERO copy of `s[0..3]`!
         if (kind != AORTA_CELL_KIND_PLAIN) return 0;
         if (cell->bf_id == AORTA_NO_BF) {
             uint32_t new_bid = AORTA_NO_BF;
             uint64_t new_bptr = 0ULL;
-            if (aorta_bf_slab_alloc(ctx, 4U, 1U, 0xFFFFU, 0U, 0U, &new_bid, &new_bptr) == 0U) return 0;
+            if (aorta_bf_slab_alloc(ctx, 2U, 1U, 0xFFFFU, 0U, 0U, &new_bid, &new_bptr) == 0U) return 0;
             ((uint64_t *)(uintptr_t)new_bptr)[0] = val;
             cell->bf_id = new_bid;
             cell->bf_ptr = new_bptr;
@@ -1735,9 +1803,9 @@ static uint64_t aorta_jit_mega_set_trans(
         aorta_jit_wb_obj(ctx, cell, oid, val);
         return 1;
     }
-    // Grow slab butterfly for Plain object with no dense elements (`ov_cap * 2`).
+    // Grow slab butterfly for Plain object with no dense elements along the 10-class ladder (2->4->6->8->12->16->32..).
     if (kind != AORTA_CELL_KIND_PLAIN || elen != 0U || ecap != 0U) return 0;
-    uint32_t want_cap = (scap == 0U) ? 4U : (scap * 2U);
+    uint32_t want_cap = (scap == 0U) ? 2U : (scap < 8U ? (scap + 2U) : (scap < 16U ? (scap + 4U) : (scap * 2U)));
     if (ov_slot + 1U > want_cap) want_cap = ov_slot + 1U;
     if (want_cap > AORTA_BF_SLAB_MAX_DATA_WORDS) return 0;
     if (ctx->bf_retired_ptr == 0ULL || ctx->bf_retired_len >= ctx->bf_retired_cap) return 0;
@@ -4163,7 +4231,7 @@ static uint64_t aorta_jit_alloc_fast(
     if (mode == 1ULL) {
         // OP_NEW_ARRAY: arg2 = count, src_regs = &regs[vstart]
         uint32_t cnt = (uint32_t)arg2;
-        uint32_t need = (cnt < 4U) ? 4U : cnt;
+        uint32_t need = (cnt < 2U) ? 2U : cnt;
         uint32_t bid = AORTA_NO_BF;
         uint64_t bptr = 0ULL;
         if (aorta_bf_slab_alloc(ctx, need, 0U, 0U, cnt, 0xFFFFU, &bid, &bptr) == 0U) {
@@ -4242,10 +4310,11 @@ static uint64_t aorta_jit_alloc_fast(
                 uids[i] = uid;
             }
         }
-        // Stash 1..4 u32 upvalue IDs in a Class-0 slab block (drained into ClosureData by vm_drain_jit_nursery_and_wb).
+        // Stash 1..4 u32 upvalue IDs in a Class-0/1 slab block (drained into ClosureData by vm_drain_jit_nursery_and_wb).
         uint32_t bid = AORTA_NO_BF;
         uint64_t bptr = 0ULL;
-        if (aorta_bf_slab_alloc(ctx, 4U, 0U, 0U, ucnt, 4U, &bid, &bptr) == 0U) {
+        uint32_t c_words = (ucnt <= 2U) ? 2U : 4U;
+        if (aorta_bf_slab_alloc(ctx, c_words, 0U, 0U, ucnt, c_words, &bid, &bptr) == 0U) {
             return AORTA_VAL_HOLE;
         }
         uint32_t *udst = (uint32_t *)(uintptr_t)bptr;
