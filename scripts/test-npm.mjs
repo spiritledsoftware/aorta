@@ -282,7 +282,7 @@ function main() {
     });
     assert.notEqual(macIntelRes.status, 0);
     assert.match(macIntelRes.stderr, /Apple Silicon \(arm64\)/);
-    assert.match(macIntelRes.stderr, /Blood v0\.0\.25/);
+    assert.match(macIntelRes.stderr, /Blood v0\.0\.28/);
     assert.match(macIntelRes.stderr, /https:\/\/aorta\.spiritledsoftware\.com\/docs\/getting-started\//);
 
     // 6f. Unsupported platform: Windows arm64 (win32/arm64).
