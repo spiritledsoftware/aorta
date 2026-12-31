@@ -601,7 +601,6 @@ pub struct Vm {
     pub jit_bl_caps: [u64; 28]
     pub jit_bl_ptrs: [u64; 28]
     pub gc_roots_buf: Vec<Val>
-    pub jit_nursery_free: Vec<u32>
     pub jit_nursery_log: Vec<u32>
     pub jit_uv_nursery_free: Vec<u32>
     pub jit_uv_nursery_log: Vec<u64>
@@ -935,7 +934,6 @@ priv fn Vm.empty_shell() -> Vm {
         jit_bl_caps: [0; 28]
         jit_bl_ptrs: [0; 28]
         gc_roots_buf: []
-        jit_nursery_free: []
         jit_nursery_log: []
         jit_uv_nursery_free: []
         jit_uv_nursery_log: []
@@ -1285,7 +1283,6 @@ pub fn Vm.new() -> Vm {
         jit_bl_caps: [0; 28]
         jit_bl_ptrs: [0; 28]
         gc_roots_buf: []
-        jit_nursery_free: []
         jit_nursery_log: []
         jit_uv_nursery_free: []
         jit_uv_nursery_log: []
@@ -4640,19 +4637,30 @@ priv fn vm_ensure_fn_tpl_base(mut vm: Vm, func_idx: u64) -> u32 {
     base
 }
 
-/// Refills `vm.jit_nursery_free` with pre-sized object IDs so native allocations never reallocate `objects`.
+/// Acquires a contiguous Immix nursery span `[start .. end)` for JIT/C-ABI bump allocation (`nursery_oid_cur++`).
 @overflow(wrap)
 priv fn vm_nursery_refill(mut vm: Vm) needs { aorta.jit_ffi.JitMem } {
-    let cur_len: u64 = vm.jit_baseline_ctx[0].nursery_free_len.to_u64()
-    let target: u64 = if vm.heap.objects.len() < 8192 { 128 } else { 512 }
-    let new_len: u64 = vm.heap.refill_nursery_oids(mut vm.jit_nursery_free, cur_len, target)
-    vm.jit_baseline_ctx[0].nursery_free_len = new_len.to_u32()
-    let fcap: u64 = vm.jit_nursery_free.cap()
-    if vm.jit_nursery_free.len() > 0 && (fcap != vm.jit_bl_caps[8] || vm.jit_bl_ptrs[8] == 0) {
-        vm.jit_bl_caps[8] = fcap
-        vm.jit_bl_ptrs[8] = aorta.jit_ffi.JitMem.u32_slice_ptr(vm.jit_nursery_free.view_of())
+    let cur: u32 = vm.jit_baseline_ctx[0].nursery_oid_cur
+    let end: u32 = vm.jit_baseline_ctx[0].nursery_oid_end
+    let rem: u32 = if end > cur { end - cur } else { 0 }
+    if rem >= 2 {
+        return
     }
-    vm.jit_baseline_ctx[0].nursery_free_ptr = if vm.jit_nursery_free.len() > 0 { vm.jit_bl_ptrs[8] } else { 0 }
+    let span_start: u32 = vm.jit_baseline_ctx[0].nursery_span_start
+    if cur > span_start {
+        let had_st: bool = vm.jit_baseline_ctx[0].jit_nursery_had_side_table != 0
+        vm.heap.record_jit_nursery_allocs(span_start, cur, had_st)
+        vm.jit_baseline_ctx[0].nursery_span_start = cur
+        vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
+    }
+    if end > cur {
+        vm.heap.return_nursery_span(cur, end)
+    }
+    let (s, e): (u32, u32) = vm.heap.acquire_nursery_span(64)
+    vm.jit_baseline_ctx[0].nursery_span_start = s
+    vm.jit_baseline_ctx[0].nursery_oid_cur = s
+    vm.jit_baseline_ctx[0].nursery_oid_end = e
+    vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
 }
 
 @overflow(wrap)
@@ -8161,7 +8169,17 @@ priv fn vm_drain_jit_nursery_and_wb(mut vm: Vm) -> bool needs { aorta.jit_ffi.Ji
         vm.jit_baseline_ctx[0].bf_retired_len = 0
     }
 
-    // 2. Register JIT-allocated young OIDs (and sync any C-ABI LargeButterfly / Map / Set in-cap mutations).
+    // 2a. Register contiguous JIT bump-allocated young range `[span_start .. used_end)` in O(1) (ZERO per-object copy loop!).
+    let nspan_start: u32 = vm.jit_baseline_ctx[0].nursery_span_start
+    let nspan_cur: u32 = vm.jit_baseline_ctx[0].nursery_oid_cur
+    if nspan_cur > nspan_start {
+        let had_st: bool = vm.jit_baseline_ctx[0].jit_nursery_had_side_table != 0
+        vm.heap.record_jit_nursery_allocs(nspan_start, nspan_cur, had_st)
+        vm.jit_baseline_ctx[0].nursery_span_start = nspan_cur
+        vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
+    }
+
+    // 2b. Sync C-ABI LargeButterfly / Map / Set in-cap mutations & deferred Closure/Promise/MapSetIter materializations.
     let nlog_n: u64 = vm.jit_baseline_ctx[0].nursery_log_len.to_u64()
     if nlog_n > 0 {
         for ni in 0..nlog_n {
@@ -8202,7 +8220,7 @@ priv fn vm_drain_jit_nursery_and_wb(mut vm: Vm) -> bool needs { aorta.jit_ffi.Ji
                 }
                 continue
             }
-            if (entry & 0x8000_0000u32) != 0 {
+            if (entry & 0xC000_0000u32) == 0x8000_0000u32 {
                 // C-ABI Map.set / Set.add in-cap entry append (idempotent).
                 let coid: u32 = entry & 0x3FFF_FFFFu32
                 let cu: u64 = coid.to_u64()
@@ -8264,11 +8282,10 @@ priv fn vm_drain_jit_nursery_and_wb(mut vm: Vm) -> bool needs { aorta.jit_ffi.Ji
                 }
                 continue
             }
-            let noid: u32 = entry
+            // Deferred side-table materialization (`0x4000_0000 | oid`): Closure / Promise / Map-Set Iterator.
+            let noid: u32 = entry & 0x3FFF_FFFFu32
             let nu: u64 = noid.to_u64()
-            vm.heap.young_objs.push(noid)
-            vm.heap.allocs_since_gc += 1
-            vm.heap.young_allocs_since_minor += 1
+            if nu >= vm.heap.objects.len() { continue }
             let nku: u32 = vm.heap.objects[nu].kind_u32()
             if nku == CELL_KIND_FUNCTION && vm.heap.objects[nu].aux == NO_OBJ {
                 let cfidx: u32 = vm.heap.objects[nu].fast_id
@@ -8322,6 +8339,7 @@ priv fn vm_drain_jit_nursery_and_wb(mut vm: Vm) -> bool needs { aorta.jit_ffi.Ji
                     vm.heap.alloc_closure_data_inline(cfidx, [0u32; 4], 0, NO_OBJ, is_ctor, cname, clen)
                 }
                 vm.heap.objects[nu].aux = cid
+                vm.heap.mark_block_side_table(noid)
                 flushed_closure_uvs = true
             } else if nku == CELL_KIND_PROMISE && vm.heap.objects[nu].aux == NO_OBJ {
                 let res_val: Val = vm.heap.objects[nu].s0
@@ -8350,6 +8368,7 @@ priv fn vm_drain_jit_nursery_and_wb(mut vm: Vm) -> bool needs { aorta.jit_ffi.Ji
                     id
                 }
                 vm.heap.objects[nu].aux = pid
+                vm.heap.mark_block_side_table(noid)
             } else if nku == CELL_KIND_ITERATOR {
                 if vm.heap.objects[nu].fast_id != 0xFFFF_FFFFu32 && vm.heap.objects[nu].aux != NO_OBJ {
                     let ik: u32 = vm.heap.objects[nu].iter_kind()
@@ -8368,19 +8387,15 @@ priv fn vm_drain_jit_nursery_and_wb(mut vm: Vm) -> bool needs { aorta.jit_ffi.Ji
                         }
                     }
                 }
-            } else if nku == CELL_KIND_ARRAY || nku == CELL_KIND_ARGUMENTS {
-                let elen_u: u64 = vm.heap.elem_len(nu)
-                vm.heap.elem_allocs_since_gc += elen_u
-                vm.heap.elem_allocs_since_minor += elen_u
             }
         }
         vm.jit_baseline_ctx[0].nursery_log_len = 0
-        if vm.heap.young_allocs_since_minor >= vm.heap.minor_gc_threshold
-            || vm.heap.elem_allocs_since_minor >= vm.heap.elem_gc_threshold
-        {
-            vm.heap.minor_gc_pending = true
-            vm.heap.gc_pending = true
-        }
+    }
+    if vm.heap.young_allocs_since_minor >= vm.heap.minor_gc_threshold
+        || vm.heap.elem_allocs_since_minor >= vm.heap.elem_gc_threshold
+    {
+        vm.heap.minor_gc_pending = true
+        vm.heap.gc_pending = true
     }
 
     // 3. Flush C-ABI string nursery entries into `Heap.strings` and rebase `str_hot` pointers BEFORE GC!
@@ -10401,7 +10416,8 @@ priv fn vm_baseline_refresh_ctx_ptrs(
         && ctx.all_regs_ptr == vm.jit_bl_ptrs[0]
         && r_cap_f == vm.jit_bl_caps[0]
         && (!ensure_headroom || r_cap_f >= cur_rlen_f + 16384)
-        && vm.jit_baseline_ctx[0].nursery_free_len >= 64
+        && vm.jit_baseline_ctx[0].nursery_oid_end >= vm.jit_baseline_ctx[0].nursery_oid_cur
+        && (vm.jit_baseline_ctx[0].nursery_oid_end - vm.jit_baseline_ctx[0].nursery_oid_cur) >= 2
         && vm.jit_baseline_ctx[0].str_nursery_free_len >= 32
         && vm.jit_baseline_ctx[0].uv_nursery_free_len >= 16
         && vm.call_poly_records.len() > 0
@@ -10553,8 +10569,10 @@ priv fn vm_baseline_refresh_ctx_ptrs(
             ctx.bf_free1_len = fl1_l
             ctx.bf_free2_len = fl2_l
             ctx.bf_free3_len = fl3_l
-            ctx.nursery_free_len = vm.jit_baseline_ctx[0].nursery_free_len
-            ctx.nursery_free_ptr = vm.jit_baseline_ctx[0].nursery_free_ptr
+            ctx.nursery_span_start = vm.jit_baseline_ctx[0].nursery_span_start
+            ctx.jit_nursery_had_side_table = 0
+            ctx.nursery_oid_cur = vm.jit_baseline_ctx[0].nursery_oid_cur
+            ctx.nursery_oid_end = vm.jit_baseline_ctx[0].nursery_oid_end
             ctx.nursery_log_len = 0
             ctx.str_nursery_free_len = vm.jit_baseline_ctx[0].str_nursery_free_len
             ctx.str_nursery_free_ptr = vm.jit_baseline_ctx[0].str_nursery_free_ptr
@@ -10604,7 +10622,9 @@ priv fn vm_baseline_refresh_ctx_ptrs(
     }
     let all_regs_ptr: u64 = vm.jit_bl_ptrs[0]
 
-    if vm.jit_baseline_ctx[0].nursery_free_len < 64 {
+    if vm.jit_baseline_ctx[0].nursery_oid_end < vm.jit_baseline_ctx[0].nursery_oid_cur
+        || (vm.jit_baseline_ctx[0].nursery_oid_end - vm.jit_baseline_ctx[0].nursery_oid_cur) < 2
+    {
         vm_nursery_refill(mut vm)
     }
     if vm.jit_baseline_ctx[0].str_nursery_free_len < 32 {
@@ -10899,14 +10919,15 @@ priv fn vm_baseline_refresh_ctx_ptrs(
     ctx.mega_epoch = vm.mega_epoch
     ctx.proto_shape_epoch = vm.heap.proto_shape_epoch
     ctx.arr_elem_clean = arr_elem_clean
-    ctx.nursery_free_len = vm.jit_baseline_ctx[0].nursery_free_len
-    ctx.nursery_free_ptr = vm.jit_baseline_ctx[0].nursery_free_ptr
+    ctx.nursery_span_start = vm.jit_baseline_ctx[0].nursery_span_start
+    ctx.jit_nursery_had_side_table = 0
+    ctx.pad_nursery_424 = 0
     ctx.nursery_log_len = 0
     ctx.nursery_gen_epoch = vm.heap.nursery_gen_epoch
     ctx.card_table_ptr = card_table_ptr
     ctx.uv_card_table_ptr = uv_card_table_ptr
-    ctx.nursery_oid_cur = 0
-    ctx.nursery_oid_end = 0
+    ctx.nursery_oid_cur = vm.jit_baseline_ctx[0].nursery_oid_cur
+    ctx.nursery_oid_end = vm.jit_baseline_ctx[0].nursery_oid_end
     ctx.bf_nursery_ptr = nur_c_ptr
     ctx.bf_nursery_word = vm.heap.bf_nursery_word
     ctx.bf_nursery_chunk = nur_c
@@ -10988,11 +11009,11 @@ priv struct SlowOpSnap {
     regs_len: u64
     cells_len: u64
     sh_len: u64
-    in_nfree_ptr: u64
     in_snfree_ptr: u64
     in_uv_nfree_ptr: u64
     oubs_len: u32
-    in_nfree_len: u32
+    in_noid_cur: u32
+    in_noid_end: u32
     in_snfree_len: u32
     in_uv_nfree_len: u32
     in_call_poly_len: u32
@@ -11018,8 +11039,8 @@ priv struct SlowOpSnap {
 @overflow(wrap)
 priv fn vm_take_slow_op_snap(
     vm: Vm,
-    in_nfree_len: u32,
-    in_nfree_ptr: u64,
+    in_noid_cur: u32,
+    in_noid_end: u32,
     in_snfree_len: u32,
     in_snfree_ptr: u64,
     in_uv_nfree_len: u32,
@@ -11036,11 +11057,11 @@ priv fn vm_take_slow_op_snap(
         regs_len: vm.regs.len()
         cells_len: vm.heap.objects.len()
         sh_len: vm.heap.strings.str_hot.len()
-        in_nfree_ptr
         in_snfree_ptr
         in_uv_nfree_ptr
         oubs_len: vm.open_upval_by_slot.len().to_u32()
-        in_nfree_len
+        in_noid_cur
+        in_noid_end
         in_snfree_len
         in_uv_nfree_len
         in_call_poly_len
@@ -11092,7 +11113,10 @@ priv fn vm_slow_op_finish_ctx_ptr(
         tmp_vec[0].backedge_budget = new_budget
     }
     aorta.jit_ffi.JitMem.ctx_copy_to_raw(ctx_ptr, tmp_vec.view_of(), ctx_sz)
-    vm.jit_baseline_ctx[0].nursery_free_len = 0
+    vm.jit_baseline_ctx[0].nursery_span_start = 0
+    vm.jit_baseline_ctx[0].nursery_oid_cur = 0
+    vm.jit_baseline_ctx[0].nursery_oid_end = 0
+    vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
     vm.jit_baseline_ctx[0].str_nursery_free_len = 0
     vm.jit_baseline_ctx[0].uv_nursery_free_len = 0
     tmp_vec[0].regs_ptr != old_regs || tmp_vec[0].cells_ptr != old_objs || tmp_vec[0].pics_ptr != old_pics
@@ -11134,8 +11158,8 @@ priv fn vm_slow_op_resume_at_ptr(
         let _ = vm_slow_op_finish_ctx_ptr(mut vm, ctx_ptr, act_base, top_fidx, 0, new_budget)
         return aorta.jit_ffi.SLOW_OP_RET_UNWIND
     }
-    let cur_nfree: u32 = vm.jit_baseline_ctx[0].nursery_free_len
-    let cur_nfree_ptr: u64 = vm.jit_baseline_ctx[0].nursery_free_ptr
+    let cur_noid_cur: u32 = vm.jit_baseline_ctx[0].nursery_oid_cur
+    let cur_noid_end: u32 = vm.jit_baseline_ctx[0].nursery_oid_end
     let cur_snfree: u32 = vm.jit_baseline_ctx[0].str_nursery_free_len
     let cur_snfree_ptr: u64 = vm.jit_baseline_ctx[0].str_nursery_free_ptr
     let cur_uv_nfree: u32 = vm.jit_baseline_ctx[0].uv_nursery_free_len
@@ -11145,8 +11169,8 @@ priv fn vm_slow_op_resume_at_ptr(
             || vm.call_poly_records.len() >= aorta.jit_ffi.CALL_POLY4_MAX_RECORDS.to_u64())
     vm_pin_jit_tables(mut vm)
     if vm.jit_ctx_layout_epoch == snap.layout_epoch
-        && cur_nfree_ptr == snap.in_nfree_ptr
-        && cur_nfree >= 16
+        && cur_noid_end >= cur_noid_cur
+        && (cur_noid_end - cur_noid_cur) >= 2
         && cur_snfree_ptr == snap.in_snfree_ptr
         && cur_snfree >= 16
         && cur_uv_nfree_ptr == snap.in_uv_nfree_ptr
@@ -11246,8 +11270,11 @@ priv fn vm_slow_op_resume_at_ptr(
             if vm.open_upval_by_slot.len().to_u32() != snap.oubs_len {
                 ctx_write_u32(ctx_ptr, 752, vm.open_upval_by_slot.len().to_u32())
             }
-            if cur_nfree != snap.in_nfree_len {
-                ctx_write_u32(ctx_ptr, 424, cur_nfree)
+            if cur_noid_cur != snap.in_noid_cur || cur_noid_end != snap.in_noid_end {
+                ctx_write_u32(ctx_ptr, 416, cur_noid_cur)
+                ctx_write_u32(ctx_ptr, 420, 0)
+                ctx_write_u32(ctx_ptr, 488, cur_noid_cur)
+                ctx_write_u32(ctx_ptr, 492, cur_noid_end)
             }
             if cur_snfree != snap.in_snfree_len {
                 ctx_write_u32(ctx_ptr, 776, cur_snfree)
@@ -11266,7 +11293,10 @@ priv fn vm_slow_op_resume_at_ptr(
             if new_budget != 0 {
                 ctx_write_u32(ctx_ptr, 88, new_budget)
             }
-            vm.jit_baseline_ctx[0].nursery_free_len = 0
+            vm.jit_baseline_ctx[0].nursery_span_start = 0
+            vm.jit_baseline_ctx[0].nursery_oid_cur = 0
+            vm.jit_baseline_ctx[0].nursery_oid_end = 0
+            vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
             vm.jit_baseline_ctx[0].str_nursery_free_len = 0
             vm.jit_baseline_ctx[0].uv_nursery_free_len = 0
             if at_end {
@@ -12704,7 +12734,14 @@ priv fn vm_jit_slow_op_dispatch(
     let in_bf_nchunk: u32 = ctx_read_u32(ctx_ptr, 756)
     let in_bf_nword: u32 = ctx_read_u32(ctx_ptr, 504)
     if in_bf_nchunk == vm.heap.bf_nursery_chunk && in_bf_nword > vm.heap.bf_nursery_word {
+        let bf_delta: u64 = (in_bf_nword - vm.heap.bf_nursery_word).to_u64()
         vm.heap.bf_nursery_word = in_bf_nword
+        vm.heap.elem_allocs_since_gc += bf_delta
+        vm.heap.elem_allocs_since_minor += bf_delta
+        if vm.heap.elem_allocs_since_minor >= vm.heap.elem_gc_threshold {
+            vm.heap.minor_gc_pending = true
+            vm.heap.gc_pending = true
+        }
     }
     vm_truncate_bf_free_lists_from_ctx(
         mut vm,
@@ -12713,17 +12750,25 @@ priv fn vm_jit_slow_op_dispatch(
         ctx_read_u32(ctx_ptr, 976),
         ctx_read_u32(ctx_ptr, 980),
     )
-    // Sync CallPoly4Record cursor & drain pending native nursery/retired-bf/barrier/string/upval-nursery buffers ONLY when non-empty!
+    // Sync CallPoly4Record cursor & drain pending native nursery spans/retired-bf/string/upval-nursery buffers ONLY when non-empty!
     let in_cplen: u32 = ctx_read_u32(ctx_ptr, 992)
     if in_cplen > vm.call_poly_len {
         vm.call_poly_len = in_cplen
     }
+    let in_nspan_start: u32 = ctx_read_u32(ctx_ptr, 416)
+    let in_nhad_st: u32 = ctx_read_u32(ctx_ptr, 420)
+    let in_noid_cur: u32 = ctx_read_u32(ctx_ptr, 488)
+    let in_noid_end: u32 = ctx_read_u32(ctx_ptr, 492)
     let uvlog_len: u32 = ctx_read_u32(ctx_ptr, 1020)
     let nlog_len: u32 = ctx_read_u32(ctx_ptr, 440)
     let bf_ret_len: u32 = ctx_read_u32(ctx_ptr, 336)
     let snlog_len: u32 = ctx_read_u32(ctx_ptr, 780)
     let re_msid: u32 = ctx_read_u32(ctx_ptr, 840)
-    if (nlog_len | bf_ret_len | snlog_len | uvlog_len) != 0 || re_msid != NO_STR {
+    if in_noid_cur > in_nspan_start || (nlog_len | bf_ret_len | snlog_len | uvlog_len) != 0 || re_msid != NO_STR {
+        vm.jit_baseline_ctx[0].nursery_span_start = in_nspan_start
+        vm.jit_baseline_ctx[0].jit_nursery_had_side_table = in_nhad_st
+        vm.jit_baseline_ctx[0].nursery_oid_cur = in_noid_cur
+        vm.jit_baseline_ctx[0].nursery_oid_end = in_noid_end
         vm.jit_baseline_ctx[0].nursery_log_len = nlog_len
         vm.jit_baseline_ctx[0].bf_retired_len = bf_ret_len
         vm.jit_baseline_ctx[0].str_nursery_log_len = snlog_len
@@ -12752,11 +12797,17 @@ priv fn vm_jit_slow_op_dispatch(
                 ctx_write_u32(ctx_ptr, 904, ch_len_now.to_u32())
             }
         }
+        ctx_write_u32(ctx_ptr, 416, in_noid_cur)
+        ctx_write_u32(ctx_ptr, 420, 0)
         ctx_write_u32(ctx_ptr, 440, 0)
         ctx_write_u32(ctx_ptr, 336, 0)
         ctx_write_u32(ctx_ptr, 780, 0)
         ctx_write_u32(ctx_ptr, 1020, 0)
         ctx_write_u32(ctx_ptr, 840, NO_STR)
+        vm.jit_baseline_ctx[0].nursery_span_start = 0
+        vm.jit_baseline_ctx[0].nursery_oid_cur = 0
+        vm.jit_baseline_ctx[0].nursery_oid_end = 0
+        vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
     }
 
     let in_all_regs_ptr: u64 = ctx_read_u64(ctx_ptr, 8)
@@ -12851,11 +12902,11 @@ priv fn vm_jit_slow_op_dispatch(
         }
     }
 
-    // Transfer live nursery free-list ownership into `vm.jit_baseline_ctx[0]` for GC/re-entry safety.
-    let in_nfree_len: u32 = ctx_read_u32(ctx_ptr, 424)
-    let in_nfree_ptr: u64 = ctx_read_u64(ctx_ptr, 416)
-    vm.jit_baseline_ctx[0].nursery_free_len = in_nfree_len
-    vm.jit_baseline_ctx[0].nursery_free_ptr = in_nfree_ptr
+    // Transfer live nursery bump-span ownership into `vm.jit_baseline_ctx[0]` for GC/re-entry safety.
+    vm.jit_baseline_ctx[0].nursery_span_start = in_noid_cur
+    vm.jit_baseline_ctx[0].nursery_oid_cur = in_noid_cur
+    vm.jit_baseline_ctx[0].nursery_oid_end = in_noid_end
+    vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
     let in_snfree_len: u32 = ctx_read_u32(ctx_ptr, 776)
     let in_snfree_ptr: u64 = ctx_read_u64(ctx_ptr, 760)
     vm.jit_baseline_ctx[0].str_nursery_free_len = in_snfree_len
@@ -12917,7 +12968,7 @@ priv fn vm_jit_slow_op_dispatch(
 
     let snap: SlowOpSnap = vm_take_slow_op_snap(
         vm,
-        in_nfree_len, in_nfree_ptr,
+        in_noid_cur, in_noid_end,
         in_snfree_len, in_snfree_ptr,
         in_uv_nfree_len, in_uv_nfree_ptr,
         in_cplen,
@@ -13363,7 +13414,10 @@ pub fn vm_run_llint_frame(
     ctx_vec[0].llint_code_len = code_len.to_u32()
     ctx_vec[0].llint_consts_len = consts_len.to_u32()
 
-    vm.jit_baseline_ctx[0].nursery_free_len = 0
+    vm.jit_baseline_ctx[0].nursery_span_start = 0
+    vm.jit_baseline_ctx[0].nursery_oid_cur = 0
+    vm.jit_baseline_ctx[0].nursery_oid_end = 0
+    vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
     vm.jit_baseline_ctx[0].str_nursery_free_len = 0
     vm.jit_baseline_ctx[0].uv_nursery_free_len = 0
     vm.jit_slow_op_exit_kind = SLOW_EXIT_NONE
@@ -13376,8 +13430,10 @@ pub fn vm_run_llint_frame(
     // Keep `scratch_code` alive across the native call!
     let _ = scratch_code.len()
 
-    vm.jit_baseline_ctx[0].nursery_free_len = ctx_vec[0].nursery_free_len
-    vm.jit_baseline_ctx[0].nursery_free_ptr = ctx_vec[0].nursery_free_ptr
+    vm.jit_baseline_ctx[0].nursery_span_start = ctx_vec[0].nursery_span_start
+    vm.jit_baseline_ctx[0].jit_nursery_had_side_table = ctx_vec[0].jit_nursery_had_side_table
+    vm.jit_baseline_ctx[0].nursery_oid_cur = ctx_vec[0].nursery_oid_cur
+    vm.jit_baseline_ctx[0].nursery_oid_end = ctx_vec[0].nursery_oid_end
     vm.jit_baseline_ctx[0].str_nursery_free_len = ctx_vec[0].str_nursery_free_len
     vm.jit_baseline_ctx[0].str_nursery_free_ptr = ctx_vec[0].str_nursery_free_ptr
     vm.jit_baseline_ctx[0].uv_nursery_free_len = ctx_vec[0].uv_nursery_free_len
@@ -13389,7 +13445,14 @@ pub fn vm_run_llint_frame(
         vm.heap.bf_bump_word = ctx_vec[0].bf_bump_word
     }
     if ctx_vec[0].bf_nursery_chunk == vm.heap.bf_nursery_chunk && ctx_vec[0].bf_nursery_word > vm.heap.bf_nursery_word {
+        let bf_delta_l: u64 = (ctx_vec[0].bf_nursery_word - vm.heap.bf_nursery_word).to_u64()
         vm.heap.bf_nursery_word = ctx_vec[0].bf_nursery_word
+        vm.heap.elem_allocs_since_gc += bf_delta_l
+        vm.heap.elem_allocs_since_minor += bf_delta_l
+        if vm.heap.elem_allocs_since_minor >= vm.heap.elem_gc_threshold {
+            vm.heap.minor_gc_pending = true
+            vm.heap.gc_pending = true
+        }
     }
     vm_truncate_bf_free_lists_from_ctx(
         mut vm,
@@ -13398,10 +13461,11 @@ pub fn vm_run_llint_frame(
         ctx_vec[0].bf_free2_len,
         ctx_vec[0].bf_free3_len,
     )
-    if (ctx_vec[0].nursery_log_len
-        | ctx_vec[0].bf_retired_len
-        | ctx_vec[0].str_nursery_log_len
-        | ctx_vec[0].uv_nursery_log_len) != 0
+    if ctx_vec[0].nursery_oid_cur > ctx_vec[0].nursery_span_start
+        || (ctx_vec[0].nursery_log_len
+            | ctx_vec[0].bf_retired_len
+            | ctx_vec[0].str_nursery_log_len
+            | ctx_vec[0].uv_nursery_log_len) != 0
         || ctx_vec[0].re_last_match_sid != NO_STR
     {
         vm.jit_baseline_ctx[0].nursery_log_len = ctx_vec[0].nursery_log_len
@@ -13874,8 +13938,11 @@ priv fn vm_run_baseline_frames_inner(
 
         vm.jit_bl_work_seq += 1
         if vm.trace_jit_stats { vm.jit_bl_entries += 1 }
-        // Transfer nursery OID ownership into `ctx_vec[0]` and keep `vm.jit_baseline_ctx[0]` free of stale roots.
-        vm.jit_baseline_ctx[0].nursery_free_len = 0
+        // Transfer nursery OID span ownership into `ctx_vec[0]` and keep `vm.jit_baseline_ctx[0]` free of stale roots.
+        vm.jit_baseline_ctx[0].nursery_span_start = 0
+        vm.jit_baseline_ctx[0].nursery_oid_cur = 0
+        vm.jit_baseline_ctx[0].nursery_oid_end = 0
+        vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
         vm.jit_baseline_ctx[0].str_nursery_free_len = 0
         vm.jit_baseline_ctx[0].uv_nursery_free_len = 0
         vm.jit_baseline_ctx[0].this_val = VAL_UNDEFINED
@@ -13887,9 +13954,11 @@ priv fn vm_run_baseline_frames_inner(
         let status: u64 = vm_call_baseline_parked(mut vm, vm.jit_bl_entry_trampoline, mut ctx_vec)
         bl_loop_iters += 1
 
-        // Restore live nursery OID ownership & butterfly bump cursor back to VM.
-        vm.jit_baseline_ctx[0].nursery_free_len = ctx_vec[0].nursery_free_len
-        vm.jit_baseline_ctx[0].nursery_free_ptr = ctx_vec[0].nursery_free_ptr
+        // Restore live nursery OID span ownership & butterfly bump cursor back to VM.
+        vm.jit_baseline_ctx[0].nursery_span_start = ctx_vec[0].nursery_span_start
+        vm.jit_baseline_ctx[0].jit_nursery_had_side_table = ctx_vec[0].jit_nursery_had_side_table
+        vm.jit_baseline_ctx[0].nursery_oid_cur = ctx_vec[0].nursery_oid_cur
+        vm.jit_baseline_ctx[0].nursery_oid_end = ctx_vec[0].nursery_oid_end
         vm.jit_baseline_ctx[0].str_nursery_free_len = ctx_vec[0].str_nursery_free_len
         vm.jit_baseline_ctx[0].str_nursery_free_ptr = ctx_vec[0].str_nursery_free_ptr
         vm.jit_baseline_ctx[0].uv_nursery_free_len = ctx_vec[0].uv_nursery_free_len
@@ -13901,7 +13970,14 @@ priv fn vm_run_baseline_frames_inner(
             vm.heap.bf_bump_word = ctx_vec[0].bf_bump_word
         }
         if ctx_vec[0].bf_nursery_chunk == vm.heap.bf_nursery_chunk && ctx_vec[0].bf_nursery_word > vm.heap.bf_nursery_word {
+            let bf_delta_b: u64 = (ctx_vec[0].bf_nursery_word - vm.heap.bf_nursery_word).to_u64()
             vm.heap.bf_nursery_word = ctx_vec[0].bf_nursery_word
+            vm.heap.elem_allocs_since_gc += bf_delta_b
+            vm.heap.elem_allocs_since_minor += bf_delta_b
+            if vm.heap.elem_allocs_since_minor >= vm.heap.elem_gc_threshold {
+                vm.heap.minor_gc_pending = true
+                vm.heap.gc_pending = true
+            }
         }
         vm_truncate_bf_free_lists_from_ctx(
             mut vm,
@@ -13913,10 +13989,11 @@ priv fn vm_run_baseline_frames_inner(
         cur_be_budget = ctx_vec[0].backedge_budget
 
         // Immediately drain any native nursery allocs, retired slab bfs, or string/upval logs back to Heap!
-        if (ctx_vec[0].nursery_log_len
-            | ctx_vec[0].bf_retired_len
-            | ctx_vec[0].str_nursery_log_len
-            | ctx_vec[0].uv_nursery_log_len) != 0
+        if ctx_vec[0].nursery_oid_cur > ctx_vec[0].nursery_span_start
+            || (ctx_vec[0].nursery_log_len
+                | ctx_vec[0].bf_retired_len
+                | ctx_vec[0].str_nursery_log_len
+                | ctx_vec[0].uv_nursery_log_len) != 0
             || ctx_vec[0].re_last_match_sid != NO_STR
         {
             vm.jit_baseline_ctx[0].nursery_log_len = ctx_vec[0].nursery_log_len
@@ -26285,12 +26362,20 @@ pub fn Vm.expose_gc(mut vm: Vm) {
 }
 
 priv fn vm_nursery_return_unused(mut vm: Vm) {
-    let rem: u64 = vm.jit_baseline_ctx[0].nursery_free_len.to_u64()
-    if rem > 0 {
-        let slice_n: u64 = if rem <= vm.jit_nursery_free.len() { rem } else { vm.jit_nursery_free.len() }
-        vm.heap.return_nursery_oids(vm.jit_nursery_free.view_of(), slice_n)
-        vm.jit_baseline_ctx[0].nursery_free_len = 0
+    let span_start: u32 = vm.jit_baseline_ctx[0].nursery_span_start
+    let cur: u32 = vm.jit_baseline_ctx[0].nursery_oid_cur
+    let end: u32 = vm.jit_baseline_ctx[0].nursery_oid_end
+    if cur > span_start {
+        let had_st: bool = vm.jit_baseline_ctx[0].jit_nursery_had_side_table != 0
+        vm.heap.record_jit_nursery_allocs(span_start, cur, had_st)
     }
+    if end > cur {
+        vm.heap.return_nursery_span(cur, end)
+    }
+    vm.jit_baseline_ctx[0].nursery_span_start = 0
+    vm.jit_baseline_ctx[0].nursery_oid_cur = 0
+    vm.jit_baseline_ctx[0].nursery_oid_end = 0
+    vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
     let srem: u64 = vm.jit_baseline_ctx[0].str_nursery_free_len.to_u64()
     if srem > 0 {
         let sslice_n: u64 = if srem <= vm.jit_str_nursery_free.len() { srem } else { vm.jit_str_nursery_free.len() }
