@@ -5,12 +5,13 @@ Aorta is an ECMAScript (JavaScript) engine written in Blood (`v0.0.28`), targeti
 2. **V8-level compliance**, continuously tracked against V8's `mjsunit` suite (`~/src/v8-tests/test/mjsunit`).
 3. **10x lower memory (peak RSS / footprint) and CPU utilization** than JSCore via compact arena-indexed `Vec` heaps, zero-RC Blood data structures, and lean startup.
 
-## Blood v0.0.28 Quick Reference & Remote Offloading (CRITICAL!)
-- **OFFLOAD BUILDS & TESTS VIA `offrig`!** The local Mac is under heavy load. Always run heavy `blood test`, `blood check`, `blood build`, and V8 `mjsunit` runs remotely using the default configured rig:
+## Blood v0.0.28 Quick Reference & Load-Aware Offloading
+- Check local Mac load first (`uptime`, `vm_stat`, active builds).
+- Run targeted `blood check`, `blood test`, and builds locally when headroom is free (e.g. `BLOOD_JOBS=2` when sharing the machine; keep serial benchmarks clean with no concurrent heavy builds).
+- Offload via bare `offrig --ro -- ...` (uses the configured default rig; never pass `--rig`) only when local CPU/RAM is saturated or for heavy parallel/full-suite sweeps (e.g., full V8 `mjsunit` / Node sweeps):
   - `offrig --ro -- blood test src/<file>_tests.blood`
   - `offrig --ro -- blood check`
   - `offrig --ro -- sh -c 'blood build --opt 3 -o target/aorta && python3 tools/v8_runner.py --binary target/aorta --suite core'`
-- Only run locally on Mac (with `BLOOD_JOBS=2`) for Apple Silicon ARM64 JIT native execution tests (`arm64_asm_tests.blood`, `jit_arm64_tests.blood`) or head-to-head `jsc` benchmarks.
 - Local compiler binary (when needed): `~/.local/bin/blood` (`export PATH="$HOME/.local/bin:$PATH"`).
 - **Release binary (Mac ARM64):** `BLOOD_JOBS=2 BLOOD_CPU=native blood build --opt 3 --lto thin -o target/aorta`.
 - **Syntax rules:**
