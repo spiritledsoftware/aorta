@@ -3,7 +3,7 @@ title: Aorta overview
 description: One 16 MB binary for JavaScript, TypeScript, WebAssembly, Node.js APIs, and package management written in pure Blood.
 ---
 
-Aorta (`aorta`) runs JavaScript, TypeScript, WebAssembly, Node.js applications, and package installs from a single 16 MB native binary (`15.99 MB` / `15.25 MiB`) written in pure [Blood](https://blood-lang.org) (`v0.0.25`). It ships with no external JavaScript engine, TLS library, or ICU bundle.
+Aorta (`aorta`) runs JavaScript, TypeScript, WebAssembly, Node.js applications, and package installs from a single 16 MB native binary (`15.99 MB` / `15.25 MiB`) written in pure [Blood](https://blood-lang.org) (`v0.0.28`). It ships with no external JavaScript engine, TLS library, or ICU bundle.
 
 ## What ships in the binary
 

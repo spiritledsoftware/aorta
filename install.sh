@@ -103,7 +103,7 @@ Darwin)
     triple="aarch64-apple-darwin"
     ;;
   x86_64 | amd64)
-    die "prebuilt macOS binaries require Apple Silicon (arm64) because Blood v0.0.25 has no Intel macOS toolchain; see $docs_url"
+    die "prebuilt macOS binaries require Apple Silicon (arm64) because Blood v0.0.28 has no Intel macOS toolchain; see $docs_url"
     ;;
   *)
     die "unsupported macOS architecture: $host_arch (supported targets: aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu; see $docs_url)"

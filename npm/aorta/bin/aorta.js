@@ -26,7 +26,7 @@ function resolveBinaryPath() {
   const { platform, arch } = process;
   if (platform === "darwin" && arch === "x64") {
     fail(
-      `prebuilt macOS binaries require Apple Silicon (arm64) because Blood v0.0.25 has no Intel macOS toolchain.\n` +
+      `prebuilt macOS binaries require Apple Silicon (arm64) because Blood v0.0.28 has no Intel macOS toolchain.\n` +
         `See ${DOCS_URL} for details.`
     );
   }
