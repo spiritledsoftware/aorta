@@ -1360,7 +1360,7 @@ Aorta is **secure by default** without sacrificing `pnpm` ergonomics:
 ## 6. Testing & Benchmark Plan
 
 ### 6.1 Unit Test Suites (`src/pm_*_tests.blood`)
-All unit tests run remotely on Daytona via `offrig --rig daytona --ro -- blood test src/<file>_tests.blood` (one target per run):
+All unit tests run remotely via `offrig --ro -- blood test src/<file>_tests.blood` (one target per run):
 
 | Test File | Key Assertions |
 | --- | --- |
@@ -1428,6 +1428,6 @@ Measured on Apple Silicon (`macOS-27.2.1-arm64`, 8 CPUs, `BLOOD_CPU=native blood
 
 **Final Verification Status:**
 - **Pure-Blood Compliance:** `git diff main..cdf63d2 -- package.blood csrc/` is empty; zero new FFI/extern symbols or non-Blood runtime dependencies.
-- **Unit Tests (Daytona):** `blood check` PASS; 25/25 unit suites (333+ tests, 0 failures; all 11 PM+TLS suites **76/76 PASS**).
+- **Unit Tests (offrig):** `blood check` PASS; 25/25 unit suites (333+ tests, 0 failures; all 11 PM+TLS suites **76/76 PASS**).
 - **End-to-End Suite (Apple Silicon `--opt 3 --lto thin`):** **41/41 PASS** (`0 failed`, `0 skipped`); root checkout `/Users/ianpascoe/src/aorta/target/aorta` rebuilt.
 - **Independent Adversarial Reviews:** Wave 5C resolved all 5/5 `P0` and 6/7 `P1` (`P1-4` resolved in `1a63585`). **Wave 6B (`cdf63d2`):** **`PASS WITH NITS`** — **0 `P0` / 0 `P1` / 2 `P2` nits**, Pure-Blood `PASS`, Benchmark Fairness `PASS` (124/124 `OK`).
