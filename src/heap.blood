@@ -23,10 +23,32 @@ pub const UV_CARD_TABLE_INIT_LEN: u64 = 65_536 // 64 KiB covering 1,048,576 Upva
 
 /// Multi-age tenuring & copying young `ObjButterfly` nursery constants (Round 8 PR 2).
 pub const GC_TENURE_AGE: u32 = 2
-pub const BF_NURSERY_MAX_CHUNKS: u64 = 16     // 4 MB max before triggering minor GC
+pub const BF_NURSERY_MIN_CHUNKS: u64 = 16
+pub const BF_NURSERY_MAX_CHUNKS_HARD_CAP: u64 = 64 // Hard 16 MB (64 * 256 KB) semi-space byte cap
 pub const BF_NURSERY_TO_CAP_CHUNKS: u64 = 4   // 1 MB survivor cap (overflow promotes immediately to OLD)
 pub const BF_NURSERY_KEEP_CHUNKS: u64 = 2     // Keep up to 2 warm chunks (512 KB) in from-space for zero-malloc reuse
 pub const BF_NURSERY_TO_KEEP_CHUNKS: u64 = 1  // Keep up to 1 warm chunk (256 KB) in to-space
+
+/// JIT nursery span granularity: JIT/C-ABI bump allocation prefers 256-cell blocks, 64..240-cell
+/// line spans, >= 64-cell sub-spans, and 32..48-cell line spans, falling back to 16..63-cell and
+/// 8..15-cell single-block runs ONLY when all larger pools are exhausted (preventing `Heap.objects`
+/// RSS bloat while NEVER serving < 8-cell tiny spans).
+pub const JIT_NURSERY_MIN_SPAN_CELLS: u64 = 8
+pub const JIT_NURSERY_MED_LINE_MIN_CELLS: u64 = 32
+pub const JIT_NURSERY_LINE_SPAN_MIN_CELLS: u64 = 64
+pub const JIT_NURSERY_MAX_SPAN_CELLS: u64 = 256
+
+/// Explicit 5-class minor-GC trigger reasons (counted so sum == minor_gc_count).
+pub const MINOR_TRIG_NONE: u8 = 0
+pub const MINOR_TRIG_OBJ: u8 = 1
+pub const MINOR_TRIG_BF: u8 = 2
+pub const MINOR_TRIG_STR: u8 = 3
+pub const MINOR_TRIG_ELEM: u8 = 4
+pub const MINOR_TRIG_OTHER: u8 = 5
+
+/// Incremental free-object-to-span reclamation slice budget (blocks per minor GC slice).
+pub const GC_RECLAIM_SLICE_BLOCKS: u64 = 16_384
+pub const GC_RECLAIM_MIN_SPAN_CELLS: u64 = 64
 
 /// Immix 256-cell (16 KB) `CellBlock` & 16-cell (1 KB) line constants (Round 8 PR 3).
 /// Each 16-cell line aligns 1:1 with `card_table[oid >> 4]` (`line_id = oid >> 4`).
@@ -93,10 +115,15 @@ pub struct Heap {
     pub shapes: ShapeTable
     pub objects: Vec<ObjCell>
     pub free_objects: Vec<u32>
+    pub free_bits_scratch: Vec<u64>
     pub block_meta: Vec<CellBlockMeta>
     pub free_nursery_blocks: Vec<u32>
     pub free_line_spans: Vec<(u32, u32)>
+    pub free_med_line_spans: Vec<(u32, u32)>
+    pub free_short_line_spans: Vec<(u32, u32)>
     pub free_sub_spans: Vec<(u32, u32)>
+    pub free_med_sub_spans: Vec<(u32, u32)>
+    pub free_small_sub_spans: Vec<(u32, u32)>
     pub free_small_spans: Vec<(u32, u32)>
     pub nursery_spans: Vec<(u32, u32)>
     pub nursery_span_start: u32
@@ -106,6 +133,7 @@ pub struct Heap {
     pub old_oid_end: u32
     pub free_span_cells: u64
     pub mark_bitmap: Vec<u64>
+    pub gc_card_shaded: Vec<u64>
     pub gc_mark_epoch: u16
     priv minor_mark_bitmap: Vec<u64>
     priv gc_minor_block_epoch: Vec<u16>
@@ -137,8 +165,20 @@ pub struct Heap {
     pub gc_minor_trig_bf: u64
     pub gc_minor_trig_str: u64
     pub gc_minor_trig_elem: u64
+    pub gc_minor_trig_other: u64
+    pub minor_gc_trigger: u8
+    pub jit_nursery_spans_acquired: u64
+    pub jit_nursery_span_cells_acquired: u64
+    pub jit_nursery_span_min_cells: u64
     pub gc_tenure_age: u32
     priv gc_reclaim_next_free_len: u64
+    pub gc_reclaim_active: bool
+    pub gc_reclaim_block_cursor: u64
+    priv gc_reclaim_num_blocks: u64
+    pub gc_reclaim_withheld_cells: u64
+    priv gc_reclaim_run_s: u64
+    priv gc_reclaim_run_e: u64
+    priv gc_reclaim_low_free: Vec<u32>
     pub bf_chunks: Vec<Vec<Val>>
     pub bf_chunk_ptrs: Vec<u64>
     pub bf_chunk_ptrs_dirty: bool
@@ -149,6 +189,7 @@ pub struct Heap {
     pub bf_bump_word: u32
     pub bf_nursery_from_chunks: Vec<u32>
     pub bf_nursery_to_chunks: Vec<u32>
+    pub bf_nursery_max_chunks: u64
     priv bf_nursery_from_idx: u64
     pub bf_nursery_chunk: u32
     pub bf_nursery_word: u32
@@ -322,10 +363,15 @@ pub fn Heap.empty_shell() -> Heap {
         shapes: ShapeTable.empty_shell()
         objects: []
         free_objects: []
+        free_bits_scratch: []
         block_meta: []
         free_nursery_blocks: []
         free_line_spans: []
+        free_med_line_spans: []
+        free_short_line_spans: []
         free_sub_spans: []
+        free_med_sub_spans: []
+        free_small_sub_spans: []
         free_small_spans: []
         nursery_spans: []
         nursery_span_start: 0
@@ -335,6 +381,7 @@ pub fn Heap.empty_shell() -> Heap {
         old_oid_end: 0
         free_span_cells: 0
         mark_bitmap: []
+        gc_card_shaded: []
         gc_mark_epoch: 0
         minor_mark_bitmap: []
         gc_minor_block_epoch: []
@@ -366,8 +413,20 @@ pub fn Heap.empty_shell() -> Heap {
         gc_minor_trig_bf: 0
         gc_minor_trig_str: 0
         gc_minor_trig_elem: 0
+        gc_minor_trig_other: 0
+        minor_gc_trigger: MINOR_TRIG_NONE
+        jit_nursery_spans_acquired: 0
+        jit_nursery_span_cells_acquired: 0
+        jit_nursery_span_min_cells: 0
         gc_tenure_age: GC_TENURE_AGE
         gc_reclaim_next_free_len: 16_384
+        gc_reclaim_active: false
+        gc_reclaim_block_cursor: 0
+        gc_reclaim_num_blocks: 0
+        gc_reclaim_withheld_cells: 0
+        gc_reclaim_run_s: 0
+        gc_reclaim_run_e: 0
+        gc_reclaim_low_free: []
         bf_chunks: []
         bf_chunk_ptrs: []
         bf_chunk_ptrs_dirty: false
@@ -378,6 +437,7 @@ pub fn Heap.empty_shell() -> Heap {
         bf_bump_word: 0
         bf_nursery_from_chunks: []
         bf_nursery_to_chunks: []
+        bf_nursery_max_chunks: BF_NURSERY_MIN_CHUNKS
         bf_nursery_from_idx: 0
         bf_nursery_chunk: NO_BF
         bf_nursery_word: 0
@@ -551,10 +611,15 @@ pub fn Heap.new() -> Heap {
         shapes: move shapes
         objects: Vec.with_capacity<ObjCell>(64)
         free_objects: []
+        free_bits_scratch: []
         block_meta: [CellBlockMeta.new(BLOCK_MIXED)]
         free_nursery_blocks: []
         free_line_spans: []
+        free_med_line_spans: []
+        free_short_line_spans: []
         free_sub_spans: []
+        free_med_sub_spans: []
+        free_small_sub_spans: []
         free_small_spans: []
         nursery_spans: []
         nursery_span_start: 0
@@ -564,6 +629,7 @@ pub fn Heap.new() -> Heap {
         old_oid_end: 0
         free_span_cells: 0
         mark_bitmap: Vec.filled<u64>(4, 0)
+        gc_card_shaded: []
         gc_mark_epoch: 0
         minor_mark_bitmap: Vec.filled<u64>(4, 0)
         gc_minor_block_epoch: [0u16]
@@ -595,8 +661,20 @@ pub fn Heap.new() -> Heap {
         gc_minor_trig_bf: 0
         gc_minor_trig_str: 0
         gc_minor_trig_elem: 0
+        gc_minor_trig_other: 0
+        minor_gc_trigger: MINOR_TRIG_NONE
+        jit_nursery_spans_acquired: 0
+        jit_nursery_span_cells_acquired: 0
+        jit_nursery_span_min_cells: 0
         gc_tenure_age: GC_TENURE_AGE
         gc_reclaim_next_free_len: 16_384
+        gc_reclaim_active: false
+        gc_reclaim_block_cursor: 0
+        gc_reclaim_num_blocks: 0
+        gc_reclaim_withheld_cells: 0
+        gc_reclaim_run_s: 0
+        gc_reclaim_run_e: 0
+        gc_reclaim_low_free: []
         bf_chunks: []
         bf_chunk_ptrs: []
         bf_chunk_ptrs_dirty: false
@@ -607,6 +685,7 @@ pub fn Heap.new() -> Heap {
         bf_bump_word: 0
         bf_nursery_from_chunks: []
         bf_nursery_to_chunks: []
+        bf_nursery_max_chunks: BF_NURSERY_MIN_CHUNKS
         bf_nursery_from_idx: 0
         bf_nursery_chunk: NO_BF
         bf_nursery_word: 0
@@ -900,6 +979,14 @@ pub fn Heap.ensure_card_table_cap(mut h: Heap) {
             h.block_meta.push(CellBlockMeta.new(st))
         }
     }
+    let need_shade_words: u64 = (h.card_table.len() + 63) >> 6
+    if need_shade_words > h.gc_card_shaded.len() {
+        let grow_sh: u64 = need_shade_words - h.gc_card_shaded.len()
+        h.gc_card_shaded.reserve(grow_sh)
+        for _ in 0..grow_sh {
+            h.gc_card_shaded.push(0)
+        }
+    }
     let need_bm_words: u64 = need_blocks * 4
     if need_bm_words > h.mark_bitmap.len() {
         let grow_w: u64 = need_bm_words - h.mark_bitmap.len()
@@ -1078,6 +1165,48 @@ pub fn Heap.remember_old_obj(mut h: Heap, oid: u32) {
                 h.card_table[cidx] = CARD_DIRTY
             }
         }
+    }
+}
+
+/// Records a minor-GC request together with its explicit trigger class.
+@inline
+@overflow(wrap)
+pub fn Heap.request_minor_gc(mut h: Heap, reason: u8) {
+    if reason != MINOR_TRIG_NONE && (h.minor_gc_trigger == MINOR_TRIG_NONE || h.minor_gc_trigger == MINOR_TRIG_OTHER) {
+        h.minor_gc_trigger = reason
+    }
+    h.minor_gc_pending = true
+    h.gc_pending = true
+}
+
+/// Refreshes the adaptive `bf_nursery_max_chunks` semi-space cap from `minor_gc_threshold`
+/// (clamped to `[BF_NURSERY_MIN_CHUNKS, BF_NURSERY_MAX_CHUNKS_HARD_CAP]` = 16..64 chunks = 4..16 MB).
+@inline
+@overflow(wrap)
+pub fn Heap.refresh_bf_nursery_max_chunks(mut h: Heap) {
+    let scaled: u64 = h.minor_gc_threshold / 1024
+    h.bf_nursery_max_chunks = if scaled < BF_NURSERY_MIN_CHUNKS {
+        BF_NURSERY_MIN_CHUNKS
+    } else if scaled > BF_NURSERY_MAX_CHUNKS_HARD_CAP {
+        BF_NURSERY_MAX_CHUNKS_HARD_CAP
+    } else {
+        scaled
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Heap.card_shaded_get(h: Heap, c: u64) -> bool {
+    let wi: u64 = c >> 6
+    wi < h.gc_card_shaded.len() && (h.gc_card_shaded[wi] & (1u64 << (c & 63))) != 0
+}
+
+@inline
+@overflow(wrap)
+priv fn Heap.card_shaded_set(mut h: Heap, c: u64) {
+    let wi: u64 = c >> 6
+    if wi < h.gc_card_shaded.len() {
+        h.gc_card_shaded[wi] = h.gc_card_shaded[wi] | (1u64 << (c & 63))
     }
 }
 
@@ -1336,9 +1465,8 @@ priv fn bf_alloc_slab_nursery(mut h: Heap, cls: u64) -> u32 {
             h.bf_nursery_chunk = new_c
             h.bf_nursery_word = 0
         }
-        if h.bf_nursery_from_idx + 1 >= BF_NURSERY_MAX_CHUNKS {
-            h.minor_gc_pending = true
-            h.gc_pending = true
+        if h.bf_nursery_from_idx + 1 >= h.bf_nursery_max_chunks {
+            h.request_minor_gc(MINOR_TRIG_BF)
         }
     }
     let c: u32 = h.bf_nursery_chunk
@@ -1391,9 +1519,8 @@ pub fn Heap.bf_ensure_nursery_headroom(mut h: Heap, min_words: u64) {
         h.bf_nursery_chunk = new_c
         h.bf_nursery_word = 0
     }
-    if h.bf_nursery_from_idx + 1 >= BF_NURSERY_MAX_CHUNKS {
-        h.minor_gc_pending = true
-        h.gc_pending = true
+    if h.bf_nursery_from_idx + 1 >= h.bf_nursery_max_chunks {
+        h.request_minor_gc(MINOR_TRIG_BF)
     }
 }
 
@@ -3032,12 +3159,10 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, _attach_b
     } else {
         h.young_allocs_since_minor += 1
         if h.young_allocs_since_minor >= h.minor_gc_threshold {
-            h.minor_gc_pending = true
-            h.gc_pending = true
+            h.request_minor_gc(MINOR_TRIG_OBJ)
         } else if h.free_objects.len() == 0 && h.free_span_cells == 0 && h.objects.len() >= 16384 && h.objects.len() + 512 >= h.objects.cap() {
             if h.young_objs.len() >= 4096 || h.young_allocs_since_minor >= 4096 {
-                h.minor_gc_pending = true
-                h.gc_pending = true
+                h.request_minor_gc(MINOR_TRIG_OBJ)
             } else {
                 let half_major: u64 = h.major_gc_threshold / 2
                 let cap_major_min: u64 = if half_major > 32768 { half_major } else { 32768 }
@@ -3138,6 +3263,56 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, _attach_b
                     h.nursery_oid_cur = s
                     h.nursery_oid_end = e
                 }
+            } else if h.free_small_sub_spans.len() > 0 {
+                if h.nursery_oid_cur > h.nursery_span_start {
+                    h.nursery_spans.push((h.nursery_span_start, h.nursery_oid_cur))
+                }
+                let (s, e): (u32, u32) = h.free_small_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
+                if e > s {
+                    let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+                    if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
+                        h.block_meta[b].state = BLOCK_MIXED
+                    }
+                    h.nursery_span_start = s
+                    h.nursery_oid_cur = s
+                    h.nursery_oid_end = e
+                }
+            } else if h.free_short_line_spans.len() > 0 {
+                if h.nursery_oid_cur > h.nursery_span_start {
+                    h.nursery_spans.push((h.nursery_span_start, h.nursery_oid_cur))
+                }
+                let (s, e): (u32, u32) = h.free_short_line_spans.pop() catch { NotFound => (0u32, 0u32) }
+                if e > s {
+                    h.clear_span_line_mask(s, e)
+                    h.nursery_span_start = s
+                    h.nursery_oid_cur = s
+                    h.nursery_oid_end = e
+                }
+            } else if h.free_med_sub_spans.len() > 0 {
+                if h.nursery_oid_cur > h.nursery_span_start {
+                    h.nursery_spans.push((h.nursery_span_start, h.nursery_oid_cur))
+                }
+                let (s, e): (u32, u32) = h.free_med_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
+                if e > s {
+                    let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+                    if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
+                        h.block_meta[b].state = BLOCK_MIXED
+                    }
+                    h.nursery_span_start = s
+                    h.nursery_oid_cur = s
+                    h.nursery_oid_end = e
+                }
+            } else if h.free_med_line_spans.len() > 0 {
+                if h.nursery_oid_cur > h.nursery_span_start {
+                    h.nursery_spans.push((h.nursery_span_start, h.nursery_oid_cur))
+                }
+                let (s, e): (u32, u32) = h.free_med_line_spans.pop() catch { NotFound => (0u32, 0u32) }
+                if e > s {
+                    h.clear_span_line_mask(s, e)
+                    h.nursery_span_start = s
+                    h.nursery_oid_cur = s
+                    h.nursery_oid_end = e
+                }
             } else if h.free_sub_spans.len() > 0 {
                 if h.nursery_oid_cur > h.nursery_span_start {
                     h.nursery_spans.push((h.nursery_span_start, h.nursery_oid_cur))
@@ -3169,19 +3344,7 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, _attach_b
                 }
                 let (s, e): (u32, u32) = h.free_line_spans.pop() catch { NotFound => (0u32, 0u32) }
                 if e > s {
-                    let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
-                    let l0: u64 = (s.to_u64() >> CELL_LINE_SHIFT) & 15
-                    let l1: u64 = ((e.to_u64() - 1) >> CELL_LINE_SHIFT) & 15
-                    let clear_m: u16 = 0
-                    for li in l0..(l1 + 1) {
-                        clear_m = clear_m | (1u16 << li.to_u16())
-                    }
-                    if b < h.block_meta.len() {
-                        h.block_meta[b].free_line_mask = h.block_meta[b].free_line_mask & (~clear_m)
-                        if h.block_meta[b].state == BLOCK_OLD {
-                            h.block_meta[b].state = BLOCK_MIXED
-                        }
-                    }
+                    h.clear_span_line_mask(s, e)
                     h.nursery_span_start = s
                     h.nursery_oid_cur = s
                     h.nursery_oid_end = e
@@ -3220,6 +3383,40 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, _attach_b
                     h.old_oid_cur = s
                     h.old_oid_end = e
                 }
+            } else if h.free_small_sub_spans.len() > 0 {
+                let (s, e): (u32, u32) = h.free_small_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
+                if e > s {
+                    let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+                    if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_NURSERY {
+                        h.block_meta[b].state = BLOCK_MIXED
+                    }
+                    h.old_oid_cur = s
+                    h.old_oid_end = e
+                }
+            } else if h.free_short_line_spans.len() > 0 {
+                let (s, e): (u32, u32) = h.free_short_line_spans.pop() catch { NotFound => (0u32, 0u32) }
+                if e > s {
+                    h.clear_span_line_mask_old(s, e)
+                    h.old_oid_cur = s
+                    h.old_oid_end = e
+                }
+            } else if h.free_med_sub_spans.len() > 0 {
+                let (s, e): (u32, u32) = h.free_med_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
+                if e > s {
+                    let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+                    if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_NURSERY {
+                        h.block_meta[b].state = BLOCK_MIXED
+                    }
+                    h.old_oid_cur = s
+                    h.old_oid_end = e
+                }
+            } else if h.free_med_line_spans.len() > 0 {
+                let (s, e): (u32, u32) = h.free_med_line_spans.pop() catch { NotFound => (0u32, 0u32) }
+                if e > s {
+                    h.clear_span_line_mask_old(s, e)
+                    h.old_oid_cur = s
+                    h.old_oid_end = e
+                }
             } else if h.free_sub_spans.len() > 0 {
                 let (s, e): (u32, u32) = h.free_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
                 if e > s {
@@ -3233,19 +3430,7 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, _attach_b
             } else if h.free_line_spans.len() > 0 {
                 let (s, e): (u32, u32) = h.free_line_spans.pop() catch { NotFound => (0u32, 0u32) }
                 if e > s {
-                    let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
-                    let l0: u64 = (s.to_u64() >> CELL_LINE_SHIFT) & 15
-                    let l1: u64 = ((e.to_u64() - 1) >> CELL_LINE_SHIFT) & 15
-                    let clear_m: u16 = 0
-                    for li in l0..(l1 + 1) {
-                        clear_m = clear_m | (1u16 << li.to_u16())
-                    }
-                    if b < h.block_meta.len() {
-                        h.block_meta[b].free_line_mask = h.block_meta[b].free_line_mask & (~clear_m)
-                        if h.block_meta[b].state == BLOCK_NURSERY {
-                            h.block_meta[b].state = BLOCK_MIXED
-                        }
-                    }
+                    h.clear_span_line_mask_old(s, e)
                     h.old_oid_cur = s
                     h.old_oid_end = e
                 }
@@ -3472,69 +3657,9 @@ priv fn Heap.close_blood_nursery_span(mut h: Heap, return_tail: bool) {
     }
 }
 
-/// Acquires a contiguous free span `[start, end)` (at least `min_cells` cells, up to 256 cells)
-/// for JIT/C-ABI bump allocation (`nursery_oid_cur++`), preferring recycled 256-cell blocks,
-/// then recycled 16-cell line spans, then Blood's bump window, then growing aligned to 256 cells.
-/// Returned cells remain accounted in `Heap.free_span_cells` until consumed via `record_jit_nursery_allocs`.
+/// Grows fresh nursery arenas to acquire a contiguous `[start, end)` span covering at least `min_cells`.
 @overflow(wrap)
-pub fn Heap.acquire_nursery_span(mut h: Heap, min_cells: u64) -> (u32, u32) {
-    if h.free_nursery_blocks.len() > 0 {
-        let b: u32 = h.free_nursery_blocks.pop() catch { NotFound => 0 }
-        let bu: u64 = b.to_u64()
-        h.block_meta[bu] = CellBlockMeta.new(BLOCK_NURSERY)
-        let s: u32 = (bu << CELL_BLOCK_SHIFT).to_u32()
-        return (s, s + CELL_BLOCK_CELLS.to_u32())
-    }
-    if h.free_line_spans.len() > 0 {
-        let (s, e): (u32, u32) = h.free_line_spans.pop() catch { NotFound => (0u32, 0u32) }
-        if e > s {
-            let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
-            let l0: u64 = (s.to_u64() >> CELL_LINE_SHIFT) & 15
-            let l1: u64 = ((e.to_u64() - 1) >> CELL_LINE_SHIFT) & 15
-            let clear_m: u16 = 0
-            for li in l0..(l1 + 1) {
-                clear_m = clear_m | (1u16 << li.to_u16())
-            }
-            if b < h.block_meta.len() {
-                h.block_meta[b].free_line_mask = h.block_meta[b].free_line_mask & (~clear_m)
-                if h.block_meta[b].state == BLOCK_OLD {
-                    h.block_meta[b].state = BLOCK_MIXED
-                }
-            }
-            return (s, e)
-        }
-    }
-    if h.free_sub_spans.len() > 0 {
-        let (s, e): (u32, u32) = h.free_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
-        if e > s {
-            let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
-            if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
-                h.block_meta[b].state = BLOCK_MIXED
-            }
-            return (s, e)
-        }
-    }
-    if h.nursery_oid_end > h.nursery_oid_cur && (h.nursery_oid_end - h.nursery_oid_cur).to_u64() >= min_cells {
-        if h.nursery_oid_cur > h.nursery_span_start {
-            h.nursery_spans.push((h.nursery_span_start, h.nursery_oid_cur))
-        }
-        let s: u32 = h.nursery_oid_cur
-        let e: u32 = h.nursery_oid_end
-        h.nursery_span_start = 0
-        h.nursery_oid_cur = 0
-        h.nursery_oid_end = 0
-        return (s, e)
-    }
-    if h.free_small_spans.len() > 0 {
-        let (s, e): (u32, u32) = h.free_small_spans.pop() catch { NotFound => (0u32, 0u32) }
-        if e > s {
-            let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
-            if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
-                h.block_meta[b].state = BLOCK_MIXED
-            }
-            return (s, e)
-        }
-    }
+priv fn Heap.grow_fresh_nursery_span(mut h: Heap, min_cells: u64) -> (u32, u32) {
     let cur_obj_len: u64 = h.objects.len()
     // Never hand `oid < 64` to JIT/C-ABI bump allocation: `aorta_jit_mega_set_trans` skips `oid < 64`
     // and inline JIT unconditionally sets `CELL_FLAG_FAST_PROTO` (valid only for `oid >= 64`).
@@ -3600,6 +3725,280 @@ pub fn Heap.acquire_nursery_span(mut h: Heap, min_cells: u64) -> (u32, u32) {
     (cur_obj_len.to_u32(), target_obj_len.to_u32())
 }
 
+@inline
+@overflow(wrap)
+priv fn Heap.clear_span_line_mask(mut h: Heap, s: u32, e: u32) {
+    let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+    let l0: u64 = (s.to_u64() >> CELL_LINE_SHIFT) & 15
+    let l1: u64 = ((e.to_u64() - 1) >> CELL_LINE_SHIFT) & 15
+    let clear_m: u16 = 0
+    for li in l0..(l1 + 1) {
+        clear_m = clear_m | (1u16 << li.to_u16())
+    }
+    if b < h.block_meta.len() {
+        h.block_meta[b].free_line_mask = h.block_meta[b].free_line_mask & (~clear_m)
+        if h.block_meta[b].state == BLOCK_OLD {
+            h.block_meta[b].state = BLOCK_MIXED
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Heap.clear_span_line_mask_old(mut h: Heap, s: u32, e: u32) {
+    let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+    let l0: u64 = (s.to_u64() >> CELL_LINE_SHIFT) & 15
+    let l1: u64 = ((e.to_u64() - 1) >> CELL_LINE_SHIFT) & 15
+    let clear_m: u16 = 0
+    for li in l0..(l1 + 1) {
+        clear_m = clear_m | (1u16 << li.to_u16())
+    }
+    if b < h.block_meta.len() {
+        h.block_meta[b].free_line_mask = h.block_meta[b].free_line_mask & (~clear_m)
+        if h.block_meta[b].state == BLOCK_NURSERY {
+            h.block_meta[b].state = BLOCK_MIXED
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Heap.push_line_span_by_len(mut h: Heap, s: u64, e: u64) {
+    let n: u64 = e - s
+    if n >= JIT_NURSERY_LINE_SPAN_MIN_CELLS {
+        h.free_line_spans.push((s.to_u32(), e.to_u32()))
+    } else if n >= JIT_NURSERY_MED_LINE_MIN_CELLS {
+        h.free_med_line_spans.push((s.to_u32(), e.to_u32()))
+    } else if n > 0 {
+        h.free_short_line_spans.push((s.to_u32(), e.to_u32()))
+    }
+}
+
+/// Acquires a contiguous free span `[start, end)` (at least `min_cells` cells, up to 256 cells)
+/// for Blood bump allocation (`nursery_oid_cur++`), preferring recycled 256-cell blocks,
+/// then recycled line spans, then Blood's bump window, then growing aligned to 256 cells.
+/// Returned cells remain accounted in `Heap.free_span_cells` until consumed via `record_jit_nursery_allocs`.
+@overflow(wrap)
+pub fn Heap.acquire_nursery_span(mut h: Heap, min_cells: u64) -> (u32, u32) {
+    if h.free_nursery_blocks.len() > 0 {
+        let b: u32 = h.free_nursery_blocks.pop() catch { NotFound => 0 }
+        let bu: u64 = b.to_u64()
+        h.block_meta[bu] = CellBlockMeta.new(BLOCK_NURSERY)
+        let s: u32 = (bu << CELL_BLOCK_SHIFT).to_u32()
+        return (s, s + CELL_BLOCK_CELLS.to_u32())
+    }
+    if h.free_line_spans.len() > 0 {
+        let (s, e): (u32, u32) = h.free_line_spans.pop() catch { NotFound => (0u32, 0u32) }
+        if e > s {
+            h.clear_span_line_mask(s, e)
+            return (s, e)
+        }
+    }
+    if h.free_med_line_spans.len() > 0 {
+        let (s, e): (u32, u32) = h.free_med_line_spans.pop() catch { NotFound => (0u32, 0u32) }
+        if e > s {
+            h.clear_span_line_mask(s, e)
+            return (s, e)
+        }
+    }
+    if h.free_short_line_spans.len() > 0 {
+        let (s, e): (u32, u32) = h.free_short_line_spans.pop() catch { NotFound => (0u32, 0u32) }
+        if e > s {
+            h.clear_span_line_mask(s, e)
+            return (s, e)
+        }
+    }
+    if h.free_sub_spans.len() > 0 {
+        let (s, e): (u32, u32) = h.free_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
+        if e > s {
+            let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+            if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
+                h.block_meta[b].state = BLOCK_MIXED
+            }
+            return (s, e)
+        }
+    }
+    if h.free_med_sub_spans.len() > 0 {
+        let (s, e): (u32, u32) = h.free_med_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
+        if e > s {
+            let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+            if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
+                h.block_meta[b].state = BLOCK_MIXED
+            }
+            return (s, e)
+        }
+    }
+    if h.free_small_sub_spans.len() > 0 {
+        let (s, e): (u32, u32) = h.free_small_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
+        if e > s {
+            let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+            if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
+                h.block_meta[b].state = BLOCK_MIXED
+            }
+            return (s, e)
+        }
+    }
+    if h.nursery_oid_end > h.nursery_oid_cur && (h.nursery_oid_end - h.nursery_oid_cur).to_u64() >= min_cells {
+        if h.nursery_oid_cur > h.nursery_span_start {
+            h.nursery_spans.push((h.nursery_span_start, h.nursery_oid_cur))
+        }
+        let s: u32 = h.nursery_oid_cur
+        let e: u32 = h.nursery_oid_end
+        h.nursery_span_start = 0
+        h.nursery_oid_cur = 0
+        h.nursery_oid_end = 0
+        return (s, e)
+    }
+    if h.free_small_spans.len() > 0 {
+        let (s, e): (u32, u32) = h.free_small_spans.pop() catch { NotFound => (0u32, 0u32) }
+        if e > s {
+            let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+            if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
+                h.block_meta[b].state = BLOCK_MIXED
+            }
+            return (s, e)
+        }
+    }
+    h.grow_fresh_nursery_span(min_cells)
+}
+
+@inline
+@overflow(wrap)
+priv fn Heap.try_pop_jit_large_span(mut h: Heap) -> Option<(u32, u32)> {
+    if h.free_nursery_blocks.len() > 0 {
+        let b: u32 = h.free_nursery_blocks.pop() catch { NotFound => 0 }
+        let bu: u64 = b.to_u64()
+        h.block_meta[bu] = CellBlockMeta.new(BLOCK_NURSERY)
+        let s: u32 = (bu << CELL_BLOCK_SHIFT).to_u32()
+        return .Some((s, s + CELL_BLOCK_CELLS.to_u32()))
+    }
+    if h.free_line_spans.len() > 0 {
+        let top: (u32, u32) = h.free_line_spans[h.free_line_spans.len() - 1]
+        if top.1 > top.0 && (top.1 - top.0).to_u64() >= JIT_NURSERY_LINE_SPAN_MIN_CELLS {
+            let (s, e): (u32, u32) = h.free_line_spans.pop() catch { NotFound => (0u32, 0u32) }
+            h.clear_span_line_mask(s, e)
+            return .Some((s, e))
+        }
+    }
+    if h.free_sub_spans.len() > 0 {
+        let top: (u32, u32) = h.free_sub_spans[h.free_sub_spans.len() - 1]
+        if top.1 > top.0 && (top.1 - top.0).to_u64() >= GC_RECLAIM_MIN_SPAN_CELLS {
+            let (s, e): (u32, u32) = h.free_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
+            let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+            if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
+                h.block_meta[b].state = BLOCK_MIXED
+            }
+            return .Some((s, e))
+        }
+    }
+    if h.nursery_oid_end > h.nursery_oid_cur
+        && (h.nursery_oid_end - h.nursery_oid_cur).to_u64() >= JIT_NURSERY_LINE_SPAN_MIN_CELLS
+    {
+        if h.nursery_oid_cur > h.nursery_span_start {
+            h.nursery_spans.push((h.nursery_span_start, h.nursery_oid_cur))
+        }
+        let s: u32 = h.nursery_oid_cur
+        let e: u32 = h.nursery_oid_end
+        h.nursery_span_start = 0
+        h.nursery_oid_cur = 0
+        h.nursery_oid_end = 0
+        return .Some((s, e))
+    }
+    if h.free_med_line_spans.len() > 0 {
+        let top: (u32, u32) = h.free_med_line_spans[h.free_med_line_spans.len() - 1]
+        if top.1 > top.0 && (top.1 - top.0).to_u64() >= JIT_NURSERY_MED_LINE_MIN_CELLS {
+            let (s, e): (u32, u32) = h.free_med_line_spans.pop() catch { NotFound => (0u32, 0u32) }
+            h.clear_span_line_mask(s, e)
+            return .Some((s, e))
+        }
+    }
+    .None
+}
+
+@inline
+@overflow(wrap)
+priv fn Heap.try_pop_jit_fallback_span(mut h: Heap) -> Option<(u32, u32)> {
+    if h.free_med_sub_spans.len() > 0 {
+        let top: (u32, u32) = h.free_med_sub_spans[h.free_med_sub_spans.len() - 1]
+        if top.1 > top.0 && (top.1 - top.0).to_u64() >= CELL_LINE_CELLS {
+            let (s, e): (u32, u32) = h.free_med_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
+            let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+            if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
+                h.block_meta[b].state = BLOCK_MIXED
+            }
+            return .Some((s, e))
+        }
+    }
+    if h.free_short_line_spans.len() > 0 {
+        let top: (u32, u32) = h.free_short_line_spans[h.free_short_line_spans.len() - 1]
+        if top.1 > top.0 && (top.1 - top.0).to_u64() >= CELL_LINE_CELLS {
+            let (s, e): (u32, u32) = h.free_short_line_spans.pop() catch { NotFound => (0u32, 0u32) }
+            h.clear_span_line_mask(s, e)
+            return .Some((s, e))
+        }
+    }
+    if h.free_small_sub_spans.len() > 0 {
+        let top: (u32, u32) = h.free_small_sub_spans[h.free_small_sub_spans.len() - 1]
+        if top.1 > top.0 && (top.1 - top.0).to_u64() >= JIT_NURSERY_MIN_SPAN_CELLS {
+            let (s, e): (u32, u32) = h.free_small_sub_spans.pop() catch { NotFound => (0u32, 0u32) }
+            let b: u64 = s.to_u64() >> CELL_BLOCK_SHIFT
+            if b < h.block_meta.len() && h.block_meta[b].state == BLOCK_OLD {
+                h.block_meta[b].state = BLOCK_MIXED
+            }
+            return .Some((s, e))
+        }
+    }
+    .None
+}
+
+/// Acquires a contiguous Immix nursery span `[start, end)` for JIT/C-ABI bump allocation in strict
+/// largest-first priority order:
+/// 1. Recycled 256-cell `free_nursery_blocks`
+/// 2. Recycled 64..240-cell `free_line_spans` and >= 64-cell `free_sub_spans`
+/// 3. Blood's active bump window (>= 64 cells)
+/// 4. Recycled 32..48-cell `free_med_line_spans`
+/// 5. Incremental reclaim slice (if `free_objects` is ready) -> retry 1..4
+/// 6. Last-resort single-block 16..63-cell (`free_med_sub_spans`, `free_short_line_spans`) and
+///    8..15-cell (`free_small_sub_spans`) spans BEFORE growing `Heap.objects`
+/// 7. Fresh aligned 256-cell block (`grow_fresh_nursery_span`)
+/// NEVER pops `< 8`-cell tiny spans (`free_small_spans`).
+@overflow(wrap)
+pub fn Heap.acquire_jit_nursery_span(mut h: Heap, _min_cells: u64) -> (u32, u32) {
+    let s_out: u32 = 0
+    let e_out: u32 = 0
+    if h.try_pop_jit_large_span() is .Some((rs, re)) {
+        s_out = rs
+        e_out = re
+    } else {
+        let found: bool = false
+        if h.gc_reclaim_active || h.free_objects.len() >= h.gc_reclaim_next_free_len {
+            let _ = h.reclaim_free_objects_slice(GC_RECLAIM_SLICE_BLOCKS)
+            if h.try_pop_jit_large_span() is .Some((rs2, re2)) {
+                s_out = rs2
+                e_out = re2
+                found = true
+            }
+        }
+        if !found {
+            if h.try_pop_jit_fallback_span() is .Some((fs, fe)) {
+                s_out = fs
+                e_out = fe
+            } else {
+                let (gs, ge): (u32, u32) = h.grow_fresh_nursery_span(CELL_BLOCK_CELLS)
+                s_out = gs
+                e_out = ge
+            }
+        }
+    }
+    let cells: u64 = (e_out - s_out).to_u64()
+    h.jit_nursery_spans_acquired += 1
+    h.jit_nursery_span_cells_acquired += cells
+    if h.jit_nursery_span_min_cells == 0 || cells < h.jit_nursery_span_min_cells {
+        h.jit_nursery_span_min_cells = cells
+    }
+    (s_out, e_out)
+}
+
 /// Records contiguous JIT/C-ABI bump allocations `[span_start .. used_end)` into `Heap` in O(1)
 /// (zero per-object copy loop!), updating `free_span_cells` and `BLOCK_HAS_SIDE_TABLE`.
 @overflow(wrap)
@@ -3634,24 +4033,57 @@ pub fn Heap.record_jit_nursery_allocs(mut h: Heap, span_start: u32, used_end: u3
             h.block_meta[b].flags = h.block_meta[b].flags | BLOCK_HAS_SIDE_TABLE
         }
     }
-    if h.young_allocs_since_minor >= h.minor_gc_threshold
-        || h.elem_allocs_since_minor >= h.elem_gc_threshold
-    {
-        h.minor_gc_pending = true
-        h.gc_pending = true
+    if h.young_allocs_since_minor >= h.minor_gc_threshold {
+        h.request_minor_gc(MINOR_TRIG_OBJ)
+    } else if h.elem_allocs_since_minor >= h.elem_gc_threshold {
+        h.request_minor_gc(MINOR_TRIG_ELEM)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Heap.return_nursery_free_run(mut h: Heap, run_s: u64, run_e: u64) {
+    if run_e <= run_s {
+        return
+    }
+    let cur_s: u64 = run_s
+    while cur_s < run_e {
+        let blk_end: u64 = ((cur_s >> CELL_BLOCK_SHIFT) + 1) << CELL_BLOCK_SHIFT
+        let cur_e: u64 = if run_e < blk_end { run_e } else { blk_end }
+        let n: u64 = cur_e - cur_s
+        if cur_s >= 64 && n >= GC_RECLAIM_MIN_SPAN_CELLS {
+            h.free_sub_spans.push((cur_s.to_u32(), cur_e.to_u32()))
+        } else if cur_s >= 64 && n >= CELL_LINE_CELLS {
+            h.free_med_sub_spans.push((cur_s.to_u32(), cur_e.to_u32()))
+        } else if cur_s >= 64 && n >= JIT_NURSERY_MIN_SPAN_CELLS {
+            h.free_small_sub_spans.push((cur_s.to_u32(), cur_e.to_u32()))
+        } else {
+            h.free_objects.reserve(n)
+            for idx in cur_s..cur_e {
+                h.free_objects.push(idx.to_u32())
+            }
+            if h.free_span_cells >= n {
+                h.free_span_cells -= n
+            } else {
+                h.free_span_cells = 0
+            }
+        }
+        cur_s = cur_e
     }
 }
 
 /// Returns an unconsumed contiguous nursery span `[cur .. end)` (already counted in `free_span_cells`)
 /// back to `free_nursery_blocks` / `free_line_spans` / `free_objects` cleanly before GC or refill.
+/// Never emits tiny `free_sub_spans`/`free_small_spans` (< 64 cells go straight to `free_objects`).
 @overflow(wrap)
 pub fn Heap.return_nursery_span(mut h: Heap, cur: u32, end: u32) {
     if end <= cur {
         return
     }
-    let pos: u64 = cur.to_u64()
+    let mut_pos: u64 = cur.to_u64()
     let limit: u64 = end.to_u64()
-    while pos < limit {
+    while mut_pos < limit {
+        let pos: u64 = mut_pos
         let b: u64 = pos >> CELL_BLOCK_SHIFT
         let blk_start: u64 = b << CELL_BLOCK_SHIFT
         let blk_end: u64 = blk_start + CELL_BLOCK_CELLS
@@ -3665,16 +4097,13 @@ pub fn Heap.return_nursery_span(mut h: Heap, cur: u32, end: u32) {
             if b < h.block_meta.len() && (h.block_meta[b].state == BLOCK_NURSERY || h.block_meta[b].state == BLOCK_OLD) {
                 h.block_meta[b].state = BLOCK_MIXED
             }
-            let line_s: u64 = (pos + CELL_LINE_CELLS - 1) & (~(CELL_LINE_CELLS - 1))
-            let line_e: u64 = sub_end & (~(CELL_LINE_CELLS - 1))
-            if b > 0 && line_e > line_s {
-                if line_s > pos {
-                    let head_n: u64 = line_s - pos
-                    if pos >= 64 && head_n >= 8 {
-                        h.free_sub_spans.push((pos.to_u32(), line_s.to_u32()))
-                    } else if pos >= 64 && head_n >= 4 {
-                        h.free_small_spans.push((pos.to_u32(), line_s.to_u32()))
-                    } else {
+            let cnt: u64 = sub_end - pos
+            if b > 0 && cnt >= CELL_LINE_CELLS {
+                let line_s: u64 = (pos + CELL_LINE_CELLS - 1) & (~(CELL_LINE_CELLS - 1))
+                let line_e: u64 = sub_end & (~(CELL_LINE_CELLS - 1))
+                if line_e > line_s {
+                    if line_s > pos {
+                        let head_n: u64 = line_s - pos
                         h.free_objects.reserve(head_n)
                         for idx in pos..line_s {
                             h.free_objects.push(idx.to_u32())
@@ -3685,24 +4114,18 @@ pub fn Heap.return_nursery_span(mut h: Heap, cur: u32, end: u32) {
                             h.free_span_cells = 0
                         }
                     }
-                }
-                h.free_line_spans.push((line_s.to_u32(), line_e.to_u32()))
-                if b < h.block_meta.len() {
-                    let l0: u64 = (line_s >> CELL_LINE_SHIFT) & 15
-                    let l1: u64 = ((line_e - 1) >> CELL_LINE_SHIFT) & 15
-                    let set_m: u16 = 0
-                    for li in l0..(l1 + 1) {
-                        set_m = set_m | (1u16 << li.to_u16())
+                    h.push_line_span_by_len(line_s, line_e)
+                    if b < h.block_meta.len() {
+                        let l0: u64 = (line_s >> CELL_LINE_SHIFT) & 15
+                        let l1: u64 = ((line_e - 1) >> CELL_LINE_SHIFT) & 15
+                        let set_m: u16 = 0
+                        for li in l0..(l1 + 1) {
+                            set_m = set_m | (1u16 << li.to_u16())
+                        }
+                        h.block_meta[b].free_line_mask = h.block_meta[b].free_line_mask | set_m
                     }
-                    h.block_meta[b].free_line_mask = h.block_meta[b].free_line_mask | set_m
-                }
-                if sub_end > line_e {
-                    let tail_n: u64 = sub_end - line_e
-                    if line_e >= 64 && tail_n >= 8 {
-                        h.free_sub_spans.push((line_e.to_u32(), sub_end.to_u32()))
-                    } else if line_e >= 64 && tail_n >= 4 {
-                        h.free_small_spans.push((line_e.to_u32(), sub_end.to_u32()))
-                    } else {
+                    if sub_end > line_e {
+                        let tail_n: u64 = sub_end - line_e
                         h.free_objects.reserve(tail_n)
                         for idx in line_e..sub_end {
                             h.free_objects.push(idx.to_u32())
@@ -3713,13 +4136,6 @@ pub fn Heap.return_nursery_span(mut h: Heap, cur: u32, end: u32) {
                             h.free_span_cells = 0
                         }
                     }
-                }
-            } else {
-                let cnt: u64 = sub_end - pos
-                if pos >= 64 && cnt >= 8 {
-                    h.free_sub_spans.push((pos.to_u32(), sub_end.to_u32()))
-                } else if pos >= 64 && cnt >= 4 {
-                    h.free_small_spans.push((pos.to_u32(), sub_end.to_u32()))
                 } else {
                     h.free_objects.reserve(cnt)
                     for idx in pos..sub_end {
@@ -3731,9 +4147,11 @@ pub fn Heap.return_nursery_span(mut h: Heap, cur: u32, end: u32) {
                         h.free_span_cells = 0
                     }
                 }
+            } else {
+                h.return_nursery_free_run(pos, sub_end)
             }
         }
-        pos = sub_end
+        mut_pos = sub_end
     }
 }
 
@@ -3971,8 +4389,7 @@ pub fn Heap.alloc_array(mut h: Heap, move elems: Vec<Val>) -> u32 {
     h.elem_allocs_since_gc += n
     h.elem_allocs_since_minor += n
     if h.elem_allocs_since_minor >= h.elem_gc_threshold {
-        h.minor_gc_pending = true
-        h.gc_pending = true
+        h.request_minor_gc(MINOR_TRIG_ELEM)
     }
     let ek: u8 = ELEM_KIND_PACKED_I32
     for i in 0..n {
@@ -4016,8 +4433,7 @@ pub fn Heap.alloc_array_with_kind(mut h: Heap, move elems: Vec<Val>, elements_ki
     h.elem_allocs_since_gc += n
     h.elem_allocs_since_minor += n
     if h.elem_allocs_since_minor >= h.elem_gc_threshold {
-        h.minor_gc_pending = true
-        h.gc_pending = true
+        h.request_minor_gc(MINOR_TRIG_ELEM)
     }
     let id: u32 = heap_alloc_obj_raw(mut h, h.array_proto, .Array, false)
     let idx: u64 = id.to_u64()
@@ -4052,8 +4468,7 @@ pub fn Heap.alloc_array_from_regs_at_site(mut h: Heap, regs: [Val], start: u64, 
     h.elem_allocs_since_gc += count
     h.elem_allocs_since_minor += count
     if h.elem_allocs_since_minor >= h.elem_gc_threshold {
-        h.minor_gc_pending = true
-        h.gc_pending = true
+        h.request_minor_gc(MINOR_TRIG_ELEM)
     }
     let pretenure: bool = h.alloc_site_pretenure(site_id)
     let id: u32 = heap_alloc_obj_raw_gen(mut h, h.array_proto, .Array, true, pretenure, site_id)
@@ -4210,8 +4625,7 @@ pub fn Heap.note_ab_alloc(mut h: Heap, bytes: u64) {
     h.ab_allocs_since_gc += bytes
     if h.live_ab_bytes >= h.ab_gc_threshold || h.ab_allocs_since_gc >= h.ab_gc_threshold {
         if h.live_ab_bytes / 2 < h.ab_gc_threshold {
-            h.minor_gc_pending = true
-            h.gc_pending = true
+            h.request_minor_gc(MINOR_TRIG_OTHER)
         } else {
             h.major_gc_pending = true
             h.gc_pending = true
@@ -6288,8 +6702,7 @@ pub fn Heap.set_elem_fast(mut h: Heap, obj_id: u32, idx: u32, val: Val) -> bool 
         h.elem_allocs_since_gc += (i - cur_len) + 1
         h.elem_allocs_since_minor += (i - cur_len) + 1
         if h.elem_allocs_since_minor >= h.elem_gc_threshold {
-            h.minor_gc_pending = true
-            h.gc_pending = true
+            h.request_minor_gc(MINOR_TRIG_ELEM)
         }
         if i > cur_len {
             h.mark_elements_holey(oidx)
@@ -6320,8 +6733,7 @@ pub fn Heap.array_push(mut h: Heap, obj_id: u32, val: Val) -> u32 {
         h.elem_allocs_since_gc += 1
         h.elem_allocs_since_minor += 1
         if h.elem_allocs_since_minor >= h.elem_gc_threshold {
-            h.minor_gc_pending = true
-            h.gc_pending = true
+            h.request_minor_gc(MINOR_TRIG_ELEM)
         }
         h.push_elem_wb(oidx, val)
     } else if idx < elen {
@@ -6330,8 +6742,7 @@ pub fn Heap.array_push(mut h: Heap, obj_id: u32, val: Val) -> u32 {
         h.elem_allocs_since_gc += (idx - elen) + 1
         h.elem_allocs_since_minor += (idx - elen) + 1
         if h.elem_allocs_since_minor >= h.elem_gc_threshold {
-            h.minor_gc_pending = true
-            h.gc_pending = true
+            h.request_minor_gc(MINOR_TRIG_ELEM)
         }
         h.mark_elements_holey(oidx)
         while h.elem_len(oidx) < idx {
@@ -7489,108 +7900,280 @@ priv fn gc_ensure_u16_len(mut v: Vec<u16>, len: u64) {
     }
 }
 
-/// Coalesces contiguous empty 16-cell lines in `free_line_mask` for block `b` into maximal
-/// `(start_oid, end_oid)` spans in `h.free_line_spans`, returning the number of cells added.
+/// Emits a dead run of cells: runs >= 64 cells (and oid >= 64) become `free_sub_spans`,
+/// while smaller runs go straight to `free_objects` (never creating tiny JIT-facing spans).
 @inline
 @overflow(wrap)
 priv fn push_dead_run_or_free(mut h: Heap, run_s: u64, run_e: u64) {
     if run_e <= run_s {
         return
     }
-    let n: u64 = run_e - run_s
-    if run_s >= 64 && n >= 8 {
-        h.free_sub_spans.push((run_s.to_u32(), run_e.to_u32()))
-        h.free_span_cells += n
-    } else if run_s >= 64 && n >= 4 {
-        h.free_small_spans.push((run_s.to_u32(), run_e.to_u32()))
-        h.free_span_cells += n
-    } else {
-        for idx in run_s..run_e {
-            h.free_objects.push(idx.to_u32())
+    let cur_s: u64 = run_s
+    while cur_s < run_e {
+        let blk_end: u64 = ((cur_s >> CELL_BLOCK_SHIFT) + 1) << CELL_BLOCK_SHIFT
+        let cur_e: u64 = if run_e < blk_end { run_e } else { blk_end }
+        let n: u64 = cur_e - cur_s
+        if cur_s >= 64 && n >= GC_RECLAIM_MIN_SPAN_CELLS {
+            h.free_sub_spans.push((cur_s.to_u32(), cur_e.to_u32()))
+            h.free_span_cells += n
+        } else if cur_s >= 64 && n >= CELL_LINE_CELLS {
+            h.free_med_sub_spans.push((cur_s.to_u32(), cur_e.to_u32()))
+            h.free_span_cells += n
+        } else if cur_s >= 64 && n >= JIT_NURSERY_MIN_SPAN_CELLS {
+            h.free_small_sub_spans.push((cur_s.to_u32(), cur_e.to_u32()))
+            h.free_span_cells += n
+        } else {
+            h.free_objects.reserve(n)
+            for idx in cur_s..cur_e {
+                h.free_objects.push(idx.to_u32())
+            }
         }
+        cur_s = cur_e
     }
+}
+
+/// Emits a reclaimed free run, accounting for `gc_reclaim_withheld_cells` (cells temporarily owned
+/// by an in-progress incremental reclaim slice).
+@overflow(wrap)
+priv fn Heap.reclaim_emit_run(mut h: Heap, run_s: u64, run_e: u64) {
+    if run_e <= run_s {
+        return
+    }
+    let total: u64 = run_e - run_s
+    let cur_s: u64 = run_s
+    while cur_s < run_e {
+        let blk_end: u64 = ((cur_s >> CELL_BLOCK_SHIFT) + 1) << CELL_BLOCK_SHIFT
+        let cur_e: u64 = if run_e < blk_end { run_e } else { blk_end }
+        let n: u64 = cur_e - cur_s
+        if cur_s >= 64 && n >= GC_RECLAIM_MIN_SPAN_CELLS {
+            h.free_sub_spans.push((cur_s.to_u32(), cur_e.to_u32()))
+            h.free_span_cells += n
+        } else if cur_s >= 64 && n >= CELL_LINE_CELLS {
+            h.free_med_sub_spans.push((cur_s.to_u32(), cur_e.to_u32()))
+            h.free_span_cells += n
+        } else if cur_s >= 64 && n >= JIT_NURSERY_MIN_SPAN_CELLS {
+            h.free_small_sub_spans.push((cur_s.to_u32(), cur_e.to_u32()))
+            h.free_span_cells += n
+        } else {
+            h.free_objects.reserve(n)
+            for idx in cur_s..cur_e {
+                h.free_objects.push(idx.to_u32())
+            }
+        }
+        cur_s = cur_e
+    }
+    if h.gc_reclaim_withheld_cells >= total {
+        h.gc_reclaim_withheld_cells -= total
+    } else {
+        h.gc_reclaim_withheld_cells = 0
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Heap.reclaim_flush_run(mut h: Heap) {
+    if h.gc_reclaim_run_e > h.gc_reclaim_run_s {
+        let rs: u64 = h.gc_reclaim_run_s
+        let re: u64 = h.gc_reclaim_run_e
+        h.gc_reclaim_run_s = 0
+        h.gc_reclaim_run_e = 0
+        h.reclaim_emit_run(rs, re)
+    }
+}
+
+/// Cancels any in-progress incremental free-object reclaim (called before major-GC rebuilds).
+@overflow(wrap)
+pub fn Heap.cancel_free_reclaim(mut h: Heap) {
+    h.gc_reclaim_active = false
+    h.gc_reclaim_block_cursor = 0
+    h.gc_reclaim_num_blocks = 0
+    h.gc_reclaim_withheld_cells = 0
+    h.gc_reclaim_run_s = 0
+    h.gc_reclaim_run_e = 0
+    h.gc_reclaim_low_free.clear()
 }
 
 /// Reclaims accumulated `free_objects` + `free_sub_spans` + `free_small_spans` (exclusively owned
 /// by `Heap`, never overlapping `free_nursery_blocks`, `free_line_spans`, or active bump windows)
-/// back into 256-cell `free_nursery_blocks`, 16-cell `free_line_spans`, `>= 8`-cell `free_sub_spans`,
-/// and `4..7`-cell `free_small_spans` in O(runs) using bitwise `trailing_zeros` (called ONLY at
-/// major/minor GC boundaries, never on allocation).
+/// back into 256-cell `free_nursery_blocks`, 16-cell `free_line_spans`, and >= 64-cell `free_sub_spans`
+/// using a reusable `free_bits_scratch` bitset (zero per-call allocation). Processes at most
+/// `max_blocks` 256-cell blocks per call (slice budget); returns `true` when the cycle completes.
 @overflow(wrap)
-priv fn Heap.reclaim_free_objects_to_spans(mut h: Heap) {
+pub fn Heap.reclaim_free_objects_slice(mut h: Heap, max_blocks: u64) -> bool {
     let objs_len: u64 = h.objects.len()
-    if objs_len <= 64 || (h.free_objects.len() == 0 && h.free_sub_spans.len() == 0 && h.free_small_spans.len() == 0) {
-        h.gc_reclaim_next_free_len = 16_384
-        return
-    }
-    h.ensure_block_meta_len(objs_len)
-    let num_blocks: u64 = (objs_len + CELL_BLOCK_MASK) >> CELL_BLOCK_SHIFT
-    let bits: Vec<u64> = Vec.filled<u64>(num_blocks * 4, 0)
-    let low_free: Vec<u32> = []
-    let old_fo: Vec<u32> = std.mem.take(mut h.free_objects)
-    for i in 0..old_fo.len() {
-        let oid: u32 = old_fo[i]
-        let u: u64 = oid.to_u64()
-        if u < 64 {
-            low_free.push(oid)
-        } else if u < objs_len {
-            let wi: u64 = u >> 6
-            bits[wi] = bits[wi] | (1u64 << (u & 63))
+    if !h.gc_reclaim_active {
+        if objs_len <= 64
+            || (h.free_objects.len() == 0
+                && h.free_sub_spans.len() == 0
+                && h.free_med_sub_spans.len() == 0
+                && h.free_small_sub_spans.len() == 0
+                && h.free_small_spans.len() == 0)
+        {
+            h.gc_reclaim_next_free_len = 16_384
+            return true
         }
-    }
-    let old_subs: Vec<(u32, u32)> = std.mem.take(mut h.free_sub_spans)
-    let old_smalls: Vec<(u32, u32)> = std.mem.take(mut h.free_small_spans)
-    let sub_cells: u64 = 0
-    for i in 0..old_subs.len() {
-        let (s, e): (u32, u32) = old_subs[i]
-        let su: u64 = s.to_u64()
-        let eu: u64 = e.to_u64()
-        if eu > su && eu <= objs_len {
-            sub_cells += eu - su
-            for u in su..eu {
-                let wi: u64 = u >> 6
-                bits[wi] = bits[wi] | (1u64 << (u & 63))
+        h.ensure_block_meta_len(objs_len)
+        let num_blocks: u64 = (objs_len + CELL_BLOCK_MASK) >> CELL_BLOCK_SHIFT
+        let need_words: u64 = num_blocks * 4
+        if h.free_bits_scratch.len() < need_words {
+            let grow: u64 = need_words - h.free_bits_scratch.len()
+            h.free_bits_scratch.reserve(grow)
+            for _ in 0..grow {
+                h.free_bits_scratch.push(0)
             }
         }
-    }
-    for i in 0..old_smalls.len() {
-        let (s, e): (u32, u32) = old_smalls[i]
-        let su: u64 = s.to_u64()
-        let eu: u64 = e.to_u64()
-        if eu > su && eu <= objs_len {
-            sub_cells += eu - su
-            for u in su..eu {
+        for wi in 0..need_words {
+            h.free_bits_scratch[wi] = 0
+        }
+        h.gc_reclaim_run_s = 0
+        h.gc_reclaim_run_e = 0
+        h.gc_reclaim_withheld_cells = 0
+        h.gc_reclaim_low_free.clear()
+        let min_b: u64 = num_blocks
+        let max_b: u64 = 0
+        let old_fo: Vec<u32> = std.mem.take(mut h.free_objects)
+        for i in 0..old_fo.len() {
+            let oid: u32 = old_fo[i]
+            let u: u64 = oid.to_u64()
+            if u < 64 {
+                h.free_objects.push(oid)
+            } else if u < objs_len {
                 let wi: u64 = u >> 6
-                bits[wi] = bits[wi] | (1u64 << (u & 63))
+                h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+                h.gc_reclaim_withheld_cells += 1
+                let ub: u64 = u >> CELL_BLOCK_SHIFT
+                if ub < min_b { min_b = ub }
+                if ub > max_b { max_b = ub }
             }
         }
+        let sub_cells: u64 = 0
+        let old_subs: Vec<(u32, u32)> = std.mem.take(mut h.free_sub_spans)
+        for i in 0..old_subs.len() {
+            let (s, e): (u32, u32) = old_subs[i]
+            let su: u64 = s.to_u64()
+            let eu: u64 = e.to_u64()
+            if eu > su && eu <= objs_len {
+                let n: u64 = eu - su
+                sub_cells += n
+                h.gc_reclaim_withheld_cells += n
+                let b0: u64 = su >> CELL_BLOCK_SHIFT
+                let b1: u64 = (eu - 1) >> CELL_BLOCK_SHIFT
+                if b0 < min_b { min_b = b0 }
+                if b1 > max_b { max_b = b1 }
+                for u in su..eu {
+                    let wi: u64 = u >> 6
+                    h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+                }
+            }
+        }
+        let old_msubs: Vec<(u32, u32)> = std.mem.take(mut h.free_med_sub_spans)
+        for i in 0..old_msubs.len() {
+            let (s, e): (u32, u32) = old_msubs[i]
+            let su: u64 = s.to_u64()
+            let eu: u64 = e.to_u64()
+            if eu > su && eu <= objs_len {
+                let n: u64 = eu - su
+                sub_cells += n
+                h.gc_reclaim_withheld_cells += n
+                let b0: u64 = su >> CELL_BLOCK_SHIFT
+                let b1: u64 = (eu - 1) >> CELL_BLOCK_SHIFT
+                if b0 < min_b { min_b = b0 }
+                if b1 > max_b { max_b = b1 }
+                for u in su..eu {
+                    let wi: u64 = u >> 6
+                    h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+                }
+            }
+        }
+        let old_ssubs: Vec<(u32, u32)> = std.mem.take(mut h.free_small_sub_spans)
+        for i in 0..old_ssubs.len() {
+            let (s, e): (u32, u32) = old_ssubs[i]
+            let su: u64 = s.to_u64()
+            let eu: u64 = e.to_u64()
+            if eu > su && eu <= objs_len {
+                let n: u64 = eu - su
+                sub_cells += n
+                h.gc_reclaim_withheld_cells += n
+                let b0: u64 = su >> CELL_BLOCK_SHIFT
+                let b1: u64 = (eu - 1) >> CELL_BLOCK_SHIFT
+                if b0 < min_b { min_b = b0 }
+                if b1 > max_b { max_b = b1 }
+                for u in su..eu {
+                    let wi: u64 = u >> 6
+                    h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+                }
+            }
+        }
+        let old_smalls: Vec<(u32, u32)> = std.mem.take(mut h.free_small_spans)
+        for i in 0..old_smalls.len() {
+            let (s, e): (u32, u32) = old_smalls[i]
+            let su: u64 = s.to_u64()
+            let eu: u64 = e.to_u64()
+            if eu > su && eu <= objs_len {
+                let n: u64 = eu - su
+                sub_cells += n
+                h.gc_reclaim_withheld_cells += n
+                let b0: u64 = su >> CELL_BLOCK_SHIFT
+                let b1: u64 = (eu - 1) >> CELL_BLOCK_SHIFT
+                if b0 < min_b { min_b = b0 }
+                if b1 > max_b { max_b = b1 }
+                for u in su..eu {
+                    let wi: u64 = u >> 6
+                    h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+                }
+            }
+        }
+        if h.free_span_cells >= sub_cells {
+            h.free_span_cells -= sub_cells
+        } else {
+            h.free_span_cells = 0
+        }
+        if h.gc_reclaim_withheld_cells == 0 || min_b >= num_blocks {
+            let step: u64 = if objs_len <= 524_288 { 16_384 } else { 49_152 }
+            h.gc_reclaim_next_free_len = h.free_objects.len() + step
+            return true
+        }
+        h.gc_reclaim_block_cursor = min_b
+        h.gc_reclaim_num_blocks = max_b + 1
+        h.gc_reclaim_active = true
     }
-    if h.free_span_cells >= sub_cells {
-        h.free_span_cells -= sub_cells
-    } else {
-        h.free_span_cells = 0
-    }
-    h.free_objects = move low_free
-
-    for b in 0..num_blocks {
-        let w0: u64 = bits[b * 4]
-        let w1: u64 = bits[b * 4 + 1]
-        let w2: u64 = bits[b * 4 + 2]
-        let w3: u64 = bits[b * 4 + 3]
+    let budget: u64 = if max_blocks == 0 { GC_RECLAIM_SLICE_BLOCKS } else { max_blocks }
+    let num_blocks: u64 = h.gc_reclaim_num_blocks
+    let start_b: u64 = h.gc_reclaim_block_cursor
+    let end_b: u64 = if start_b + budget > num_blocks { num_blocks } else { start_b + budget }
+    let b: u64 = start_b
+    while b < end_b {
+        let cur_b: u64 = b
+        b += 1
+        let wi_b: u64 = cur_b * 4
+        let w0: u64 = h.free_bits_scratch[wi_b]
+        let w1: u64 = h.free_bits_scratch[wi_b + 1]
+        let w2: u64 = h.free_bits_scratch[wi_b + 2]
+        let w3: u64 = h.free_bits_scratch[wi_b + 3]
         if (w0 | w1 | w2 | w3) == 0 {
             continue
         }
-        let b_start: u64 = b << CELL_BLOCK_SHIFT
+        h.free_bits_scratch[wi_b] = 0
+        h.free_bits_scratch[wi_b + 1] = 0
+        h.free_bits_scratch[wi_b + 2] = 0
+        h.free_bits_scratch[wi_b + 3] = 0
+        let b_start: u64 = cur_b << CELL_BLOCK_SHIFT
         let b_end: u64 = b_start + CELL_BLOCK_CELLS
-        if b > 0 && b_end <= objs_len && (w0 & w1 & w2 & w3) == 0xFFFF_FFFF_FFFF_FFFFu64 {
-            h.block_meta[b] = CellBlockMeta { state: BLOCK_FREE, flags: 0, free_line_mask: 0xFFFFu16 }
-            h.free_nursery_blocks.push(b.to_u32())
+        if cur_b > 0 && b_end <= objs_len && (w0 & w1 & w2 & w3) == 0xFFFF_FFFF_FFFF_FFFFu64 {
+            h.reclaim_flush_run()
+            h.block_meta[cur_b] = CellBlockMeta { state: BLOCK_FREE, flags: 0, free_line_mask: 0xFFFFu16 }
+            h.free_nursery_blocks.push(cur_b.to_u32())
             h.free_span_cells += CELL_BLOCK_CELLS
+            if h.gc_reclaim_withheld_cells >= CELL_BLOCK_CELLS {
+                h.gc_reclaim_withheld_cells -= CELL_BLOCK_CELLS
+            } else {
+                h.gc_reclaim_withheld_cells = 0
+            }
             continue
         }
         let new_line_mask: u16 = 0
         let bw: [u64; 4] = [w0, w1, w2, w3]
-        if b > 0 {
+        if cur_b > 0 {
             for wi in 0..4u64 {
                 let w: u64 = bw[wi]
                 if w == 0 { continue }
@@ -7607,24 +8190,22 @@ priv fn Heap.reclaim_free_objects_to_spans(mut h: Heap) {
                 }
             }
             if new_line_mask != 0 {
-                let _ = push_coalesced_free_lines(mut h, b, new_line_mask)
-                h.block_meta[b].free_line_mask = h.block_meta[b].free_line_mask | new_line_mask
-                if h.block_meta[b].state == BLOCK_OLD || h.block_meta[b].state == BLOCK_NURSERY {
-                    h.block_meta[b].state = BLOCK_MIXED
+                h.reclaim_flush_run()
+                let added: u64 = push_coalesced_free_lines(mut h, cur_b, new_line_mask)
+                h.block_meta[cur_b].free_line_mask = h.block_meta[cur_b].free_line_mask | new_line_mask
+                if h.block_meta[cur_b].state == BLOCK_OLD || h.block_meta[cur_b].state == BLOCK_NURSERY {
+                    h.block_meta[cur_b].state = BLOCK_MIXED
+                }
+                if h.gc_reclaim_withheld_cells >= added {
+                    h.gc_reclaim_withheld_cells -= added
+                } else {
+                    h.gc_reclaim_withheld_cells = 0
                 }
             }
         }
-        // Extract maximal unaligned contiguous runs in O(runs) across remaining bits of block `b`.
-        let run_s: u64 = 0
-        let run_e: u64 = 0
         for wi in 0..4u64 {
             let rem: u64 = bw[wi]
             if rem == 0 {
-                if run_e > run_s {
-                    push_dead_run_or_free(mut h, run_s, run_e)
-                    run_s = 0
-                    run_e = 0
-                }
                 continue
             }
             let w_base: u64 = b_start + wi * 64
@@ -7640,19 +8221,282 @@ priv fn Heap.reclaim_free_objects_to_spans(mut h: Heap) {
                 let rs: u64 = w_base + tz
                 let re: u64 = rs + rlen
                 if re > objs_len { re = objs_len }
-                if run_e == rs && run_e > run_s {
-                    run_e = re
+                if h.gc_reclaim_run_e == rs && h.gc_reclaim_run_e > h.gc_reclaim_run_s {
+                    h.gc_reclaim_run_e = re
                 } else {
-                    push_dead_run_or_free(mut h, run_s, run_e)
-                    run_s = rs
-                    run_e = re
+                    h.reclaim_flush_run()
+                    h.gc_reclaim_run_s = rs
+                    h.gc_reclaim_run_e = re
                 }
             }
         }
-        push_dead_run_or_free(mut h, run_s, run_e)
+        // Never emit a `free_sub_spans` range crossing a 256-cell block boundary.
+        h.reclaim_flush_run()
     }
-    let step: u64 = if objs_len <= 524_288 { 16_384 } else { 49_152 }
-    h.gc_reclaim_next_free_len = h.free_objects.len() + step
+    h.gc_reclaim_block_cursor = end_b
+    if end_b >= num_blocks {
+        h.reclaim_flush_run()
+        h.gc_reclaim_active = false
+        h.gc_reclaim_block_cursor = 0
+        h.gc_reclaim_num_blocks = 0
+        h.gc_reclaim_withheld_cells = 0
+        let step: u64 = if objs_len <= 524_288 { 16_384 } else { 49_152 }
+        h.gc_reclaim_next_free_len = h.free_objects.len() + step
+        return true
+    }
+    false
+}
+
+/// Completes a full free-object-to-span reclamation synchronously (major-GC boundary / tests):
+/// finishes any in-progress incremental slice cycle, then runs one fresh full pass over any newly
+/// swept `free_objects` / `free_sub_spans` / `free_small_spans`.
+@overflow(wrap)
+priv fn Heap.reclaim_free_objects_to_spans(mut h: Heap) {
+    if h.gc_reclaim_active {
+        let guard: u64 = 0
+        while h.gc_reclaim_active && guard < 1_048_576 {
+            let _ = h.reclaim_free_objects_slice(0xFFFF_FFFFu64)
+            guard += 1
+        }
+    }
+    if h.free_objects.len() > 0 || h.free_sub_spans.len() > 0 || h.free_small_spans.len() > 0 {
+        let _ = h.reclaim_free_objects_slice(0xFFFF_FFFFu64)
+    }
+}
+
+@overflow(wrap)
+priv fn Heap.fold_line_spans_into_reclaim(mut h: Heap, spans: [(u32, u32)], objs_len: u64) -> (u64, u64, u64) {
+    let taken: u64 = 0
+    let min_b: u64 = 0xFFFF_FFFFu64
+    let max_b: u64 = 0
+    for i in 0..spans.len() {
+        let (s, e): (u32, u32) = spans[i]
+        let su: u64 = s.to_u64()
+        let eu: u64 = e.to_u64()
+        if eu > su && eu <= objs_len {
+            let n: u64 = eu - su
+            taken += n
+            h.gc_reclaim_withheld_cells += n
+            let b: u64 = su >> CELL_BLOCK_SHIFT
+            let b1: u64 = (eu - 1) >> CELL_BLOCK_SHIFT
+            if b < min_b { min_b = b }
+            if b1 > max_b { max_b = b1 }
+            let l0: u64 = (su >> CELL_LINE_SHIFT) & 15
+            let l1: u64 = ((eu - 1) >> CELL_LINE_SHIFT) & 15
+            let clear_m: u16 = 0
+            for li in l0..(l1 + 1) {
+                clear_m = clear_m | (1u16 << li.to_u16())
+            }
+            if b < h.block_meta.len() {
+                h.block_meta[b].free_line_mask = h.block_meta[b].free_line_mask & (~clear_m)
+            }
+            if (su & (CELL_LINE_CELLS - 1)) == 0 && (eu & (CELL_LINE_CELLS - 1)) == 0 {
+                let lu: u64 = su >> CELL_LINE_SHIFT
+                let lu_end: u64 = eu >> CELL_LINE_SHIFT
+                while lu < lu_end {
+                    let wi: u64 = lu >> 2
+                    let sh: u64 = (lu & 3) * 16
+                    h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (0xFFFFu64 << sh)
+                    lu += 1
+                }
+            } else {
+                for u in su..eu {
+                    let wi: u64 = u >> 6
+                    h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+                }
+            }
+        }
+    }
+    (taken, min_b, max_b)
+}
+
+/// Synchronously coalesces ALL exclusively-owned free pools (`free_objects`, `free_sub_spans`,
+/// `free_small_spans`, `free_line_spans`, `free_med_line_spans`, `free_short_line_spans`) into
+/// maximal 256-cell `free_nursery_blocks` and coalesced line spans at Major GC boundaries.
+@overflow(wrap)
+priv fn Heap.coalesce_all_free_spans(mut h: Heap) {
+    if h.gc_reclaim_active {
+        let guard: u64 = 0
+        while h.gc_reclaim_active && guard < 1_048_576 {
+            let _ = h.reclaim_free_objects_slice(0xFFFF_FFFFu64)
+            guard += 1
+        }
+    }
+    let objs_len: u64 = h.objects.len()
+    if objs_len <= 64 {
+        h.gc_reclaim_next_free_len = 16_384
+        return
+    }
+    if h.free_objects.len() == 0
+        && h.free_sub_spans.len() == 0
+        && h.free_med_sub_spans.len() == 0
+        && h.free_small_sub_spans.len() == 0
+        && h.free_small_spans.len() == 0
+        && h.free_line_spans.len() == 0
+        && h.free_med_line_spans.len() == 0
+        && h.free_short_line_spans.len() == 0
+    {
+        h.gc_reclaim_next_free_len = 16_384
+        return
+    }
+    h.ensure_block_meta_len(objs_len)
+    let num_blocks: u64 = (objs_len + CELL_BLOCK_MASK) >> CELL_BLOCK_SHIFT
+    let need_words: u64 = num_blocks * 4
+    if h.free_bits_scratch.len() < need_words {
+        let grow: u64 = need_words - h.free_bits_scratch.len()
+        h.free_bits_scratch.reserve(grow)
+        for _ in 0..grow {
+            h.free_bits_scratch.push(0)
+        }
+    }
+    for wi in 0..need_words {
+        h.free_bits_scratch[wi] = 0
+    }
+    h.gc_reclaim_run_s = 0
+    h.gc_reclaim_run_e = 0
+    h.gc_reclaim_withheld_cells = 0
+    h.gc_reclaim_low_free.clear()
+    let min_b: u64 = num_blocks
+    let max_b: u64 = 0
+    let old_fo: Vec<u32> = std.mem.take(mut h.free_objects)
+    for i in 0..old_fo.len() {
+        let oid: u32 = old_fo[i]
+        let u: u64 = oid.to_u64()
+        if u < 64 {
+            h.free_objects.push(oid)
+        } else if u < objs_len {
+            let wi: u64 = u >> 6
+            h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+            h.gc_reclaim_withheld_cells += 1
+            let ub: u64 = u >> CELL_BLOCK_SHIFT
+            if ub < min_b { min_b = ub }
+            if ub > max_b { max_b = ub }
+        }
+    }
+    let span_cells_taken: u64 = 0
+    let old_subs: Vec<(u32, u32)> = std.mem.take(mut h.free_sub_spans)
+    for i in 0..old_subs.len() {
+        let (s, e): (u32, u32) = old_subs[i]
+        let su: u64 = s.to_u64()
+        let eu: u64 = e.to_u64()
+        if eu > su && eu <= objs_len {
+            let n: u64 = eu - su
+            span_cells_taken += n
+            h.gc_reclaim_withheld_cells += n
+            let b0: u64 = su >> CELL_BLOCK_SHIFT
+            let b1: u64 = (eu - 1) >> CELL_BLOCK_SHIFT
+            if b0 < min_b { min_b = b0 }
+            if b1 > max_b { max_b = b1 }
+            for u in su..eu {
+                let wi: u64 = u >> 6
+                h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+            }
+        }
+    }
+    let old_msubs: Vec<(u32, u32)> = std.mem.take(mut h.free_med_sub_spans)
+    for i in 0..old_msubs.len() {
+        let (s, e): (u32, u32) = old_msubs[i]
+        let su: u64 = s.to_u64()
+        let eu: u64 = e.to_u64()
+        if eu > su && eu <= objs_len {
+            let n: u64 = eu - su
+            span_cells_taken += n
+            h.gc_reclaim_withheld_cells += n
+            let b0: u64 = su >> CELL_BLOCK_SHIFT
+            let b1: u64 = (eu - 1) >> CELL_BLOCK_SHIFT
+            if b0 < min_b { min_b = b0 }
+            if b1 > max_b { max_b = b1 }
+            for u in su..eu {
+                let wi: u64 = u >> 6
+                h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+            }
+        }
+    }
+    let old_ssubs: Vec<(u32, u32)> = std.mem.take(mut h.free_small_sub_spans)
+    for i in 0..old_ssubs.len() {
+        let (s, e): (u32, u32) = old_ssubs[i]
+        let su: u64 = s.to_u64()
+        let eu: u64 = e.to_u64()
+        if eu > su && eu <= objs_len {
+            let n: u64 = eu - su
+            span_cells_taken += n
+            h.gc_reclaim_withheld_cells += n
+            let b0: u64 = su >> CELL_BLOCK_SHIFT
+            let b1: u64 = (eu - 1) >> CELL_BLOCK_SHIFT
+            if b0 < min_b { min_b = b0 }
+            if b1 > max_b { max_b = b1 }
+            for u in su..eu {
+                let wi: u64 = u >> 6
+                h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+            }
+        }
+    }
+    let old_smalls: Vec<(u32, u32)> = std.mem.take(mut h.free_small_spans)
+    for i in 0..old_smalls.len() {
+        let (s, e): (u32, u32) = old_smalls[i]
+        let su: u64 = s.to_u64()
+        let eu: u64 = e.to_u64()
+        if eu > su && eu <= objs_len {
+            let n: u64 = eu - su
+            span_cells_taken += n
+            h.gc_reclaim_withheld_cells += n
+            let b0: u64 = su >> CELL_BLOCK_SHIFT
+            let b1: u64 = (eu - 1) >> CELL_BLOCK_SHIFT
+            if b0 < min_b { min_b = b0 }
+            if b1 > max_b { max_b = b1 }
+            for u in su..eu {
+                let wi: u64 = u >> 6
+                h.free_bits_scratch[wi] = h.free_bits_scratch[wi] | (1u64 << (u & 63))
+            }
+        }
+    }
+    let old_ls: Vec<(u32, u32)> = std.mem.take(mut h.free_line_spans)
+    let (t1, mn1, mx1) = h.fold_line_spans_into_reclaim(old_ls.view_of(), objs_len)
+    span_cells_taken += t1
+    if mn1 < min_b { min_b = mn1 }
+    if mx1 > max_b { max_b = mx1 }
+    let old_ms: Vec<(u32, u32)> = std.mem.take(mut h.free_med_line_spans)
+    let (t2, mn2, mx2) = h.fold_line_spans_into_reclaim(old_ms.view_of(), objs_len)
+    span_cells_taken += t2
+    if mn2 < min_b { min_b = mn2 }
+    if mx2 > max_b { max_b = mx2 }
+    let old_ss: Vec<(u32, u32)> = std.mem.take(mut h.free_short_line_spans)
+    let (t3, mn3, mx3) = h.fold_line_spans_into_reclaim(old_ss.view_of(), objs_len)
+    span_cells_taken += t3
+    if mn3 < min_b { min_b = mn3 }
+    if mx3 > max_b { max_b = mx3 }
+    if h.free_span_cells >= span_cells_taken {
+        h.free_span_cells -= span_cells_taken
+    } else {
+        h.free_span_cells = 0
+    }
+    if h.gc_reclaim_withheld_cells == 0 || min_b >= num_blocks {
+        let step: u64 = if objs_len <= 524_288 { 16_384 } else { 49_152 }
+        h.gc_reclaim_next_free_len = h.free_objects.len() + step
+        return
+    }
+    h.gc_reclaim_block_cursor = min_b
+    h.gc_reclaim_num_blocks = max_b + 1
+    h.gc_reclaim_active = true
+    let _ = h.reclaim_free_objects_slice(0xFFFF_FFFFu64)
+}
+
+/// Major-GC boundary RSS trim: coalesces all free pools into maximal 256-cell blocks & line spans
+/// and returns released allocator pages to the OS without reallocating `Heap.objects` (which uses
+/// `heap_reserve_arena_cap` POSIX demand-paged reservation to avoid macOS `Malloc Large` churn).
+@overflow(wrap)
+priv fn Heap.trim_heap_after_major_inner(mut h: Heap, coalesce: bool) {
+    if coalesce {
+        h.coalesce_all_free_spans()
+    } else if h.gc_reclaim_active {
+        h.reclaim_free_objects_to_spans()
+    }
+    let _ = std.mem.trim_heap()
+}
+
+@overflow(wrap)
+pub fn Heap.trim_heap_after_major(mut h: Heap) {
+    h.trim_heap_after_major_inner(true)
 }
 
 priv fn push_coalesced_free_lines(mut h: Heap, b: u64, free_line_mask: u16) -> u64 {
@@ -7670,7 +8514,7 @@ priv fn push_coalesced_free_lines(mut h: Heap, b: u64, free_line_mask: u16) -> u
                 li += 1
             }
             let run_end: u64 = b_start + li * CELL_LINE_CELLS
-            h.free_line_spans.push((run_start.to_u32(), run_end.to_u32()))
+            h.push_line_span_by_len(run_start, run_end)
             added += run_end - run_start
         } else {
             li += 1
@@ -7701,15 +8545,21 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
     } else if h.gc_phase == GC_PHASE_SWEEP {
         h.gc_finish_sweep()
     }
+    h.cancel_free_reclaim()
     // Close any active Blood bump window before Major GC rebuilds block/line free structures.
     h.close_blood_nursery_span(true)
     h.close_blood_old_span()
     let objs_len: u64 = h.objects.len()
     h.ensure_block_meta_len(objs_len)
+    h.ensure_card_table_cap()
     let num_blocks: u64 = (objs_len + CELL_BLOCK_MASK) >> CELL_BLOCK_SHIFT
     let bm_words: u64 = num_blocks * 4
     for wi in 0..bm_words {
         h.mark_bitmap[wi] = 0
+    }
+    let card_words: u64 = ((h.card_table.len() + 63) >> 6)
+    for swi in 0..card_words {
+        h.gc_card_shaded[swi] = 0
     }
 
     // Advance epoch BEFORE taking mark Vecs so 0xFFFF -> 1 wraparound cleanly zeroes all 4 arrays!
@@ -8379,7 +9229,11 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
     h.free_objects.clear()
     h.free_nursery_blocks.clear()
     h.free_line_spans.clear()
+    h.free_med_line_spans.clear()
+    h.free_short_line_spans.clear()
     h.free_sub_spans.clear()
+    h.free_med_sub_spans.clear()
+    h.free_small_sub_spans.clear()
     h.free_small_spans.clear()
     h.nursery_spans.clear()
     h.free_span_cells = 0
@@ -8723,6 +9577,7 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
             scaled_minor
         }
     }
+    h.refresh_bf_nursery_max_chunks()
     // Adaptive major-GC pacing (V8/JSC-style heap-growth factor): tightened caps & headroom
     // keep peak RSS bounded without O(N^2) full-GC thrash on large compilers like tsc.
     let prev_major_live: u64 = h.prev_major_live_count
@@ -8834,8 +9689,11 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
     h.gc_inc_step_pending = false
     h.gc_inc_swept_since_minor = false
     h.minor_gc_pending = false
+    h.minor_gc_trigger = MINOR_TRIG_NONE
     h.major_gc_pending = h.live_ab_bytes >= h.ab_gc_threshold
     h.gc_pending = h.major_gc_pending
+    h.refresh_bf_nursery_max_chunks()
+    h.trim_heap_after_major_inner(false)
     if swept_count >= 16_384
         || freed_bf_chunks > 0
         || h.strings.freed_chunks_last_sweep > 0
@@ -9488,10 +10346,15 @@ pub fn Heap.gc_start_incremental_mark(mut h: Heap, roots: [Val], extra_live_upva
     }
     let objs_len: u64 = h.objects.len()
     h.ensure_block_meta_len(objs_len)
+    h.ensure_card_table_cap()
     let num_blocks: u64 = (objs_len + CELL_BLOCK_MASK) >> CELL_BLOCK_SHIFT
     let bm_words: u64 = num_blocks * 4
     for wi in 0..bm_words {
         h.mark_bitmap[wi] = 0
+    }
+    let card_words: u64 = ((h.card_table.len() + 63) >> 6)
+    for swi in 0..card_words {
+        h.gc_card_shaded[swi] = 0
     }
 
     // Advance epoch BEFORE taking mark Vecs so 0xFFFF -> 1 wraparound cleanly zeroes all 4 arrays!
@@ -10449,7 +11312,7 @@ pub fn Heap.gc_sweep_slice(mut h: Heap, max_blocks: u64) -> bool {
                                         heap_sweep_dead_obj_inner(mut h, idx, async_id_key_opt, destroyed_key_opt, has_dict_free, has_wasm_meta, false, false)
                                     }
                                 }
-                                h.free_sub_spans.push((hs.to_u32(), he.to_u32()))
+                                h.free_small_sub_spans.push((hs.to_u32(), he.to_u32()))
                                 h.free_span_cells += 8
                                 h.gc_sweep_reclaimed_cells += 8
                                 h.gc_sweep_any_swept = true
@@ -10630,11 +11493,7 @@ pub fn Heap.gc_sweep_slice(mut h: Heap, max_blocks: u64) -> bool {
         heap_bump_accessor_epoch(mut h)
     }
 
-    if h.free_objects.len() >= 16_384 {
-        h.reclaim_free_objects_to_spans()
-    } else {
-        h.gc_reclaim_next_free_len = 16_384
-    }
+    h.trim_heap_after_major()
 
     // 3. Update adaptive thresholds & counters, trim heap if significant memory freed, transition to IDLE!
     let live_count: u64 = h.live_object_count()
@@ -10681,6 +11540,7 @@ pub fn Heap.gc_sweep_slice(mut h: Heap, max_blocks: u64) -> bool {
             scaled_minor
         }
     }
+    h.refresh_bf_nursery_max_chunks()
     let (scaled_major, major_floor, major_cap): (u64, u64, u64) = if heap_growing {
         ((live_count * 2) / 3, 65_536, 458_752)
     } else {
@@ -11127,11 +11987,35 @@ priv fn val_is_staying_young_obj(h: Heap, v: Val) -> bool {
     (fl & CELL_FLAG_ALIVE) != 0 && (fl & CELL_FLAG_OLD) == 0 && ((fl & CELL_GC_AGE_MASK) >> CELL_GC_AGE_SHIFT) < h.gc_tenure_age
 }
 
+@inline
+@overflow(wrap)
+priv fn minor_trace_val_edge(
+    mut h: Heap,
+    mut worklist: Vec<u32>,
+    mut str_wl: Vec<u32>,
+    v: Val,
+    str_pinned_end: u32,
+) -> bool {
+    if v.bits < TAG_STRING || v.bits >= TAG_SYMBOL {
+        return false
+    }
+    if (v.bits & TAG_MASK) == TAG_OBJECT {
+        return gc_minor_mark_obj(mut h, mut worklist, v.as_id())
+    }
+    let sid: u32 = v.as_id()
+    if sid >= str_pinned_end {
+        gc_minor_mark_str(mut h, mut str_wl, sid)
+    }
+    false
+}
+
 /// Traces all outgoing object & young-string references of `oidx` during Minor GC.
 /// Returns `true` iff any outgoing edge references a live `YOUNG` object with `age < h.gc_tenure_age`
 /// (used by dirty-card scanning to keep `OLD -> still-YOUNG` cards dirty across multi-age cycles).
 @overflow(wrap)
 priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, mut str_wl: Vec<u32>, oidx: u64) -> bool {
+    let fl_t: u32 = h.objects[oidx].flags
+    let il: u8 = ((fl_t & CELL_INLINE_LEN_MASK) >> CELL_INLINE_LEN_SHIFT).to_u8()
     let proto_id: u32 = h.objects[oidx].proto
     let has_staying_young: bool = if proto_id != NO_OBJ {
         gc_minor_mark_obj(mut h, mut worklist, proto_id)
@@ -11140,51 +12024,27 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, mut str_wl: Vec<
     }
     let str_pinned_end: u32 = h.strings.pinned_prefix_end.to_u32()
 
-    // Read flags ONCE: inline_len, CELL_FLAG_HAS_BF, and kind all live in `fl_t`.
-    let fl_t: u32 = h.objects[oidx].flags
-    let il: u8 = ((fl_t & CELL_INLINE_LEN_MASK) >> CELL_INLINE_LEN_SHIFT).to_u8()
     if il > 0 {
-        let s0: Val = h.objects[oidx].s0
-        if s0.bits >= TAG_STRING && s0.bits < TAG_SYMBOL {
-            if (s0.bits & TAG_MASK) == TAG_OBJECT {
-                if gc_minor_mark_obj(mut h, mut worklist, s0.as_id()) { has_staying_young = true }
-            } else if s0.as_id() >= str_pinned_end {
-                gc_minor_mark_str(mut h, mut str_wl, s0.as_id())
-            }
+        if minor_trace_val_edge(mut h, mut worklist, mut str_wl, h.objects[oidx].s0, str_pinned_end) {
+            has_staying_young = true
         }
         if il >= 2 {
-            let s1: Val = h.objects[oidx].s1
-            if s1.bits >= TAG_STRING && s1.bits < TAG_SYMBOL {
-                if (s1.bits & TAG_MASK) == TAG_OBJECT {
-                    if gc_minor_mark_obj(mut h, mut worklist, s1.as_id()) { has_staying_young = true }
-                } else if s1.as_id() >= str_pinned_end {
-                    gc_minor_mark_str(mut h, mut str_wl, s1.as_id())
-                }
+            if minor_trace_val_edge(mut h, mut worklist, mut str_wl, h.objects[oidx].s1, str_pinned_end) {
+                has_staying_young = true
             }
             if il >= 3 {
-                let s2: Val = h.objects[oidx].s2
-                if s2.bits >= TAG_STRING && s2.bits < TAG_SYMBOL {
-                    if (s2.bits & TAG_MASK) == TAG_OBJECT {
-                        if gc_minor_mark_obj(mut h, mut worklist, s2.as_id()) { has_staying_young = true }
-                    } else if s2.as_id() >= str_pinned_end {
-                        gc_minor_mark_str(mut h, mut str_wl, s2.as_id())
-                    }
+                if minor_trace_val_edge(mut h, mut worklist, mut str_wl, h.objects[oidx].s2, str_pinned_end) {
+                    has_staying_young = true
                 }
                 if il >= 4 {
-                    let s3: Val = h.objects[oidx].s3
-                    if s3.bits >= TAG_STRING && s3.bits < TAG_SYMBOL {
-                        if (s3.bits & TAG_MASK) == TAG_OBJECT {
-                            if gc_minor_mark_obj(mut h, mut worklist, s3.as_id()) { has_staying_young = true }
-                        } else if s3.as_id() >= str_pinned_end {
-                            gc_minor_mark_str(mut h, mut str_wl, s3.as_id())
-                        }
+                    if minor_trace_val_edge(mut h, mut worklist, mut str_wl, h.objects[oidx].s3, str_pinned_end) {
+                        has_staying_young = true
                     }
                 }
             }
         }
     }
 
-    // Check `CELL_FLAG_HAS_BF` BEFORE touching `bf_id` or `bf_chunks` (single header load for overflow slots + dense elements!).
     if (fl_t & CELL_FLAG_HAS_BF) != 0 {
         let bid: u32 = h.objects[oidx].bf_id
         if bid != NO_BF {
@@ -11193,25 +12053,15 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, mut str_wl: Vec<
                 if il == INLINE_SLOTS_OVERFLOW {
                     let slen_ov: u64 = h.large_bfs[lidx].slots.len()
                     for i in 0..slen_ov {
-                        let v: Val = h.large_bfs[lidx].slots[i]
-                        if v.bits >= TAG_STRING && v.bits < TAG_SYMBOL {
-                            if (v.bits & TAG_MASK) == TAG_OBJECT {
-                                if gc_minor_mark_obj(mut h, mut worklist, v.as_id()) { has_staying_young = true }
-                            } else if v.as_id() >= str_pinned_end {
-                                gc_minor_mark_str(mut h, mut str_wl, v.as_id())
-                            }
+                        if minor_trace_val_edge(mut h, mut worklist, mut str_wl, h.large_bfs[lidx].slots[i], str_pinned_end) {
+                            has_staying_young = true
                         }
                     }
                 }
                 let elen: u64 = h.large_bfs[lidx].elems.len()
                 for i in 0..elen {
-                    let v: Val = h.large_bfs[lidx].elems[i]
-                    if v.bits >= TAG_STRING && v.bits < TAG_SYMBOL {
-                        if (v.bits & TAG_MASK) == TAG_OBJECT {
-                            if gc_minor_mark_obj(mut h, mut worklist, v.as_id()) { has_staying_young = true }
-                        } else if v.as_id() >= str_pinned_end {
-                            gc_minor_mark_str(mut h, mut str_wl, v.as_id())
-                        }
+                    if minor_trace_val_edge(mut h, mut worklist, mut str_wl, h.large_bfs[lidx].elems[i], str_pinned_end) {
+                        has_staying_young = true
                     }
                 }
             } else {
@@ -11221,13 +12071,8 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, mut str_wl: Vec<
                 if il == INLINE_SLOTS_OVERFLOW {
                     let slen_ov: u64 = bf_hdr_slots_len(hdr)
                     for i in 0..slen_ov {
-                        let v: Val = h.bf_chunks[c][woff + 1 + i]
-                        if v.bits >= TAG_STRING && v.bits < TAG_SYMBOL {
-                            if (v.bits & TAG_MASK) == TAG_OBJECT {
-                                if gc_minor_mark_obj(mut h, mut worklist, v.as_id()) { has_staying_young = true }
-                            } else if v.as_id() >= str_pinned_end {
-                                gc_minor_mark_str(mut h, mut str_wl, v.as_id())
-                            }
+                        if minor_trace_val_edge(mut h, mut worklist, mut str_wl, h.bf_chunks[c][woff + 1 + i], str_pinned_end) {
+                            has_staying_young = true
                         }
                     }
                 }
@@ -11235,13 +12080,8 @@ priv fn gc_minor_trace_obj(mut h: Heap, mut worklist: Vec<u32>, mut str_wl: Vec<
                 if elen > 0 {
                     let scap: u64 = bf_hdr_slots_cap(hdr)
                     for i in 0..elen {
-                        let v: Val = h.bf_chunks[c][woff + 1 + scap + i]
-                        if v.bits >= TAG_STRING && v.bits < TAG_SYMBOL {
-                            if (v.bits & TAG_MASK) == TAG_OBJECT {
-                                if gc_minor_mark_obj(mut h, mut worklist, v.as_id()) { has_staying_young = true }
-                            } else if v.as_id() >= str_pinned_end {
-                                gc_minor_mark_str(mut h, mut str_wl, v.as_id())
-                            }
+                        if minor_trace_val_edge(mut h, mut worklist, mut str_wl, h.bf_chunks[c][woff + 1 + scap + i], str_pinned_end) {
+                            has_staying_young = true
                         }
                     }
                 }
@@ -11736,15 +12576,21 @@ priv fn minor_sweep_full_nursery_block(
 /// - Single-gen copying `str_nursery` 2-pass evacuation (`SlicedString`-safe) decoupling young strings from Major GC.
 @overflow(wrap)
 pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
-    if h.young_allocs_since_minor >= h.minor_gc_threshold {
-        h.gc_minor_trig_obj += 1
-    } else if h.bf_nursery_from_idx + 1 >= BF_NURSERY_MAX_CHUNKS {
-        h.gc_minor_trig_bf += 1
+    let trig_reason: u8 = h.minor_gc_trigger
+    let trig: u8 = if trig_reason != MINOR_TRIG_NONE {
+        trig_reason
+    } else if h.young_allocs_since_minor >= h.minor_gc_threshold {
+        MINOR_TRIG_OBJ
+    } else if h.bf_nursery_from_idx + 1 >= h.bf_nursery_max_chunks {
+        MINOR_TRIG_BF
     } else if h.strings.young_gc_pending {
-        h.gc_minor_trig_str += 1
+        MINOR_TRIG_STR
     } else if h.elem_allocs_since_minor >= h.elem_gc_threshold {
-        h.gc_minor_trig_elem += 1
+        MINOR_TRIG_ELEM
+    } else {
+        MINOR_TRIG_OTHER
     }
+    h.minor_gc_trigger = MINOR_TRIG_NONE
     h.swept_proto_watched = false
     // Close Blood's active bump window so all allocated young cells are in `nursery_spans`
     // and any unused partial tail is returned before Minor GC runs.
@@ -11949,8 +12795,9 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
 
     // 4. Scan dirty object cards (`card_table`) with 8-card word-skip.
     // Invariant 1: re-dirty card if any OLD object in card `c` still points to a staying-YOUNG object (`age < GC_TENURE_AGE`).
-    // Incremental Invariant 1: while `GC_PHASE_MARK`, before clearing any dirty card, shade every OLD target
-    // of every marked OLD object in that card so Black -> White mutations are NEVER lost across minor GC!
+    // Incremental Invariant 1 (deferred): each card is shaded at most ONCE per MARK cycle (per-card
+    // `gc_card_shaded` bitmap). Any later re-dirty mutation during MARK keeps the card dirty for remark
+    // (which re-traces every marked OLD cell in dirty cards), eliminating repeated full retraces per minor GC.
     let inc_wl: Vec<u32> = if inc_mark { std.mem.take(mut h.gc_worklist) } else { [] }
     let inc_sm: Vec<u16> = if inc_mark { std.mem.take(mut h.gc_str_marks) } else { [] }
     let inc_am: Vec<u16> = if inc_mark { std.mem.take(mut h.gc_acc_marks) } else { [] }
@@ -11976,6 +12823,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
             let c: u64 = ci + k
             if h.card_table[c] != CARD_CLEAN {
                 h.card_table[c] = CARD_CLEAN
+                let card_was_shaded: bool = inc_mark && h.card_shaded_get(c)
                 let o_start: u64 = c << 4
                 let o_end: u64 = o_start + 16
                 if o_end > obj_len_c { o_end = obj_len_c }
@@ -11983,7 +12831,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                 for ridx in o_start..o_end {
                     let rfl: u32 = h.objects[ridx].flags
                     if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
-                        if inc_mark && h.mark_bit_get(ridx) {
+                        if inc_mark && !card_was_shaded && h.mark_bit_get(ridx) {
                             let _ = gc_trace_obj_inc(
                                 mut h, mut inc_wl, mut inc_sm, mut inc_am, mut inc_um,
                                 ridx, inc_ep, false, 0, true, inc_ss, inc_su,
@@ -11994,7 +12842,10 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                         }
                     }
                 }
-                if still_has_young_card {
+                if inc_mark && !card_was_shaded {
+                    h.card_shaded_set(c)
+                }
+                if still_has_young_card || (inc_mark && card_was_shaded) {
                     h.card_table[c] = CARD_DIRTY
                 }
             }
@@ -12004,6 +12855,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     while ci < cards_end {
         if h.card_table[ci] != CARD_CLEAN {
             h.card_table[ci] = CARD_CLEAN
+            let card_was_shaded: bool = inc_mark && h.card_shaded_get(ci)
             let o_start: u64 = ci << 4
             let o_end: u64 = o_start + 16
             if o_end > obj_len_c { o_end = obj_len_c }
@@ -12011,7 +12863,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
             for ridx in o_start..o_end {
                 let rfl: u32 = h.objects[ridx].flags
                 if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
-                    if inc_mark && h.mark_bit_get(ridx) {
+                    if inc_mark && !card_was_shaded && h.mark_bit_get(ridx) {
                         let _ = gc_trace_obj_inc(
                             mut h, mut inc_wl, mut inc_sm, mut inc_am, mut inc_um,
                             ridx, inc_ep, false, 0, true, inc_ss, inc_su,
@@ -12022,7 +12874,10 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
                     }
                 }
             }
-            if still_has_young_card {
+            if inc_mark && !card_was_shaded {
+                h.card_shaded_set(ci)
+            }
+            if still_has_young_card || (inc_mark && card_was_shaded) {
                 h.card_table[ci] = CARD_DIRTY
             }
         }
@@ -12727,6 +13582,17 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
     h.young_allocs_since_minor = 0
     h.elem_allocs_since_minor = 0
     h.ab_allocs_since_gc = 0
+    if trig == MINOR_TRIG_OBJ {
+        h.gc_minor_trig_obj += 1
+    } else if trig == MINOR_TRIG_BF {
+        h.gc_minor_trig_bf += 1
+    } else if trig == MINOR_TRIG_STR {
+        h.gc_minor_trig_str += 1
+    } else if trig == MINOR_TRIG_ELEM {
+        h.gc_minor_trig_elem += 1
+    } else {
+        h.gc_minor_trig_other += 1
+    }
     h.minor_gc_count += 1
     h.gc_count += 1
     h.nursery_gen_epoch += 1
@@ -12780,6 +13646,7 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
             h.gc_tenure_age = GC_TENURE_AGE
         }
     }
+    h.refresh_bf_nursery_max_chunks()
     if h.objects.len() >= 131_072 {
         let target_str_cnt: u64 = h.minor_gc_threshold / 2
         h.strings.str_nursery_count_threshold = if target_str_cnt > 65_536 {
@@ -12791,8 +13658,10 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) {
         }
         h.strings.str_nursery_byte_threshold = 8_388_608
     }
-    if h.free_objects.len() >= h.gc_reclaim_next_free_len {
-        h.reclaim_free_objects_to_spans()
+    if h.gc_reclaim_active {
+        let _ = h.reclaim_free_objects_slice(GC_RECLAIM_SLICE_BLOCKS)
+    } else if h.free_objects.len() >= h.gc_reclaim_next_free_len {
+        let _ = h.reclaim_free_objects_slice(GC_RECLAIM_SLICE_BLOCKS)
     }
     if h.old_promoted_since_major >= h.major_gc_threshold
         || h.live_ab_bytes >= h.ab_gc_threshold
@@ -13419,7 +14288,7 @@ pub fn Heap.should_major_gc(h: Heap) -> bool {
 /// Counts the exact number of currently alive objects in `Heap.objects`
 /// (accounting for both `free_objects` and Immix contiguous free blocks/lines/bump cursors in `free_span_cells`).
 pub fn Heap.live_object_count(h: Heap) -> u64 {
-    let free_total: u64 = h.free_objects.len() + h.free_span_cells
+    let free_total: u64 = h.free_objects.len() + h.free_span_cells + h.gc_reclaim_withheld_cells
     if h.objects.len() >= free_total {
         h.objects.len() - free_total
     } else {
