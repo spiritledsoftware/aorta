@@ -77,10 +77,10 @@ uint64_t aorta_jit_stack_limit(void) {
     ULONG_PTR low = 0;
     ULONG_PTR high = 0;
     GetCurrentThreadStackLimits(&low, &high);
-    if (low == 0 || (high != 0 && (high - low) <= (64U * 1024U))) {
+    if (low == 0 || high <= low || (high - low) <= (64ULL * 1024ULL)) {
         return 0ULL;
     }
-    return (uint64_t)(low + (64U * 1024U));
+    return (uint64_t)(low + (64ULL * 1024ULL));
 #elif defined(__APPLE__)
     pthread_t self = pthread_self();
     uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(self);
@@ -4709,16 +4709,20 @@ static uint64_t aorta_jit_alloc_fast(
                 if (ctx->top_js_fp != 0ULL) {
                     const uint64_t *fp = (const uint64_t *)(uintptr_t)ctx->top_js_fp;
                     uint64_t callee_v = fp[2];
-                    if (((int64_t)callee_v >> 48) != -4) return AORTA_VAL_HOLE;
+                    if ((callee_v >> 48) != 0xFFFCULL) return AORTA_VAL_HOLE;
                     uint32_t pcoid = (uint32_t)callee_v;
                     if ((uint64_t)pcoid >= ctx->cells_len || ctx->closure_hot_ptr == 0ULL) return AORTA_VAL_HOLE;
                     uint32_t pcid = cells[pcoid].aux;
                     if (pcid >= ctx->closure_hot_len) return AORTA_VAL_HOLE;
                     const AortaClosureHotC *pch = &((const AortaClosureHotC *)(uintptr_t)ctx->closure_hot_ptr)[pcid];
                     if (idx >= pch->uv_len) return AORTA_VAL_HOLE;
-                    uint32_t uid = (pch->uv_len <= 4U && pch->uv_ptr == 0ULL)
-                        ? pch->uv_inline[idx]
-                        : ((const uint32_t *)(uintptr_t)pch->uv_ptr)[idx];
+                    uint32_t uid;
+                    if (pch->uv_len <= 4U && pch->uv_ptr == 0ULL) {
+                        uid = pch->uv_inline[idx];
+                    } else {
+                        if (pch->uv_ptr == 0ULL) return AORTA_VAL_HOLE;
+                        uid = ((const uint32_t *)(uintptr_t)pch->uv_ptr)[idx];
+                    }
                     if (uid == AORTA_NO_OBJ) return AORTA_VAL_HOLE;
                     uids[i] = uid;
                 } else {
@@ -4897,8 +4901,11 @@ static uint64_t aorta_jit_alloc_args(
     if (ctx->top_js_fp != 0ULL) {
         const uint64_t *fp = (const uint64_t *)(uintptr_t)ctx->top_js_fp;
         uint64_t callee_v = fp[2];
-        closure_oid = (((int64_t)callee_v >> 48) == -4) ? (uint32_t)callee_v : AORTA_NO_OBJ;
-        argc = (uint32_t)fp[4];
+        closure_oid = ((callee_v >> 48) == 0xFFFCULL) ? (uint32_t)callee_v : AORTA_NO_OBJ;
+        uint64_t argc_flags = fp[4];
+        argc = (uint32_t)argc_flags;
+        uint32_t padded_n = (uint32_t)(argc_flags >> 48);
+        if (argc > padded_n) return AORTA_VAL_HOLE;
         asrc = fp + 6;
     } else {
         uint32_t arg_start = ctx->top_arg_start;
