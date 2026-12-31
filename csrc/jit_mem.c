@@ -70,9 +70,15 @@ uint32_t aorta_jit_stack_low_headroom(void) {
 #endif
 }
 
-// Returns the safe lower stack-pointer watermark (`thread_stack_low + 64 KiB`) for native-frame
-// recursion overflow checks, or 0 if unavailable on the current platform.
+// Returns the safe lower stack-pointer watermark for native-frame recursion overflow checks
+// (`max(thread_stack_low + 64 KiB, cur_sp - 1 MiB)`), matching V8's ~984 KiB JS stack budget
+// while guaranteeing >= 64 KiB guard above the OS thread stack bottom on macOS/Linux/Win64.
 uint64_t aorta_jit_stack_limit(void) {
+    volatile uintptr_t anchor = 0;
+    uintptr_t cur_sp = (uintptr_t)&anchor;
+    const uintptr_t js_budget = 1024ULL * 1024ULL;
+    uintptr_t budget_limit = (cur_sp > js_budget) ? (cur_sp - js_budget) : 0;
+    uintptr_t os_limit = 0;
 #if defined(_WIN32)
     ULONG_PTR low = 0;
     ULONG_PTR high = 0;
@@ -80,7 +86,7 @@ uint64_t aorta_jit_stack_limit(void) {
     if (low == 0 || high <= low || (high - low) <= (64ULL * 1024ULL)) {
         return 0ULL;
     }
-    return (uint64_t)(low + (64ULL * 1024ULL));
+    os_limit = (uintptr_t)(low + (64ULL * 1024ULL));
 #elif defined(__APPLE__)
     pthread_t self = pthread_self();
     uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(self);
@@ -88,7 +94,7 @@ uint64_t aorta_jit_stack_limit(void) {
     if (high <= sz || sz <= (64U * 1024U)) {
         return 0ULL;
     }
-    return (uint64_t)(high - sz + (64U * 1024U));
+    os_limit = (uintptr_t)(high - sz + (64U * 1024U));
 #elif defined(__linux__)
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) != 0) {
@@ -101,10 +107,11 @@ uint64_t aorta_jit_stack_limit(void) {
     if (rc != 0 || addr == NULL || sz <= (64U * 1024U)) {
         return 0ULL;
     }
-    return (uint64_t)((uintptr_t)addr + (64U * 1024U));
+    os_limit = (uintptr_t)addr + (64U * 1024U);
 #else
     return 0ULL;
 #endif
+    return (uint64_t)((budget_limit > os_limit) ? budget_limit : os_limit);
 }
 
 // Allocate an executable RWX/MAP_JIT page region for Blood-emitted ARM64/x86_64 code.
