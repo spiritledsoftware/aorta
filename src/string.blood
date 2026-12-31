@@ -178,6 +178,16 @@ pub struct StringPool {
     pub str_hot: Vec<aorta.jit_ffi.StrHot>
     pub track_str_hot: bool
     pub ascii_chars: Vec<u32>
+    pub pinned_prefix_end: u64
+}
+
+@inline
+pub fn StringPool.is_immortal_or_pinned(pool: StringPool, sid: u32) -> bool {
+    let idx: u64 = sid.to_u64()
+    if idx < pool.pinned_prefix_end {
+        return true
+    }
+    idx >= pool.flags.len() || (pool.flags[idx] & STR_FLAG_PINNED) != 0
 }
 
 @inline
@@ -610,8 +620,12 @@ priv fn alloc_item(mut pool: StringPool, move js: JsString, flag: u8) -> u32 {
         pool.items.reserve(want - idx)
     }
     let id: u32 = idx.to_u32()
+    let is_flat_pinned: bool = (flag & STR_FLAG_PINNED) != 0 && js.left == NO_STR
     pool.items.push(move js)
     set_item_flag(mut pool, idx, flag)
+    if is_flat_pinned && idx == pool.pinned_prefix_end {
+        pool.pinned_prefix_end = idx + 1
+    }
     id
 }
 
@@ -879,6 +893,7 @@ pub fn StringPool.empty_shell() -> StringPool {
         str_hot: []
         track_str_hot: false
         ascii_chars: []
+        pinned_prefix_end: 0
     }
 }
 
@@ -922,6 +937,7 @@ pub fn StringPool.new() -> StringPool {
         str_hot: []
         track_str_hot: false
         ascii_chars: Vec.with_capacity<u32>(128)
+        pinned_prefix_end: 0
     }
     let _ = pool.intern("")
     let _ = pool.intern("length")
@@ -1450,6 +1466,49 @@ pub fn StringPool.resolve_flat_span(mut pool: StringPool, id: u32) -> (u32, u64,
     }
     flatten_rope_inner(mut pool, id)
     (id, 0, pool.items[iu].utf16_len.to_u64(), pool.items[iu].is_ascii())
+}
+
+/// Iteratively marks all child/parent `StrId`s transitively referenced by marked Rope and `SlicedString` nodes during GC
+/// using epoch-stamped `u16` marks (`marks[i] == mark_epoch`). Skips immortal `0..pinned_prefix_end`.
+@overflow(wrap)
+pub fn StringPool.mark_rope_children_epoch(pool: StringPool, mut marks: [u16], mark_epoch: u16, mut worklist: Vec<u32>) {
+    if pool.live_rope_count == 0 && pool.live_slice_count == 0 {
+        return
+    }
+    worklist.clear()
+    let mlen: u64 = marks.len()
+    let limit: u64 = if mlen < pool.items.len() { mlen } else { pool.items.len() }
+    let start: u64 = if pool.pinned_prefix_end < limit { pool.pinned_prefix_end } else { limit }
+    for i in start..limit {
+        if marks[i] == mark_epoch && pool.items[i].left != NO_STR {
+            worklist.push(i.to_u32())
+        }
+    }
+    while worklist.len() > 0 {
+        let cur: u32 = worklist.pop() catch { NotFound => break }
+        let cu: u64 = cur.to_u64()
+        let l: u32 = pool.items[cu].left
+        if l == NO_STR {
+            continue
+        }
+        let r: u32 = pool.items[cu].right
+        let lu: u64 = l.to_u64()
+        if lu >= pool.pinned_prefix_end && lu < limit && marks[lu] != mark_epoch {
+            marks[lu] = mark_epoch
+            if pool.items[lu].left != NO_STR {
+                worklist.push(l)
+            }
+        }
+        if (r & STR_SLICE_BIT) == 0 {
+            let ru: u64 = r.to_u64()
+            if ru >= pool.pinned_prefix_end && ru < limit && marks[ru] != mark_epoch {
+                marks[ru] = mark_epoch
+                if pool.items[ru].left != NO_STR {
+                    worklist.push(r)
+                }
+            }
+        }
+    }
 }
 
 /// Iteratively marks all child/parent `StrId`s transitively referenced by marked Rope and `SlicedString` nodes during GC.
@@ -2957,11 +3016,12 @@ pub fn StringPool.sweep_minor_young(mut pool: StringPool) {
     pool.gc_pending = pool.old_gc_pending
 }
 
-/// Sweeps unmarked ephemeral strings, evacuating any surviving `STR_META_YOUNG` strings out of
+/// Sweeps unmarked ephemeral strings using epoch-stamped `u16` marks (`marks[i] == mark_epoch`),
+/// skipping pinned/interned strings early, evacuating any surviving `STR_META_YOUNG` strings out of
 /// `str_nursery_chunks`, recycling `utf16_pool` slots for dead non-ASCII strings, releasing
 /// completely empty non-active 256 KB `str_chunks`, and dropping dead `bytes` buffers.
 @overflow(wrap)
-pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
+pub fn StringPool.sweep_ephemeral_epoch(mut pool: StringPool, marks: [u16], mark_epoch: u16) {
     let n_items: u64 = pool.items.len()
     let flen: u64 = pool.flags.len()
     let mlen: u64 = marks.len()
@@ -2970,18 +3030,21 @@ pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
     let live_cnt: u64 = 0
     let live_ropes: u64 = 0
     let live_slices_cnt: u64 = 0
-    for i in 0..n_items {
+    let scan_start: u64 = if pool.pinned_prefix_end < n_items { pool.pinned_prefix_end } else { n_items }
+    for i in scan_start..n_items {
         let fl: u8 = if i < flen { pool.flags[i] } else { STR_FLAG_PINNED }
-        if (fl & STR_FLAG_FREE) != 0 {
+        if (fl & (STR_FLAG_FREE | STR_FLAG_PINNED)) != 0 {
+            if (fl & STR_FLAG_MINOR_MARKED) != 0 && i < flen {
+                pool.flags[i] = fl & (~STR_FLAG_MINOR_MARKED)
+            }
             continue
         }
         if (fl & STR_FLAG_MINOR_MARKED) != 0 && i < flen {
             pool.flags[i] = fl & (~STR_FLAG_MINOR_MARKED)
         }
-        let is_pinned: bool = (fl & STR_FLAG_PINNED) != 0
-        let is_live: bool = is_pinned || (i < mlen && marks[i])
+        let is_live: bool = i < mlen && marks[i] == mark_epoch
         if is_live {
-            if !is_pinned && pool.items[i].is_young() {
+            if pool.items[i].is_young() {
                 if pool.items[i].left == NO_STR {
                     if pool.items[i].in_chunk() {
                         evacuate_young_flat_chunk_str(mut pool, i.to_u32())
@@ -2992,24 +3055,20 @@ pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
                     pool.items[i].meta = pool.items[i].meta & (~STR_META_YOUNG)
                 }
             }
-            if pool.items[i].left != NO_STR && (pool.items[i].right & STR_SLICE_BIT) != 0 {
-                live_slices.push(i.to_u32())
-            }
-            if !is_pinned {
-                if pool.items[i].left != NO_STR {
-                    live_bytes += 64
-                    if (pool.items[i].right & STR_SLICE_BIT) != 0 {
-                        live_slices_cnt += 1
-                    } else {
-                        live_ropes += 1
-                    }
+            if pool.items[i].left != NO_STR {
+                live_bytes += 64
+                if (pool.items[i].right & STR_SLICE_BIT) != 0 {
+                    live_slices.push(i.to_u32())
+                    live_slices_cnt += 1
                 } else {
-                    let blen: u64 = pool.str_bytes_u64(i).len()
-                    let ulen_u16: u64 = if pool.items[i].is_ascii() { 0 } else { pool.str_utf16_u64(i).len() }
-                    live_bytes += ephemeral_byte_cost(blen, ulen_u16)
+                    live_ropes += 1
                 }
-                live_cnt += 1
+            } else {
+                let blen: u64 = pool.str_bytes_u64(i).len()
+                let ulen_u16: u64 = if pool.items[i].is_ascii() { 0 } else { pool.str_utf16_u64(i).len() }
+                live_bytes += ephemeral_byte_cost(blen, ulen_u16)
             }
+            live_cnt += 1
         } else {
             let uid: u32 = pool.items[i].utf16_id()
             if uid != STR_META_NO_AUX {
@@ -3127,6 +3186,16 @@ pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
     }
     pool.old_gc_pending = pool.live_ephemeral_bytes >= pool.ephemeral_gc_threshold
     pool.gc_pending = pool.old_gc_pending
+}
+
+/// Compatibility wrapper for boolean mark slices (delegates to `sweep_ephemeral_epoch`).
+@overflow(wrap)
+pub fn StringPool.sweep_ephemeral(mut pool: StringPool, marks: [bool]) {
+    let ep_marks: Vec<u16> = Vec.with_capacity<u16>(marks.len())
+    for i in 0..marks.len() {
+        ep_marks.push(if marks[i] { 1u16 } else { 0u16 })
+    }
+    pool.sweep_ephemeral_epoch(ep_marks.view_of(), 1u16)
 }
 
 /// Returns the UTF-16 code unit at index `idx`, or `.None` if out of range.
