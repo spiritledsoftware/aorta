@@ -911,12 +911,12 @@ typedef struct {
     uint32_t slow_op_flags;       // +684
     uint64_t stub_new_ic;         // +688
     uint64_t pad_w3a;             // +696
-    // Round 3 PR E1: L1i-resident Threaded Assembly Interpreter (LLInt) fields (+704..+736)
-    uint64_t llint_code_ptr;      // +704
-    uint64_t llint_consts_ptr;    // +712
-    uint64_t llint_dispatch_ptr;  // +720
-    uint32_t llint_code_len;      // +728
-    uint32_t llint_consts_len;    // +732
+    // Reserved padding preserving 1,048-byte ABI & +704..+736 offsets (formerly LLInt fields, removed D1)
+    uint64_t pad_d1_704;          // +704
+    uint64_t pad_d1_712;          // +712
+    uint64_t pad_d1_720;          // +720
+    uint32_t pad_d1_728;          // +728
+    uint32_t pad_d1_732;          // +732
     // Round 4 PR 3: Small-int StrId table (0..1023) & open_upval_by_slot for C-ABI fast paths (+736..+760)
     uint64_t small_int_strs_ptr;     // +736
     uint64_t open_upval_by_slot_ptr; // +744
@@ -985,6 +985,11 @@ typedef struct {
 } AortaBaselineCtxC;
 
 _Static_assert(sizeof(AortaBaselineCtxC) == 1048, "AortaBaselineCtxC must be 1048 bytes");
+_Static_assert(offsetof(AortaBaselineCtxC, pad_d1_704) == 704, "ctx.pad_d1_704 offset");
+_Static_assert(offsetof(AortaBaselineCtxC, pad_d1_712) == 712, "ctx.pad_d1_712 offset");
+_Static_assert(offsetof(AortaBaselineCtxC, pad_d1_720) == 720, "ctx.pad_d1_720 offset");
+_Static_assert(offsetof(AortaBaselineCtxC, pad_d1_728) == 728, "ctx.pad_d1_728 offset");
+_Static_assert(offsetof(AortaBaselineCtxC, pad_d1_732) == 732, "ctx.pad_d1_732 offset");
 _Static_assert(offsetof(AortaBaselineCtxC, sunk_scratch_ptr) == 1040, "ctx.sunk_scratch_ptr offset");
 _Static_assert(offsetof(AortaBaselineCtxC, call_poly_ptr) == 984, "ctx.call_poly_ptr offset");
 _Static_assert(offsetof(AortaBaselineCtxC, call_poly_len) == 992, "ctx.call_poly_len offset");

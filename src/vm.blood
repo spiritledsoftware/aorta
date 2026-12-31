@@ -538,6 +538,8 @@ pub struct Vm {
     pub jit_opt_retired: Vec<aorta.jit.CompiledOptFn>
     pub jit_opt_tried: Vec<bool>
     pub jit_opt_deopt_count: Vec<u8>
+    pub jit_opt_soft_count: Vec<u8>
+    pub jit_opt_exit_mask: Vec<Vec<u64>>
     pub jit_opt_osr_fails: Map<u64, u8>
     pub jit_opt_osr_slices: Map<u64, aorta.jit.CompiledOptFn>
     pub jit_opt_active_slice_key: u64
@@ -552,10 +554,6 @@ pub struct Vm {
     pub jit_bl_stub_store_ic: u64
     pub jit_bl_stub_call_ic: u64
     pub jit_bl_stub_new_ic: u64
-    pub llint_entry_addr: u64
-    pub llint_code_bytes: u64
-    pub llint_dispatch_table: Vec<u64>
-    pub llint_entries: u64
     pub jit_native_frames_base: u64
     pub jit_slow_op_exit_kind: u32
     pub jit_slow_op_throw_val: Val
@@ -860,6 +858,8 @@ priv fn Vm.empty_shell() -> Vm {
         jit_opt_retired: []
         jit_opt_tried: []
         jit_opt_deopt_count: []
+        jit_opt_soft_count: []
+        jit_opt_exit_mask: []
         jit_opt_osr_fails: Map.new()
         jit_opt_osr_slices: Map.new()
         jit_opt_active_slice_key: 0
@@ -874,10 +874,6 @@ priv fn Vm.empty_shell() -> Vm {
         jit_bl_stub_store_ic: 0
         jit_bl_stub_call_ic: 0
         jit_bl_stub_new_ic: 0
-        llint_entry_addr: 0
-        llint_code_bytes: 0
-        llint_dispatch_table: []
-        llint_entries: 0
         jit_native_frames_base: 0
         jit_slow_op_exit_kind: SLOW_EXIT_NONE
         jit_slow_op_throw_val: Val.undefined()
@@ -1198,6 +1194,8 @@ pub fn Vm.new() -> Vm {
         jit_opt_retired: []
         jit_opt_tried: []
         jit_opt_deopt_count: []
+        jit_opt_soft_count: []
+        jit_opt_exit_mask: []
         jit_opt_osr_fails: Map.new()
         jit_opt_osr_slices: Map.new()
         jit_opt_active_slice_key: 0
@@ -1212,10 +1210,6 @@ pub fn Vm.new() -> Vm {
         jit_bl_stub_store_ic: 0
         jit_bl_stub_call_ic: 0
         jit_bl_stub_new_ic: 0
-        llint_entry_addr: 0
-        llint_code_bytes: 0
-        llint_dispatch_table: []
-        llint_entries: 0
         jit_native_frames_base: 0
         jit_slow_op_exit_kind: SLOW_EXIT_NONE
         jit_slow_op_throw_val: Val.undefined()
@@ -1445,9 +1439,6 @@ pub fn Vm.destroy(mut vm: Vm) needs { aorta.jit_ffi.JitMem } {
     if old_pool is .Some(pool) {
         pool.destroy()
     }
-    vm.llint_entry_addr = 0
-    vm.llint_code_bytes = 0
-    vm.llint_dispatch_table.clear()
     for ri in 0..vm.regex_cache.len() {
         vm.regex_cache[ri].jit_span_addr = 0
         vm.regex_cache[ri].jit_full_addr = 0
@@ -1488,7 +1479,10 @@ priv const JIT_FN_WARMUP: u32 = 24
 priv const JIT_TIER2_CALL_WARMUP: u32 = 48
 priv const JIT_TIER2_CALL_WARMUP_SMALL: u32 = 32
 priv const JIT_TIER2_BE_WARMUP: u32 = 64
-priv const JIT_TIER2_MAX_DEOPTS: u8 = 4
+// Eager deopts: 1st allows one feedback-widened recompile, 2nd blacklists.
+priv const JIT_TIER2_MAX_DEOPTS: u8 = 2
+// Soft (`fb == 0`) deopts: bounded so a pathological uninitialized site cannot thrash compiles.
+priv const JIT_TIER2_MAX_SOFT_DEOPTS: u8 = 2
 pub const JIT_TIER2_MAX_OSR_FAILS: u8 = 3
 pub const SUNK_KIND_CLOSURE: u8 = 3
 pub const SUNK_KIND_ITER_RESULT: u8 = 4
@@ -2521,9 +2515,12 @@ priv fn vm_reset_jit_pool_quiesced(mut vm: Vm) needs { aorta.jit_ffi.JitMem } {
     vm.jit_bl_stub_store_ic = 0
     vm.jit_bl_stub_call_ic = 0
     vm.jit_bl_stub_new_ic = 0
-    vm.llint_entry_addr = 0
-    vm.llint_code_bytes = 0
-    vm.llint_dispatch_table.clear()
+    for fi in 0..vm.jit_opt_soft_count.len() {
+        vm.jit_opt_soft_count[fi] = 0
+    }
+    for fi in 0..vm.jit_opt_exit_mask.len() {
+        vm.jit_opt_exit_mask[fi].clear()
+    }
     for fi in 0..vm.funcs.len() {
         vm.funcs[fi].jit_entry = 0
         vm.funcs[fi].jit_disp = 0
@@ -2762,6 +2759,10 @@ priv fn vm_ensure_baseline_fn(
         return false
     }
     vm.jit_baseline_tried[func_idx] = true
+    // Fresh baseline compile (initial or after bytecode replacement): drop any stale deopt exit mask.
+    if func_idx < vm.jit_opt_exit_mask.len() {
+        vm.jit_opt_exit_mask[func_idx].clear()
+    }
     vm.jit_hot_fns_seen.insert(func_idx)
     if !aorta.jit.jit_baseline_eligible(vm.funcs[func_idx]) {
         vm_record_fn_reject(mut vm, "empty_func")
@@ -2958,6 +2959,38 @@ priv fn vm_patch_call_ics_for_callee(mut vm: Vm, callee_fidx: u32, new_fast_entr
     }
 }
 
+/// Sets bit `pc` in the lazy per-function Tier-2 deopt exit bitmap (works for all ops, incl. ABCF
+/// `OP_SET_PROP`/`OP_SET_ELEM`, without touching bytecode feedback/is_strict bits).
+@overflow(wrap)
+pub fn vm_exit_mask_set(mut vm: Vm, func_idx: u64, pc: u32) {
+    if func_idx >= vm.funcs.len() { return }
+    while vm.jit_opt_exit_mask.len() < vm.funcs.len() {
+        vm.jit_opt_exit_mask.push(Vec.with_capacity<u64>(0))
+    }
+    let clen: u64 = vm.funcs[func_idx].code.len()
+    let words: u64 = (clen + 63) >> 6
+    while vm.jit_opt_exit_mask[func_idx].len() < words {
+        vm.jit_opt_exit_mask[func_idx].push(0u64)
+    }
+    let pcu: u64 = pc.to_u64()
+    let wi: u64 = pcu >> 6
+    if wi < vm.jit_opt_exit_mask[func_idx].len() {
+        let bit: u64 = 1u64 << (pcu & 63u64)
+        vm.jit_opt_exit_mask[func_idx][wi] = vm.jit_opt_exit_mask[func_idx][wi] | bit
+    }
+}
+
+/// Returns true iff `pc` was previously recorded in `func_idx`'s Tier-2 deopt exit bitmap.
+@overflow(wrap)
+pub fn vm_exit_mask_has(vm: Vm, func_idx: u64, pc: u32) -> bool {
+    if func_idx >= vm.jit_opt_exit_mask.len() { return false }
+    let pcu: u64 = pc.to_u64()
+    let wi: u64 = pcu >> 6
+    if wi >= vm.jit_opt_exit_mask[func_idx].len() { return false }
+    let word: u64 = vm.jit_opt_exit_mask[func_idx][wi]
+    ((word >> (pcu & 63u64)) & 1u64) != 0
+}
+
 /// Tier-2 Optimizing JIT warmup & seamless tier-up (swaps `fast_entry_addr` while keeping Baseline `entry_addr` pinned!).
 /// Resolves a JS function `func_idx` from a `JitPic4` proto-holder or own-data method way (returns `CALL_IC_UNINIT` if not a JS fn).
 @overflow(wrap)
@@ -3126,6 +3159,16 @@ priv fn vm_build_warp_snapshot(vm: Vm, func_idx: u64) -> aorta.jit.WarpSnapshot 
     let code_fb: Vec<u8> = Vec.with_capacity<u8>(clen)
     for pc in 0..clen {
         code_fb.push(vm.funcs[func_idx].code[pc].feedback())
+    }
+    let exit_mask_vec: Vec<u64> = if func_idx < vm.jit_opt_exit_mask.len() {
+        vm.jit_opt_exit_mask[func_idx].clone()
+    } else {
+        []
+    }
+    let deopt_attempt: u8 = if func_idx < vm.jit_opt_deopt_count.len() {
+        vm.jit_opt_deopt_count[func_idx]
+    } else {
+        0
     }
     let pics_snap: Vec<aorta.jit.PicSnapshot> = []
     if func_idx < vm.jit_baseline_pics.len() {
@@ -3350,6 +3393,7 @@ priv fn vm_build_warp_snapshot(vm: Vm, func_idx: u64) -> aorta.jit.WarpSnapshot 
     aorta.jit.WarpSnapshot {
         func_idx: func_idx.to_u32()
         code_fb: move code_fb
+        exit_mask: move exit_mask_vec
         pics: move pics_snap
         call_ics: move cics_snap
         callee_snaps: move callee_snaps
@@ -3363,7 +3407,7 @@ priv fn vm_build_warp_snapshot(vm: Vm, func_idx: u64) -> aorta.jit.WarpSnapshot 
         object_proto_oid: vm.heap.object_proto
         array_proto_oid: vm.heap.array_proto
         arr_elem_clean: live_arr_clean
-        deopt_attempt: vm.jit_opt_deopt_count[func_idx]
+        deopt_attempt: deopt_attempt
     }
 }
 
@@ -3489,10 +3533,18 @@ pub fn vm_ensure_tier2_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_f
         vm.jit_opt_tried.push(false)
         vm.jit_opt_deopt_count.push(0)
     }
+    while vm.jit_opt_soft_count.len() <= func_idx {
+        vm.jit_opt_soft_count.push(0)
+    }
+    while vm.jit_opt_exit_mask.len() <= func_idx {
+        vm.jit_opt_exit_mask.push(Vec.with_capacity<u64>(0))
+    }
     if vm.jit_opt_tried[func_idx] {
         return vm.jit_opt_fns[func_idx].is_some()
     }
-    if vm.jit_opt_deopt_count[func_idx] >= JIT_TIER2_MAX_DEOPTS {
+    if vm.jit_opt_deopt_count[func_idx] >= JIT_TIER2_MAX_DEOPTS
+        || (func_idx < vm.jit_opt_soft_count.len() && vm.jit_opt_soft_count[func_idx] >= JIT_TIER2_MAX_SOFT_DEOPTS)
+    {
         vm.jit_opt_tried[func_idx] = true
         return false
     }
@@ -3560,6 +3612,7 @@ pub fn vm_ensure_tier2_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_f
     vm.jit_opt_inlined_calls += opt.inlined_calls.to_u64()
     vm_retire_tier2_fn(mut vm, func_idx)
     vm.jit_opt_fns[func_idx] = .Some(move opt)
+    // Keep the exit bitmap cumulative across recompiles until blacklist/reset/bytecode replacement.
     vm.jit_opt_compiles += 1
     vm_promote_hot_callees_tier2(mut vm, func_idx, 50)
     true
@@ -3584,6 +3637,12 @@ pub fn vm_ensure_tier2_osr_slice(
         vm.jit_opt_fns.push(.None)
         vm.jit_opt_tried.push(false)
         vm.jit_opt_deopt_count.push(0)
+    }
+    while vm.jit_opt_soft_count.len() <= func_idx {
+        vm.jit_opt_soft_count.push(0)
+    }
+    while vm.jit_opt_exit_mask.len() <= func_idx {
+        vm.jit_opt_exit_mask.push(Vec.with_capacity<u64>(0))
     }
     let slice_key: u64 = (func_idx << 32) | hdr_pc.to_u64()
     if vm.jit_opt_osr_slices.lookup(slice_key) is .Some(existing) {
@@ -3801,6 +3860,12 @@ priv fn vm_tier2_deopt_handler(
         vm.jit_opt_tried.push(false)
         vm.jit_opt_deopt_count.push(0)
     }
+    while vm.jit_opt_soft_count.len() <= func_idx {
+        vm.jit_opt_soft_count.push(0)
+    }
+    while vm.jit_opt_exit_mask.len() <= func_idx {
+        vm.jit_opt_exit_mask.push(Vec.with_capacity<u64>(0))
+    }
     // Pillar 5b + 3b: Identify whether this deopt originated from a loop-region OSR slice
     // and materialize any sunk allocations (`OBJ`/`ARR`/`ARGS`/`CLOSURE`/`ITER_RESULT`)
     // written into shared `vm.jit_opt_sunk_scratch` (`ctx.sunk_scratch_ptr +1040`) BEFORE resuming Baseline!
@@ -4001,6 +4066,15 @@ priv fn vm_tier2_deopt_handler(
         return
     }
     vm.jit_opt_deopts += 1
+    // Record the deopting PC in the side exit bitmap BEFORE mutating feedback bits (works for ABCF ops too).
+    vm_exit_mask_set(mut vm, func_idx, yield_pc)
+    // Classify kSoft (`fb == 0` on a feedback-supporting op) vs kEager BEFORE `vm_record_op_feedback` writes bits.
+    let is_soft_deopt: bool = if yield_pc.to_u64() < vm.funcs[func_idx].code.len() {
+        let ins_soft: Instr = vm.funcs[func_idx].code[yield_pc.to_u64()]
+        aorta.op_supports_feedback(ins_soft.op()) && ins_soft.feedback() == 0
+    } else {
+        false
+    }
 
     // Distinguish numeric overflow/f64 widening (`FB_OVERFLOW`) from non-numeric guard fail (`FB_GUARD_FAIL`)!
     let extra_fb: u8 = aorta.FB_GUARD_FAIL
@@ -4054,23 +4128,43 @@ priv fn vm_tier2_deopt_handler(
         }
         return
     }
-    let dcnt: u8 = vm.jit_opt_deopt_count[func_idx] + 1
-    vm.jit_opt_deopt_count[func_idx] = dcnt
+    // Synchronously restore Baseline `fast_entry_addr` + patch all caller CallICs + retire the
+    // invalidated Tier-2 code on EVERY non-OSR deopt (`dcnt >= 1`) so callers never keep entering stale code.
+    if func_idx < vm.jit_baseline_fns.len() && vm.jit_baseline_fns[func_idx] is .Some(bl) {
+        if func_idx < vm.jit_baseline_targets.len() {
+            vm.jit_baseline_targets[func_idx].fast_entry_addr = bl.fast_entry_addr
+            let fl: u16 = vm.jit_baseline_targets[func_idx].flags.to_u16()
+            vm_patch_call_ics_for_callee(mut vm, func_idx.to_u32(), bl.fast_entry_addr, fl)
+        }
+    }
+    vm_retire_tier2_fn(mut vm, func_idx)
     vm_tier2_osr_record_fail(mut vm, func_idx, yield_pc)
 
-    // Restore Baseline `fast_entry_addr` once blacklisted (`>= 4` deopts) or allow feedback-widened recompile (`<= 2`)
-    if dcnt >= JIT_TIER2_MAX_DEOPTS {
-        if func_idx < vm.jit_baseline_fns.len() && vm.jit_baseline_fns[func_idx] is .Some(bl) {
-            if func_idx < vm.jit_baseline_targets.len() {
-                vm.jit_baseline_targets[func_idx].fast_entry_addr = bl.fast_entry_addr
-                let fl: u16 = vm.jit_baseline_targets[func_idx].flags.to_u16()
-                vm_patch_call_ics_for_callee(mut vm, func_idx.to_u32(), bl.fast_entry_addr, fl)
+    if is_soft_deopt {
+        let soft_cur: u8 = vm.jit_opt_soft_count[func_idx]
+        let sdcnt: u8 = if soft_cur < 255u8 { soft_cur + 1u8 } else { 255u8 }
+        vm.jit_opt_soft_count[func_idx] = sdcnt
+        if sdcnt >= JIT_TIER2_MAX_SOFT_DEOPTS {
+            vm.jit_opt_tried[func_idx] = true
+            if func_idx < vm.jit_opt_exit_mask.len() {
+                vm.jit_opt_exit_mask[func_idx].clear()
             }
+        } else {
+            vm.jit_opt_tried[func_idx] = false
         }
-        vm_retire_tier2_fn(mut vm, func_idx)
-        vm.jit_opt_tried[func_idx] = true
-    } else if dcnt <= 2 {
-        vm.jit_opt_tried[func_idx] = false
+    } else {
+        let eager_cur: u8 = vm.jit_opt_deopt_count[func_idx]
+        let eager_dcnt: u8 = if eager_cur < 255u8 { eager_cur + 1u8 } else { 255u8 }
+        vm.jit_opt_deopt_count[func_idx] = eager_dcnt
+        if eager_dcnt >= JIT_TIER2_MAX_DEOPTS {
+            vm.jit_opt_tried[func_idx] = true
+            if func_idx < vm.jit_opt_exit_mask.len() {
+                vm.jit_opt_exit_mask[func_idx].clear()
+            }
+        } else {
+            // 1st eager deopt: allow one feedback-widened recompile (exit_mask preserves the failing PC).
+            vm.jit_opt_tried[func_idx] = false
+        }
     }
 }
 
@@ -9117,16 +9211,9 @@ priv fn vm_slow_op_resume_at_ptr(
     is_jump: bool,
 ) -> u32 needs { aorta.jit_ffi.JitMem } {
     let next_u64: u64 = next_pc.to_u64()
-    let is_llint: bool = ctx_read_u64(ctx_ptr, 720) != 0
     let resume_off: u32 = 0
     let at_end: bool = false
-    if is_llint {
-        if func_idx >= vm.funcs.len() || next_u64 >= vm.funcs[func_idx].code.len() {
-            at_end = true
-        } else {
-            resume_off = next_pc
-        }
-    } else if func_idx < vm.jit_baseline_fns.len() && vm.jit_baseline_fns[func_idx] is .Some(bl) {
+    if func_idx < vm.jit_baseline_fns.len() && vm.jit_baseline_fns[func_idx] is .Some(bl) {
         if next_u64 >= bl.pc_offsets.len() {
             at_end = true
         } else {
@@ -11117,360 +11204,6 @@ pub fn aorta_jit_slow_op_blood(ctx_ptr: u64, yield_pc: u32, op_tag: u32) -> u32 
     }
 }
 
-/// Compiles and caches the resident ARM64 / x86_64 L1i-resident Threaded Assembly Interpreter
-/// (`LLInt`, ~4-8 KB) in `vm.jit_pool`, reusing `vm.jit_bl_entry_trampoline`.
-@overflow(wrap)
-pub fn vm_ensure_llint(mut vm: Vm) -> bool needs { aorta.jit_ffi.JitMem } {
-    if !vm.jit_enabled || !aorta.jit_ffi.jit_arch_supported() {
-        return false
-    }
-    if vm.llint_entry_addr != 0 && vm.jit_bl_entry_trampoline != 0 && vm.llint_dispatch_table.len() == 256 {
-        return true
-    }
-    let old_pool: Option<aorta.arm64.JitPool> = move vm.jit_pool
-    let pool: aorta.arm64.JitPool = match old_pool {
-        .Some(p) => move p
-        .None => vm_new_jit_pool(mut vm.jit_pool_epoch_seq, vm.jit_pool_max_bytes)
-    }
-    if vm.jit_bl_entry_trampoline == 0 {
-        if aorta.jit.jit_compile_baseline_shared_stubs(mut pool) is .Some(stubs) {
-            vm.jit_bl_entry_trampoline = stubs.entry_trampoline
-            vm.jit_bl_stub_load_ic = stubs.stub_load_ic
-            vm.jit_bl_stub_store_ic = stubs.stub_store_ic
-            vm.jit_bl_stub_call_ic = stubs.stub_call_ic
-            vm.jit_bl_stub_new_ic = stubs.stub_new_ic
-        } else {
-            if pool.pages.len() > 0 { vm.jit_pool = .Some(move pool) } else { vm.jit_pool = .None }
-            return false
-        }
-    }
-    let compiled_opt = aorta.jit.jit_compile_llint(mut pool)
-    if pool.pages.len() > 0 {
-        vm.jit_pool = .Some(move pool)
-    } else {
-        vm.jit_pool = .None
-    }
-    if compiled_opt is .Some(c) {
-        vm.llint_entry_addr = c.entry_addr
-        vm.llint_code_bytes = c.code_bytes
-        vm.llint_dispatch_table = c.dispatch_table
-        true
-    } else {
-        false
-    }
-}
-
-/// Executes the current top JS frame in the ~4-8 KB L1i-resident Threaded Assembly Interpreter
-/// (`LLInt`) using the exact same `JitBaselineCtx`, `EntryFrame`, and zero-copy `fn_slow_op`
-/// bridge as `BaselineVal`. Returns `.Some(val)` when `entry_frame_depth` returns; `.None`
-/// when yielding back to the outer VM loop (e.g. backedge OSR/tier-up or implicit return).
-@overflow(wrap)
-pub fn vm_run_llint_frame(
-    mut vm: Vm,
-    entry_frame_depth: u64,
-) -> Option<Val> needs { std.sys.Host, aorta.jit_ffi.JitMem } fails { JsThrow } {
-    if !vm.jit_enabled || vm.frames.len() <= entry_frame_depth || vm.with_stack.len() > 0 || vm.step_limit != 0 {
-        return .None
-    }
-    if aorta.jit_ffi.jit_stack_low_headroom() {
-        return .None
-    }
-    if !vm_ensure_llint(mut vm) {
-        return .None
-    }
-    let cur_fidx: u64 = vm.frames.len() - 1
-    let func_idx: u64 = vm.frames[cur_fidx].func_idx.to_u64()
-    if func_idx >= vm.funcs.len() {
-        return .None
-    }
-    if vm.funcs[func_idx].is_async || vm.funcs[func_idx].is_generator || vm.frames[cur_fidx].is_ctor {
-        return .None
-    }
-    let code_len: u64 = vm.funcs[func_idx].code.len()
-    if code_len == 0 || vm.frames[cur_fidx].pc.to_u64() >= code_len {
-        return .None
-    }
-    let base: u64 = vm.frames[cur_fidx].base_reg
-
-    // One-time initialization of invariant `vm.jit_baseline_ctx[0]` & scratch buffers (shared with BaselineVal).
-    if vm.jit_native_frames.len() == 0 {
-        vm.jit_native_frames = Vec.filled<aorta.jit_ffi.JitNativeFrame>(512, aorta.jit_ffi.JitNativeFrame.empty())
-    }
-    if vm.jit_bf_retired.len() == 0 {
-        vm.jit_bf_retired = Vec.filled<u32>(512, 0)
-    }
-    if vm.jit_nursery_log.len() == 0 {
-        vm.jit_nursery_log = Vec.filled<u32>(512, 0)
-    }
-    if vm.jit_str_nursery_log.len() == 0 {
-        vm.jit_str_nursery_log = Vec.filled<aorta.jit_ffi.StrNurseryEntry>(256, aorta.jit_ffi.StrNurseryEntry.empty())
-    }
-    if vm.jit_ascii_chars.len() == 0 {
-        vm.jit_ascii_chars = Vec.with_capacity<Val>(128)
-        for ch in 0..128u8 {
-            vm.jit_ascii_chars.push(Val.string(vm.heap.strings.ascii_char_id(ch)))
-        }
-    }
-    if vm.jit_small_int_strs.len() == 0 {
-        vm.jit_small_int_strs = Vec.with_capacity<u32>(1024)
-        for si in 0..1024u32 {
-            let buf: [u8; 4] = [0u8; 4]
-            let n: u64 = 0
-            if si >= 1000 {
-                buf[0] = (48u32 + (si / 1000)).to_u8()
-                buf[1] = (48u32 + ((si / 100) % 10)).to_u8()
-                buf[2] = (48u32 + ((si / 10) % 10)).to_u8()
-                buf[3] = (48u32 + (si % 10)).to_u8()
-                n = 4
-            } else if si >= 100 {
-                buf[0] = (48u32 + (si / 100)).to_u8()
-                buf[1] = (48u32 + ((si / 10) % 10)).to_u8()
-                buf[2] = (48u32 + (si % 10)).to_u8()
-                n = 3
-            } else if si >= 10 {
-                buf[0] = (48u32 + (si / 10)).to_u8()
-                buf[1] = (48u32 + (si % 10)).to_u8()
-                n = 2
-            } else {
-                buf[0] = (48u32 + si).to_u8()
-                n = 1
-            }
-            vm.jit_small_int_strs.push(vm.heap.strings.intern_bytes(buf[0..n]))
-        }
-    }
-    if vm.jit_baseline_ctx.len() == 0 {
-        vm.jit_baseline_ctx.push(aorta.jit_ffi.JitBaselineCtx.empty())
-    }
-    if vm.jit_baseline_ctx[0].max_depth == 0 {
-        vm.jit_baseline_ctx[0].typeof_undef = Val.string(STR_UNDEFINED).bits
-        vm.jit_baseline_ctx[0].typeof_bool = Val.string(STR_BOOLEAN).bits
-        vm.jit_baseline_ctx[0].typeof_num = Val.string(STR_NUMBER).bits
-        vm.jit_baseline_ctx[0].typeof_str = Val.string(STR_STRING).bits
-        vm.jit_baseline_ctx[0].typeof_sym = Val.string(STR_SYMBOL).bits
-        vm.jit_baseline_ctx[0].typeof_bigint = Val.string(STR_BIGINT).bits
-        vm.jit_baseline_ctx[0].typeof_obj = Val.string(STR_OBJECT).bits
-        vm.jit_baseline_ctx[0].typeof_fn = Val.string(STR_FUNCTION).bits
-        vm.jit_baseline_ctx[0].max_depth = VM_MAX_CALL_DEPTH.to_u32()
-        vm.jit_baseline_ctx[0].global_this_val = Val.object(vm.heap.global_obj).bits
-        vm.jit_baseline_ctx[0].string_proto_oid = vm.heap.string_proto
-        vm.jit_baseline_ctx[0].object_proto_oid = vm.heap.object_proto
-        vm.jit_baseline_ctx[0].array_proto_oid = vm.heap.array_proto
-        vm.jit_baseline_ctx[0].function_proto_oid = vm.heap.function_proto
-        vm.jit_baseline_ctx[0].fn_mega_set = aorta.jit_ffi.JitMem.helper_addr(1)
-        vm.jit_baseline_ctx[0].fn_native_fast = aorta.jit_ffi.JitMem.helper_addr(2)
-        vm.jit_baseline_ctx[0].fn_mega_get_elem = aorta.jit_ffi.JitMem.helper_addr(3)
-        vm.jit_baseline_ctx[0].fn_instanceof = aorta.jit_ffi.JitMem.helper_addr(4)
-        vm.jit_baseline_ctx[0].fn_typeof_global = aorta.jit_ffi.JitMem.helper_addr(5)
-        vm.jit_baseline_ctx[0].fn_arr_iter_next = aorta.jit_ffi.JitMem.helper_addr(6)
-        vm.jit_baseline_ctx[0].fn_alloc_fast = aorta.jit_ffi.JitMem.helper_addr(7)
-        vm.jit_baseline_ctx[0].fn_new_alloc = aorta.jit_ffi.JitMem.helper_addr(8)
-        vm.jit_baseline_ctx[0].fn_alloc_args = aorta.jit_ffi.JitMem.helper_addr(9)
-        vm.jit_baseline_ctx[0].fn_slow_op = aorta.jit_ffi.JitMem.slow_op_sym().raw()
-        vm.jit_baseline_ctx[0].bf_retired_ptr = aorta.jit_ffi.JitMem.u32_slice_ptr(vm.jit_bf_retired.view_of())
-        vm.jit_baseline_ctx[0].bf_retired_cap = vm.jit_bf_retired.len().to_u32()
-        vm.jit_baseline_ctx[0].mega_cache_ptr = aorta.jit_ffi.JitMem.mega_cache_slice_ptr(vm.mega_cache.view_of())
-        vm.jit_baseline_ctx[0].mega_victim_ptr = aorta.jit_ffi.JitMem.mega_cache_slice_ptr(vm.mega_victim.view_of())
-        vm.jit_baseline_ctx[0].mega_protos_ptr = aorta.jit_ffi.JitMem.u32_slice_ptr(vm.mega_protos.view_of())
-        vm.jit_baseline_ctx[0].mega_protos_len = MEGA_PROTO_SLOTS.to_u32()
-        vm.jit_baseline_ctx[0].ascii_chars_ptr = aorta.jit_ffi.JitMem.val_slice_ptr(vm.jit_ascii_chars.view_of())
-        vm.jit_baseline_ctx[0].small_int_strs_ptr = aorta.jit_ffi.JitMem.u32_slice_ptr(vm.jit_small_int_strs.view_of())
-        vm.jit_baseline_ctx[0].nursery_log_ptr = aorta.jit_ffi.JitMem.u32_slice_ptr(vm.jit_nursery_log.view_of())
-        vm.jit_baseline_ctx[0].nursery_alloc_cap = vm.jit_nursery_log.len().to_u32()
-        vm.jit_baseline_ctx[0].str_nursery_log_ptr = aorta.jit_ffi.JitMem.str_nursery_entry_slice_ptr(vm.jit_str_nursery_log.view_of())
-        vm.jit_baseline_ctx[0].str_nursery_log_cap = vm.jit_str_nursery_log.len().to_u32()
-        vm.jit_baseline_ctx[0].re_last_match_sid = NO_STR
-    }
-
-    // Zero-copy code pointer if bytecode ends with OP_RETURN/OP_RETURN_UNDEF; else append OP_LLINT_HALT locally.
-    let last_op: u8 = vm.funcs[func_idx].code[code_len - 1].op()
-    let scratch_code: Vec<Instr> = []
-    let code_ptr: u64 = if last_op == OP_RETURN || last_op == OP_RETURN_UNDEF {
-        aorta.jit_ffi.JitMem.instr_slice_ptr(vm.funcs[func_idx].code.view_of())
-    } else {
-        scratch_code = Vec.with_capacity<Instr>(code_len + 1)
-        for ci in 0..code_len {
-            scratch_code.push(vm.funcs[func_idx].code[ci])
-        }
-        scratch_code.push(Instr { word: aorta.jit.OP_LLINT_HALT.to_u64() })
-        aorta.jit_ffi.JitMem.instr_slice_ptr(scratch_code.view_of())
-    }
-    let consts_len: u64 = vm.funcs[func_idx].consts.len()
-    let consts_ptr: u64 = if consts_len > 0 {
-        aorta.jit_ffi.JitMem.val_slice_ptr(vm.funcs[func_idx].consts.view_of())
-    } else {
-        0
-    }
-    let disp_ptr: u64 = aorta.jit_ffi.JitMem.u64_slice_ptr(vm.llint_dispatch_table.view_of())
-
-    let ctx_vec: Vec<aorta.jit_ffi.JitBaselineCtx> = if vm.jit_ctx_pool.len() > 0 {
-        vm.jit_ctx_pool.pop() catch { std.NotFound => [aorta.jit_ffi.JitBaselineCtx.empty()] }
-    } else {
-        [aorta.jit_ffi.JitBaselineCtx.empty()]
-    }
-    defer {
-        ctx_vec[0].llint_dispatch_ptr = 0
-        ctx_vec[0].llint_code_ptr = 0
-        ctx_vec[0].llint_consts_ptr = 0
-        vm.jit_ctx_pool.push(move ctx_vec)
-    }
-
-    ctx_vec[0] = vm.jit_baseline_ctx[0]
-    vm_baseline_refresh_ctx_ptrs(mut vm, mut ctx_vec[0], base, cur_fidx, false)
-    ctx_vec[0].pics_ptr = if func_idx < vm.jit_baseline_pics.len() && vm.jit_baseline_pics[func_idx].len() > 0 {
-        aorta.jit_ffi.JitMem.pic_slice_ptr(vm.jit_baseline_pics[func_idx].view_of())
-    } else {
-        0
-    }
-    ctx_vec[0].this_val = vm.frames[cur_fidx].this_val.bits
-    ctx_vec[0].ret_val = VAL_UNDEFINED
-    ctx_vec[0].entry_target = vm.llint_entry_addr
-    ctx_vec[0].entry_frame_depth = entry_frame_depth.to_u32()
-    ctx_vec[0].top_func_idx = func_idx.to_u32()
-    ctx_vec[0].top_frame_idx = cur_fidx.to_u32()
-    ctx_vec[0].promoted_nsp = 0
-    ctx_vec[0].native_sp = 0
-    ctx_vec[0].resume_off = vm.frames[cur_fidx].pc
-    ctx_vec[0].backedge_budget = 64
-    ctx_vec[0].status = 0
-    ctx_vec[0].llint_code_ptr = code_ptr
-    ctx_vec[0].llint_consts_ptr = consts_ptr
-    ctx_vec[0].llint_dispatch_ptr = disp_ptr
-    ctx_vec[0].llint_code_len = code_len.to_u32()
-    ctx_vec[0].llint_consts_len = consts_len.to_u32()
-
-    vm.jit_baseline_ctx[0].nursery_span_start = 0
-    vm.jit_baseline_ctx[0].nursery_oid_cur = 0
-    vm.jit_baseline_ctx[0].nursery_oid_end = 0
-    vm.jit_baseline_ctx[0].jit_nursery_had_side_table = 0
-    vm.jit_baseline_ctx[0].str_nursery_free_len = 0
-    vm.jit_baseline_ctx[0].uv_nursery_free_len = 0
-    vm.jit_slow_op_exit_kind = SLOW_EXIT_NONE
-    vm.llint_entries += 1
-
-    vm.jit_bl_active_depth += 1
-    let status: u64 = vm_call_baseline_parked(mut vm, vm.jit_bl_entry_trampoline, mut ctx_vec)
-    vm.jit_bl_active_depth -= 1
-
-    // Keep `scratch_code` alive across the native call!
-    let _ = scratch_code.len()
-
-    vm.jit_baseline_ctx[0].nursery_span_start = ctx_vec[0].nursery_span_start
-    vm.jit_baseline_ctx[0].jit_nursery_had_side_table = ctx_vec[0].jit_nursery_had_side_table
-    vm.jit_baseline_ctx[0].nursery_oid_cur = ctx_vec[0].nursery_oid_cur
-    vm.jit_baseline_ctx[0].nursery_oid_end = ctx_vec[0].nursery_oid_end
-    vm.jit_baseline_ctx[0].str_nursery_free_len = ctx_vec[0].str_nursery_free_len
-    vm.jit_baseline_ctx[0].str_nursery_free_ptr = ctx_vec[0].str_nursery_free_ptr
-    vm.jit_baseline_ctx[0].uv_nursery_free_len = ctx_vec[0].uv_nursery_free_len
-    vm.jit_baseline_ctx[0].uv_nursery_free_ptr = ctx_vec[0].uv_nursery_free_ptr
-    if ctx_vec[0].call_poly_len > vm.call_poly_len {
-        vm.call_poly_len = ctx_vec[0].call_poly_len
-    }
-    if ctx_vec[0].bf_active_chunk == vm.heap.bf_bump_chunk && ctx_vec[0].bf_bump_word > vm.heap.bf_bump_word {
-        vm.heap.bf_bump_word = ctx_vec[0].bf_bump_word
-    }
-    if ctx_vec[0].bf_nursery_chunk == vm.heap.bf_nursery_chunk && ctx_vec[0].bf_nursery_word > vm.heap.bf_nursery_word {
-        vm.heap.bf_nursery_word = ctx_vec[0].bf_nursery_word
-    }
-    vm_truncate_bf_free_lists_from_ctx(
-        mut vm,
-        ctx_vec[0].bf_free0_len,
-        ctx_vec[0].bf_free1_len,
-        ctx_vec[0].bf_free2_len,
-        ctx_vec[0].bf_free3_len,
-    )
-    if ctx_vec[0].nursery_oid_cur > ctx_vec[0].nursery_span_start
-        || (ctx_vec[0].nursery_log_len
-            | ctx_vec[0].bf_retired_len
-            | ctx_vec[0].str_nursery_log_len
-            | ctx_vec[0].uv_nursery_log_len) != 0
-        || ctx_vec[0].re_last_match_sid != NO_STR
-    {
-        vm.jit_baseline_ctx[0].nursery_log_len = ctx_vec[0].nursery_log_len
-        vm.jit_baseline_ctx[0].bf_retired_len = ctx_vec[0].bf_retired_len
-        vm.jit_baseline_ctx[0].str_nursery_log_len = ctx_vec[0].str_nursery_log_len
-        vm.jit_baseline_ctx[0].uv_nursery_log_len = ctx_vec[0].uv_nursery_log_len
-        vm.jit_baseline_ctx[0].re_last_match_sid = ctx_vec[0].re_last_match_sid
-        vm.jit_baseline_ctx[0].re_last_match_start = ctx_vec[0].re_last_match_start
-        vm.jit_baseline_ctx[0].re_last_match_end = ctx_vec[0].re_last_match_end
-        vm.jit_baseline_ctx[0].re_last_match_eng_idx = ctx_vec[0].re_last_match_eng_idx
-        let _ = vm_drain_jit_nursery_and_wb(mut vm)
-    }
-
-    if vm.jit_bl_active_depth == 0 {
-        vm.jit_shadow_sp = 0
-        vm.jit_native_frames_base = 0
-        if vm.jit_pool_reset_pending && vm.native_depth == 0 && vm.jit_reentry_depth == 0 {
-            vm_reset_jit_pool_quiesced(mut vm)
-        }
-    }
-
-    if status == 0 {
-        let ret_val: Val = Val { bits: ctx_vec[0].ret_val }
-        let frame = vm.frames[cur_fidx]
-        let final_ret: Val = if frame.is_ctor && !ret_val.is_object() { frame.this_val } else { ret_val }
-        if vm.frame_iters.len() > 0 { vm_close_frame_iters(mut vm, cur_fidx) }
-        if vm.open_upvals.len() > 0 && frame.base_reg <= vm.max_open_upval_slot.to_u64() { vm_close_upvals(mut vm, frame.base_reg) }
-        vm_truncate_try(mut vm, frame.try_base)
-        vm_truncate_with(mut vm, frame.with_base)
-        vm_truncate_regs(mut vm, frame.regs_restore)
-        let _ = vm.frames.pop() catch { std.NotFound => return .None }
-        let _ = vm.frame_super_called.pop() catch { std.NotFound => false }
-        if vm.frames.len() == entry_frame_depth {
-            return .Some(final_ret)
-        }
-        if !frame.discard_ret {
-            let caller_base = vm.frames[vm.frames.len() - 1].base_reg
-            vm.regs[caller_base + frame.ret_reg.to_u64()] = final_ret
-        }
-        if vm.heap.gc_pending || vm.heap.strings.gc_pending {
-            vm_maybe_gc(mut vm)
-        }
-        return .None
-    }
-
-    if status == 3 {
-        let exit_kind: u32 = vm.jit_slow_op_exit_kind
-        vm.jit_slow_op_exit_kind = SLOW_EXIT_NONE
-        if exit_kind == SLOW_EXIT_UNCAUGHT_THROW {
-            let err_val: Val = vm.jit_slow_op_throw_val
-            vm.jit_slow_op_throw_val = Val.undefined()
-            if !vm_unwind_exception(mut vm, err_val, entry_frame_depth) {
-                fail JsThrow { value: err_val }
-            }
-            return .None
-        }
-        if exit_kind == SLOW_EXIT_OUTER_CATCH {
-            return .None
-        }
-        if exit_kind == SLOW_EXIT_RETURN_VAL {
-            let ret_val: Val = vm.jit_slow_op_ret_val
-            vm.jit_slow_op_ret_val = Val.undefined()
-            return .Some(ret_val)
-        }
-        if exit_kind == SLOW_EXIT_FALLBACK_YIELD {
-            if cur_fidx < vm.frames.len() {
-                vm.frames[cur_fidx].pc = vm.jit_slow_op_yield_pc
-            }
-            return .None
-        }
-        if exit_kind == SLOW_EXIT_BACKEDGE_OSR {
-            if cur_fidx < vm.frames.len() {
-                vm.frames[cur_fidx].pc = vm.jit_slow_op_be_pc
-            }
-            return .None
-        }
-        if exit_kind == SLOW_EXIT_FALLBACK_INTERP {
-            return .None
-        }
-    }
-
-    // Status 1 (YIELD_OP / OP_LLINT_HALT) or Status 2 (YIELD_BACKEDGE): resume Blood VM at `yield_pc`.
-    if cur_fidx < vm.frames.len() {
-        vm.frames[cur_fidx].pc = ctx_vec[0].yield_pc
-    }
-    .None
-}
-
 /// Iterative Tier-0 `BaselineVal` execution loop over `vm.frames` with EntryFrame 16B Call ABI,
 /// Never-Leave-JIT `@c_fn("aorta_jit_slow_op_blood")` bridge, per-site `CallLinkInfo` IC,
 /// shared `stub_{load,store,call,new}_ic` thunks, 2-level StubCache, and 100.0% JIT coverage!
@@ -11627,9 +11360,6 @@ priv fn vm_run_baseline_frames_inner(
         [aorta.jit_ffi.JitBaselineCtx.empty()]
     }
     defer {
-        ctx_vec[0].llint_dispatch_ptr = 0
-        ctx_vec[0].llint_code_ptr = 0
-        ctx_vec[0].llint_consts_ptr = 0
         vm.jit_ctx_pool.push(move ctx_vec)
     }
     let last_frame_key: u64 = 0xFFFF_FFFF_FFFF_FFFF
@@ -11748,6 +11478,7 @@ priv fn vm_run_baseline_frames_inner(
             JIT_TIER2_CALL_WARMUP
         }
         if shadow_sp == 0 && pc_u64 == 0
+            && !(func_idx < vm.jit_opt_tried.len() && vm.jit_opt_tried[func_idx])
             && (vm.funcs[func_idx].call_count >= call_warmup
                 || (vm.funcs[func_idx].backedge_count >= JIT_TIER2_BE_WARMUP
                     && (vm.funcs[func_idx].bl_clean_work > 0
@@ -26472,6 +26203,9 @@ priv fn vm_materialize_lazy_func(mut vm: Vm, fidx: u64, lid: u32) fails { JsThro
                 }
                 vm.jit_baseline_targets[fidx] = aorta.jit_ffi.JitCallTarget.empty()
             }
+            if fidx < vm.jit_opt_exit_mask.len() {
+                vm.jit_opt_exit_mask[fidx].clear()
+            }
             if i < fdebugs.len() {
                 let enc_raw = fdebugs[i].enclosing_offset.to_i32() + off_shift
                 let enc_off = if enc_raw < 0 { s.to_u32() } else { enc_raw.to_u32() }
@@ -33484,18 +33218,6 @@ priv fn vm_run_frames_jit(mut vm: Vm, entry_frame_depth: u64) -> Val needs { std
             if vm.trace_jit_stats { vm.jit_stat_bl_ns += std.sys.Clock.now() - t0_bl }
             if top_bl_res is .Some(bl_ret) {
                 return bl_ret
-            }
-            if vm.frames.len() <= entry_frame_depth {
-                return Val.undefined()
-            }
-        } else if !top_ready && top_fi < vm.funcs.len()
-            && vm.funcs[top_fi].code.len() >= 4
-            && !vm.funcs[top_fi].is_async
-            && !vm.funcs[top_fi].is_generator
-            && !vm.frames[vm.frames.len() - 1].is_ctor
-        {
-            if vm_run_llint_frame(mut vm, entry_frame_depth)? is .Some(ll_ret) {
-                return ll_ret
             }
             if vm.frames.len() <= entry_frame_depth {
                 return Val.undefined()
