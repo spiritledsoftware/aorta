@@ -437,9 +437,14 @@ function nodeWork() {
     fsLen += fs.statSync(tmpFile).size;
     const readBack = fs.readFileSync(tmpFile, 'utf8');
     fsLen += readBack.length;
-    fs.unlinkSync(tmpFile);
   } catch (e) {
     fsLen = -1;
+  } finally {
+    try {
+      fs.unlinkSync(tmpFile);
+    } catch (_) {
+      // Already removed or never created.
+    }
   }
   const cwdLen = process.cwd().length;
   const envLen = (process.env.PATH || '').length + (process.env.PATH ? 1 : 0);

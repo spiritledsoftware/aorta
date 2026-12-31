@@ -116,11 +116,19 @@ def make_ts_source() -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_workloads(ts_path: Path):
+def build_workloads(ts_path: Path, esm_entry: Path):
     return [
         ("engine_js", ["tools/pgo_workload.js"]),
         ("engine_ts", [str(ts_path)]),
-        ("exit_zero", ["-e", "process.exit(0)"]),
+        ("engine_esm", [str(esm_entry)]),
+        (
+            "exit_zero",
+            [
+                "-e",
+                'try { process.exit(0); } catch (e) { console.log("BAD_CATCH"); } '
+                'finally { console.log("BAD_FINALLY"); }',
+            ],
+        ),
         ("bench_02_fib", ["bench/02_fib.js"]),
         ("bench_03_sieve", ["bench/03_sieve.js"]),
         ("bench_06_prop_ic", ["bench/06_prop_ic.js"]),
@@ -140,7 +148,17 @@ def fail(msg: str):
     sys.exit(1)
 
 
+def configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 def main() -> int:
+    configure_stdio()
     default_bin = REPO_ROOT / "target" / (
         "aorta-pgo-gen.exe" if os.name == "nt" else "aorta-pgo-gen"
     )
@@ -171,8 +189,22 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="aorta-pgo-ts-") as temp_dir:
         ts_path = Path(temp_dir) / "pgo_workload.ts"
         ts_path.write_text(make_ts_source(), encoding="utf-8")
+        esm_dep = Path(temp_dir) / "pgo_esm_dep.mjs"
+        esm_entry = Path(temp_dir) / "pgo_esm_entry.mjs"
+        esm_dep.write_text(
+            "export function add(a, b) { return a + b; }\n"
+            "export const tag = 'esm-dep';\n",
+            encoding="utf-8",
+        )
+        esm_entry.write_text(
+            "import { add, tag } from './pgo_esm_dep.mjs';\n"
+            "let acc = 0;\n"
+            "for (let i = 0; i < 2000; i++) acc = (acc + add(i, i + 1)) | 0;\n"
+            "if (acc === 0 || tag.length !== 7) throw new Error('esm workload failed');\n",
+            encoding="utf-8",
+        )
 
-        workloads = build_workloads(ts_path)
+        workloads = build_workloads(ts_path, esm_entry)
         total_start = time.perf_counter()
         total_bytes = 0
         profraw_files = []
@@ -212,9 +244,13 @@ def main() -> int:
             if size <= 0:
                 fail(f"{name}: empty .profraw file {profraw_path} (0 bytes)")
             if name == "exit_zero":
-                # Explicit regression guard for process.exit() -> libc exit() flush.
-                if size <= 0:
-                    fail("exit_zero: process.exit(0) did not flush a non-empty .profraw")
+                # Explicit regression guard: try/catch/finally must not run and
+                # process.exit(0) must flush a non-empty .profraw.
+                if proc.stdout:
+                    fail(
+                        "exit_zero: process.exit(0) unexpectedly wrote stdout: "
+                        f"{proc.stdout[:200]!r}"
+                    )
             total_bytes += size
             profraw_files.append(profraw_path)
             print(
