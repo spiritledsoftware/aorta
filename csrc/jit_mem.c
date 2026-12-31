@@ -292,16 +292,6 @@ static uint32_t aorta_jit_slow_op_c_tramp(uint64_t ctx_ptr, uint32_t yield_pc, u
     return cb(ctx_ptr, yield_pc, op_tag, cb_ctx);
 }
 
-AORTA_NOINLINE uint64_t aorta_jit_call_baseline(uint64_t fn_addr, void *ctx, size_t ctx_len) {
-    if (fn_addr == 0 || ctx == NULL || ctx_len < 1) {
-        return 1ULL;
-    }
-    AORTA_MEM_BARRIER();
-    uint64_t rc = ((bjs_baseline_fn_t)(uintptr_t)fn_addr)(ctx);
-    AORTA_MEM_BARRIER();
-    return rc;
-}
-
 AORTA_NOINLINE uint64_t aorta_jit_call_baseline_cb(
     uint64_t fn_addr,
     void *ctx,
