@@ -4638,7 +4638,11 @@ typedef struct {
     uint32_t _pad;
 } AortaUvFreeCacheC;
 
-static AortaUvFreeCacheC g_aorta_uv_free = { 0ULL, 0ULL, 0U, 0U };
+#if defined(_WIN32)
+static __declspec(thread) AortaUvFreeCacheC g_aorta_uv_free = { 0ULL, 0ULL, 0U, 0U };
+#else
+static __thread AortaUvFreeCacheC g_aorta_uv_free = { 0ULL, 0ULL, 0U, 0U };
+#endif
 
 void aorta_jit_uv_free_set(uint64_t upvals_ptr, uint64_t free_ptr, uint32_t free_len) {
     g_aorta_uv_free.upvals_ptr = upvals_ptr;
@@ -4910,17 +4914,27 @@ static uint64_t aorta_jit_alloc_fast(
                 uint64_t callee_v = fp[2];
                 if ((callee_v >> 48) != 0xFFFCULL) return AORTA_VAL_HOLE;
                 uint32_t pcoid = (uint32_t)callee_v;
-                if ((uint64_t)pcoid >= ctx->cells_len || ctx->closure_hot_ptr == 0ULL) return AORTA_VAL_HOLE;
+                if ((uint64_t)pcoid >= ctx->cells_len) return AORTA_VAL_HOLE;
                 uint32_t pcid = cells[pcoid].aux;
-                if (pcid >= ctx->closure_hot_len) return AORTA_VAL_HOLE;
-                const AortaClosureHotC *pch = &((const AortaClosureHotC *)(uintptr_t)ctx->closure_hot_ptr)[pcid];
-                if (idx >= pch->uv_len) return AORTA_VAL_HOLE;
                 uint32_t uid;
-                if (pch->uv_len <= 4U && pch->uv_ptr == 0ULL) {
-                    uid = pch->uv_inline[idx];
+                if (pcid == AORTA_NO_OBJ) {
+                    // Nursery-allocated parent closure: upval IDs live directly in its nursery slab `bf_ptr`!
+                    if ((cells[pcoid].flags & AORTA_CELL_FLAG_NURSERY_BF) == 0U || cells[pcoid].bf_ptr == 0ULL) {
+                        return AORTA_VAL_HOLE;
+                    }
+                    uint16_t p_uv_len = ((const uint16_t *)(uintptr_t)cells[pcoid].bf_ptr)[-2];
+                    if (idx >= (uint32_t)p_uv_len) return AORTA_VAL_HOLE;
+                    uid = ((const uint32_t *)(uintptr_t)cells[pcoid].bf_ptr)[idx];
                 } else {
-                    if (pch->uv_ptr == 0ULL) return AORTA_VAL_HOLE;
-                    uid = ((const uint32_t *)(uintptr_t)pch->uv_ptr)[idx];
+                    if (ctx->closure_hot_ptr == 0ULL || pcid >= ctx->closure_hot_len) return AORTA_VAL_HOLE;
+                    const AortaClosureHotC *pch = &((const AortaClosureHotC *)(uintptr_t)ctx->closure_hot_ptr)[pcid];
+                    if (idx >= pch->uv_len) return AORTA_VAL_HOLE;
+                    if (pch->uv_len <= 4U && pch->uv_ptr == 0ULL) {
+                        uid = pch->uv_inline[idx];
+                    } else {
+                        if (pch->uv_ptr == 0ULL) return AORTA_VAL_HOLE;
+                        uid = ((const uint32_t *)(uintptr_t)pch->uv_ptr)[idx];
+                    }
                 }
                 if (uid == AORTA_NO_OBJ) return AORTA_VAL_HOLE;
                 uids[i] = uid;
