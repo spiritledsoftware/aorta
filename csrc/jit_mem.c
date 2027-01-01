@@ -7,7 +7,7 @@ uint64_t aorta_jit_raw_slice_ptr(const void *ptr, size_t len) {
 }
 
 void aorta_jit_clear_cache(uint64_t addr, uint64_t len) {
-#if defined(__linux__)
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
     if (len > 0) {
         __builtin___clear_cache((char *)(uintptr_t)addr, (char *)(uintptr_t)(addr + len));
     }
