@@ -73,45 +73,55 @@ uint32_t aorta_jit_stack_low_headroom(void) {
 // Returns the safe lower stack-pointer watermark for native-frame recursion overflow checks
 // (`max(thread_stack_low + 64 KiB, cur_sp - 1 MiB)`), matching V8's ~984 KiB JS stack budget
 // while guaranteeing >= 64 KiB guard above the OS thread stack bottom on macOS/Linux/Win64.
+// Cache the OS thread stack bottom per thread (immutable for a thread's lifetime) so frequent
+// VM->JIT re-entries avoid repeated pthread_get_stackaddr_np / pthread_getattr_np syscalls.
 uint64_t aorta_jit_stack_limit(void) {
     volatile uintptr_t anchor = 0;
     uintptr_t cur_sp = (uintptr_t)&anchor;
     const uintptr_t js_budget = 1024ULL * 1024ULL;
     uintptr_t budget_limit = (cur_sp > js_budget) ? (cur_sp - js_budget) : 0;
-    uintptr_t os_limit = 0;
-#if defined(_WIN32)
-    ULONG_PTR low = 0;
-    ULONG_PTR high = 0;
-    GetCurrentThreadStackLimits(&low, &high);
-    if (low == 0 || high <= low || (high - low) <= (64ULL * 1024ULL)) {
-        return 0ULL;
-    }
-    os_limit = (uintptr_t)(low + (64ULL * 1024ULL));
-#elif defined(__APPLE__)
-    pthread_t self = pthread_self();
-    uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(self);
-    size_t sz = pthread_get_stacksize_np(self);
-    if (high <= sz || sz <= (64U * 1024U)) {
-        return 0ULL;
-    }
-    os_limit = (uintptr_t)(high - sz + (64U * 1024U));
-#elif defined(__linux__)
-    pthread_attr_t attr;
-    if (pthread_getattr_np(pthread_self(), &attr) != 0) {
-        return 0ULL;
-    }
-    void *addr = NULL;
-    size_t sz = 0;
-    int rc = pthread_attr_getstack(&attr, &addr, &sz);
-    pthread_attr_destroy(&attr);
-    if (rc != 0 || addr == NULL || sz <= (64U * 1024U)) {
-        return 0ULL;
-    }
-    os_limit = (uintptr_t)addr + (64U * 1024U);
+#if defined(_MSC_VER)
+    static __declspec(thread) uintptr_t tl_os_limit = 0;
+    static __declspec(thread) int tl_os_limit_inited = 0;
 #else
-    return 0ULL;
+    static __thread uintptr_t tl_os_limit = 0;
+    static __thread int tl_os_limit_inited = 0;
 #endif
-    return (uint64_t)((budget_limit > os_limit) ? budget_limit : os_limit);
+    if (!tl_os_limit_inited) {
+        uintptr_t os_limit = 0;
+#if defined(_WIN32)
+        ULONG_PTR low = 0;
+        ULONG_PTR high = 0;
+        GetCurrentThreadStackLimits(&low, &high);
+        if (low != 0 && high > low && (high - low) > (64ULL * 1024ULL)) {
+            os_limit = (uintptr_t)(low + (64ULL * 1024ULL));
+        }
+#elif defined(__APPLE__)
+        pthread_t self = pthread_self();
+        uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(self);
+        size_t sz = pthread_get_stacksize_np(self);
+        if (high > sz && sz > (64U * 1024U)) {
+            os_limit = (uintptr_t)(high - sz + (64U * 1024U));
+        }
+#elif defined(__linux__)
+        pthread_attr_t attr;
+        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+            void *addr = NULL;
+            size_t sz = 0;
+            int rc = pthread_attr_getstack(&attr, &addr, &sz);
+            pthread_attr_destroy(&attr);
+            if (rc == 0 && addr != NULL && sz > (64U * 1024U)) {
+                os_limit = (uintptr_t)addr + (64U * 1024U);
+            }
+        }
+#endif
+        tl_os_limit = os_limit;
+        tl_os_limit_inited = 1;
+    }
+    if (tl_os_limit == 0) {
+        return 0ULL;
+    }
+    return (uint64_t)((budget_limit > tl_os_limit) ? budget_limit : tl_os_limit);
 }
 
 // Allocate an executable RWX/MAP_JIT page region for Blood-emitted ARM64/x86_64 code.
@@ -1911,7 +1921,7 @@ static uint64_t aorta_jit_mega_set_trans(
             if (aorta_cell_slot_ptr_rw(ctx, cell, slot, &sptr)) {
                 *sptr = val;
                 aorta_jit_wb_obj(ctx, cell, oid, val);
-                return 1;
+                return 1ULL | (1ULL << 31) | ((uint64_t)slot << 32);
             }
             return 0;
         }
@@ -2116,12 +2126,41 @@ static AORTA_NOINLINE uint64_t aorta_jit_obj_define_prop_c(
 // Plain[0..1023] (`mode == 2`), and non-i32/non-str key (`mode == 3`: Symbol.iterator on
 // Array/Arguments, integer-valued f64 including -0.0 on Array/Arguments/Plain).
 // Returns Val (or TRUE/FALSE for mode==1) on hit, AORTA_VAL_HOLE on miss.
+typedef struct {
+    uint32_t s[4];
+    uint32_t v[4];
+    uint32_t a[4];
+    uint32_t m[4];
+} AortaPic4C;
+
+static inline void aorta_pic4_try_insert(
+    AortaPic4C *pic,
+    uint32_t shape,
+    uint32_t v,
+    uint32_t a,
+    uint32_t m
+) {
+    if (pic == NULL || pic->s[3] != AORTA_NO_SHAPE) return;
+    for (int i = 0; i < 4; i++) {
+        if (pic->s[i] == shape) return;
+        if (pic->s[i] == AORTA_NO_SHAPE) {
+            pic->s[i] = shape;
+            pic->v[i] = v;
+            pic->a[i] = a;
+            pic->m[i] = m;
+            return;
+        }
+    }
+}
+
 static uint64_t aorta_jit_mega_get_elem(
     const AortaBaselineCtxC *ctx,
     uint32_t oid,
     uint64_t key_or_val,
     uint64_t mode
 ) {
+    AortaPic4C *pic = (mode >= 4096ULL) ? (AortaPic4C *)(uintptr_t)mode : NULL;
+    if (mode >= 4096ULL) mode = 0ULL;
     if ((uint64_t)oid >= ctx->cells_len || ctx->cells_ptr == 0ULL) return AORTA_VAL_HOLE;
     const AortaObjCellC *cells = (const AortaObjCellC *)(uintptr_t)ctx->cells_ptr;
     const AortaObjCellC *cell = &cells[oid];
@@ -2210,6 +2249,10 @@ static uint64_t aorta_jit_mega_get_elem(
         uint32_t slot = me->epoch_and_slot & 0x0FFFU;
         uint64_t sv = 0ULL;
         if (aorta_cell_slot_ro(ctx, cell, slot, &sv)) {
+            uint32_t mtag = (me->epoch_and_slot >> 12) & 0xFU;
+            if (pic != NULL && mtag <= AORTA_MEGA_TAG_SET_OWN) {
+                aorta_pic4_try_insert(pic, shape, slot, 0U, 0U);
+            }
             return sv;
         }
         return AORTA_VAL_HOLE;
@@ -4170,11 +4213,24 @@ static uint64_t aorta_jit_call_native_fast(
     case 131: // Math.ceil
     case 132: // Math.floor
     case 134: // Math.trunc
-    case 136: { // Math.sqrt
+    case 136: // Math.sqrt
+    case 139: // Math.exp
+    case 141: // Math.log
+    case 145: // Math.sin
+    case 146: // Math.cos
+    case 147: { // Math.tan
         if (argc == 0U) return AORTA_CANON_NAN;
         double d = 0.0;
         if (!aorta_val_as_num(args[0], &d)) return AORTA_VAL_HOLE;
-        double r = (fn_id == 131U) ? ceil(d) : (fn_id == 132U) ? floor(d) : (fn_id == 134U) ? trunc(d) : sqrt(d);
+        double r = (fn_id == 131U) ? ceil(d)
+            : (fn_id == 132U) ? floor(d)
+            : (fn_id == 134U) ? trunc(d)
+            : (fn_id == 136U) ? sqrt(d)
+            : (fn_id == 139U) ? exp(d)
+            : (fn_id == 141U) ? log(d)
+            : (fn_id == 145U) ? sin(d)
+            : (fn_id == 146U) ? cos(d)
+            : tan(d);
         return aorta_box_f64(r);
     }
     case 159: // Math.min
@@ -4207,8 +4263,30 @@ static uint64_t aorta_jit_call_native_fast(
             }
             return AORTA_VAL_HOLE;
         }
-        if (((int64_t)args[0] >> 48) != -7 || ((int64_t)args[1] >> 48) != -7) return AORTA_VAL_HOLE;
-        uint32_t p = (uint32_t)args[0] * (uint32_t)args[1];
+        uint32_t ua = 0U, ub = 0U;
+        if (((int64_t)args[0] >> 48) == -7) {
+            ua = (uint32_t)args[0];
+        } else {
+            double da = 0.0;
+            if (!aorta_val_as_num(args[0], &da)) return AORTA_VAL_HOLE;
+            if (isfinite(da) && da != 0.0) {
+                double m = fmod(trunc(da), 4294967296.0);
+                if (m < 0.0) m += 4294967296.0;
+                ua = (uint32_t)m;
+            }
+        }
+        if (((int64_t)args[1] >> 48) == -7) {
+            ub = (uint32_t)args[1];
+        } else {
+            double db = 0.0;
+            if (!aorta_val_as_num(args[1], &db)) return AORTA_VAL_HOLE;
+            if (isfinite(db) && db != 0.0) {
+                double m = fmod(trunc(db), 4294967296.0);
+                if (m < 0.0) m += 4294967296.0;
+                ub = (uint32_t)m;
+            }
+        }
+        uint32_t p = ua * ub;
         return AORTA_TAG_INT32 | (uint64_t)p;
     }
     case 162: { // Math.clz32
@@ -4552,15 +4630,166 @@ static uint64_t aorta_jit_arr_iter_next(
     return done ? AORTA_VAL_ITER_DONE : val;
 }
 
+// Wave 1E: Upvalue free-list fast-path cache keyed by `upvals_all_ptr` (zero JitBaselineCtx layout change!).
+typedef struct {
+    uint64_t upvals_ptr;
+    uint64_t free_ptr;
+    uint32_t free_len;
+    uint32_t _pad;
+} AortaUvFreeCacheC;
+
+#if defined(_WIN32)
+static __declspec(thread) AortaUvFreeCacheC g_aorta_uv_free = { 0ULL, 0ULL, 0U, 0U };
+#else
+static __thread AortaUvFreeCacheC g_aorta_uv_free = { 0ULL, 0ULL, 0U, 0U };
+#endif
+
+void aorta_jit_uv_free_set(uint64_t upvals_ptr, uint64_t free_ptr, uint32_t free_len) {
+    g_aorta_uv_free.upvals_ptr = upvals_ptr;
+    g_aorta_uv_free.free_ptr = free_ptr;
+    g_aorta_uv_free.free_len = free_len;
+}
+
+uint32_t aorta_jit_uv_free_get_len(uint64_t upvals_ptr) {
+    if (upvals_ptr != 0ULL && g_aorta_uv_free.upvals_ptr == upvals_ptr && g_aorta_uv_free.free_ptr != 0ULL) {
+        return g_aorta_uv_free.free_len;
+    }
+    return 0xFFFFFFFFU;
+}
+
+// Wave 1E: Bulk slow-op header unpack (replaces ~30 per-field JitMem effect dispatches with 1 call!).
+void aorta_jit_slow_op_unpack(uint64_t ctx_ptr, uint64_t *out, size_t out_len) {
+    if (ctx_ptr == 0ULL || out == NULL || out_len < 20) return;
+    const AortaBaselineCtxC *ctx = (const AortaBaselineCtxC *)(uintptr_t)ctx_ptr;
+    uint64_t fp = ctx->top_js_fp;
+    out[0] = fp;
+    out[1] = (uint64_t)ctx->bf_active_chunk | ((uint64_t)ctx->bf_bump_word << 32);
+    out[2] = (uint64_t)ctx->bf_nursery_chunk | ((uint64_t)ctx->bf_nursery_word << 32);
+    out[3] = (uint64_t)ctx->bf_free0_len | ((uint64_t)ctx->bf_free1_len << 32);
+    out[4] = (uint64_t)ctx->bf_free2_len | ((uint64_t)ctx->bf_free3_len << 32);
+    out[5] = (uint64_t)ctx->nursery_span_start | ((uint64_t)ctx->nursery_oid_cur << 32);
+    out[6] = (uint64_t)ctx->nursery_oid_end | ((uint64_t)ctx->jit_nursery_had_side_table << 32);
+    out[7] = (uint64_t)ctx->nursery_log_len | ((uint64_t)ctx->bf_retired_len << 32);
+    out[8] = (uint64_t)ctx->str_nursery_log_len | ((uint64_t)ctx->re_last_match_sid << 32);
+    out[9] = (uint64_t)ctx->call_poly_len | ((uint64_t)ctx->str_nursery_free_len << 32);
+    out[10] = ctx->str_nursery_free_ptr;
+    if (fp != 0ULL) {
+        const uint64_t *fpw = (const uint64_t *)(uintptr_t)fp;
+        out[11] = fpw[0];
+        out[12] = fpw[2];
+        uint64_t raw_cb = fpw[3];
+        out[13] = raw_cb;
+        out[14] = fpw[4];
+        out[15] = fpw[5];
+        uint64_t cb_ptr = raw_cb & 0xFFFFFFFFFFFFFFFEULL;
+        if (cb_ptr != 0ULL) {
+            uint32_t fidx = 0U, rc_word = 0U;
+            memcpy(&fidx, (const uint8_t *)(uintptr_t)(cb_ptr + 56U), 4U);
+            memcpy(&rc_word, (const uint8_t *)(uintptr_t)(cb_ptr + 24U), 4U);
+            out[16] = (uint64_t)fidx | ((uint64_t)((rc_word >> 16) & 0xFFFFU) << 32);
+        } else {
+            out[16] = 0ULL;
+        }
+    } else {
+        out[11] = 0ULL; out[12] = 0ULL; out[13] = 0ULL;
+        out[14] = 0ULL; out[15] = 0ULL; out[16] = 0ULL;
+    }
+    uint32_t uv_len = 0xFFFFFFFFU;
+    if (ctx->upvals_all_ptr != 0ULL && g_aorta_uv_free.upvals_ptr == ctx->upvals_all_ptr && g_aorta_uv_free.free_ptr != 0ULL) {
+        uv_len = g_aorta_uv_free.free_len;
+    }
+    g_aorta_uv_free.upvals_ptr = 0ULL;
+    g_aorta_uv_free.free_ptr = 0ULL;
+    g_aorta_uv_free.free_len = 0U;
+    out[17] = (uint64_t)uv_len | ((uint64_t)ctx->re_last_match_start << 32);
+    out[18] = (uint64_t)ctx->re_last_match_end | ((uint64_t)ctx->re_last_match_eng_idx << 32);
+    out[19] = (uint64_t)ctx->global_wp_epoch | ((uint64_t)ctx->global_obj_shape << 32);
+}
+
+// Wave 1E: Bulk slow-op fast refresh (replaces ~31 per-field JitMem effect dispatches with 1 call!).
+void aorta_jit_ctx_fast_refresh(uint64_t ctx_ptr, const uint64_t *in, size_t in_len) {
+    if (ctx_ptr == 0ULL || in == NULL || in_len < 21) return;
+    AortaBaselineCtxC *ctx = (AortaBaselineCtxC *)(uintptr_t)ctx_ptr;
+    ctx->cells_len = in[0];
+    ctx->fn_table_len = in[1];
+    ctx->str_hot_len = in[2];
+    ctx->bf_nursery_ptr = in[3];
+    ctx->bf_bump_word = (uint32_t)in[4];
+    ctx->bf_nursery_word = (uint32_t)(in[4] >> 32);
+    ctx->bf_nursery_chunk = (uint32_t)in[5];
+    ctx->large_bf_hdrs_len = (uint32_t)(in[5] >> 32);
+    ctx->closure_hot_len = (uint32_t)in[6];
+    ctx->map_hot_len = (uint32_t)(in[6] >> 32);
+    ctx->set_hot_len = (uint32_t)in[7];
+    ctx->regexp_hot_len = (uint32_t)(in[7] >> 32);
+    ctx->dates_len = (uint32_t)in[8];
+    ctx->bf_chunk_ptrs_len = (uint32_t)(in[8] >> 32);
+    uint32_t cur_noid_cur = (uint32_t)in[9];
+    ctx->nursery_span_start = cur_noid_cur;
+    ctx->jit_nursery_had_side_table = 0U;
+    ctx->nursery_oid_cur = cur_noid_cur;
+    ctx->nursery_oid_end = (uint32_t)(in[9] >> 32);
+    ctx->str_nursery_free_len = (uint32_t)in[10];
+    ctx->call_poly_len = (uint32_t)(in[10] >> 32);
+    ctx->global_wp_epoch = (uint32_t)in[11];
+    ctx->resume_off = (uint32_t)(in[11] >> 32);
+    uint32_t new_budget = (uint32_t)in[12];
+    if (new_budget != 0U) ctx->backedge_budget = new_budget;
+    uint32_t uv_len = (uint32_t)(in[12] >> 32);
+    g_aorta_uv_free.upvals_ptr = in[13];
+    g_aorta_uv_free.free_ptr = in[14];
+    g_aorta_uv_free.free_len = uv_len;
+    if (in[15] != 0xFFFFFFFFFFFFFFFFULL) {
+        ctx->bf_free0_ptr = in[15];
+        ctx->bf_free1_ptr = in[16];
+        ctx->bf_free2_ptr = in[17];
+        ctx->bf_free3_ptr = in[18];
+        ctx->bf_free0_len = (uint32_t)in[19];
+        ctx->bf_free1_len = (uint32_t)(in[19] >> 32);
+        ctx->bf_free2_len = (uint32_t)in[20];
+        ctx->bf_free3_len = (uint32_t)(in[20] >> 32);
+    }
+}
+
 // Zero-yield C-ABI nursery allocator writing directly into canonical `ObjCell` + `bf_chunks`
-// for OP_NEW_OBJECT_LIT (mode 0), OP_NEW_ARRAY (mode 1), OP_MAKE_CLOSURE (mode 2), and OP_NEW_OBJECT (mode 3).
-// Returns boxed Val.object(oid) on hit, AORTA_VAL_HOLE on miss/nursery-empty (caller yields).
+// for OP_NEW_OBJECT_LIT (mode 0), OP_NEW_ARRAY (mode 1), OP_MAKE_CLOSURE (mode 2), OP_NEW_OBJECT (mode 3),
+// OP_NEW_BOX (mode 4), and OP_REBOX_BOX (mode 5).
+// Returns boxed Val.object(oid) / TAG_UPVAL_BOX|uid on hit, AORTA_VAL_HOLE on miss/nursery-empty (caller yields).
 static uint64_t aorta_jit_alloc_fast(
     AortaBaselineCtxC *ctx,
     uint64_t mode,
     uint64_t arg2,
     const uint64_t *src_regs
 ) {
+    if (mode == 4ULL || mode == 5ULL) {
+        // Wave 1E: Zero-yield D6 OP_NEW_BOX (mode 4: arg2=init_val) / OP_REBOX_BOX (mode 5: arg2=cur_box_val).
+        uint64_t uptr = ctx->upvals_all_ptr;
+        if (uptr == 0ULL || g_aorta_uv_free.upvals_ptr != uptr
+            || g_aorta_uv_free.free_ptr == 0ULL || g_aorta_uv_free.free_len == 0U) {
+            return AORTA_VAL_HOLE;
+        }
+        AortaUpvalueC *uvs = (AortaUpvalueC *)(uintptr_t)uptr;
+        uint64_t init_val = arg2;
+        if (mode == 5ULL) {
+            if ((arg2 >> 48) == 0xFFFFULL) {
+                init_val = uvs[(uint32_t)arg2].val;
+            }
+        }
+        uint32_t new_len = g_aorta_uv_free.free_len - 1U;
+        g_aorta_uv_free.free_len = new_len;
+        uint32_t uid = ((const uint32_t *)(uintptr_t)g_aorta_uv_free.free_ptr)[new_len];
+        AortaUpvalueC *dst = &uvs[uid];
+        dst->is_open = 0U;
+        dst->stack_slot = 0U;
+        dst->val = init_val;
+        // 4-tag generational write barrier: heap-ref tag in -5..-2 marks uv_card_table[uid >> 4] = 1!
+        int64_t vtag = (int64_t)init_val >> 48;
+        if ((uint64_t)(vtag + 5) <= 3ULL && ctx->uv_card_table_ptr != 0ULL) {
+            ((uint8_t *)(uintptr_t)ctx->uv_card_table_ptr)[uid >> 4] = 1U;
+        }
+        return 0xFFFF000000000000ULL | (uint64_t)uid;
+    }
+
     if (ctx->nursery_oid_cur >= ctx->nursery_oid_end || ctx->cells_ptr == 0ULL) {
         return AORTA_VAL_HOLE;
     }
@@ -4685,17 +4914,27 @@ static uint64_t aorta_jit_alloc_fast(
                 uint64_t callee_v = fp[2];
                 if ((callee_v >> 48) != 0xFFFCULL) return AORTA_VAL_HOLE;
                 uint32_t pcoid = (uint32_t)callee_v;
-                if ((uint64_t)pcoid >= ctx->cells_len || ctx->closure_hot_ptr == 0ULL) return AORTA_VAL_HOLE;
+                if ((uint64_t)pcoid >= ctx->cells_len) return AORTA_VAL_HOLE;
                 uint32_t pcid = cells[pcoid].aux;
-                if (pcid >= ctx->closure_hot_len) return AORTA_VAL_HOLE;
-                const AortaClosureHotC *pch = &((const AortaClosureHotC *)(uintptr_t)ctx->closure_hot_ptr)[pcid];
-                if (idx >= pch->uv_len) return AORTA_VAL_HOLE;
                 uint32_t uid;
-                if (pch->uv_len <= 4U && pch->uv_ptr == 0ULL) {
-                    uid = pch->uv_inline[idx];
+                if (pcid == AORTA_NO_OBJ) {
+                    // Nursery-allocated parent closure: upval IDs live directly in its nursery slab `bf_ptr`!
+                    if ((cells[pcoid].flags & AORTA_CELL_FLAG_NURSERY_BF) == 0U || cells[pcoid].bf_ptr == 0ULL) {
+                        return AORTA_VAL_HOLE;
+                    }
+                    uint16_t p_uv_len = ((const uint16_t *)(uintptr_t)cells[pcoid].bf_ptr)[-2];
+                    if (idx >= (uint32_t)p_uv_len) return AORTA_VAL_HOLE;
+                    uid = ((const uint32_t *)(uintptr_t)cells[pcoid].bf_ptr)[idx];
                 } else {
-                    if (pch->uv_ptr == 0ULL) return AORTA_VAL_HOLE;
-                    uid = ((const uint32_t *)(uintptr_t)pch->uv_ptr)[idx];
+                    if (ctx->closure_hot_ptr == 0ULL || pcid >= ctx->closure_hot_len) return AORTA_VAL_HOLE;
+                    const AortaClosureHotC *pch = &((const AortaClosureHotC *)(uintptr_t)ctx->closure_hot_ptr)[pcid];
+                    if (idx >= pch->uv_len) return AORTA_VAL_HOLE;
+                    if (pch->uv_len <= 4U && pch->uv_ptr == 0ULL) {
+                        uid = pch->uv_inline[idx];
+                    } else {
+                        if (pch->uv_ptr == 0ULL) return AORTA_VAL_HOLE;
+                        uid = ((const uint32_t *)(uintptr_t)pch->uv_ptr)[idx];
+                    }
                 }
                 if (uid == AORTA_NO_OBJ) return AORTA_VAL_HOLE;
                 uids[i] = uid;

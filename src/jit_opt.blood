@@ -206,6 +206,9 @@ pub const OPT_MAT_OBJ: u8                = 98  // op0=alloc_id, op1=deopt_id, au
 pub const OPT_NEW_CLOSURE_VIRTUAL: u8    = 99  // aux=alloc_meta_idx -> ty=REF_OBJ (Pillar 5b virtual closure, upvals <= 4)
 pub const OPT_VIRTUAL_ITER_RESULT: u8    = 100 // aux=alloc_meta_idx -> ty=REF_OBJ (Pillar 5b virtual { value, done } iterator result)
 pub const OPT_SPLIT_COPY: u8             = 101 // op0=src -> ty=src.ty (Pillar 4 live-range split copy at loop/call boundaries)
+pub const OPT_GET_BOX: u8                = 102 // op0=box(VAL) -> ty=VAL (D6 eager box load)
+pub const OPT_SET_BOX: u8                = 103 // op0=box(VAL), op1=val(VAL) -> ty=VOID (D6 eager box store + uv card wb)
+pub const OPT_NEW_BOX: u8                = 104 // op0=init_val(VAL), op1=safepoint_id, aux=(dst_vreg<<16)|bc_pc -> ty=VAL (D6 C-ABI fast box alloc)
 
 // --- 6-Bit Clobber Mask (Round 7 Pillar 1) ---
 pub const CLOBBER_NONE: u8     = 0
@@ -891,6 +894,7 @@ pub struct CompiledOptFn {
     pub f64_pool: Vec<f64>
     pub val_pool: Vec<u64>
     pub osr_entries: Vec<OptOsrEntry>
+    pub call_ret_offsets: Vec<(u32, u32)>
 }
 
 /// Returns true if `func` is eligible for Tier-2 optimizing compilation.
@@ -1030,6 +1034,9 @@ pub struct OptGraph {
     pub max_inlined_depth: u32
     pub split_mono_loads: u32
     pub inline_budget_used: u64
+    pub has_pure_self_gm: bool
+    pub pure_self_gm: OptGlobalMeta
+    pub has_super: bool
 }
 
 pub fn OptGraph.new(reg_count: u16, param_count: u16) -> OptGraph {
@@ -1093,6 +1100,9 @@ pub fn OptGraph.new(reg_count: u16, param_count: u16) -> OptGraph {
         max_inlined_depth: 0
         split_mono_loads: 0
         inline_budget_used: 0
+        has_pure_self_gm: false
+        pure_self_gm: OptGlobalMeta { epoch: 0, slot_and_flags: 0, deopt_id: 0, pad: 0 }
+        has_super: false
     }
 }
 
@@ -1159,6 +1169,14 @@ priv fn opt_bm_set(mut m: [u64; 4], r: u64, rc: u64) {
 }
 
 @overflow(wrap)
+priv fn opt_live_in_has(live_in: [u64], pc: u64, r: u64) -> bool {
+    if r >= 256 { return true }
+    let idx: u64 = pc * 4 + (r >> 6)
+    if idx >= live_in.len() { return true }
+    (live_in[idx] & (1u64 << (r & 63))) != 0
+}
+
+@overflow(wrap)
 priv fn opt_bc_use_def(
     func: aorta.BytecodeFunc,
     ins: aorta.Instr,
@@ -1188,12 +1206,13 @@ priv fn opt_bc_use_def(
     if op == aorta.OP_MOV || op == aorta.OP_ADD_INT_IMM || op == aorta.OP_SUB_INT_IMM
         || op == aorta.OP_NEG || op == aorta.OP_BIT_NOT || op == aorta.OP_TO_NUMBER || op == aorta.OP_POS
         || op == aorta.OP_NOT || op == aorta.OP_TO_BOOL || op == aorta.OP_TYPEOF || op == aorta.OP_GET_PROP
+        || op == aorta.OP_NEW_BOX || op == aorta.OP_GET_BOX
     {
         opt_bm_set(mut def_m, a, rc)
         opt_bm_set(mut use_m, b, rc)
         return (use_m, def_m)
     }
-    if op == aorta.OP_INC || op == aorta.OP_DEC {
+    if op == aorta.OP_INC || op == aorta.OP_DEC || op == aorta.OP_REBOX_BOX {
         opt_bm_set(mut def_m, a, rc)
         opt_bm_set(mut use_m, a, rc)
         return (use_m, def_m)
@@ -1210,7 +1229,7 @@ priv fn opt_bc_use_def(
         opt_bm_set(mut use_m, b, rc)
         return (use_m, def_m)
     }
-    if op == aorta.OP_LT_JMP_FALSE || op == aorta.OP_SET_PROP || op == aorta.OP_ARRAY_PUSH {
+    if op == aorta.OP_LT_JMP_FALSE || op == aorta.OP_SET_PROP || op == aorta.OP_ARRAY_PUSH || op == aorta.OP_SET_BOX {
         opt_bm_set(mut use_m, a, rc)
         opt_bm_set(mut use_m, b, rc)
         return (use_m, def_m)
@@ -1271,9 +1290,10 @@ priv fn opt_compute_bc_liveness(func: aorta.BytecodeFunc) -> Vec<u64> {
     let all_mask: [u64; 4] = [0u64, 0, 0, 0]
     for r in 0..rc { opt_bm_set(mut all_mask, r, rc) }
 
-    // If dynamic `OP_PUSH_TRY` is present, conservatively mark all `0..rc` live at every PC
+    // If dynamic `OP_PUSH_TRY`, `OP_PUSH_WITH`, or `OP_LOAD_ARGUMENTS` is present, conservatively mark all `0..rc` live
     for pc0 in 0..n {
-        if func.code[pc0].op() == aorta.OP_PUSH_TRY {
+        let op0_l: u8 = func.code[pc0].op()
+        if op0_l == aorta.OP_PUSH_TRY || op0_l == aorta.OP_PUSH_WITH || op0_l == aorta.OP_LOAD_ARGUMENTS {
             for p in 0..n {
                 live_in[p * 4 + 0] = all_mask[0]
                 live_in[p * 4 + 1] = all_mask[1]
@@ -1407,10 +1427,15 @@ priv fn opt_record_snap(
     let sid: u16 = g.state_snaps.len().to_u16()
     let off: u32 = g.state_pairs.len().to_u32()
     let rc: u64 = g.reg_count.to_u64()
-    let _ = live_in
+    let has_live: bool = live_in.len() > 0 && !g.has_dynamic_try
     let cnt: u16 = 0
     for r in 0..rc {
         if !vreg_written[r] {
+            continue
+        }
+        if has_live && !opt_live_in_has(live_in, yield_pc.to_u64(), r)
+            && !(r < g.captured_vregs.len() && g.captured_vregs[r])
+        {
             continue
         }
         let ssa: u16 = opt_read_var(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map, blk, r.to_u16(), yield_pc)
@@ -1489,7 +1514,9 @@ priv fn opt_build_cfg(
                 }
             }
         } else if op == aorta.OP_PUSH_TRY || op == aorta.OP_POP_TRY {
-            g.has_dynamic_try = true
+            if !jit_can_zero_cost_try(func, false) {
+                g.has_dynamic_try = true
+            }
         }
         if op == aorta.OP_JMP || op == aorta.OP_LOOP_BACKEDGE {
             let tgt: u64 = ins.imm_u32().to_u64()
@@ -1809,18 +1836,31 @@ priv fn opt_build_cfg_osr_slice(
     let slen: u64 = b_u - h_u + 1
     if slen > OPT_OSR_SLICE_MAX_LEN { return .None }
     if func.is_generator || func.is_async || func.reg_count.to_u64() > OPT_MAX_REGS { return .None }
-    // Scan full function `0..n` for outer `OP_PUSH_TRY`/`OP_POP_TRY` (reject) and `OP_MAKE_CLOSURE` (populate `has_closures`/`captured_vregs`!)
+    // Scan full function `0..n` for outer `OP_PUSH_TRY`/`OP_POP_TRY` (reject), D6 `OP_*_BOX` & `OP_MAKE_CLOSURE`
+    // (populate `has_closures`/`captured_vregs`/`boxed_vregs` matching `opt_build_cfg`!).
     for pc_all in 0..n {
-        let op_all: u8 = func.code[pc_all].op()
-        if op_all == aorta.OP_PUSH_TRY || op_all == aorta.OP_POP_TRY
-            || op_all == aorta.OP_NEW_BOX || op_all == aorta.OP_GET_BOX
-            || op_all == aorta.OP_SET_BOX || op_all == aorta.OP_REBOX_BOX
-        {
+        let ins_all: aorta.Instr = func.code[pc_all]
+        let op_all: u8 = ins_all.op()
+        if op_all == aorta.OP_PUSH_TRY || op_all == aorta.OP_POP_TRY {
             return .None
         }
-        if op_all == aorta.OP_MAKE_CLOSURE {
+        if op_all == aorta.OP_NEW_BOX || op_all == aorta.OP_REBOX_BOX || op_all == aorta.OP_SET_BOX {
             g.has_closures = true
-            let cidx: u64 = func.code[pc_all].imm_u32().to_u64()
+            let dr_all: u64 = ins_all.a().to_u64()
+            if dr_all < g.captured_vregs.len() {
+                g.captured_vregs[dr_all] = true
+                g.boxed_vregs[dr_all] = true
+            }
+        } else if op_all == aorta.OP_GET_BOX {
+            g.has_closures = true
+            let br_all: u64 = ins_all.b().to_u64()
+            if br_all < g.captured_vregs.len() {
+                g.captured_vregs[br_all] = true
+                g.boxed_vregs[br_all] = true
+            }
+        } else if op_all == aorta.OP_MAKE_CLOSURE {
+            g.has_closures = true
+            let cidx: u64 = ins_all.imm_u32().to_u64()
             if cidx < funcs.len() {
                 for ui in 0..funcs[cidx].upval_descs.len() {
                     let ud: aorta.UpvalDesc = funcs[cidx].upval_descs[ui]
@@ -2318,7 +2358,7 @@ priv fn opt_ensure_i32(
     if ty == OPT_TY_I32 {
         return ssa
     }
-    let src: u16 = opt_ensure_boxed(mut g, mut blk_ops, blk, ssa, bc_pc)
+    let src: u16 = if ty == OPT_TY_F64 { ssa } else { opt_ensure_boxed(mut g, mut blk_ops, blk, ssa, bc_pc) }
     let inl_fl: u8 = if deopt_id != NO_SSA && deopt_id.to_u64() < g.state_snaps.len()
         && (g.state_snaps[deopt_id.to_u64()].fallback_blk != NO_OPT_BLOCK || g.state_snaps[deopt_id.to_u64()].inlined_depth >= 1)
     {
@@ -2347,7 +2387,7 @@ priv fn opt_ensure_i32_bit(
     if ty == OPT_TY_I32 || ty == OPT_TY_BOOL {
         return ssa
     }
-    let src: u16 = opt_ensure_boxed(mut g, mut blk_ops, blk, ssa, bc_pc)
+    let src: u16 = if ty == OPT_TY_F64 { ssa } else { opt_ensure_boxed(mut g, mut blk_ops, blk, ssa, bc_pc) }
     let inl_fl: u8 = if deopt_id != NO_SSA && deopt_id.to_u64() < g.state_snaps.len()
         && (g.state_snaps[deopt_id.to_u64()].fallback_blk != NO_OPT_BLOCK || g.state_snaps[deopt_id.to_u64()].inlined_depth >= 1)
     {
@@ -2379,7 +2419,7 @@ priv fn opt_ensure_f64(
     if ty == OPT_TY_I32 {
         return opt_add_op(mut g, mut blk_ops, blk, OptOp.make(OPT_I32_TO_F64, OPT_TY_F64, 0, OPT_RC_FP, ssa, 0, 0, bc_pc, blk))
     }
-    let src: u16 = opt_ensure_boxed(mut g, mut blk_ops, blk, ssa, bc_pc)
+    let src: u16 = if ty == OPT_TY_F64 { ssa } else { opt_ensure_boxed(mut g, mut blk_ops, blk, ssa, bc_pc) }
     let inl_fl: u8 = if deopt_id != NO_SSA && deopt_id.to_u64() < g.state_snaps.len()
         && (g.state_snaps[deopt_id.to_u64()].fallback_blk != NO_OPT_BLOCK || g.state_snaps[deopt_id.to_u64()].inlined_depth >= 1)
     {
@@ -2425,11 +2465,11 @@ priv fn opt_spec_i32(fb: u8, deopt_attempt: u8) -> bool {
 }
 
 /// Speculative Float64 predicate aware of `deopt_attempt`:
-/// - Uninitialized `fb == 0` is allowed only on `deopt_attempt == 0` (`kSoft` + `exit_mask`).
+/// - Uninitialized `fb == 0` is allowed at `!exited` sites (F64 ops never overflow; non-numeric values set `exited`).
 /// - Observed numeric feedback allows f64 speculation (no overflow guard).
 @inline
-priv fn opt_spec_f64(fb: u8, deopt_attempt: u8) -> bool {
-    if opt_fb_is_uninit(fb) { return deopt_attempt == 0 }
+priv fn opt_spec_f64(fb: u8, _deopt_attempt: u8) -> bool {
+    if opt_fb_is_uninit(fb) { return true }
     opt_fb_is_f64(fb)
 }
 
@@ -4567,13 +4607,16 @@ priv fn opt_build_ssa(
 
     // Precompute `call_ic_idx` and `vreg_written[r]`
     let n: u64 = func.code.len()
-    let live_in: Vec<u64> = []
+    let live_in: Vec<u64> = if !g.is_osr_slice { opt_compute_bc_liveness(func) } else { [] }
     let pc_to_call_ic: Vec<u32> = Vec.filled<u32>(n, 0)
     let vreg_written: Vec<bool> = Vec.filled<bool>(rc, false)
     let ci_cur: u32 = 0
     for pc in 0..n {
         let ins0: aorta.Instr = func.code[pc]
         let op0: u8 = ins0.op()
+        if op0 == aorta.OP_LOAD_SUPER {
+            g.has_super = true
+        }
         if !g.is_osr_slice && (op0 == aorta.OP_PUSH_WITH || op0 == aorta.OP_POP_WITH || op0 == aorta.OP_NEW_CLASS) {
             g.has_disqualifying_op = true
         }
@@ -4657,6 +4700,7 @@ priv fn opt_build_ssa(
             continue
         }
 
+        let use_zct_fn: bool = jit_can_zero_cost_try(func, false)
         let terminated: bool = false
         for pc in b_start..b_end {
             let ins: aorta.Instr = func.code[pc]
@@ -4668,7 +4712,7 @@ priv fn opt_build_ssa(
             let fb: u8 = if pc < snap.code_fb.len() { snap.code_fb[pc] } else { 0 }
             let exited: bool = snap_pc_exited(snap, pc16)
 
-            if op == aorta.OP_NOP {
+            if op == aorta.OP_NOP || (use_zct_fn && (op == aorta.OP_PUSH_TRY || op == aorta.OP_POP_TRY)) {
                 continue
             } else if op == aorta.OP_MOV {
                 let sv: u16 = opt_read_var(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), blk, b, pc16)
@@ -4771,12 +4815,48 @@ priv fn opt_build_ssa(
                     let li: u16 = opt_ensure_i32(mut g, mut blk_ops, blk, lhs, did, pc16)
                     let ri2: u16 = opt_ensure_i32(mut g, mut blk_ops, blk, rhs, did, pc16)
                     let oop: u8 = if op == aorta.OP_ADD { OPT_ADD_I32_OVF } else if op == aorta.OP_SUB { OPT_SUB_I32_OVF } else { OPT_MUL_I32_OVF }
+                    let trunc_i32: bool = false
+                    if (op == aorta.OP_ADD || op == aorta.OP_SUB) {
+                        let bit_pc: u64 = 0
+                        let const_i32_reg: u16 = aorta.NO_REG
+                        if pc + 1 < b_end {
+                            let i1: aorta.Instr = func.code[pc + 1]
+                            let op1: u8 = i1.op()
+                            if op1 == aorta.OP_BIT_OR || op1 == aorta.OP_BIT_AND || op1 == aorta.OP_BIT_XOR {
+                                bit_pc = pc + 1
+                            } else if op1 == aorta.OP_LOAD_INT && i1.a() != a && pc + 2 < b_end {
+                                let i2: aorta.Instr = func.code[pc + 2]
+                                let op2: u8 = i2.op()
+                                if op2 == aorta.OP_BIT_OR || op2 == aorta.OP_BIT_AND || op2 == aorta.OP_BIT_XOR {
+                                    bit_pc = pc + 2
+                                    const_i32_reg = i1.a()
+                                }
+                            }
+                        }
+                        if bit_pc != 0 {
+                            let nins: aorta.Instr = func.code[bit_pc]
+                            if (nins.b() == a || nins.c() == a)
+                                && (nins.a() == a || (live_in.len() > 0 && bit_pc + 1 < func.code.len() && !opt_live_in_has(live_in.view_of(), bit_pc + 1, a.to_u64())))
+                                && (nins.feedback() & (aorta.FB_STRING | aorta.FB_OBJECT | aorta.FB_GUARD_FAIL)) == 0
+                            {
+                                let other_r: u16 = if nins.b() == a { nins.c() } else { nins.b() }
+                                if other_r == a || other_r == const_i32_reg {
+                                    trunc_i32 = true
+                                } else if other_r.to_u64() < rc {
+                                    let o_ssa: u16 = cur_def[blk.to_u64() * rc + other_r.to_u64()]
+                                    if o_ssa != NO_SSA && g.ops[o_ssa.to_u64()].ty == OPT_TY_I32 {
+                                        trunc_i32 = true
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let res: u16 = opt_add_op(
                         mut g, mut blk_ops, blk,
-                        OptOp.make(oop, OPT_TY_I32, OPT_FLAG_GUARD, OPT_RC_GP, li, ri2, did.to_u32(), pc16, blk),
+                        OptOp.make(oop, OPT_TY_I32, if trunc_i32 { 0 } else { OPT_FLAG_GUARD }, OPT_RC_GP, li, ri2, did.to_u32(), pc16, blk),
                     )
                     cur_def[blk.to_u64() * rc + a.to_u64()] = res
-                } else if !exited && !non_num_ssa && opt_spec_f64(fb, snap.deopt_attempt) {
+                } else if !non_num_ssa && ((!exited && opt_spec_f64(fb, snap.deopt_attempt)) || opt_fb_is_f64(fb)) {
                     let lf: u16 = opt_ensure_f64(mut g, mut blk_ops, blk, lhs, did, pc16)
                     let rf: u16 = opt_ensure_f64(mut g, mut blk_ops, blk, rhs, did, pc16)
                     let oop: u8 = if op == aorta.OP_ADD { OPT_ADD_F64 } else if op == aorta.OP_SUB { OPT_SUB_F64 } else { OPT_MUL_F64 }
@@ -4800,7 +4880,7 @@ priv fn opt_build_ssa(
             } else if op == aorta.OP_DIV {
                 let lhs: u16 = opt_read_var(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), blk, b, pc16)
                 let rhs: u16 = opt_read_var(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), blk, c, pc16)
-                if !exited && opt_spec_f64(fb, snap.deopt_attempt) {
+                if (!exited && opt_spec_f64(fb, snap.deopt_attempt)) || opt_fb_is_f64(fb) {
                     let did: u16 = opt_record_snap(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), vreg_written.view_of(), live_in.view_of(), blk, pc16, DEOPT_REASON_TAG_GUARD, false)
                     let lf: u16 = opt_ensure_f64(mut g, mut blk_ops, blk, lhs, did, pc16)
                     let rf: u16 = opt_ensure_f64(mut g, mut blk_ops, blk, rhs, did, pc16)
@@ -4831,7 +4911,7 @@ priv fn opt_build_ssa(
                         OptOp.make(OPT_NEG_I32_OVF, OPT_TY_I32, OPT_FLAG_GUARD, OPT_RC_GP, si, 0, did.to_u32(), pc16, blk),
                     )
                     cur_def[blk.to_u64() * rc + a.to_u64()] = res
-                } else if !exited && opt_spec_f64(fb, snap.deopt_attempt) {
+                } else if (!exited && opt_spec_f64(fb, snap.deopt_attempt)) || opt_fb_is_f64(fb) {
                     let sf: u16 = opt_ensure_f64(mut g, mut blk_ops, blk, src, did, pc16)
                     let res: u16 = opt_add_op(
                         mut g, mut blk_ops, blk,
@@ -4863,12 +4943,46 @@ priv fn opt_build_ssa(
                         OptOp.make(OPT_CONST_I32, OPT_TY_I32, 0, OPT_RC_GP, 0, 0, delta.to_u32(), pc16, blk),
                     )
                     let oop: u8 = if is_sub { OPT_SUB_I32_OVF } else { OPT_ADD_I32_OVF }
+                    let trunc_i32: bool = false
+                    let bit_pc2: u64 = 0
+                    let const_i32_reg2: u16 = aorta.NO_REG
+                    if pc + 1 < b_end {
+                        let i1: aorta.Instr = func.code[pc + 1]
+                        let op1: u8 = i1.op()
+                        if op1 == aorta.OP_BIT_OR || op1 == aorta.OP_BIT_AND || op1 == aorta.OP_BIT_XOR {
+                            bit_pc2 = pc + 1
+                        } else if op1 == aorta.OP_LOAD_INT && i1.a() != a && pc + 2 < b_end {
+                            let i2: aorta.Instr = func.code[pc + 2]
+                            let op2: u8 = i2.op()
+                            if op2 == aorta.OP_BIT_OR || op2 == aorta.OP_BIT_AND || op2 == aorta.OP_BIT_XOR {
+                                bit_pc2 = pc + 2
+                                const_i32_reg2 = i1.a()
+                            }
+                        }
+                    }
+                    if bit_pc2 != 0 {
+                        let nins: aorta.Instr = func.code[bit_pc2]
+                        if (nins.b() == a || nins.c() == a)
+                            && (nins.a() == a || (live_in.len() > 0 && bit_pc2 + 1 < func.code.len() && !opt_live_in_has(live_in.view_of(), bit_pc2 + 1, a.to_u64())))
+                            && (nins.feedback() & (aorta.FB_STRING | aorta.FB_OBJECT | aorta.FB_GUARD_FAIL)) == 0
+                        {
+                            let other_r: u16 = if nins.b() == a { nins.c() } else { nins.b() }
+                            if other_r == a || other_r == const_i32_reg2 {
+                                trunc_i32 = true
+                            } else if other_r.to_u64() < rc {
+                                let o_ssa: u16 = cur_def[blk.to_u64() * rc + other_r.to_u64()]
+                                if o_ssa != NO_SSA && g.ops[o_ssa.to_u64()].ty == OPT_TY_I32 {
+                                    trunc_i32 = true
+                                }
+                            }
+                        }
+                    }
                     let res: u16 = opt_add_op(
                         mut g, mut blk_ops, blk,
-                        OptOp.make(oop, OPT_TY_I32, OPT_FLAG_GUARD, OPT_RC_GP, si, k, did.to_u32(), pc16, blk),
+                        OptOp.make(oop, OPT_TY_I32, if trunc_i32 { 0 } else { OPT_FLAG_GUARD }, OPT_RC_GP, si, k, did.to_u32(), pc16, blk),
                     )
                     cur_def[blk.to_u64() * rc + a.to_u64()] = res
-                } else if !exited && opt_spec_f64(fb, snap.deopt_attempt) {
+                } else if (!exited && opt_spec_f64(fb, snap.deopt_attempt)) || opt_fb_is_f64(fb) {
                     let sf: u16 = opt_ensure_f64(mut g, mut blk_ops, blk, src, did, pc16)
                     let fidx: u32 = opt_intern_f64(mut g, delta.to_f64())
                     let k: u16 = opt_add_op(
@@ -5002,7 +5116,7 @@ priv fn opt_build_ssa(
                 let lhs_i32_or_phi: bool = lty == OPT_TY_I32 || g.ops[lhs.to_u64()].opcode == OPT_PHI || g.ops[lhs.to_u64()].opcode == OPT_PARAM
                 let rhs_i32_or_phi: bool = rty == OPT_TY_I32 || g.ops[rhs.to_u64()].opcode == OPT_PHI || g.ops[rhs.to_u64()].opcode == OPT_PARAM
                 let use_i32_cmp: bool = (lty == OPT_TY_I32 && rty == OPT_TY_I32)
-                    || (!exited && !non_num_ssa && opt_spec_i32(fb, snap.deopt_attempt) && lty != OPT_TY_F64 && rty != OPT_TY_F64 && (lty == OPT_TY_I32 || rty == OPT_TY_I32) && lhs_i32_or_phi && rhs_i32_or_phi)
+                    || (!exited && !non_num_ssa && opt_spec_i32(fb, snap.deopt_attempt) && lty != OPT_TY_F64 && rty != OPT_TY_F64 && lhs_i32_or_phi && rhs_i32_or_phi)
                 let did: u16 = opt_record_snap(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), vreg_written.view_of(), live_in.view_of(), blk, pc16, DEOPT_REASON_TAG_GUARD, false)
                 if use_i32_cmp {
                     let li: u16 = opt_ensure_i32(mut g, mut blk_ops, blk, lhs, did, pc16)
@@ -5012,7 +5126,7 @@ priv fn opt_build_ssa(
                         OptOp.make(OPT_CMP_I32, OPT_TY_BOOL, 0, OPT_RC_GP, li, ri2, cond, pc16, blk),
                     )
                     cur_def[blk.to_u64() * rc + a.to_u64()] = res
-                } else if !exited && !non_num_ssa && opt_spec_f64(fb, snap.deopt_attempt) {
+                } else if !non_num_ssa && ((!exited && opt_spec_f64(fb, snap.deopt_attempt)) || opt_fb_is_f64(fb)) {
                     let lf: u16 = opt_ensure_f64(mut g, mut blk_ops, blk, lhs, did, pc16)
                     let rf: u16 = opt_ensure_f64(mut g, mut blk_ops, blk, rhs, did, pc16)
                     let res: u16 = opt_add_op(
@@ -5160,8 +5274,8 @@ priv fn opt_build_ssa(
                     && snap.pics[eff_pic_idx].s0 != aorta.NO_SHAPE
                     && opt_get_known_shape(ssa_shapes.view_of(), obj) == snap.pics[eff_pic_idx].s0
                 let use_mono_own: bool = has_pic
+                    && !exited
                     && !fb_guard_fail
-                    && (snap.deopt_attempt == 0 || obj_is_virt || known_same_shp)
                     && snap.pics[eff_pic_idx].way_count == 1
                     && snap.pics[eff_pic_idx].all_own_data
                     && !snap.pics[eff_pic_idx].has_dict_epoch
@@ -5571,8 +5685,8 @@ priv fn opt_build_ssa(
                 let ic_idx: u16 = c
                 let key_id: u32 = if ic_idx.to_u64() < func.ic_keys.len() { func.ic_keys[ic_idx.to_u64()] } else { 0 }
                 let use_mono_writable: bool = !exited
-                    && snap.deopt_attempt == 0
                     && ic_idx.to_u64() < snap.pics.len()
+                    && (g.blocks[blk.to_u64()].loop_hdr != NO_OPT_BLOCK || snap.pics[ic_idx.to_u64()].m0 != 0xFFFF_FFFEu32)
                     && snap.pics[ic_idx.to_u64()].way_count == 1
                     && snap.pics[ic_idx.to_u64()].all_own_data
                     && !snap.pics[ic_idx.to_u64()].has_dict_epoch
@@ -6078,6 +6192,34 @@ priv fn opt_build_ssa(
                     is_inlined: false
                 })
                 cur_def[blk.to_u64() * rc + a.to_u64()] = res
+            } else if op == aorta.OP_GET_BOX {
+                let bv: u16 = opt_read_var(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), blk, b, pc16)
+                let bb: u16 = opt_ensure_boxed(mut g, mut blk_ops, blk, bv, pc16)
+                let res: u16 = opt_add_op(
+                    mut g, mut blk_ops, blk,
+                    OptOp.make(OPT_GET_BOX, OPT_TY_VAL, OPT_FLAG_EFFECT, OPT_RC_GP, bb, 0, 0, pc16, blk),
+                )
+                cur_def[blk.to_u64() * rc + a.to_u64()] = res
+            } else if op == aorta.OP_SET_BOX {
+                let bv: u16 = opt_read_var(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), blk, a, pc16)
+                let vv: u16 = opt_read_var(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), blk, b, pc16)
+                let bb: u16 = opt_ensure_boxed(mut g, mut blk_ops, blk, bv, pc16)
+                let vb: u16 = opt_ensure_boxed(mut g, mut blk_ops, blk, vv, pc16)
+                let _ = opt_add_op(
+                    mut g, mut blk_ops, blk,
+                    OptOp.make(OPT_SET_BOX, OPT_TY_VOID, OPT_FLAG_EFFECT | OPT_FLAG_PINNED, OPT_RC_NONE, bb, vb, 0, pc16, blk),
+                )
+            } else if op == aorta.OP_NEW_BOX {
+                let iv: u16 = opt_read_var(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), blk, b, pc16)
+                let ib: u16 = opt_ensure_boxed(mut g, mut blk_ops, blk, iv, pc16)
+                g.may_call_or_slow = true
+                opt_sync_captured_vregs(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), blk, rc, pc16)
+                let sid: u16 = opt_record_snap(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), vreg_written.view_of(), live_in.view_of(), blk, pc16, DEOPT_REASON_GENERIC, true)
+                let res: u16 = opt_add_op(
+                    mut g, mut blk_ops, blk,
+                    OptOp.make(OPT_NEW_BOX, OPT_TY_VAL, OPT_FLAG_EFFECT | OPT_FLAG_PINNED | OPT_FLAG_SAFEPOINT, OPT_RC_GP, ib, sid, (a.to_u32() << 16) | pc.to_u32(), pc16, blk),
+                )
+                cur_def[blk.to_u64() * rc + a.to_u64()] = res
             } else if op == aorta.OP_GET_UPVAL {
                 let did: u16 = opt_record_snap(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), vreg_written.view_of(), live_in.view_of(), blk, pc16, DEOPT_REASON_GENERIC, false)
                 let res: u16 = opt_add_op(
@@ -6110,8 +6252,9 @@ priv fn opt_build_ssa(
                 let argc_u8: u8 = ins.flags()
 
                 // Check for Monomorphic or 2..4-Way Polymorphic JS-to-JS Inlining + Truffle Splitting (incl. small closures <= 4 upvals)!
+                // Never inline method calls inside `super`-bearing functions because `this` may be an unwrapped `super` Proxy!
                 let did_inline: bool = false
-                if call_ic_idx.to_u64() < snap.call_ics.len() {
+                if !(g.has_super && is_m) && call_ic_idx.to_u64() < snap.call_ics.len() {
                     let cinfo: CallIcSnapshot = snap.call_ics[call_ic_idx.to_u64()]
                     let targets: Vec<u32> = opt_collect_call_targets(cinfo)
                     if targets.len() >= 1 && targets.len() <= 4 {
@@ -6419,10 +6562,7 @@ priv fn opt_build_ssa(
                 let _ = opt_add_op(mut g, mut blk_ops, blk, OptOp.make(OPT_BR, OPT_TY_VOID, OPT_FLAG_PINNED, OPT_RC_NONE, bval, t_blk, f_blk.to_u32(), pc16, blk))
                 terminated = true
             } else if op == aorta.OP_LT_JMP_FALSE {
-                if exited || (!opt_fb_is_i32(fb) && !opt_fb_is_f64(fb) && !opt_fb_is_uninit(fb)) {
-                    return false
-                }
-                if !opt_fb_is_i32(fb) && !opt_fb_is_f64(fb) && snap.deopt_attempt > 0 {
+                if (exited && !opt_fb_is_f64(fb)) || (!opt_fb_is_i32(fb) && !opt_fb_is_f64(fb) && !opt_fb_is_uninit(fb)) {
                     return false
                 }
                 let lhs: u16 = opt_read_var(mut g, mut blk_ops, mut cur_def, mut inc_phis, blk_exit_map.view_of(), blk, a, pc16)
@@ -6512,10 +6652,14 @@ priv fn opt_build_ssa(
                 if op == aorta.OP_GET_GLOBAL || op == aorta.OP_SET_GLOBAL || op == aorta.OP_NEW_OBJECT_LIT
                     || op == aorta.OP_NEW_ARRAY || op == aorta.OP_ARRAY_PUSH || op == aorta.OP_STR_CONCAT
                     || op == aorta.OP_SET_ELEM || op == aorta.OP_EQ || op == aorta.OP_NE
-                    || op == aorta.OP_TYPEOF || op == aorta.OP_GET_ESM_BINDING
+                    || op == aorta.OP_GET_ESM_BINDING
                     || op == aorta.OP_IN || op == aorta.OP_INSTANCEOF || op == aorta.OP_LOAD_ARGUMENTS
+                    || op == aorta.OP_PUSH_TRY || op == aorta.OP_MAKE_CLOSURE
                 {
                     g.baseline_inline_slow_ops += 1
+                    if op == aorta.OP_MAKE_CLOSURE {
+                        g.baseline_inline_slow_ops += 1
+                    }
                     if op == aorta.OP_STR_CONCAT {
                         let has_loop: bool = false
                         for lbi in 0..g.blocks.len() {
@@ -6784,7 +6928,7 @@ pub fn opt_op_clobber_mask(g: OptGraph, op: OptOp) -> u8 {
     if oc == OPT_STORE_SLOT_INLINE || oc == OPT_STORE_SLOT_OVERFLOW || oc == OPT_STORE_OWN_SLOT {
         return CLOBBER_SLOT
     }
-    if oc == OPT_SET_UPVAL || oc == OPT_SET_UPVAL_CLOSURE {
+    if oc == OPT_SET_UPVAL || oc == OPT_SET_UPVAL_CLOSURE || oc == OPT_SET_BOX {
         return CLOBBER_UPVAL
     }
     if oc == OPT_STORE_ELEM_DENSE {
@@ -6795,7 +6939,7 @@ pub fn opt_op_clobber_mask(g: OptGraph, op: OptOp) -> u8 {
     }
     if oc == OPT_LOAD_SLOT_INLINE || oc == OPT_LOAD_SLOT_OVERFLOW || oc == OPT_LOAD_OWN_SLOT
         || oc == OPT_LOAD_STR_LEN || oc == OPT_LOAD_ELEM_UNCHECKED
-        || oc == OPT_GET_UPVAL || oc == OPT_GET_UPVAL_CLOSURE || oc == OPT_CHECK_ACCESSOR_IC || oc == OPT_STORE_VREG
+        || oc == OPT_GET_UPVAL || oc == OPT_GET_UPVAL_CLOSURE || oc == OPT_GET_BOX || oc == OPT_NEW_BOX || oc == OPT_CHECK_ACCESSOR_IC || oc == OPT_STORE_VREG
         || oc == OPT_TYPEOF || oc == OPT_ARGUMENTS_LEN || oc == OPT_ARGUMENTS_GET
         || oc == OPT_CHECK_OBJ || oc == OPT_CHECK_STR || oc == OPT_CHECK_SHAPE || oc == OPT_CHECK_DENSE_ARR
         || oc == OPT_CHECK_BOUNDS || oc == OPT_CHECK_I32 || oc == OPT_CHECK_F64 || oc == OPT_CHECK_NUMBER_TO_F64
@@ -7141,7 +7285,7 @@ priv fn opt_rewrite_op_operands(mut g: OptGraph, aliases: [u16], id: u16) {
         || oc == OPT_UNBOX_I32 || oc == OPT_UNBOX_F64 || oc == OPT_I32_TO_F64
         || oc == OPT_NEG_I32_OVF || oc == OPT_NEG_F64 || oc == OPT_BIT_NOT
         || oc == OPT_TO_BOOL || oc == OPT_NOT_BOOL || oc == OPT_IS_NULLISH || oc == OPT_IS_CALLEE_FUNC || oc == OPT_CHECK_ACCESSOR_IC
-        || oc == OPT_GET_UPVAL_CLOSURE
+        || oc == OPT_GET_UPVAL_CLOSURE || oc == OPT_GET_BOX || oc == OPT_NEW_BOX
         || oc == OPT_LOAD_OWN_SLOT || oc == OPT_LOAD_SLOT_INLINE || oc == OPT_LOAD_SLOT_OVERFLOW
         || oc == OPT_LOAD_OWN_POLY4 || oc == OPT_LOAD_PROP_IC
         || oc == OPT_LOAD_STR_LEN || oc == OPT_LOAD_ARR_LEN
@@ -7157,7 +7301,7 @@ priv fn opt_rewrite_op_operands(mut g: OptGraph, aliases: [u16], id: u16) {
         || oc == OPT_CMP_I32 || oc == OPT_CMP_F64 || oc == OPT_STRICT_EQ_VAL
         || oc == OPT_CHECK_BOUNDS || oc == OPT_STORE_OWN_SLOT || oc == OPT_STORE_SLOT_INLINE || oc == OPT_STORE_SLOT_OVERFLOW || oc == OPT_STORE_PROP_IC
         || oc == OPT_LOAD_ELEM_DENSE || oc == OPT_LOAD_ELEM_UNCHECKED || oc == OPT_STORE_ELEM_DENSE || oc == OPT_CALL_IC
-        || oc == OPT_SET_UPVAL_CLOSURE
+        || oc == OPT_SET_UPVAL_CLOSURE || oc == OPT_SET_BOX
     {
         g.ops[id.to_u64()].op0 = opt_resolve_alias(aliases, op.op0)
         g.ops[id.to_u64()].op1 = opt_resolve_alias(aliases, op.op1)
@@ -7218,9 +7362,15 @@ priv fn opt_unbox_loop_phis(mut g: OptGraph) {
             // `OPT_STORE_VREG` boxes `op1` via `load_boxed` -> safe for I32, F64, and OID!
             continue
         }
-        if oc == OPT_CHECK_I32 || oc == OPT_TO_I32_BIT || oc == OPT_UNBOX_I32 {
+        if oc == OPT_CHECK_I32 || oc == OPT_UNBOX_I32 {
             if op.op0 != NO_SSA && op.op0.to_u64() < nops {
                 use_ok_f64[op.op0.to_u64()] = false
+                use_ok_oid[op.op0.to_u64()] = false
+            }
+            continue
+        }
+        if oc == OPT_TO_I32_BIT {
+            if op.op0 != NO_SSA && op.op0.to_u64() < nops {
                 use_ok_oid[op.op0.to_u64()] = false
             }
             continue
@@ -7425,49 +7575,53 @@ priv fn opt_unbox_loop_phis(mut g: OptGraph) {
         if !changed { break }
     }
 
-    if !any_unboxed { return }
-
     // Apply unboxed types to phis and unwrap boxed/const-i32 incoming args
-    for i in 0..nops {
-        if g.ops[i].opcode != OPT_PHI || (g.ops[i].flags & OPT_FLAG_DEAD) != 0 { continue }
-        let target_ty: u8 = cand_ty[i]
-        if target_ty == g.ops[i].ty { continue }
-        g.ops[i].ty = target_ty
-        g.ops[i].reg_class = opt_ty_reg_class(target_ty)
-        let poff: u64 = g.ops[i].aux.to_u64()
-        let cnt: u64 = g.phi_args[poff].to_u64()
-        for ai in 0..cnt {
-            let idx: u64 = poff + 1 + ai * 2 + 1
-            let av: u16 = g.phi_args[idx]
-            if av == i.to_u16() || av == NO_SSA || av.to_u64() >= nops { continue }
-            let aop: OptOp = g.ops[av.to_u64()]
-            if target_ty == OPT_TY_I32 && aop.opcode == OPT_BOX_I32 && aop.op0 != NO_SSA {
-                g.phi_args[idx] = aop.op0
-            } else if target_ty == OPT_TY_F64 {
-                if aop.opcode == OPT_BOX_F64 && aop.op0 != NO_SSA {
+    if any_unboxed {
+        for i in 0..nops {
+            if g.ops[i].opcode != OPT_PHI || (g.ops[i].flags & OPT_FLAG_DEAD) != 0 { continue }
+            let target_ty: u8 = cand_ty[i]
+            if target_ty == g.ops[i].ty { continue }
+            g.ops[i].ty = target_ty
+            g.ops[i].reg_class = opt_ty_reg_class(target_ty)
+            let poff: u64 = g.ops[i].aux.to_u64()
+            let cnt: u64 = g.phi_args[poff].to_u64()
+            for ai in 0..cnt {
+                let idx: u64 = poff + 1 + ai * 2 + 1
+                let av: u16 = g.phi_args[idx]
+                if av == i.to_u16() || av == NO_SSA || av.to_u64() >= nops { continue }
+                let aop: OptOp = g.ops[av.to_u64()]
+                if target_ty == OPT_TY_I32 && aop.opcode == OPT_BOX_I32 && aop.op0 != NO_SSA {
                     g.phi_args[idx] = aop.op0
-                } else {
-                    let eff: OptOp = if aop.opcode == OPT_BOX_I32 && aop.op0 != NO_SSA {
-                        g.ops[aop.op0.to_u64()]
+                } else if target_ty == OPT_TY_F64 {
+                    if aop.opcode == OPT_BOX_F64 && aop.op0 != NO_SSA {
+                        g.phi_args[idx] = aop.op0
                     } else {
-                        aop
-                    }
-                    if eff.opcode == OPT_CONST_I32 && eff.ty == OPT_TY_I32 {
-                        let fval: f64 = eff.aux.to_i32().to_f64()
-                        let fidx: u32 = opt_intern_f64(mut g, fval)
-                        let cid: u16 = g.ops.len().to_u16()
-                        g.ops.push(OptOp.make(OPT_CONST_F64, OPT_TY_F64, 0, OPT_RC_NONE, 0, 0, fidx, eff.bc_pc, eff.block_id))
-                        g.phi_args[idx] = cid
+                        let eff: OptOp = if aop.opcode == OPT_BOX_I32 && aop.op0 != NO_SSA {
+                            g.ops[aop.op0.to_u64()]
+                        } else {
+                            aop
+                        }
+                        if eff.opcode == OPT_CONST_I32 && eff.ty == OPT_TY_I32 {
+                            let fval: f64 = eff.aux.to_i32().to_f64()
+                            let fidx: u32 = opt_intern_f64(mut g, fval)
+                            let cid: u16 = g.ops.len().to_u16()
+                            g.ops.push(OptOp.make(OPT_CONST_F64, OPT_TY_F64, 0, OPT_RC_NONE, 0, 0, fidx, eff.bc_pc, eff.block_id))
+                            g.phi_args[idx] = cid
+                        }
                     }
                 }
             }
         }
     }
 
-    // Eliminate now-redundant OPT_CHECK_* / OPT_UNBOX_* / OPT_TO_I32_BIT consumers and lower OPT_CHECK_NUMBER_TO_F64(I32) -> OPT_I32_TO_F64
+    // ALWAYS run redundant check elimination & `OPT_CHECK_NUMBER_TO_F64(I32) -> OPT_I32_TO_F64`
+    // even when `!any_unboxed`, because `opt_run_alloc_sinking` between the two `opt_unbox_loop_phis`
+    // passes can forward an already-unboxed loop phi (`OPT_TY_I32`/`OPT_TY_F64`) directly into a
+    // `OPT_CHECK_I32` / `OPT_CHECK_NUMBER_TO_F64` consumer!
     let new_nops: u64 = g.ops.len()
     let aliases: Vec<u16> = Vec.with_capacity<u16>(new_nops)
     for i in 0..new_nops { aliases.push(i.to_u16()) }
+    let any_alias: bool = false
     for i in 0..nops {
         let op: OptOp = g.ops[i]
         if (op.flags & OPT_FLAG_DEAD) != 0 { continue }
@@ -7476,14 +7630,52 @@ priv fn opt_unbox_loop_phis(mut g: OptGraph) {
             aliases[i] = op.op0
             g.ops[i].flags = g.ops[i].flags | OPT_FLAG_DEAD
             g.kna_elided_checks += 1
+            any_alias = true
+        } else if oc == OPT_TO_I32_BIT && op.op0 != NO_SSA
+            && (g.ops[op.op0.to_u64()].opcode == OPT_ADD_F64 || g.ops[op.op0.to_u64()].opcode == OPT_SUB_F64)
+        {
+            let aop: OptOp = g.ops[op.op0.to_u64()]
+            if aop.op0 != NO_SSA && aop.op1 != NO_SSA
+                && g.ops[aop.op0.to_u64()].opcode == OPT_I32_TO_F64
+                && g.ops[aop.op1.to_u64()].opcode == OPT_I32_TO_F64
+            {
+                g.ops[i].opcode = if aop.opcode == OPT_ADD_F64 { OPT_ADD_I32_OVF } else { OPT_SUB_I32_OVF }
+                g.ops[i].op0 = g.ops[aop.op0.to_u64()].op0
+                g.ops[i].op1 = g.ops[aop.op1.to_u64()].op0
+                g.ops[i].flags = 0
+                g.ops[i].aux = 0
+                g.kna_elided_checks += 1
+            }
+        } else if (oc == OPT_BIT_OR || oc == OPT_BIT_XOR) && op.op0 != NO_SSA && op.op1 != NO_SSA {
+            let l_op: OptOp = g.ops[op.op0.to_u64()]
+            let r_op: OptOp = g.ops[op.op1.to_u64()]
+            if r_op.opcode == OPT_CONST_I32 && r_op.aux == 0 && l_op.ty == OPT_TY_I32 {
+                aliases[i] = op.op0
+                g.ops[i].flags = g.ops[i].flags | OPT_FLAG_DEAD
+                any_alias = true
+            } else if l_op.opcode == OPT_CONST_I32 && l_op.aux == 0 && r_op.ty == OPT_TY_I32 {
+                aliases[i] = op.op1
+                g.ops[i].flags = g.ops[i].flags | OPT_FLAG_DEAD
+                any_alias = true
+            }
+        } else if (oc == OPT_SHL || oc == OPT_SHR) && op.op0 != NO_SSA && op.op1 != NO_SSA {
+            let l_op: OptOp = g.ops[op.op0.to_u64()]
+            let r_op: OptOp = g.ops[op.op1.to_u64()]
+            if r_op.opcode == OPT_CONST_I32 && (r_op.aux & 31) == 0 && l_op.ty == OPT_TY_I32 {
+                aliases[i] = op.op0
+                g.ops[i].flags = g.ops[i].flags | OPT_FLAG_DEAD
+                any_alias = true
+            }
         } else if (oc == OPT_CHECK_F64 || oc == OPT_CHECK_NUMBER_TO_F64 || oc == OPT_UNBOX_F64) && op.op0 != NO_SSA && g.ops[op.op0.to_u64()].ty == OPT_TY_F64 {
             aliases[i] = op.op0
             g.ops[i].flags = g.ops[i].flags | OPT_FLAG_DEAD
             g.kna_elided_checks += 1
+            any_alias = true
         } else if oc == OPT_CHECK_OBJ && use_ok_oid[i] && op.op0 != NO_SSA && g.ops[op.op0.to_u64()].ty == OPT_TY_OID {
             aliases[i] = op.op0
             g.ops[i].flags = g.ops[i].flags | OPT_FLAG_DEAD
             g.kna_elided_checks += 1
+            any_alias = true
         } else if oc == OPT_CHECK_NUMBER_TO_F64 && op.op0 != NO_SSA && g.ops[op.op0.to_u64()].ty == OPT_TY_I32 {
             g.ops[i].opcode = OPT_I32_TO_F64
             g.ops[i].flags = 0
@@ -7491,15 +7683,17 @@ priv fn opt_unbox_loop_phis(mut g: OptGraph) {
             g.kna_elided_checks += 1
         }
     }
-    for i in 0..nops {
-        if (g.ops[i].flags & OPT_FLAG_DEAD) != 0 { continue }
-        opt_rewrite_op_operands(mut g, aliases.view_of(), i.to_u16())
-    }
-    for pi in 0..g.state_pairs.len() {
-        g.state_pairs[pi].ssa = opt_resolve_alias(aliases.view_of(), g.state_pairs[pi].ssa)
-    }
-    for si in 0..g.sunk_snap_fields.len() {
-        g.sunk_snap_fields[si] = opt_resolve_alias(aliases.view_of(), g.sunk_snap_fields[si])
+    if any_alias {
+        for i in 0..nops {
+            if (g.ops[i].flags & OPT_FLAG_DEAD) != 0 { continue }
+            opt_rewrite_op_operands(mut g, aliases.view_of(), i.to_u16())
+        }
+        for pi in 0..g.state_pairs.len() {
+            g.state_pairs[pi].ssa = opt_resolve_alias(aliases.view_of(), g.state_pairs[pi].ssa)
+        }
+        for si in 0..g.sunk_snap_fields.len() {
+            g.sunk_snap_fields[si] = opt_resolve_alias(aliases.view_of(), g.sunk_snap_fields[si])
+        }
     }
 }
 
@@ -7948,8 +8142,8 @@ pub fn opt_run_kna_cse_licm(mut g: OptGraph) {
                     undo_upval.push(KnaUndoUpval { idx: ins_idx.to_u16(), old: upvals[ins_idx] })
                     upvals[ins_idx] = KnaUpvalFact { uv_idx: uv, val_ssa: val, ver: upval_ver }
                 }
-            } else if oc == OPT_SET_UPVAL_CLOSURE {
-                // Closed-upval write inside inlined closure: invalidates upval facts only (preserves shapes, slots, arrays, globals)!
+            } else if oc == OPT_SET_UPVAL_CLOSURE || oc == OPT_SET_BOX {
+                // Closed-upval / D6-box write: invalidates upval facts only (preserves shapes, slots, arrays, globals)!
                 upval_ver = next_ver; next_ver += 1
             } else if oc == OPT_GET_GLOBAL && (op.flags & OPT_FLAG_SAFEPOINT) == 0 {
                 let gic: u32 = op.aux
@@ -8394,7 +8588,7 @@ pub fn opt_op_uses_op0(oc: u8) -> bool {
         || oc == OPT_SHL || oc == OPT_SHR || oc == OPT_USHR
         || oc == OPT_CMP_I32 || oc == OPT_CMP_F64 || oc == OPT_STRICT_EQ_VAL
         || oc == OPT_TO_BOOL || oc == OPT_NOT_BOOL || oc == OPT_IS_NULLISH || oc == OPT_IS_CALLEE_FUNC || oc == OPT_CHECK_ACCESSOR_IC
-        || oc == OPT_GET_UPVAL_CLOSURE || oc == OPT_SET_UPVAL_CLOSURE
+        || oc == OPT_GET_UPVAL_CLOSURE || oc == OPT_SET_UPVAL_CLOSURE || oc == OPT_GET_BOX || oc == OPT_SET_BOX || oc == OPT_NEW_BOX
         || oc == OPT_LOAD_OWN_SLOT || oc == OPT_LOAD_SLOT_INLINE || oc == OPT_LOAD_SLOT_OVERFLOW
         || oc == OPT_LOAD_OWN_POLY4 || oc == OPT_STORE_OWN_SLOT || oc == OPT_STORE_SLOT_INLINE || oc == OPT_STORE_SLOT_OVERFLOW
         || oc == OPT_LOAD_PROP_IC || oc == OPT_STORE_PROP_IC
@@ -8416,7 +8610,7 @@ pub fn opt_op_uses_op1(oc: u8) -> bool {
         || oc == OPT_CMP_I32 || oc == OPT_CMP_F64 || oc == OPT_STRICT_EQ_VAL
         || oc == OPT_STORE_OWN_SLOT || oc == OPT_STORE_SLOT_INLINE || oc == OPT_STORE_SLOT_OVERFLOW || oc == OPT_STORE_PROP_IC
         || oc == OPT_LOAD_ELEM_DENSE || oc == OPT_LOAD_ELEM_UNCHECKED || oc == OPT_STORE_ELEM_DENSE
-        || oc == OPT_SET_UPVAL || oc == OPT_SET_UPVAL_CLOSURE || oc == OPT_STORE_VREG || oc == OPT_CALL_IC
+        || oc == OPT_SET_UPVAL || oc == OPT_SET_UPVAL_CLOSURE || oc == OPT_SET_BOX || oc == OPT_STORE_VREG || oc == OPT_CALL_IC
 }
 
 // ============================================================================
@@ -9882,7 +10076,7 @@ pub fn opt_op_snap_id(g: OptGraph, op: OptOp) -> u16 {
             op.aux.to_u16()
         }
     } else if oc == OPT_CHECK_SHAPE || oc == OPT_CHECK_DENSE_ARR || oc == OPT_LOAD_OWN_POLY4 || oc == OPT_SLOW_OP
-        || oc == OPT_GET_GLOBAL || oc == OPT_MAT_OBJ
+        || oc == OPT_GET_GLOBAL || oc == OPT_MAT_OBJ || oc == OPT_NEW_BOX
         || oc == OPT_NEW_OBJ_VIRTUAL || oc == OPT_NEW_ARR_VIRTUAL || oc == OPT_VIRTUAL_ARGUMENTS
         || oc == OPT_NEW_CLOSURE_VIRTUAL || oc == OPT_VIRTUAL_ITER_RESULT
     {
@@ -11194,9 +11388,7 @@ pub fn opt_run_alloc_sinking(
                 g.ops[ssa.to_u64()].flags = OPT_FLAG_EFFECT | OPT_FLAG_PINNED | OPT_FLAG_SAFEPOINT
                 g.may_call_or_slow = true
                 g.slow_op_count += 1
-                if am.kind != SUNK_KIND_CLOSURE {
-                    g.baseline_inline_slow_ops += 1
-                }
+                g.baseline_inline_slow_ops += 1
                 if am.kind == SUNK_KIND_ARGS {
                     g.has_disqualifying_op = true
                 }
@@ -12229,6 +12421,12 @@ priv fn opt_compute_safepoint_flush_elision(mut g: OptGraph) {
                 } else if oc == OPT_SLOW_OP {
                     dst_v = op.op0
                     may_reenter_js = true
+                } else if oc == OPT_NEW_BOX {
+                    dst_v = (op.aux >> 16).to_u16()
+                } else if oc == OPT_NEW_OBJ_VIRTUAL || oc == OPT_NEW_ARR_VIRTUAL || oc == OPT_NEW_CLOSURE_VIRTUAL
+                    || oc == OPT_VIRTUAL_ARGUMENTS || oc == OPT_VIRTUAL_ITER_RESULT
+                {
+                    if op.aux.to_u64() < g.alloc_metas.len() { dst_v = g.alloc_metas[op.aux.to_u64()].dst_vreg }
                 } else if oc == OPT_LOAD_VREG_RELOAD {
                     dst_v = op.op0
                 }
@@ -12359,6 +12557,12 @@ priv fn opt_compute_safepoint_flush_elision(mut g: OptGraph) {
             } else if oc == OPT_SLOW_OP {
                 dst_v = op.op0
                 may_reenter_js = true
+            } else if oc == OPT_NEW_BOX {
+                dst_v = (op.aux >> 16).to_u16()
+            } else if oc == OPT_NEW_OBJ_VIRTUAL || oc == OPT_NEW_ARR_VIRTUAL || oc == OPT_NEW_CLOSURE_VIRTUAL
+                || oc == OPT_VIRTUAL_ARGUMENTS || oc == OPT_VIRTUAL_ITER_RESULT
+            {
+                if op.aux.to_u64() < g.alloc_metas.len() { dst_v = g.alloc_metas[op.aux.to_u64()].dst_vreg }
             } else if oc == OPT_LOAD_VREG_RELOAD {
                 dst_v = op.op0
             }
@@ -12941,22 +13145,41 @@ priv fn opt_synthesize_osr_entries(
                 if op.ty == OPT_TY_I32 {
                     g.ops.push(OptOp.make(OPT_CHECK_I32, OPT_TY_I32, OPT_FLAG_GUARD, OPT_RC_GP, p_ssa, 0, osr_deopt_id.to_u32(), hdr_pc16, osr_blk))
                     osr_ops.push(gid)
-                    // If this I32 loop phi is initialized to a non-negative constant on the preheader edge
-                    // (e.g., `let i = 0`), emit a 2-insn `0 <= i < 0x7FFF_FFFF` guard in cold `osr_blk`
-                    // so Range Analysis & BCE remain 100% sound and active on OSR-enabled loops!
+                    // If this I32 loop phi is a monotonic non-negative counter (initialized >= 0 on
+                    // preheader AND backedge increments it by a positive constant via `OPT_ADD_I32_OVF`),
+                    // emit a 2-insn `0 <= i < 0x7FFF_FFFF` guard in cold `osr_blk` so Range Analysis & BCE
+                    // stay sound and active on OSR-enabled loops WITHOUT trapping negative accumulators like `s = (s + i) | 0`!
                     let init_non_neg: bool = false
+                    let has_pos_step: bool = false
                     let old_off0: u64 = op.aux.to_u64()
                     let old_cnt0: u64 = g.phi_args[old_off0].to_u64()
                     for ai0 in 0..old_cnt0 {
                         let pb0: u16 = g.phi_args[old_off0 + 1 + ai0 * 2]
                         let av0: u16 = g.phi_args[old_off0 + 1 + ai0 * 2 + 1]
-                        if pb0.to_u64() < nb_cur && !in_reach[pb0.to_u64()] && av0 != NO_SSA && av0.to_u64() < g.ops.len() {
-                            if g.ops[av0.to_u64()].opcode == OPT_CONST_I32 && g.ops[av0.to_u64()].aux.to_i32() >= 0 {
-                                init_non_neg = true
+                        if pb0.to_u64() < nb_cur && av0 != NO_SSA && av0.to_u64() < g.ops.len() {
+                            if !in_reach[pb0.to_u64()] {
+                                if g.ops[av0.to_u64()].opcode == OPT_CONST_I32 && g.ops[av0.to_u64()].aux.to_i32() >= 0 {
+                                    init_non_neg = true
+                                }
+                            } else {
+                                let bop0: OptOp = g.ops[av0.to_u64()]
+                                if bop0.opcode == OPT_ADD_I32_OVF {
+                                    if bop0.op0 == id && bop0.op1 != NO_SSA && bop0.op1.to_u64() < g.ops.len()
+                                        && g.ops[bop0.op1.to_u64()].opcode == OPT_CONST_I32
+                                        && g.ops[bop0.op1.to_u64()].aux.to_i32() > 0
+                                    {
+                                        has_pos_step = true
+                                    } else if bop0.op1 == id && bop0.op0 != NO_SSA && bop0.op0.to_u64() < g.ops.len()
+                                        && g.ops[bop0.op0.to_u64()].opcode == OPT_CONST_I32
+                                        && g.ops[bop0.op0.to_u64()].aux.to_i32() > 0
+                                    {
+                                        has_pos_step = true
+                                    }
+                                }
                             }
                         }
                     }
-                    if init_non_neg {
+                    if init_non_neg && has_pos_step {
                         let max_c: u16 = g.ops.len().to_u16()
                         g.ops.push(OptOp.make(OPT_CONST_I32, OPT_TY_I32, 0, OPT_RC_GP, 0, 0, 0x7FFF_FFFFu32, hdr_pc16, osr_blk))
                         osr_ops.push(max_c)
@@ -13153,10 +13376,19 @@ pub fn opt_build_ir(
     // PR D / Pillar 5b: Run Partial Escape Analysis / Allocation Sinking v2 BEFORE profitability gate!
     opt_run_alloc_sinking(mut g, func, snapshot)
     // Profitability gate: avoid compiling functions with disqualifying unwind ops (`OP_WITH*`,
-    // `OP_NEW_CLASS`, escaping `OP_LOAD_ARGUMENTS`) or functions dominated by unmodeled `OPT_SLOW_OP`s.
-    // Round 7 P2b: `g.has_closures` is now UNLOCKED (ret_epilogue emits CLOSE_UPVALS + full captured_vregs reload)!
+    // `OP_NEW_CLASS`, escaping `OP_LOAD_ARGUMENTS`) or functions dominated by unmodeled `OPT_SLOW_OP`s
+    // that Baseline already handles inline/zero-yield (`aorta_jit_alloc_fast`, ZCT).
     if g.has_disqualifying_op || g.baseline_inline_slow_ops > 2 {
         return .None
+    }
+    if g.baseline_inline_slow_ops >= 2 && g.inlined_calls == 0 && g.sunk_alloc_count == 0 && snapshot.exit_mask.len() == 0 {
+        let has_any_loop: bool = false
+        for lbi in 0..g.blocks.len() {
+            if g.blocks[lbi].is_loop_hdr { has_any_loop = true; break }
+        }
+        if !has_any_loop {
+            return .None
+        }
     }
     if g.inlined_calls == 0 && g.sunk_alloc_count == 0 && g.slow_op_count > 0 && g.slow_op_count.to_u64() * 100 > func.code.len() * 25 {
         return .None
@@ -13170,6 +13402,10 @@ pub fn opt_build_ir(
     opt_insert_live_range_splits(mut g)
     if !opt_verify_inlining_soundness(g) {
         return .None
+    }
+    if opt_compute_pure_self_gm(g, func, snapshot) is .Some(psgm) {
+        g.has_pure_self_gm = true
+        g.pure_self_gm = psgm
     }
     .Some(move g)
 }
@@ -13196,6 +13432,15 @@ pub fn opt_build_ir_osr_slice(
     if g.has_disqualifying_op || g.baseline_inline_slow_ops > 2 {
         return .None
     }
+    if g.baseline_inline_slow_ops >= 2 && g.inlined_calls == 0 && g.sunk_alloc_count == 0 && snapshot.exit_mask.len() == 0 {
+        let has_any_loop: bool = false
+        for lbi in 0..g.blocks.len() {
+            if g.blocks[lbi].is_loop_hdr { has_any_loop = true; break }
+        }
+        if !has_any_loop {
+            return .None
+        }
+    }
     opt_unbox_loop_phis(mut g)
     opt_run_kna_cse_licm(mut g)
     opt_run_range_analysis(mut g)
@@ -13204,6 +13449,10 @@ pub fn opt_build_ir_osr_slice(
     opt_insert_live_range_splits(mut g)
     if !opt_verify_inlining_soundness(g) {
         return .None
+    }
+    if opt_compute_pure_self_gm(g, func, snapshot) is .Some(psgm) {
+        g.has_pure_self_gm = true
+        g.pure_self_gm = psgm
     }
     .Some(move g)
 }
@@ -13240,6 +13489,215 @@ pub fn jit_compile_opt_slice(
         return .None
     }
     jit_compile_opt_from_graph(mut pool, move g, baseline_entry_addr, baseline_pc_offsets, snapshot.deopt_attempt, tpl_base, header_pc, backedge_pc)
+}
+
+/// Looks up the SSA id recorded for `vreg` in state snapshot `snap_id` (or `NO_SSA`).
+@overflow(wrap)
+pub fn opt_snap_find_vreg(g: OptGraph, snap_id: u16, vreg: u16) -> u16 {
+    if snap_id == NO_SSA || snap_id.to_u64() >= g.state_snaps.len() {
+        return NO_SSA
+    }
+    let sn: OptStateSnap = g.state_snaps[snap_id.to_u64()]
+    let off: u64 = sn.pairs_off.to_u64()
+    let len: u64 = sn.pairs_len.to_u64()
+    for i in 0..len {
+        let p: OptVregPair = g.state_pairs[off + i]
+        if p.vreg == vreg {
+            return p.ssa
+        }
+    }
+    NO_SSA
+}
+
+/// Detects pure 1-2 arg `i32` self-recursive Tier-2 functions (e.g. `fib`, `ack`, `tak`) that have
+pub const PURE_SELF_FLAG_UPVAL: u32 = 0x8000_0000
+
+@overflow(wrap)
+priv fn opt_pure_self_is_i32_val(g: OptGraph, ssa0: u16) -> bool {
+    let cur: u16 = ssa0
+    let steps: u32 = 0
+    while cur != NO_SSA && cur.to_u64() < g.ops.len() && steps < 12 {
+        let op: OptOp = g.ops[cur.to_u64()]
+        if (op.flags & OPT_FLAG_DEAD) != 0 { return false }
+        let oc: u8 = op.opcode
+        if oc == OPT_CHECK_I32 || oc == OPT_UNBOX_I32 || oc == OPT_BOX_I32 || oc == OPT_SPLIT_COPY {
+            cur = op.op0
+            steps += 1
+        } else {
+            return oc == OPT_PARAM || oc == OPT_CONST_I32 || oc == OPT_CALL_IC
+                || oc == OPT_ADD_I32_OVF || oc == OPT_SUB_I32_OVF
+                || oc == OPT_MUL_I32_OVF || oc == OPT_NEG_I32_OVF
+                || oc == OPT_BIT_AND || oc == OPT_BIT_OR || oc == OPT_BIT_XOR || oc == OPT_BIT_NOT
+                || oc == OPT_SHL || oc == OPT_SHR || oc == OPT_CMP_I32
+        }
+    }
+    false
+}
+
+/// Detects small pure `i32` self-recursive functions (`param_count in 1..=2`, `ops <= 80`, no loops,
+/// zero allocations, zero side effects) that call themselves solely via one cached `OPT_GET_GLOBAL`
+/// OR one immutable closed `OPT_GET_UPVAL` (e.g. CJS/ESM module-scoped `fib(n)`!).
+/// Returns an `OptGlobalMeta` (with `PURE_SELF_FLAG_UPVAL | uidx` for upvalue self-calls) so ARM64 &
+/// x86_64 can emit an unboxed raw-`i32` fast self-recursion kernel guarded by `target_val == [FP+16]`.
+@overflow(wrap)
+priv fn opt_compute_pure_self_gm(g: OptGraph, func: aorta.BytecodeFunc, snap: WarpSnapshot) -> Option<OptGlobalMeta> {
+    if g.is_osr_slice || g.param_count == 0 || g.param_count > 2
+        || g.has_closures || g.has_dynamic_try
+        || g.ops.len() == 0 || g.ops.len() > 80 || g.blocks.len() == 0
+    {
+        return .None
+    }
+    for bi in 0..g.blocks.len() {
+        if g.blocks[bi].is_loop_hdr { return .None }
+    }
+    let has_gm: bool = false
+    let is_uv_mode: bool = false
+    let uv_uidx: u32 = 0xFFFF_FFFFu32
+    let gm0: OptGlobalMeta = OptGlobalMeta { epoch: 0, slot_and_flags: 0, deopt_id: 0, pad: 0 }
+    let gm0_key: u32 = 0xFFFF_FFFFu32
+    let allowed_v0_mask: u32 = aorta.jit_ffi.PIC_SLOT_MASK | aorta.jit_ffi.PIC_FLAG_GLOBAL_LEX
+    // Pass 1: find either a cached `OPT_GET_GLOBAL` or a single-index `OPT_GET_UPVAL`.
+    for i in 0..g.ops.len() {
+        let op: OptOp = g.ops[i]
+        if (op.flags & OPT_FLAG_DEAD) != 0 { continue }
+        if op.opcode == OPT_GET_UPVAL {
+            if has_gm && !is_uv_mode { return .None }
+            let uidx: u32 = op.op0.to_u32()
+            if uidx >= 64 { return .None }
+            if !has_gm {
+                is_uv_mode = true
+                uv_uidx = uidx
+                gm0 = OptGlobalMeta { epoch: 0, slot_and_flags: PURE_SELF_FLAG_UPVAL | uidx, deopt_id: 0, pad: 0 }
+                has_gm = true
+            } else if uidx != uv_uidx {
+                return .None
+            }
+            continue
+        }
+        if op.opcode != OPT_GET_GLOBAL { continue }
+        if is_uv_mode { return .None }
+        if (op.flags & OPT_FLAG_INLINED) != 0 {
+            if op.aux.to_u64() >= g.global_metas.len() { return .None }
+            let gm: OptGlobalMeta = g.global_metas[op.aux.to_u64()]
+            let inl_k: u32 = 0xFFFF_FFFFu32
+            if op.bc_pc.to_u64() < func.code.len() {
+                let ic_i: u64 = func.code[op.bc_pc.to_u64()].c().to_u64()
+                if ic_i < func.ic_keys.len() { inl_k = func.ic_keys[ic_i] }
+            }
+            if !has_gm {
+                gm0 = gm
+                gm0_key = inl_k
+                has_gm = true
+            } else if gm.epoch != gm0.epoch || gm.slot_and_flags != gm0.slot_and_flags {
+                return .None
+            } else if gm0_key == 0xFFFF_FFFFu32 && inl_k != 0xFFFF_FFFFu32 {
+                gm0_key = inl_k
+            }
+        } else {
+            let ic_idx: u64 = op.aux.to_u64()
+            if ic_idx >= func.ic_keys.len() { return .None }
+            let k_id: u32 = func.ic_keys[ic_idx]
+            if ic_idx < snap.pics.len() {
+                let pic: PicSnapshot = snap.pics[ic_idx]
+                let is_lex: bool = (pic.v0 & aorta.jit_ffi.PIC_FLAG_GLOBAL_LEX) != 0
+                if pic.s0 == snap.global_wp_epoch && pic.s0 != 0 && pic.s0 != aorta.NO_SHAPE
+                    && (pic.v0 & (0xFFFF_FFFFu32 ^ allowed_v0_mask)) == 0
+                    && (is_lex || (pic.a0 == snap.global_obj_shape && pic.a0 != aorta.NO_SHAPE))
+                {
+                    let gm: OptGlobalMeta = OptGlobalMeta { epoch: pic.s0, slot_and_flags: pic.v0, deopt_id: 0, pad: 0 }
+                    if !has_gm {
+                        gm0 = gm
+                        gm0_key = k_id
+                        has_gm = true
+                    } else if gm.epoch != gm0.epoch || gm.slot_and_flags != gm0.slot_and_flags {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    if !has_gm {
+        return .None
+    }
+    let call_cnt: u32 = 0
+    for i in 0..g.ops.len() {
+        let op: OptOp = g.ops[i]
+        if (op.flags & OPT_FLAG_DEAD) != 0 { continue }
+        let oc: u8 = op.opcode
+        if oc == OPT_GET_GLOBAL {
+            if is_uv_mode { return .None }
+            if (op.flags & OPT_FLAG_INLINED) == 0 {
+                let ic_idx: u64 = op.aux.to_u64()
+                if ic_idx >= func.ic_keys.len() { return .None }
+                if gm0_key == 0xFFFF_FFFFu32 || func.ic_keys[ic_idx] != gm0_key {
+                    return .None
+                }
+            }
+        } else if oc == OPT_GET_UPVAL {
+            if !is_uv_mode || op.op0.to_u32() != uv_uidx {
+                return .None
+            }
+        } else if oc == OPT_CALL_IC {
+            if op.aux.to_u64() >= g.call_metas.len() { return .None }
+            let cm: OptCallMeta = g.call_metas[op.aux.to_u64()]
+            if cm.is_new || cm.is_method || cm.argc.to_u16() != g.param_count
+                || (cm.intrinsic_kind != OPT_INTR_NONE && cm.intrinsic_kind != OPT_INTR_GLOBAL1)
+            {
+                return .None
+            }
+            let cal_ssa: u16 = op.op0
+            let steps_c: u32 = 0
+            while cal_ssa != NO_SSA && steps_c < 8 && g.ops[cal_ssa.to_u64()].opcode == OPT_SPLIT_COPY {
+                cal_ssa = g.ops[cal_ssa.to_u64()].op0
+                steps_c += 1
+            }
+            let expected_cal_oc: u8 = if is_uv_mode { OPT_GET_UPVAL } else { OPT_GET_GLOBAL }
+            if cal_ssa == NO_SSA || g.ops[cal_ssa.to_u64()].opcode != expected_cal_oc {
+                return .None
+            }
+            for ai in 0..g.param_count.to_u64() {
+                let assa: u16 = opt_snap_find_vreg(g, cm.safepoint_id, cm.arg_base + ai.to_u16())
+                if !opt_pure_self_is_i32_val(g, assa) { return .None }
+            }
+            call_cnt += 1
+        } else if oc == OPT_CONST_VAL {
+            if op.aux.to_u64() >= g.val_pool.len() || g.val_pool[op.aux.to_u64()] != aorta.VAL_UNDEFINED {
+                return .None
+            }
+        } else if oc == OPT_PARAM {
+            if op.op0 >= g.param_count { return .None }
+        } else if oc == OPT_RET {
+            if !opt_pure_self_is_i32_val(g, op.op0) {
+                return .None
+            }
+        } else if oc == OPT_BR || oc == OPT_NEG_I32_OVF || oc == OPT_BIT_NOT {
+            if !opt_pure_self_is_i32_val(g, op.op0) {
+                return .None
+            }
+        } else if oc == OPT_ADD_I32_OVF || oc == OPT_SUB_I32_OVF || oc == OPT_MUL_I32_OVF
+            || oc == OPT_BIT_AND || oc == OPT_BIT_OR || oc == OPT_BIT_XOR
+            || oc == OPT_SHL || oc == OPT_SHR || oc == OPT_CMP_I32
+        {
+            if !opt_pure_self_is_i32_val(g, op.op0) || !opt_pure_self_is_i32_val(g, op.op1) {
+                return .None
+            }
+        } else if oc == OPT_CONST_I32 || oc == OPT_CHECK_I32 || oc == OPT_UNBOX_I32 || oc == OPT_BOX_I32
+            || oc == OPT_SPLIT_COPY || oc == OPT_JMP
+        {
+            // Allowed pure i32 / control op
+        } else {
+            return .None
+        }
+    }
+    if !has_gm || call_cnt == 0 {
+        return .None
+    }
+    .Some(gm0)
+}
+
+@inline
+pub fn opt_detect_pure_i32_self_rec(g: OptGraph) -> Option<OptGlobalMeta> {
+    if g.has_pure_self_gm { .Some(g.pure_self_gm) } else { .None }
 }
 
 pub fn jit_compile_opt_from_graph(

@@ -7324,9 +7324,9 @@ test "wave1b: NativeCodeBlock slab stability, nested FP-chain GC walker & frame 
         vm.jit_frame_args_cache.push((fpD, y_args_cache))
 
         // Trigger BOTH minor GC and major GC inside nested Blood2 with --gc-verify enabled!
-        vm.gc_collect_minor_vm()
+        vm.gc_collect_minor_vm_jit()
         assert vm.heap.verify_invariants() is .Ok(())
-        vm.gc_collect_vm()
+        vm.gc_collect_vm_jit()
         assert vm.heap.verify_invariants() is .Ok(())
 
         // Assert EVERY rooted object across BOTH chains + TAG_UPVAL_BOX + args cache survived intact!
@@ -7367,11 +7367,11 @@ test "wave1b: NativeCodeBlock slab stability, nested FP-chain GC walker & frame 
         assert vm.with_stack.len() == 1
         assert vm.try_stack.len() == 1
 
-        // Unwind inner chain (fpD) -> re-syncs outer chain (fpC) ONLY and clears stale inner roots!
+        // Unwind inner chain (fpD) -> O(1) leave marks dirty; next GC re-syncs outer chain (fpC) ONLY and clears stale inner roots!
         vm_native_fp_chain_leave(mut vm, pushed2, saved2)
         assert vm.jit_active_fp_chains.len() == 1
         assert vm.jit_cur_top_fp == fpC
-        vm.gc_collect_vm()
+        vm.gc_collect_vm_jit()
         assert vm.heap.verify_invariants() is .Ok(())
         // Outer chain objects MUST still survive; inner-only objects MUST be swept!
         assert (vm.heap.objects[old_callee.to_u64()].flags & CELL_FLAG_ALIVE) != 0
@@ -7766,5 +7766,183 @@ test "wave1c: megamorphic 6-shape GET_PROP, lazy .length bit31 & native TypeErro
     assert s_nat == "1050|3570|true"
     assert vm.heap.verify_invariants() is .Ok(())
     vm.destroy()
+    }
+}
+
+test "wave1e: O(1) lazy FP/Error.stack/Function.caller sync, inline OP_*_BOX & GC verify" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        let src: str = "(function() {
+            // 1. Lazy Error.stack on 3-frame native TypeError + explicit new Error()
+            function errLeaf(o) { return o.missingProp; }
+            function errMid(o) { return errLeaf(o); }
+            function errOuter(o) { return errMid(o); }
+            for (let i = 0; i < 40; i++) errOuter({ missingProp: i });
+            let typeErrOk = false;
+            try {
+                errOuter(null);
+            } catch (e) {
+                const st = String(e.stack);
+                typeErrOk = (e instanceof TypeError)
+                    && st.indexOf('errLeaf') >= 0
+                    && st.indexOf('errMid') >= 0
+                    && st.indexOf('errOuter') >= 0;
+            }
+            function mkErrLeaf() { return new Error('boom'); }
+            function mkErrOuter() { return mkErrLeaf(); }
+            for (let i = 0; i < 40; i++) mkErrOuter();
+            const e2 = mkErrOuter();
+            const newErrOk = String(e2.stack).indexOf('mkErrLeaf') >= 0 && String(e2.stack).indexOf('mkErrOuter') >= 0;
+
+            // 2. Lazy Function.prototype.caller & .arguments (direct prop, bracket elem, Reflect.get)
+            function calInner(a, b) {
+                const c1 = calInner.caller === calOuter;
+                const c2 = calInner['caller'] === calOuter;
+                const c3 = Reflect.get(calInner, 'caller') === calOuter;
+                const a1 = calInner.arguments.length === 2 && calInner.arguments[0] === a && calInner.arguments[1] === b;
+                return c1 && c2 && c3 && a1;
+            }
+            function calOuter(x) { return calInner(x, x + 1); }
+            let callerOk = true;
+            for (let i = 0; i < 60; i++) {
+                if (!calOuter(i)) callerOk = false;
+            }
+
+            // 3. Heavy D6 OP_NEW_BOX / OP_GET_BOX / OP_SET_BOX / OP_REBOX_BOX with young heap refs under gc_verify!
+            function boxStress(n) {
+                let total = 0;
+                for (let i = 0; i < n; i++) {
+                    let obj = { v: i };
+                    let acc = i;
+                    const bump = () => { acc += obj.v; obj = { v: obj.v + 1 }; return acc; };
+                    total += bump();
+                    total += bump();
+                }
+                return total;
+            }
+            const boxSum = boxStress(600);
+            return [typeErrOk, newErrOk, callerOk, boxSum].join('|');
+        })();"
+
+        let vm_ref = Vm.new()
+        let v_ref = vm_ref.eval_script(src) catch { JsThrow { .. } => { assert false; return } }
+        let s_ref: str = vm_ref.heap.strings.to_utf8(v_ref.as_id())
+        vm_ref.destroy()
+
+        let vm = Vm.new()
+        vm.heap.gc_verify = true
+        vm.trace_jit_stats = true
+        let v_nat = vm.eval_script_jit(src) catch { JsThrow { .. } => { assert false; return } }
+        let s_nat: str = vm.heap.strings.to_utf8(v_nat.as_id())
+        assert s_nat == s_ref
+        assert s_nat.starts_with("true|true|true|")
+        // Verify D6 OP_NEW_BOX (op80) & OP_GET_BOX (op81) yields are drastically suppressed by inline/C-ABI fast paths!
+        assert vm.jit_bl_yield_ops[OP_GET_BOX.to_u64()] == 0
+        assert vm.jit_bl_yield_ops[OP_NEW_BOX.to_u64()] < 30
+        assert vm.heap.verify_invariants() is .Ok(())
+        vm.destroy()
+    }
+}
+
+test "wave1e cycle1: re-thrown Error.stack, getter Error.stack, HOF .caller & explicit gc/%CollectGarbage under native frames" {
+    provide { std.sys.Host, aorta.jit_ffi.JitMem } {
+        let arch: u32 = aorta.jit_ffi.jit_arch()
+        if arch != 1 && arch != 2 && arch != 3 { return }
+
+        let src: str = "(function() {
+            // 1. Pre-created re-thrown Error MUST preserve its original creation `.stack`!
+            function makeOriginError() { return new Error('origin'); }
+            const preErr = makeOriginError();
+            const origStack = String(preErr.stack);
+            function rethrowInner() { throw preErr; }
+            function rethrowOuter() { return rethrowInner(); }
+            let rethrowSame = true;
+            for (let i = 0; i < 60; i++) {
+                try { rethrowOuter(); } catch (e) {
+                    if (String(e.stack) !== origStack) rethrowSame = false;
+                }
+            }
+
+            // 2. Non-thrown `new Error().stack` & `.caller` inside a zero-copy property getter invoked from native frames!
+            function snapGetter() {
+                return String(new Error('fromGetter').stack) + '::' + (snapGetter.caller === getterMid);
+            }
+            const holder = {};
+            Object.defineProperty(holder, 'snap', { get: snapGetter });
+            function getterMid(o) { return o.snap; }
+            function getterOuter(o) { return getterMid(o); }
+            let getterOk = true;
+            for (let i = 0; i < 60; i++) {
+                const st = getterOuter(holder);
+                if (st.indexOf('getterMid') < 0 || st.indexOf('getterOuter') < 0 || !st.endsWith('::true')) getterOk = false;
+            }
+
+            // 3. `.caller` read inside an Array.map HOF callback invoked from native frames sees native ancestors!
+            function hofCb() { return hofCb.caller; }
+            function hofMid(arr) { return arr.map(hofCb); }
+            function hofOuter(arr) { return hofMid(arr); }
+            let hofCallerOk = true;
+            for (let i = 0; i < 60; i++) {
+                const r = hofOuter([1]);
+                if (r[0] !== hofMid) hofCallerOk = false;
+            }
+
+            // 4. Throwing getter must NOT double-splice native ancestor frames!
+            function throwingGetter() { throw new Error('boomGetter'); }
+            const throwHolder = {};
+            Object.defineProperty(throwHolder, 'boom', { get: throwingGetter });
+            function throwMid(o) { return o.boom; }
+            function throwOuter(o) { return throwMid(o); }
+            let throwGetterOk = true;
+            for (let i = 0; i < 60; i++) {
+                try { throwOuter(throwHolder); throwGetterOk = false; } catch (e) {
+                    const st = String(e.stack);
+                    const cMid = st.split('throwMid').length - 1;
+                    const cOut = st.split('throwOuter').length - 1;
+                    if (cMid !== 1 || cOut !== 1 || st.indexOf('throwingGetter') < 0) throwGetterOk = false;
+                }
+            }
+
+            // 5. 2-hop `.arguments` read from an inner callee sees native ancestor arguments!
+            function argsHop2(targetFn) { return targetFn.arguments[0] + targetFn.arguments[1]; }
+            function argsHop1(targetFn) { return argsHop2(targetFn); }
+            function argsMid(a, b) { return argsHop1(argsMid); }
+            function argsOuter(a, b) { return argsMid(a, b); }
+            let twoHopArgsOk = true;
+            for (let i = 0; i < 60; i++) {
+                if (argsOuter(i, 10) !== i + 10) twoHopArgsOk = false;
+            }
+
+            // 6. Explicit `gc()` and `%CollectGarbage()` inside interpreted/native callee with live young refs!
+            function gcCallee(x) {
+                const tmp = { k: x, a: [x, x + 1] };
+                gc();
+                %CollectGarbage();
+                return tmp.a[0] + tmp.a[1];
+            }
+            function gcOuter(n) {
+                let s = 0;
+                const keep = { tag: 7 };
+                for (let i = 0; i < n; i++) s += gcCallee(i) + keep.tag;
+                return s;
+            }
+            const gcSum = gcOuter(40);
+            return [rethrowSame, getterOk, hofCallerOk, throwGetterOk, twoHopArgsOk, gcSum].join('|');
+        })();"
+
+        let vm = Vm.new()
+        vm.expose_gc()
+        vm.allow_natives = true
+        vm.heap.gc_verify = true
+        let res = try vm.eval_script_jit(src)
+        let got: str = match res {
+            .Ok(v) => {
+                let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+                vm.heap.strings.to_utf8(sid)
+            }
+            .Err(e) => "THROW:${vm.format_error(e.value)}"
+        }
+        assert got == "true|true|true|true|true|1880"
+        assert vm.heap.verify_invariants() is .Ok(())
+        vm.destroy()
     }
 }
