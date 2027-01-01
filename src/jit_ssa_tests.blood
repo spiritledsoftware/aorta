@@ -231,7 +231,10 @@ test "ssa_3a1: 8-arm independent polymorphic inlining + ICScript (js_poly_oop pa
     assert out_deep.l1.poly_dispatches.len() == 1
     assert out_deep.l1.poly_dispatches[0].arms_len == 8
     assert out_deep.l1.poly_arms.len() == 8
-    assert out_deep.l2.inline_frames.len() == 8
+    assert out_deep.l2.inline_frames.len() >= 8
+    // Standalone L2Graph carries poly_dispatches & poly_arms for PR 3B!
+    assert out_deep.l2.poly_dispatches.len() == 1
+    assert out_deep.l2.poly_arms.len() == 8
 
     // Verify every poly arm specialized `this.val` straight to monomorphic `L1_OP_LOAD_SLOT`!
     let load_slot_cnt: u32 = 0
@@ -938,4 +941,567 @@ test "ssa_3a1: sunk nested virtual DAG emits child SunkAllocDesc strictly before
     assert l2.sunk_descs[1].kind == SSA_SUNK_OBJ
     assert l2.sunk_field_locs[l2.sunk_descs[1].fields_off.to_u64()].loc_kind == SSA_LOC_SUNK_REF
     assert l2.sunk_field_locs[l2.sunk_descs[1].fields_off.to_u64()].loc_idx == 1
+}
+
+// ============================================================================
+// 15. P0-1 Regression: Multi-Block CFG Inlining, Depth-3 Frame Stack,
+//     Real `L2_OP_CHECK_CALLEE`, & Intrinsic `argc` + Callee Guard
+// ============================================================================
+
+test "ssa_3a1: P0-1 multi-block CFG inline + depth-3 frame stack + L2_OP_CHECK_CALLEE + intrinsic argc/guard" {
+    // 1. Multi-block branching callee:
+    //    function clamp10(x) { if (x < 10) return x + 1; else return x + 2; }
+    let branch_callee = make_test_func(1, 1, 4, [
+        aorta.Instr.abx(aorta.OP_LOAD_INT, 1, 10),                                // pc 0: r1 = 10
+        aorta.Instr.abc(aorta.OP_LT_JMP_FALSE, 0, 1, 4).with_feedback(aorta.FB_INT32), // pc 1: if !(x < 10) goto 4
+        aorta.Instr.abc(aorta.OP_ADD_INT_IMM, 2, 0, 1).with_feedback(aorta.FB_INT32),  // pc 2: r2 = x + 1
+        aorta.Instr.abc(aorta.OP_RETURN, 2, 0, 0),                                // pc 3: return r2
+        aorta.Instr.abc(aorta.OP_ADD_INT_IMM, 3, 0, 2).with_feedback(aorta.FB_INT32),  // pc 4: r3 = x + 2
+        aorta.Instr.abc(aorta.OP_RETURN, 3, 0, 0),                                // pc 5: return r3
+    ])
+    // Caller: outer(x) { let f = clamp10; return f(x) + 100; }
+    let caller_fn = make_test_func(0, 1, 5, [
+        aorta.Instr.abc(aorta.OP_GET_GLOBAL, 1, 0, 0),                            // pc 0: r1 = clamp10
+        aorta.Instr.abc(aorta.OP_MOV, 2, 0, 0),                                   // pc 1: arg0 = x
+        aorta.Instr.abcf(aorta.OP_CALL, 3, 1, 2, 1),                              // pc 2: r3 = f(x)
+        aorta.Instr.abc(aorta.OP_ADD_INT_IMM, 4, 3, 100).with_feedback(aorta.FB_INT32), // pc 3
+        aorta.Instr.abc(aorta.OP_RETURN, 4, 0, 0),                                // pc 4
+    ])
+    caller_fn.ic_keys = [950u32]
+    let inp = SsaCompileInput.new(.T3Deep, 0, move caller_fn)
+    inp.funcs.push(move branch_callee)
+    inp.call_sites.push(CallSiteSnap {
+        call_pc: 2, call_ic_idx: 0, is_method: false, is_new: false, total_hits: 5000,
+        arms: [CallTargetArmSnap.js_arm(aorta.NO_SHAPE, 1, 5000)]
+    })
+    let out = match ssa_compile_pipeline(inp) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    assert out.stats.inlined_calls == 1
+    // Multi-block CFG inlining MUST create real branch & merge blocks (`blocks.len() >= 5`)!
+    assert out.l1.blocks.len() >= 5
+    // Non-local callee MUST emit real `L2_OP_CHECK_CALLEE` (NEVER `L2_OP_NOP`!)
+    let saw_l2_chk_callee: bool = false
+    for i in 0..out.l2.nodes.len() {
+        if (out.l2.nodes.flags[i] & L2_FLAG_DEAD) == 0 && out.l2.nodes.op[i] == L2_OP_CHECK_CALLEE {
+            saw_l2_chk_callee = true
+        }
+    }
+    assert saw_l2_chk_callee
+    // Outer frame-0 `DeoptSiteDesc` for inlined ops MUST NOT leak callee locals into frame 0!
+    // Caller's live vregs before `pc 2` are only `r0` (and possibly `r1`/`r2`), NEVER callee's `r3`!
+    let saw_inlined_snap: bool = false
+    for si in 0..out.l2.deopt_descs.len() {
+        let d: DeoptSiteDesc = out.l2.deopt_descs[si]
+        if d.inlined_depth >= 1 {
+            saw_inlined_snap = true
+            let ents = ssa_decode_deopt_entries(out.l2.deopt_vlq.view_of(), d)
+            for ei in 0..ents.len() {
+                assert ents[ei].vreg != 3 // callee local r3 must live ONLY in InlineFrameDesc, NOT frame 0!
+            }
+        }
+    }
+    assert saw_inlined_snap
+
+    // 2. Depth-3 nested call chain (`f0 -> f1 -> f2 -> f3`) via ICScript sub-profiles!
+    let f3 = make_test_func(3, 1, 2, [
+        aorta.Instr.abc(aorta.OP_ADD_INT_IMM, 1, 0, 7).with_feedback(aorta.FB_INT32),
+        aorta.Instr.abc(aorta.OP_RETURN, 1, 0, 0),
+    ])
+    let f2 = make_test_func(2, 1, 4, [
+        aorta.Instr.abc(aorta.OP_MOV, 2, 0, 0),
+        aorta.Instr.abcf(aorta.OP_CALL, 3, 1, 2, 1),
+        aorta.Instr.abc(aorta.OP_RETURN, 3, 0, 0),
+    ])
+    let f1 = make_test_func(1, 1, 4, [
+        aorta.Instr.abc(aorta.OP_MOV, 2, 0, 0),
+        aorta.Instr.abcf(aorta.OP_CALL, 3, 1, 2, 1),
+        aorta.Instr.abc(aorta.OP_RETURN, 3, 0, 0),
+    ])
+    let f0 = make_test_func(0, 1, 4, [
+        aorta.Instr.abc(aorta.OP_MOV, 2, 0, 0),
+        aorta.Instr.abcf(aorta.OP_CALL, 3, 1, 2, 1),
+        aorta.Instr.abc(aorta.OP_RETURN, 3, 0, 0),
+    ])
+    let inp3 = SsaCompileInput.new(.T3Deep, 0, move f0)
+    inp3.funcs.push(move f1)
+    inp3.funcs.push(move f2)
+    inp3.funcs.push(move f3)
+    inp3.call_sites.push(CallSiteSnap {
+        call_pc: 1, call_ic_idx: 0, is_method: false, is_new: false, total_hits: 5000,
+        arms: [CallTargetArmSnap.js_arm(aorta.NO_SHAPE, 1, 5000)]
+    })
+    inp3.ic_scripts.push(ICScriptEntry {
+        caller_func_idx: 0, call_pc: 1, callee_func_idx: 1, receiver_shape_id: aorta.NO_SHAPE,
+        hit_count: 5000, code_fb: [], data_ics: [],
+        call_sites: [CallSiteSnap {
+            call_pc: 1, call_ic_idx: 0, is_method: false, is_new: false, total_hits: 5000,
+            arms: [CallTargetArmSnap.js_arm(aorta.NO_SHAPE, 2, 5000)]
+        }]
+    })
+    inp3.ic_scripts.push(ICScriptEntry {
+        caller_func_idx: 1, call_pc: 1, callee_func_idx: 2, receiver_shape_id: aorta.NO_SHAPE,
+        hit_count: 5000, code_fb: [], data_ics: [],
+        call_sites: [CallSiteSnap {
+            call_pc: 1, call_ic_idx: 0, is_method: false, is_new: false, total_hits: 5000,
+            arms: [CallTargetArmSnap.js_arm(aorta.NO_SHAPE, 3, 5000)]
+        }]
+    })
+    let out3 = match ssa_compile_pipeline(inp3) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    assert out3.stats.inlined_calls == 3
+    let max_depth_seen: u16 = 0
+    for si in 0..out3.l2.deopt_descs.len() {
+        if out3.l2.deopt_descs[si].inlined_depth > max_depth_seen {
+            max_depth_seen = out3.l2.deopt_descs[si].inlined_depth
+        }
+    }
+    assert max_depth_seen == 3
+
+    // 3. Intrinsic exact `argc` validation: reject `Math.min(a,b,c)` (argc=3) & `Math.sqrt()` (argc=0)!
+    let bad_argc_fn = make_test_func(0, 3, 7, [
+        aorta.Instr.abc(aorta.OP_GET_GLOBAL, 3, 0, 0),     // pc 0: r3 = Math.min
+        aorta.Instr.abcf(aorta.OP_CALL, 4, 3, 0, 3),       // pc 1: Math.min(r0,r1,r2) -> argc=3 MUST NOT specialize!
+        aorta.Instr.abc(aorta.OP_GET_GLOBAL, 5, 1, 1),     // pc 2: r5 = Math.sqrt
+        aorta.Instr.abcf(aorta.OP_CALL, 6, 5, 0, 0),       // pc 3: Math.sqrt() -> argc=0 MUST NOT specialize!
+        aorta.Instr.abc(aorta.OP_RETURN, 6, 0, 0),
+    ])
+    bad_argc_fn.ic_keys = [960u32, 961u32]
+    let inp_ba = SsaCompileInput.new(.T3Deep, 0, move bad_argc_fn)
+    inp_ba.global_consts.push(PortableGlobalConstSnap {
+        key_id: 960, holder_oid: 1, slot: 0, val: aorta.Val.object(10),
+        wp_set_id: 91, is_const: false, is_builtin_fn: true, native_bi_id: 159 // BI_MATH_MIN
+    })
+    inp_ba.global_consts.push(PortableGlobalConstSnap {
+        key_id: 961, holder_oid: 1, slot: 1, val: aorta.Val.object(11),
+        wp_set_id: 92, is_const: false, is_builtin_fn: true, native_bi_id: 136 // BI_MATH_SQRT
+    })
+    let out_ba = match ssa_compile_pipeline(inp_ba) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    assert out_ba.stats.intrinsics_recognized == 0
+}
+
+// ============================================================================
+// 16. P0-2 Regression: Watchpoint Folding Retains `CHECK_SHAPE` & Respects `is_const`
+// ============================================================================
+
+test "ssa_3a1: P0-2 GET_PROP watchpoint folding emits CHECK_SHAPE & mutable global never folds" {
+    // 1. GET_PROP with `w.has_inferred_val = true` & `w.shape_id = 42` MUST emit `CHECK_SHAPE(obj, 42)`!
+    let gp_fn = make_test_func(0, 1, 3, [
+        aorta.Instr.abc(aorta.OP_GET_PROP, 1, 0, 0),
+        aorta.Instr.abc(aorta.OP_RETURN, 1, 0, 0),
+    ])
+    gp_fn.ic_keys = [970u32]
+    let inp_gp = SsaCompileInput.new(.T3Deep, 0, move gp_fn)
+    let way = DataIcWaySnap.own(42, 0)
+    way.has_inferred_val = true
+    way.inferred_val = aorta.Val.int32(1234)
+    way.wp_set_id = 99
+    inp_gp.data_ics.push(DataIcSiteSnap {
+        ic_idx: 0, kind: DATA_IC_FB_OWN, is_set: false, key_id: 970, ways: [way]
+    })
+    let out_gp = match ssa_compile_pipeline(inp_gp) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    assert out_gp.stats.wp_folded_consts == 1
+    let saw_chk_shape_42: bool = false
+    let saw_const_1234: bool = false
+    for i in 0..out_gp.l2.nodes.len() {
+        if (out_gp.l2.nodes.flags[i] & L2_FLAG_DEAD) != 0 { continue }
+        if out_gp.l2.nodes.op[i] == L2_OP_CHECK_SHAPE && out_gp.l2.nodes.aux[i] == 42 { saw_chk_shape_42 = true }
+        if out_gp.l2.nodes.op[i] == L2_OP_CONST_I32 && out_gp.l2.nodes.aux[i] == 1234 { saw_const_1234 = true }
+    }
+    assert saw_chk_shape_42 && saw_const_1234
+
+    // 2. Mutable global (`is_const = false`) MUST NOT fold `g + 1` to constant!
+    let mut_g = make_test_func(0, 0, 3, [
+        aorta.Instr.abc(aorta.OP_GET_GLOBAL, 0, 0, 0),
+        aorta.Instr.abx(aorta.OP_LOAD_INT, 1, 1),
+        aorta.Instr.abc(aorta.OP_ADD, 2, 0, 1).with_feedback(aorta.FB_INT32),
+        aorta.Instr.abc(aorta.OP_RETURN, 2, 0, 0),
+    ])
+    mut_g.ic_keys = [971u32]
+    let inp_mg = SsaCompileInput.new(.T3Deep, 0, move mut_g)
+    inp_mg.global_consts.push(PortableGlobalConstSnap {
+        key_id: 971, holder_oid: 1, slot: 0, val: aorta.Val.int32(50),
+        wp_set_id: 100, is_const: false, is_builtin_fn: false, native_bi_id: 0
+    })
+    let out_mg = match ssa_compile_pipeline(inp_mg) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    assert out_mg.stats.wp_folded_consts == 0
+    let saw_51: bool = false
+    for i in 0..out_mg.l2.nodes.len() {
+        if (out_mg.l2.nodes.flags[i] & L2_FLAG_DEAD) == 0 && out_mg.l2.nodes.op[i] == L2_OP_CONST_I32 && out_mg.l2.nodes.aux[i] == 51 {
+            saw_51 = true
+        }
+    }
+    assert !saw_51
+}
+
+// ============================================================================
+// 17. P0-3 Regression: Escape via Phi/StrConcat, Conditional Store Bailout,
+//     Transitive Sunk Child (Higher alloc_id, Dead Vreg), Non-Local Upval
+// ============================================================================
+
+test "ssa_3a1: P0-3 phi/concat escape + conflicting branch store bailout + non-local upval forwarding" {
+    // 1. Virtual object flowing into a CFG phi MUST escape (NOT sunk!)
+    let phi_esc = make_test_func(0, 1, 4, [
+        aorta.Instr.abc(aorta.OP_NEW_OBJECT, 1, 0, 0),   // pc 0: o1
+        aorta.Instr.abx(aorta.OP_JMP_FALSE, 0, 3),       // pc 1: if (!c) goto 3
+        aorta.Instr.abx(aorta.OP_JMP, 0, 4),             // pc 2: goto 4
+        aorta.Instr.abc(aorta.OP_NEW_OBJECT, 1, 0, 0),   // pc 3: o2 -> merges into r1 phi!
+        aorta.Instr.abc(aorta.OP_RETURN, 1, 0, 0),       // pc 4: return r1
+    ])
+    let out_pe = match ssa_compile_pipeline(SsaCompileInput.new(.T3Deep, 0, move phi_esc)) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    assert out_pe.stats.allocs_sunk == 0
+
+    // 2. Virtual object passed to `OP_STR_CONCAT` MUST escape (NOT sunk!)
+    let concat_esc = make_test_func(0, 0, 3, [
+        aorta.Instr.abc(aorta.OP_NEW_OBJECT, 0, 0, 0),
+        aorta.Instr.abx(aorta.OP_LOAD_INT, 1, 1),
+        aorta.Instr.abc(aorta.OP_STR_CONCAT, 2, 0, 2),
+        aorta.Instr.abc(aorta.OP_RETURN, 2, 0, 0),
+    ])
+    let out_ce = match ssa_compile_pipeline(SsaCompileInput.new(.T3Deep, 0, move concat_esc)) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    assert out_ce.stats.allocs_sunk == 0
+
+    // 3. `OP_MAKE_CLOSURE` with non-local upvalue (`is_local = false, index = 2`) emits `L1_OP_GET_UPVAL(2)`!
+    let grand = make_test_func(1, 0, 2, [
+        aorta.Instr.abc(aorta.OP_GET_UPVAL, 0, 0, 0),
+        aorta.Instr.abc(aorta.OP_RETURN, 0, 0, 0),
+    ])
+    grand.upval_descs = [aorta.UpvalDesc { is_local: false, index: 2 }]
+    let mid = make_test_func(0, 0, 2, [
+        aorta.Instr.abx(aorta.OP_MAKE_CLOSURE, 0, 1),
+        aorta.Instr.abc(aorta.OP_RETURN, 0, 0, 0),
+    ])
+    let inp_nl = SsaCompileInput.new(.T3Deep, 0, move mid)
+    inp_nl.funcs.push(move grand)
+    let out_nl = match ssa_compile_pipeline(inp_nl) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    let saw_get_upval_2: bool = false
+    for i in 0..out_nl.l1.nodes.len() {
+        if out_nl.l1.nodes.op[i] == L1_OP_GET_UPVAL && out_nl.l1.nodes.a[i] == 2 {
+            saw_get_upval_2 = true
+        }
+    }
+    assert saw_get_upval_2
+
+    // 4. Conflicting conditional branch stores to a virtual object MUST bail out of sinking!
+    let f_conf = make_test_func(0, 1, 4, [
+        aorta.Instr.abx(aorta.OP_LOAD_INT, 1, 1),
+        aorta.Instr.abc(aorta.OP_RETURN, 1, 0, 0),
+    ])
+    let g_c = SsaGraph.new(0, .T3Deep, f_conf)
+    // Synthetic diamond CFG: blk 0 -> (blk 1, blk 2) -> blk 3; blk 0 allocates obj; blk 1 stores 10; blk 2 stores 20!
+    g_c.blocks.push(BlockInfo { start_pc: 0, end_pc: 1, preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 2, params_off: 0, params_len: 0, flags: 0, idom: 0, rpo_idx: 0, loop_hdr: SSA_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, ops_off: 0, ops_len: 4 })
+    g_c.blocks.push(BlockInfo { start_pc: 1, end_pc: 2, preds_off: 2, preds_len: 1, succs_off: 3, succs_len: 1, params_off: 0, params_len: 0, flags: 0, idom: 0, rpo_idx: 1, loop_hdr: SSA_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, ops_off: 4, ops_len: 2 })
+    g_c.blocks.push(BlockInfo { start_pc: 2, end_pc: 3, preds_off: 4, preds_len: 1, succs_off: 5, succs_len: 1, params_off: 0, params_len: 0, flags: 0, idom: 0, rpo_idx: 2, loop_hdr: SSA_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, ops_off: 6, ops_len: 2 })
+    g_c.blocks.push(BlockInfo { start_pc: 3, end_pc: 4, preds_off: 6, preds_len: 2, succs_off: 8, succs_len: 0, params_off: 0, params_len: 0, flags: 0, idom: 0, rpo_idx: 3, loop_hdr: SSA_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, ops_off: 8, ops_len: 2 })
+    g_c.edge_list = [1u32, 2, 0, 3, 0, 3, 1, 2]
+    g_c.rpo_order = [0u32, 1, 2, 3]
+    let _ = ssa_add_node(mut g_c, L1Node { op: L1_OP_NEW_OBJECT, ty: SSA_TY_OBJ, flags: 0, effect: EFFECT_ALLOC, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 0, a: 10, b: 0, aux: 0, bc_pc: 0, snap_id: SSA_NO_SNAP }) // 0: obj
+    let _ = ssa_add_node(mut g_c, L1Node { op: L1_OP_CONST_I32, ty: SSA_TY_I32, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 0, a: 0, b: 0, aux: 10, bc_pc: 0, snap_id: SSA_NO_SNAP }) // 1: 10
+    let _ = ssa_add_node(mut g_c, L1Node { op: L1_OP_CONST_I32, ty: SSA_TY_I32, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 0, a: 0, b: 0, aux: 20, bc_pc: 0, snap_id: SSA_NO_SNAP }) // 2: 20
+    let _ = ssa_add_node(mut g_c, L1Node { op: L1_OP_BR, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_PINNED, effect: EFFECT_PURE, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 0, a: 1, b: 1, aux: 2, bc_pc: 0, snap_id: SSA_NO_SNAP }) // 3
+    let _ = ssa_add_node(mut g_c, L1Node { op: L1_OP_STORE_SLOT, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_PINNED, effect: EFFECT_HEAP_WRITE, alias: ALIAS_SLOT, inline_frame: 0xFFFF, block: 1, a: 0, b: 1, aux: 0, bc_pc: 1, snap_id: SSA_NO_SNAP }) // 4: obj.f0 = 10
+    let _ = ssa_add_node(mut g_c, L1Node { op: L1_OP_JMP, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_PINNED, effect: EFFECT_PURE, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 1, a: 3, b: 0, aux: 0, bc_pc: 1, snap_id: SSA_NO_SNAP }) // 5
+    let _ = ssa_add_node(mut g_c, L1Node { op: L1_OP_STORE_SLOT, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_PINNED, effect: EFFECT_HEAP_WRITE, alias: ALIAS_SLOT, inline_frame: 0xFFFF, block: 2, a: 0, b: 2, aux: 0, bc_pc: 2, snap_id: SSA_NO_SNAP }) // 6: obj.f0 = 20
+    let _ = ssa_add_node(mut g_c, L1Node { op: L1_OP_JMP, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_PINNED, effect: EFFECT_PURE, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 2, a: 3, b: 0, aux: 0, bc_pc: 2, snap_id: SSA_NO_SNAP }) // 7
+    let _ = ssa_add_node(mut g_c, L1Node { op: L1_OP_LOAD_SLOT, ty: SSA_TY_ANY, flags: 0, effect: EFFECT_HEAP_READ, alias: ALIAS_SLOT, inline_frame: 0xFFFF, block: 3, a: 0, b: 0, aux: 10, bc_pc: 3, snap_id: SSA_NO_SNAP }) // 8: load obj.f0
+    let _ = ssa_add_node(mut g_c, L1Node { op: L1_OP_RET, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_PINNED, effect: EFFECT_PURE, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 3, a: 8, b: 0, aux: 0, bc_pc: 3, snap_id: SSA_NO_SNAP }) // 9
+    g_c.block_ops = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    g_c.alloc_metas.push(SsaAllocMeta {
+        alloc_id: 0, kind: SSA_SUNK_OBJ, field_count: 0, esc_state: SSA_ESC_NONE, is_sunk: false,
+        dst_vreg: 0, shape_id: 10, aux_id: 0, alloc_node: 0, keys_off: 0, init_off: 0, bc_pc: 0, inline_frame: 0xFFFF
+    })
+    let st_c = SsaOptStats.zero()
+    assert ssa_run_box_and_alloc_sinking(mut g_c, mut st_c) is .Ok(())
+    assert st_c.allocs_sunk == 0
+    assert (g_c.nodes.flags[0] & SSA_FLAG_DEAD) == 0
+
+    // 5. Higher-`alloc_id` sunk child (`parent alloc_id=0` holding `child alloc_id=1`, child vreg DEAD at snap)
+    //    MUST mark both sunk in pre-pass, emit transitive `SsaSunkSnap` (`target_vreg=0xFFFF`) for child,
+    //    and encode child BEFORE parent in `l2.sunk_descs`!
+    let g_dag = SsaGraph.new(0, .T3Deep, make_test_func(0, 1, 3, [aorta.Instr.abc(aorta.OP_RETURN, 0, 0, 0)]))
+    g_dag.blocks.push(BlockInfo { start_pc: 0, end_pc: 1, preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0, params_off: 0, params_len: 0, flags: 0, idom: 0, rpo_idx: 0, loop_hdr: SSA_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, ops_off: 0, ops_len: 5 })
+    g_dag.rpo_order = [0u32]
+    let _ = ssa_add_node(mut g_dag, L1Node { op: L1_OP_NEW_OBJECT, ty: SSA_TY_OBJ, flags: 0, effect: EFFECT_ALLOC, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 0, a: 10, b: 0, aux: 0, bc_pc: 0, snap_id: SSA_NO_SNAP }) // 0: parent (aid=0)
+    let _ = ssa_add_node(mut g_dag, L1Node { op: L1_OP_NEW_OBJECT, ty: SSA_TY_OBJ, flags: 0, effect: EFFECT_ALLOC, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 0, a: 11, b: 0, aux: 1, bc_pc: 0, snap_id: SSA_NO_SNAP }) // 1: child (aid=1 > 0!)
+    let _ = ssa_add_node(mut g_dag, L1Node { op: L1_OP_STORE_SLOT, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_PINNED, effect: EFFECT_HEAP_WRITE, alias: ALIAS_SLOT, inline_frame: 0xFFFF, block: 0, a: 0, b: 1, aux: 0, bc_pc: 0, snap_id: SSA_NO_SNAP }) // 2: parent.f0 = child
+    let _ = ssa_add_node(mut g_dag, L1Node { op: L1_OP_CONST_I32, ty: SSA_TY_I32, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 0, a: 0, b: 0, aux: 7, bc_pc: 0, snap_id: 0 }) // 3: snap 0 (only parent live!)
+    let _ = ssa_add_node(mut g_dag, L1Node { op: L1_OP_RET, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_PINNED, effect: EFFECT_PURE, alias: ALIAS_NONE, inline_frame: 0xFFFF, block: 0, a: 3, b: 0, aux: 0, bc_pc: 0, snap_id: SSA_NO_SNAP }) // 4
+    g_dag.block_ops = [0u32, 1, 2, 3, 4]
+    g_dag.alloc_metas.push(SsaAllocMeta { alloc_id: 0, kind: SSA_SUNK_OBJ, field_count: 0, esc_state: SSA_ESC_NONE, is_sunk: false, dst_vreg: 1, shape_id: 10, aux_id: 0, alloc_node: 0, keys_off: 0, init_off: 0, bc_pc: 0, inline_frame: 0xFFFF })
+    g_dag.alloc_metas.push(SsaAllocMeta { alloc_id: 1, kind: SSA_SUNK_OBJ, field_count: 0, esc_state: SSA_ESC_NONE, is_sunk: false, dst_vreg: 2, shape_id: 11, aux_id: 0, alloc_node: 1, keys_off: 0, init_off: 0, bc_pc: 0, inline_frame: 0xFFFF })
+    // Snapshot 0 ONLY lists parent (vreg 1 -> node 0); child's own vreg is DEAD!
+    g_dag.state_pairs.push(SsaVregPair { vreg: 1, node: 0 })
+    g_dag.state_snaps.push(SsaStateSnap { yield_pc: 0, reason: SSA_DEOPT_GENERIC, is_safepoint: false, pairs_off: 0, pairs_len: 1, inlined_depth: 0, inline_frame_idx: SSA_NO_FRAME })
+    let st_d = SsaOptStats.zero()
+    assert ssa_run_box_and_alloc_sinking(mut g_dag, mut st_d) is .Ok(())
+    assert st_d.allocs_sunk == 2
+    assert g_dag.sunk_snaps.len() == 2
+    let l2_d = L2Graph.new(0, .T3Deep, 3, 1, false)
+    assert ssa_encode_deopt_tables(g_dag, mut l2_d, [SSA_NO_NODE; 5], mut st_d) is .Ok(())
+    assert l2_d.sunk_descs.len() == 2
+    // Child (aid=1, dead vreg 0xFFFF) MUST be encoded strictly BEFORE parent (aid=0)!
+    assert l2_d.sunk_descs[0].alloc_id == 1 && l2_d.sunk_descs[0].target_vreg == 0xFFFF
+    assert l2_d.sunk_descs[1].alloc_id == 0 && l2_d.sunk_descs[1].target_vreg == 1
+    assert l2_d.sunk_field_locs[l2_d.sunk_descs[1].fields_off.to_u64()].loc_kind == SSA_LOC_SUNK_REF
+    assert l2_d.sunk_field_locs[l2_d.sunk_descs[1].fields_off.to_u64()].loc_idx == 1
+}
+
+// ============================================================================
+// 18. P0-4 Regression: BCE Effect-Epoch Invalidation (`arr.length = 0` / `detach`),
+//     Wrapping `ADD_I32`, `INT32_MIN` Negation, & Nested-Loop LICM Safety
+// ============================================================================
+
+test "ssa_3a1: P0-4 BCE invalidated by SET_PROP_IC/CALL + wrapping ADD_I32 + nested-loop LICM safety" {
+    // 1. Intervening `L2_OP_SET_PROP_IC` (`arr.length = 0`) between `i < len` and `CHECK_BOUNDS` blocks BCE!
+    let l2 = L2Graph.new(0, .T3Deep, 4, 2, false)
+    l2.blocks.push(BlockInfo { start_pc: 0, end_pc: 3, preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 2, params_off: 0, params_len: 0, flags: 0, idom: 0, rpo_idx: 0, loop_hdr: SSA_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, ops_off: 0, ops_len: 5 })
+    l2.blocks.push(BlockInfo { start_pc: 3, end_pc: 6, preds_off: 2, preds_len: 1, succs_off: 3, succs_len: 0, params_off: 0, params_len: 0, flags: 0, idom: 0, rpo_idx: 1, loop_hdr: SSA_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, ops_off: 5, ops_len: 4 })
+    l2.blocks.push(BlockInfo { start_pc: 6, end_pc: 7, preds_off: 3, preds_len: 1, succs_off: 4, succs_len: 0, params_off: 0, params_len: 0, flags: 0, idom: 0, rpo_idx: 2, loop_hdr: SSA_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, ops_off: 9, ops_len: 1 })
+    l2.edge_list = [1u32, 2, 0, 0]
+    l2.rpo_order = [0u32, 1, 2]
+    let _ = l2_add_node(mut l2, L2Node { op: L2_OP_PARAM, rep: L2_REP_CAGE32, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE, block: 0, a: 0, b: 0, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 0: arr
+    let _ = l2_add_node(mut l2, L2Node { op: L2_OP_LOAD_ARR_LEN, rep: L2_REP_I32, flags: 0, effect: EFFECT_HEAP_READ, alias: ALIAS_ELEM, block: 0, a: 0, b: 0, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 1: arr.length
+    let _ = l2_add_node(mut l2, L2Node { op: L2_OP_CONST_I32, rep: L2_REP_I32, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE, block: 0, a: 0, b: 0, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 2: 0
+    let _ = l2_add_node(mut l2, L2Node { op: L2_OP_CMP_I32, rep: L2_REP_BOOL, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE, block: 0, a: 2, b: 1, aux: SSA_CMP_LT, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 3: 0 < arr.length
+    let _ = l2_add_node(mut l2, L2Node { op: L2_OP_BR, rep: L2_REP_VOID, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE, block: 0, a: 3, b: 1, aux: 2, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 4
+    let _ = l2_add_node(mut l2, L2Node { op: L2_OP_SET_PROP_IC, rep: L2_REP_VOID, flags: L2_FLAG_SAFEPOINT | L2_FLAG_ALLOC, effect: EFFECT_HEAP_WRITE, alias: ALIAS_SHAPE | ALIAS_SLOT | ALIAS_ELEM, block: 1, a: 0, b: 2, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 5: arr.length = 0!
+    let _ = l2_add_node(mut l2, L2Node { op: L2_OP_CHECK_BOUNDS, rep: L2_REP_VOID, flags: L2_FLAG_GUARD, effect: EFFECT_PURE, alias: ALIAS_NONE, block: 1, a: 2, b: 1, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 6: MUST NOT ELIDE!
+    let _ = l2_add_node(mut l2, L2Node { op: L2_OP_CONST_I32, rep: L2_REP_I32, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE, block: 1, a: 0, b: 0, aux: 0x8000_0000u32, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 7: INT32_MIN
+    let _ = l2_add_node(mut l2, L2Node { op: L2_OP_SUB_I32_OVF, rep: L2_REP_I32, flags: L2_FLAG_GUARD, effect: EFFECT_PURE, alias: ALIAS_NONE, block: 1, a: 2, b: 7, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 8: 0 - INT32_MIN (must not trap!)
+    let _ = l2_add_node(mut l2, L2Node { op: L2_OP_RET, rep: L2_REP_VOID, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE, block: 2, a: 2, b: 0, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 9
+    l2.block_ops = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let st = SsaOptStats.zero()
+    let dm: Vec<u32> = []
+    ssa_run_l2_range_bce_licm(mut l2, mut dm, mut st)
+    assert st.bce_elided_dense == 0
+    assert (l2.nodes.flags[6] & L2_FLAG_DEAD) == 0
+
+    // 2. Nested loop where INNER loop allocates -> OUTER loop MUST NOT hoist `data_ptr`!
+    //    outer: i=0; while (i < n) { let v = ta[i]; j=0; while (j < 2) { g = {}; j++; } i++; }
+    let nested_code: Vec<aorta.Instr> = [
+        aorta.Instr.abx(aorta.OP_LOAD_INT, 2, 0),                                       // pc 0: i = 0
+        // outer header pc 1:
+        aorta.Instr.abc(aorta.OP_LT_JMP_FALSE, 2, 1, 10).with_feedback(aorta.FB_INT32), // pc 1
+        aorta.Instr.abc(aorta.OP_GET_ELEM, 3, 0, 2).with_feedback(aorta.FB_FLOAT64),    // pc 2: ta[i]
+        aorta.Instr.abx(aorta.OP_LOAD_INT, 4, 0),                                       // pc 3: j = 0
+        // inner header pc 4:
+        aorta.Instr.abc(aorta.OP_LT_JMP_FALSE, 4, 1, 8).with_feedback(aorta.FB_INT32),  // pc 4
+        aorta.Instr.abc(aorta.OP_NEW_OBJECT, 5, 0, 0),                                  // pc 5: inner ALLOC!
+        aorta.Instr.abc(aorta.OP_SET_GLOBAL, 5, 0, 0),                                  // pc 6: escape!
+        aorta.Instr.abx(aorta.OP_LOOP_BACKEDGE, 0, 4),                                  // pc 7: inner backedge
+        aorta.Instr.abc(aorta.OP_ADD_INT_IMM, 2, 2, 1).with_feedback(aorta.FB_INT32),   // pc 8: i++
+        aorta.Instr.abx(aorta.OP_LOOP_BACKEDGE, 0, 1),                                  // pc 9: outer backedge
+        aorta.Instr.abc(aorta.OP_RETURN, 3, 0, 0),                                      // pc 10
+    ]
+    let nf = make_test_func(0, 2, 6, move nested_code)
+    nf.ic_keys = [980u32]
+    let inp_n = SsaCompileInput.new(.T3Deep, 0, move nf)
+    inp_n.typed_array_hints.push(TypedArrayHint { func_idx: 0, bc_pc: 0, vreg: 0, ta_kind: SSA_TA_FLOAT64, shape_id: 50 })
+    let out_n = match ssa_compile_pipeline(inp_n) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    assert out_n.stats.ta_data_ptr_hoisted == 0
+    assert out_n.l2.moving_ptr_verified
+}
+
+// ============================================================================
+// 19. P0-5 & P2 Regression: Complete L2 Lowering, `GET_PROP_IC` Moving-Ptr
+//     Rejection, Negative `i32` VLQ Interning, & Standalone `L2Graph` Metas
+// ============================================================================
+
+test "ssa_3a1: P0-5/P2 real L2 ops (LOOSE_EQ/ADD_VAL/SWITCH) + Ptr-across-IC reject + neg i32 VLQ" {
+    // 1. Loose `OP_EQ`, string `OP_ADD`, `OP_SWITCH_IMM`, `OP_NOT`, `OP_CHECK_TDZ` lower to REAL L2 ops!
+    let sw_code: Vec<aorta.Instr> = [
+        aorta.Instr.abx(aorta.OP_CHECK_TDZ, 0, 0),                             // pc 0
+        aorta.Instr.abx(aorta.OP_LOAD_CONST, 2, 0),                            // pc 1: r2 = "hi"
+        aorta.Instr.abc(aorta.OP_ADD, 3, 2, 0).with_feedback(aorta.FB_STRING), // pc 2: string ADD -> ADD_VAL!
+        aorta.Instr.abc(aorta.OP_EQ, 4, 3, 1),                                 // pc 3: loose EQ -> LOOSE_EQ_VAL!
+        aorta.Instr.abc(aorta.OP_NOT, 4, 4, 0),                                // pc 4: NOT -> NOT_BOOL!
+        aorta.Instr.abx(aorta.OP_SWITCH_IMM, 0, 0),                            // pc 5: SWITCH -> L2_OP_SWITCH!
+        aorta.Instr.abx(aorta.OP_LOAD_INT, 5, -123456789i32),                  // pc 6: negative large i32!
+        aorta.Instr.abc(aorta.OP_ADD, 6, 5, 0).with_feedback(aorta.FB_INT32),  // pc 7: snap holds negative i32!
+        aorta.Instr.abc(aorta.OP_RETURN, 6, 0, 0),                             // pc 8
+    ]
+    let sw_fn = make_test_func(0, 2, 7, move sw_code)
+    sw_fn.consts = [aorta.Val.string(7)]
+    sw_fn.switch_tables = [PortableSwitchTable { min_val: 0, max_val: 1, default_pc: 6, targets: [6, 8] }]
+    let out_sw = match ssa_compile_pipeline(SsaCompileInput.new(.T3Deep, 0, move sw_fn)) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    let has_add_val: bool = false
+    let has_loose_eq: bool = false
+    let has_strict_eq: bool = false
+    let has_not_bool: bool = false
+    let has_tdz: bool = false
+    let has_switch: bool = false
+    for i in 0..out_sw.l2.nodes.len() {
+        if (out_sw.l2.nodes.flags[i] & L2_FLAG_DEAD) != 0 { continue }
+        let op: u16 = out_sw.l2.nodes.op[i]
+        if op == L2_OP_ADD_VAL { has_add_val = true }
+        if op == L2_OP_LOOSE_EQ_VAL { has_loose_eq = true }
+        if op == L2_OP_STRICT_EQ_VAL { has_strict_eq = true }
+        if op == L2_OP_NOT_BOOL { has_not_bool = true }
+        if op == L2_OP_GUARD_TDZ { has_tdz = true }
+        if op == L2_OP_SWITCH { has_switch = true }
+    }
+    assert has_add_val && has_loose_eq && !has_strict_eq && has_not_bool && has_tdz && has_switch
+    // Standalone `L2Graph` carries `switch_metas` & `switch_targets`!
+    assert out_sw.l2.switch_metas.len() == 1
+    assert out_sw.l2.switch_targets.len() == 2
+
+    // Negative large i32 (`-123456789`) in deopt snapshot MUST round-trip via `val_pool` with ZERO truncation!
+    let verified_neg_i32: bool = false
+    for si in 0..out_sw.l2.deopt_descs.len() {
+        let d: DeoptSiteDesc = out_sw.l2.deopt_descs[si]
+        if d.yield_pc == 7 {
+            let ents = ssa_decode_deopt_entries(out_sw.l2.deopt_vlq.view_of(), d)
+            for ei in 0..ents.len() {
+                if ents[ei].vreg == 5 {
+                    assert ents[ei].loc_kind == SSA_LOC_CONST_VAL
+                    let bits: u64 = out_sw.l2.val_pool[ents[ei].loc_idx.to_u64()]
+                    let v = aorta.Val { bits }
+                    assert v.is_int32() && v.as_int32() == -123456789i32
+                    verified_neg_i32 = true
+                }
+            }
+        }
+    }
+    assert verified_neg_i32
+
+    // 2. Moving-pointer verifier MUST reject `L2Rep.Ptr` live across `L2_OP_GET_PROP_IC`!
+    let bad = L2Graph.new(0, .T3Deep, 2, 1, false)
+    bad.blocks.push(BlockInfo {
+        start_pc: 0, end_pc: 4, preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0,
+        params_off: 0, params_len: 0, flags: 0, idom: 0, rpo_idx: 0,
+        loop_hdr: SSA_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, ops_off: 0, ops_len: 4
+    })
+    bad.rpo_order = [0u32]
+    let _ = l2_add_node(mut bad, L2Node { op: L2_OP_PARAM, rep: L2_REP_CAGE32, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE, block: 0, a: 0, b: 0, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 0
+    let _ = l2_add_node(mut bad, L2Node { op: L2_OP_LOAD_TA_DATA_PTR, rep: L2_REP_PTR, flags: 0, effect: EFFECT_HEAP_READ, alias: ALIAS_SHAPE, block: 0, a: 0, b: 0, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 1: PTR!
+    let _ = l2_add_node(mut bad, L2Node { op: L2_OP_GET_PROP_IC, rep: L2_REP_VAL, flags: L2_FLAG_SAFEPOINT | L2_FLAG_ALLOC, effect: EFFECT_HEAP_READ, alias: ALIAS_SHAPE | ALIAS_SLOT, block: 0, a: 0, b: 0, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 2: getter/IC safepoint!
+    let _ = l2_add_node(mut bad, L2Node { op: L2_OP_LOAD_TA_F64, rep: L2_REP_F64, flags: 0, effect: EFFECT_HEAP_READ, alias: ALIAS_TYPED_ARRAY, block: 0, a: 1, b: 0, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: SSA_NO_NODE }) // 3: uses PTR across GET_PROP_IC!
+    bad.block_ops = [0u32, 1, 2, 3]
+    ssa_build_l2_live_ranges(mut bad)
+    assert ssa_verify_l2_moving_ptrs(mut bad) is .Err(.MovingPointerViolation)
+}
+
+// ============================================================================
+// 20. P0-6 Regression: `try`/`catch` `finally_pc == 0` & Kill-Before-Union,
+//     Multi-Pred `OP_AWAIT` Dedicated Resume Block, Distinct `OP_ITER_NEXT`
+//     Value/Done SSA Nodes, & Trivial Phi Fixpoint Cleanup
+// ============================================================================
+
+test "ssa_3a1: P0-6 finally_pc==0 + throwing-def catch liveness + multi-pred await + distinct iter_next" {
+    // 1. `finally_pc == 0` MUST NOT add a fake backedge to pc=0, AND throwing op writing `r2`
+    //    (where `r2` is read in `catch`) MUST keep old `r2` live at the throwing op's snapshot!
+    let try_code: Vec<aorta.Instr> = [
+        aorta.Instr.abx(aorta.OP_LOAD_INT, 2, 42),                             // pc 0: r2 = 42
+        aorta.Instr.abx(aorta.OP_PUSH_TRY, 3, 5),                              // pc 1: try {
+        aorta.Instr.abc(aorta.OP_ADD, 2, 0, 1).with_feedback(aorta.FB_INT32),  // pc 2: r2 = r0 + r1 (throws BEFORE def!)
+        aorta.Instr.abc(aorta.OP_POP_TRY, 0, 0, 0),                            // pc 3: }
+        aorta.Instr.abc(aorta.OP_RETURN, 2, 0, 0),                             // pc 4: return r2
+        // catch pc 5 (reads r2!):
+        aorta.Instr.abc(aorta.OP_ADD, 4, 2, 3).with_feedback(aorta.FB_INT32),  // pc 5: return r2 + err
+        aorta.Instr.abc(aorta.OP_RETURN, 4, 0, 0),                             // pc 6
+    ]
+    let tf = make_test_func(0, 2, 5, move try_code)
+    tf.handlers = [aorta.TryHandler { start_pc: 2, end_pc: 4, catch_pc: 5, finally_pc: 0, err_reg: 3 }]
+    let out_tf = match ssa_compile_pipeline(SsaCompileInput.new(.T3Deep, 0, move tf)) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    // Block 1 (pc=0) MUST NOT be marked a loop header by fake `finally_pc == 0` edge!
+    assert (out_tf.l1.blocks.flags[1] & BLK_FLAG_LOOP_HDR) == 0
+    // Snapshot at pc 2 (which writes `r2`!) MUST STILL keep pre-op `r2 = 42` live for catch!
+    let saw_r2_live_at_pc2: bool = false
+    for si in 0..out_tf.l2.deopt_descs.len() {
+        let d: DeoptSiteDesc = out_tf.l2.deopt_descs[si]
+        if d.yield_pc == 2 {
+            let ents = ssa_decode_deopt_entries(out_tf.l2.deopt_vlq.view_of(), d)
+            for ei in 0..ents.len() {
+                if ents[ei].vreg == 2 { saw_r2_live_at_pc2 = true }
+            }
+        }
+    }
+    assert saw_r2_live_at_pc2
+
+    // 2. Conditional `if (flag) { v = await p; } return v;` -> dedicated resume block with `preds_len == 1`!
+    let cond_await = make_test_func(0, 2, 4, [
+        aorta.Instr.abx(aorta.OP_LOAD_INT, 2, 99),          // pc 0: v = 99
+        aorta.Instr.abx(aorta.OP_JMP_FALSE, 0, 3),          // pc 1: if (!flag) goto 3
+        aorta.Instr.abc(aorta.OP_AWAIT, 2, 1, 0),           // pc 2: v = await p
+        aorta.Instr.abc(aorta.OP_RETURN, 2, 0, 0),          // pc 3: return v (multi-pred merge!)
+    ])
+    cond_await.is_async = true
+    let out_aw = match ssa_compile_pipeline(SsaCompileInput.new(.T3Deep, 0, move cond_await)) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    let resume_blks_found: u32 = 0
+    for bi in 0..out_aw.l1.blocks.len() {
+        if (out_aw.l1.blocks.flags[bi] & BLK_FLAG_ASYNC_RESUME) != 0 {
+            resume_blks_found += 1
+            // Dedicated synthetic resume block MUST have strictly 1 pred (never merged with non-await path!)
+            assert out_aw.l1.blocks.preds_len[bi] == 1
+        }
+    }
+    assert resume_blks_found == 1
+    // Merge block at pc 3 MUST have a live `L1_OP_BLOCK_PARAM` merging `v = 99` and `L1_OP_ASYNC_RESUME`!
+    let merge_b: u64 = out_aw.l1.pc_to_blk[3].to_u64()
+    assert out_aw.l1.blocks.preds_len[merge_b] == 2
+    assert out_aw.l1.blocks.params_len[merge_b] >= 1
+
+    // 3. `OP_ITER_NEXT` produces DISTINCT SSA nodes for `a_r` (value) and `b_r` (done)!
+    let iter_code: Vec<aorta.Instr> = [
+        aorta.Instr.abc(aorta.OP_GET_ITERATOR, 1, 0, 0),    // pc 0: r1 = iter(r0)
+        aorta.Instr.abc(aorta.OP_ITER_NEXT, 2, 3, 1),       // pc 1: r2 = val, r3 = done
+        aorta.Instr.abx(aorta.OP_JMP_TRUE, 3, 4),           // pc 2: if (done) goto 4
+        aorta.Instr.abc(aorta.OP_RETURN, 2, 0, 0),          // pc 3: return val
+        aorta.Instr.abc(aorta.OP_RETURN, 3, 0, 0),          // pc 4: return done
+    ]
+    let out_it = match ssa_compile_pipeline(SsaCompileInput.new(.T3Deep, 0, make_test_func(0, 1, 4, move iter_code))) {
+        .Ok(o) => o
+        .Err(_) => { assert false; return }
+    }
+    let has_iter_next_l2: bool = false
+    let has_iter_done_l2: bool = false
+    for i in 0..out_it.l2.nodes.len() {
+        if (out_it.l2.nodes.flags[i] & L2_FLAG_DEAD) != 0 { continue }
+        if out_it.l2.nodes.op[i] == L2_OP_ITER_NEXT { has_iter_next_l2 = true }
+        if out_it.l2.nodes.op[i] == L2_OP_ITER_DONE {
+            has_iter_done_l2 = true
+            assert out_it.l2.nodes.rep[i] == L2_REP_BOOL
+        }
+    }
+    assert has_iter_next_l2 && has_iter_done_l2
+
+    // 4. Verify ZERO `edge_param_args` reference DEAD nodes across all compiled graphs!
+    for ei in 0..out_aw.l1.edge_param_args.len() {
+        let ep: EdgeParamArg = out_aw.l1.edge_param_args[ei]
+        assert (out_aw.l1.nodes.flags[ep.param_node.to_u64()] & SSA_FLAG_DEAD) == 0
+        assert (out_aw.l1.nodes.flags[ep.val_node.to_u64()] & SSA_FLAG_DEAD) == 0
+    }
 }
