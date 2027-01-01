@@ -323,6 +323,10 @@ uint64_t aorta_jit_raw_slice_ptr(const void *ptr, size_t len) {
 typedef uint64_t (*bjs_baseline_fn_t)(void *ctx);
 typedef uint32_t (*bjs_slow_op_cb_t)(uint64_t ctx_ptr, uint32_t yield_pc, uint32_t op_tag, void *cb_ctx);
 
+#define AORTA_CTX_OFF_VM_PTR      64U
+#define AORTA_CTX_OFF_FN_SLOW_OP  72U
+#define AORTA_CTX_OFF_SLOW_OP_CB  80U
+
 static uint32_t aorta_jit_slow_op_c_tramp(uint64_t ctx_ptr, uint32_t yield_pc, uint32_t op_tag) {
     if (ctx_ptr == 0) {
         return 2U; // SLOW_OP_RET_UNWIND
@@ -330,8 +334,8 @@ static uint32_t aorta_jit_slow_op_c_tramp(uint64_t ctx_ptr, uint32_t yield_pc, u
     const uint8_t *b = (const uint8_t *)(uintptr_t)ctx_ptr;
     uint64_t cb_ctx_raw = 0;
     uint64_t cb_raw = 0;
-    memcpy(&cb_ctx_raw, b + 592, sizeof(cb_ctx_raw));
-    memcpy(&cb_raw, b + 696, sizeof(cb_raw));
+    memcpy(&cb_ctx_raw, b + AORTA_CTX_OFF_VM_PTR, sizeof(cb_ctx_raw));
+    memcpy(&cb_raw, b + AORTA_CTX_OFF_SLOW_OP_CB, sizeof(cb_raw));
     if (cb_raw == 0) {
         return 2U;
     }
@@ -354,22 +358,22 @@ AORTA_NOINLINE uint64_t aorta_jit_call_baseline_cb(
     uint64_t saved_vm_ptr = 0;
     uint64_t saved_fn_slow_op = 0;
     uint64_t saved_cb = 0;
-    memcpy(&saved_vm_ptr, b + 592, sizeof(saved_vm_ptr));
-    memcpy(&saved_fn_slow_op, b + 600, sizeof(saved_fn_slow_op));
-    memcpy(&saved_cb, b + 696, sizeof(saved_cb));
+    memcpy(&saved_vm_ptr, b + AORTA_CTX_OFF_VM_PTR, sizeof(saved_vm_ptr));
+    memcpy(&saved_fn_slow_op, b + AORTA_CTX_OFF_FN_SLOW_OP, sizeof(saved_fn_slow_op));
+    memcpy(&saved_cb, b + AORTA_CTX_OFF_SLOW_OP_CB, sizeof(saved_cb));
 
     uint64_t new_vm_ptr = (uint64_t)(uintptr_t)cb_ctx;
     uint64_t new_fn_slow_op = (cb != NULL) ? (uint64_t)(uintptr_t)&aorta_jit_slow_op_c_tramp : 0ULL;
     uint64_t new_cb = (uint64_t)(uintptr_t)cb;
-    memcpy(b + 592, &new_vm_ptr, sizeof(new_vm_ptr));
-    memcpy(b + 600, &new_fn_slow_op, sizeof(new_fn_slow_op));
-    memcpy(b + 696, &new_cb, sizeof(new_cb));
+    memcpy(b + AORTA_CTX_OFF_VM_PTR, &new_vm_ptr, sizeof(new_vm_ptr));
+    memcpy(b + AORTA_CTX_OFF_FN_SLOW_OP, &new_fn_slow_op, sizeof(new_fn_slow_op));
+    memcpy(b + AORTA_CTX_OFF_SLOW_OP_CB, &new_cb, sizeof(new_cb));
     AORTA_MEM_BARRIER();
     uint64_t rc = ((bjs_baseline_fn_t)(uintptr_t)fn_addr)(ctx);
     AORTA_MEM_BARRIER();
-    memcpy(b + 592, &saved_vm_ptr, sizeof(saved_vm_ptr));
-    memcpy(b + 600, &saved_fn_slow_op, sizeof(saved_fn_slow_op));
-    memcpy(b + 696, &saved_cb, sizeof(saved_cb));
+    memcpy(b + AORTA_CTX_OFF_VM_PTR, &saved_vm_ptr, sizeof(saved_vm_ptr));
+    memcpy(b + AORTA_CTX_OFF_FN_SLOW_OP, &saved_fn_slow_op, sizeof(saved_fn_slow_op));
+    memcpy(b + AORTA_CTX_OFF_SLOW_OP_CB, &saved_cb, sizeof(saved_cb));
     return rc;
 }
 
@@ -805,24 +809,9 @@ typedef struct {
 
 _Static_assert(sizeof(AortaUpvalueC) == 16, "AortaUpvalueC must be 16 bytes");
 
+// Non-moving 128-byte `@repr(C)` `NativeCodeBlock` matching `src/jit_ffi.blood` (Wave 1B+).
 typedef struct {
-    uint64_t entry_addr;       // +0
-    uint64_t pics_ptr;         // +8
-    uint64_t esm_ptr;          // +16
-    uint16_t param_count;      // +24
-    uint16_t reg_count;        // +26
-    uint32_t flags;            // +28
-    uint64_t fast_entry_addr;  // +32
-    uint64_t call_ics_ptr;     // +40
-    uint64_t pad0;             // +48
-    uint64_t pad1;             // +56
-} AortaJitCallTargetC;
-
-typedef char aorta_call_target_size_check[(sizeof(AortaJitCallTargetC) == 64) ? 1 : -1];
-
-// Non-moving 128-byte `@repr(C)` `NativeCodeBlock` matching `src/jit_ffi.blood` (Wave 1B).
-typedef struct {
-    // Cache Line 0 (+0..+63): matches AortaJitCallTargetC +0..+47
+    // Cache Line 0 (+0..+63)
     uint64_t bl_entry_addr;         // +0
     uint64_t pics_ptr;              // +8
     uint64_t esm_ptr;               // +16
@@ -889,275 +878,256 @@ typedef struct {
 
 typedef char aorta_call_link_info_size_check[(sizeof(AortaCallLinkInfoC) == 32) ? 1 : -1];
 
+// Full view of shrunk JitBaselineCtx matching exact byte offsets in `src/jit_ffi.blood` (920 bytes).
 typedef struct {
-    uint32_t func_idx;         // +0
-    uint32_t closure_oid;      // +4
-    uint32_t base_reg_u32;     // +8
-    uint32_t regs_restore;     // +12
-    uint64_t this_val;         // +16
-    uint32_t caller_pc;        // +24
-    uint16_t ret_reg;          // +28
-    uint16_t reg_count;        // +30
-    uint32_t arg_vals_start;   // +32
-    uint32_t argc;             // +36
-    uint64_t saved_uv_ids_ptr; // +40
-    uint32_t saved_uv_ids_len; // +48
-    uint32_t pad0;             // +52
-    uint64_t saved_esm_ptr;    // +56
-} AortaJitNativeFrameC;
-
-// Full view of JitBaselineCtx matching exact byte offsets in `src/jit_ffi.blood` (1,048 bytes).
-typedef struct {
-    uint64_t regs_ptr;           // +0
-    uint64_t all_regs_ptr;       // +8
-    uint64_t cells_ptr;          // +16
-    uint64_t cells_len;          // +24
-    uint64_t upvals_all_ptr;     // +32
-    uint64_t uv_ids_ptr;         // +40
-    uint64_t uv_ids_len;         // +48
-    uint64_t pics_ptr;           // +56
-    uint64_t this_val;           // +64
-    uint64_t ret_val;            // +72
-    uint32_t resume_off;         // +80
-    uint32_t yield_pc;           // +84
-    uint32_t backedge_budget;    // +88
-    uint32_t status;             // +92
-    uint64_t typeof_undef;       // +96
-    uint64_t typeof_bool;        // +104
-    uint64_t typeof_num;         // +112
-    uint64_t typeof_str;         // +120
-    uint64_t typeof_sym;         // +128
-    uint64_t typeof_bigint;      // +136
-    uint64_t typeof_obj;         // +144
-    uint32_t dict_epoch;         // +152
-    uint32_t frame_depth;        // +156
-    uint64_t fn_table_ptr;       // +160
-    uint64_t fn_table_len;       // +168
-    uint64_t all_regs_end;       // +176
-    uint64_t regs_top_ptr;       // +184
-    uint32_t max_depth;          // +192
-    uint32_t native_sp;          // +196
-    uint64_t native_frames_ptr;  // +200
-    uint32_t native_frames_cap;  // +208
-    uint32_t global_lex_epoch;   // +212
-    uint64_t global_lex_ptr;     // +216
-    uint64_t global_slots_ptr;   // +224
-    uint32_t global_obj_shape;   // +232
-    uint32_t global_slots_len;   // +236
-    uint64_t global_this_val;    // +240
-    uint64_t esm_ptr;            // +248
-    uint64_t str_hot_ptr;        // +256
-    uint64_t str_hot_len;        // +264
-    uint64_t bf_bump_ptr;        // +272
-    uint32_t bf_bump_word;       // +280
-    uint32_t bf_bump_limit;      // +284
-    uint32_t string_proto_oid;   // +288
-    uint32_t global_lex_len;     // +292
-    uint64_t typeof_fn;          // +296
-    uint64_t mega_cache_ptr;     // +304
-    uint64_t mega_protos_ptr;    // +312
-    uint64_t ascii_chars_ptr;    // +320
+    // Cache Line 0 (+0..+63)
+    uint64_t cells_ptr;          // +0
+    uint64_t cells_len;          // +8
+    uint64_t upvals_all_ptr;     // +16
+    uint64_t top_js_fp;          // +24
+    uint64_t stack_limit;        // +32
+    uint64_t ret_val;            // +40
+    uint32_t resume_off;         // +48
+    uint32_t backedge_budget;    // +52
+    uint32_t status;             // +56
+    uint32_t global_wp_epoch;    // +60
+    // Cache Line 1 (+64..+127)
+    uint64_t vm_ptr;             // +64
+    uint64_t fn_slow_op;         // +72
+    uint64_t slow_op_cb;         // +80
+    uint64_t entry_target;       // +88
+    uint64_t entry_code_block;   // +96
+    uint64_t entry_args_ptr;     // +104
+    uint64_t entry_argc_flags;   // +112
+    uint64_t entry_callee;       // +120
+    // Cache Line 2 (+128..+191)
+    uint64_t this_val;           // +128
+    uint64_t deopt_sp;           // +136
+    uint64_t deopt_regs_ptr;     // +144
+    uint64_t deopt_plan_ptr;     // +152
+    uint64_t stub_load_ic;       // +160
+    uint64_t stub_store_ic;      // +168
+    uint64_t stub_call_ic;       // +176
+    uint64_t stub_new_ic;        // +184
+    // Cache Line 3 (+192..+255)
+    uint64_t stub_deopt_common;  // +192
+    uint64_t fn_table_ptr;       // +200 (&vm.jit_code_block_ptrs[0], uint64_t array of NativeCodeBlock*)
+    uint64_t fn_table_len;       // +208
+    uint64_t typeof_undef;       // +216
+    uint64_t typeof_bool;        // +224
+    uint64_t typeof_num;         // +232
+    uint64_t typeof_str;         // +240
+    uint64_t typeof_sym;         // +248
+    // Cache Line 4 (+256..+319)
+    uint64_t typeof_bigint;      // +256
+    uint64_t typeof_obj;         // +264
+    uint64_t typeof_fn;          // +272
+    uint64_t global_lex_ptr;     // +280
+    uint64_t global_slots_ptr;   // +288
+    uint64_t global_this_val;    // +296
+    uint64_t str_hot_ptr;        // +304
+    uint64_t str_hot_len;        // +312
+    // Cache Line 5 (+320..+383)
+    uint64_t bf_bump_ptr;        // +320
     uint64_t bf_retired_ptr;     // +328
-    uint32_t bf_retired_len;     // +336
-    uint32_t bf_retired_cap;     // +340
-    uint32_t mega_epoch;         // +344
-    uint32_t object_proto_oid;   // +348
-    uint32_t array_proto_oid;    // +352
-    uint32_t proto_shape_epoch;  // +356
-    uint32_t arr_elem_clean;     // +360 (bit 0: arr_elem_clean, bit 1: has_custom_has_instance)
-    uint32_t function_proto_oid; // +364
-    uint64_t fn_mega_set;        // +368
-    uint64_t fn_native_fast;     // +376
-    uint64_t fn_mega_get_elem;   // +384
-    uint64_t fn_instanceof;      // +392
-    uint64_t fn_typeof_global;   // +400
-    uint64_t fn_arr_iter_next;   // +408
-    // Round 8 PR 3: Immix contiguous nursery span + side-effect log & side-hot tables (+416..+592)
-    uint32_t nursery_span_start;         // +416 (start of current JIT bump span)
-    uint32_t jit_nursery_had_side_table; // +420 (set to 1 by C-ABI Closure/Promise/Iterator allocs)
-    uint32_t pad_nursery_424;            // +424 (reserved padding)
-    uint32_t nursery_alloc_cap;          // +428
-    uint64_t nursery_log_ptr;            // +432
-    uint32_t nursery_log_len;            // +440
-    uint32_t bf_active_chunk;            // +444
-    uint64_t large_bf_hdrs_ptr;          // +448
-    uint32_t large_bf_hdrs_len;          // +456
-    uint32_t nursery_gen_epoch;          // +460
-    uint64_t closure_hot_ptr;            // +464
-    uint64_t card_table_ptr;             // +472 (&vm.heap.card_table[0], 1B per 16 ObjCells)
-    uint64_t uv_card_table_ptr;          // +480 (&vm.heap.uv_card_table[0], 1B per 16 Upvalues)
-    uint32_t nursery_oid_cur;            // +488 (Immix contiguous block-bump cursor)
-    uint32_t nursery_oid_end;            // +492 (Immix contiguous block-bump exclusive limit)
-    uint64_t bf_nursery_ptr;      // +496 (&vm.heap.bf_chunks[bf_nursery_chunk][0])
-    uint32_t bf_nursery_word;     // +504 (copying bf_nursery bump word offset)
-    uint32_t args_shape_strict;   // +508
-    uint32_t args_shape_sloppy;   // +512
-    uint32_t args_arr_proto_shape;// +516
-    uint64_t args_iter_val;       // +520
-    uint32_t top_arg_start;       // +528
-    uint32_t top_argc;            // +532
-    uint32_t top_closure_oid;     // +536
-    uint32_t args_iter_slot;      // +540
-    uint64_t fn_meta_ptr;         // +544
-    uint64_t fn_meta_len;         // +552
-    uint64_t fn_alloc_fast;       // +560
-    uint64_t fn_new_alloc;        // +568
-    uint64_t fn_alloc_args;       // +576
-    uint64_t tpl_cache_ptr;       // +584
-    // Wave 3A: Never-Leave-JIT fn_slow_op, EntryFrame, shared IC stubs, CallLinkInfo, 2-level StubCache (+592..+704)
-    uint64_t vm_ptr;              // +592
-    uint64_t fn_slow_op;          // +600
-    uint64_t entry_target;        // +608
-    uint64_t stub_load_ic;        // +616
-    uint64_t stub_store_ic;       // +624
-    uint64_t call_ics_ptr;        // +632
-    uint64_t mega_victim_ptr;     // +640
-    uint64_t stub_call_ic;        // +648
-    uint32_t entry_frame_depth;   // +656
-    uint32_t top_func_idx;        // +660
-    uint32_t top_frame_idx;       // +664
-    uint32_t promoted_nsp;        // +668
-    uint32_t global_wp_epoch;     // +672
-    uint32_t mega_protos_len;     // +676
-    uint32_t active_base_reg;     // +680
-    uint32_t slow_op_flags;       // +684
-    uint64_t stub_new_ic;         // +688
-    uint64_t pad_w3a;             // +696
-    // Wave 1B: Native hardware CallFrame ABI fields reusing +704..+735 (keeps exact 1,048 B ABI)
-    uint64_t top_js_fp;             // +704
-    uint64_t stack_limit;           // +712
-    uint64_t entry_code_block;      // +720
-    uint32_t entry_args_pad_count;  // +728
-    uint32_t native_flags_pad;      // +732
-    // Round 4 PR 3: Small-int StrId table (0..1023) & open_upval_by_slot for C-ABI fast paths (+736..+760)
-    uint64_t small_int_strs_ptr;     // +736
-    uint64_t open_upval_by_slot_ptr; // +744
-    uint32_t open_upval_by_slot_len; // +752
-    uint32_t bf_nursery_chunk;       // +756 (vm.heap.bf_nursery_chunk; AORTA_NO_BF if uninitialized)
-    // Round 4 PR 4: C-ABI native builtin fast paths (+760..+872)
-    uint64_t str_nursery_free_ptr;   // +760
-    uint64_t str_nursery_log_ptr;    // +768
-    uint32_t str_nursery_free_len;   // +776
-    uint32_t str_nursery_log_len;    // +780
-    uint32_t str_nursery_log_cap;    // +784
-    uint32_t iter_result_shape;      // +788
-    uint32_t arr_iter_proto_oid;     // +792
-    uint32_t map_iter_proto_oid;     // +796
-    uint32_t set_iter_proto_oid;     // +800
-    uint32_t regexp_proto_oid;       // +804
-    uint32_t regexp_default_shape;   // +808
-    uint32_t regexp_proto_shape;     // +812
-    uint32_t regexp_exec_slot;       // +816
-    uint32_t re_jit_pool_epoch;      // +820
-    uint64_t regexp_exec_val;        // +824
-    uint64_t re_jit_pool_id;         // +832
-    uint32_t re_last_match_sid;      // +840
-    uint32_t re_last_match_start;    // +844
-    uint32_t re_last_match_end;      // +848
-    uint32_t re_last_match_eng_idx;  // +852
-    uint32_t promise_proto_oid;      // +856
-    uint32_t promise_ctor_oid;       // +860
-    uint32_t promise_proto_shape;    // +864
-    uint32_t promise_ctor_slot;      // +868
-    // Round 6 PR C: Side-hot table pointers & lengths (+872..+924)
-    uint64_t map_hot_ptr;            // +872
-    uint64_t set_hot_ptr;            // +880
-    uint64_t regexp_hot_ptr;         // +888
-    uint64_t dates_ptr;              // +896
-    uint32_t closure_hot_len;        // +904
-    uint32_t map_hot_len;            // +908
-    uint32_t set_hot_len;            // +912
-    uint32_t regexp_hot_len;         // +916
-    uint32_t dates_len;              // +920
-    // Round 6 PR E1: Slab chunk pointer table & hot free-lists (cls 0..3) (+924..+984)
-    uint32_t bf_chunk_ptrs_len;      // +924
-    uint64_t bf_chunk_ptrs_ptr;      // +928
-    uint64_t bf_free0_ptr;           // +936
-    uint64_t bf_free1_ptr;           // +944
-    uint64_t bf_free2_ptr;           // +952
-    uint64_t bf_free3_ptr;           // +960
-    uint32_t bf_free0_len;           // +968
-    uint32_t bf_free1_len;           // +972
-    uint32_t bf_free2_len;           // +976
-    uint32_t bf_free3_len;           // +980
-    // Round 7 PR 1: CallPoly4 side arena, open-upval nursery, and Object.defineProperty fast-path cache (+984..+1040)
-    uint64_t call_poly_ptr;          // +984
-    uint32_t call_poly_len;          // +992
-    uint32_t call_poly_cap;          // +996
-    uint64_t uv_nursery_free_ptr;    // +1000
-    uint64_t uv_nursery_log_ptr;     // +1008
-    uint32_t uv_nursery_free_len;    // +1016
-    uint32_t uv_nursery_log_len;     // +1020
-    uint32_t uv_nursery_log_cap;     // +1024
-    uint32_t data_desc_shape;        // +1028
-    uint32_t data_desc_slots;        // +1032
-    uint32_t data_desc_op_shape;     // +1036
-    // Round 7 PR 4: Shared 1 KB Tier-2 deopt sunk_scratch buffer (+1040..+1048)
-    uint64_t sunk_scratch_ptr;       // +1040
+    uint64_t bf_nursery_ptr;     // +336
+    uint64_t large_bf_hdrs_ptr;  // +344
+    uint64_t closure_hot_ptr;    // +352
+    uint64_t card_table_ptr;     // +360
+    uint64_t uv_card_table_ptr;  // +368
+    uint64_t nursery_log_ptr;    // +376
+    // Cache Line 6 (+384..+447)
+    uint32_t nursery_oid_cur;          // +384
+    uint32_t nursery_oid_end;          // +388
+    uint32_t nursery_span_start;       // +392
+    uint32_t jit_nursery_had_side_table; // +396
+    uint32_t nursery_alloc_cap;        // +400
+    uint32_t nursery_log_len;          // +404
+    uint32_t nursery_gen_epoch;        // +408
+    uint32_t bf_active_chunk;          // +412
+    uint32_t bf_bump_word;             // +416
+    uint32_t bf_bump_limit;            // +420
+    uint32_t bf_retired_len;           // +424
+    uint32_t bf_retired_cap;           // +428
+    uint32_t bf_nursery_word;          // +432
+    uint32_t bf_nursery_chunk;         // +436
+    uint32_t large_bf_hdrs_len;        // +440
+    uint32_t entry_args_pad_count;     // +444
+    // Cache Line 7 (+448..+511)
+    uint64_t mega_cache_ptr;     // +448
+    uint64_t mega_victim_ptr;    // +456
+    uint64_t mega_protos_ptr;    // +464
+    uint64_t ascii_chars_ptr;    // +472
+    uint64_t fn_mega_set;        // +480
+    uint64_t fn_native_fast;     // +488
+    uint64_t fn_mega_get_elem;   // +496
+    uint64_t fn_instanceof;      // +504
+    // Cache Line 8 (+512..+575)
+    uint64_t fn_typeof_global;   // +512
+    uint64_t fn_arr_iter_next;   // +520
+    uint64_t fn_alloc_fast;      // +528
+    uint64_t fn_new_alloc;       // +536
+    uint64_t fn_alloc_args;      // +544
+    uint64_t fn_meta_ptr;        // +552
+    uint64_t fn_meta_len;        // +560
+    uint64_t tpl_cache_ptr;      // +568
+    // Cache Line 9 (+576..+639)
+    uint64_t args_iter_val;      // +576
+    uint32_t dict_epoch;         // +584
+    uint32_t global_lex_epoch;   // +588
+    uint32_t global_obj_shape;   // +592
+    uint32_t global_slots_len;   // +596
+    uint32_t global_lex_len;     // +600
+    uint32_t mega_epoch;         // +604
+    uint32_t mega_protos_len;    // +608
+    uint32_t proto_shape_epoch;  // +612
+    uint32_t arr_elem_clean;     // +616
+    uint32_t object_proto_oid;   // +620
+    uint32_t array_proto_oid;    // +624
+    uint32_t function_proto_oid; // +628
+    uint32_t string_proto_oid;   // +632
+    uint32_t args_shape_strict;  // +636
+    // Cache Line 10 (+640..+703)
+    uint64_t small_int_strs_ptr;   // +640
+    uint64_t str_nursery_free_ptr; // +648
+    uint64_t str_nursery_log_ptr;  // +656
+    uint64_t regexp_exec_val;      // +664
+    uint64_t re_jit_pool_id;       // +672
+    uint32_t args_shape_sloppy;    // +680
+    uint32_t args_arr_proto_shape; // +684
+    uint32_t args_iter_slot;       // +688
+    uint32_t str_nursery_free_len; // +692
+    uint32_t str_nursery_log_len;  // +696
+    uint32_t str_nursery_log_cap;  // +700
+    // Cache Line 11 (+704..+767)
+    uint32_t iter_result_shape;      // +704
+    uint32_t arr_iter_proto_oid;     // +708
+    uint32_t map_iter_proto_oid;     // +712
+    uint32_t set_iter_proto_oid;     // +716
+    uint32_t regexp_proto_oid;       // +720
+    uint32_t regexp_default_shape;   // +724
+    uint32_t regexp_proto_shape;     // +728
+    uint32_t regexp_exec_slot;       // +732
+    uint32_t re_jit_pool_epoch;      // +736
+    uint32_t re_last_match_sid;      // +740
+    uint32_t re_last_match_start;    // +744
+    uint32_t re_last_match_end;      // +748
+    uint32_t re_last_match_eng_idx;  // +752
+    uint32_t promise_proto_oid;      // +756
+    uint32_t promise_ctor_oid;       // +760
+    uint32_t promise_proto_shape;    // +764
+    // Cache Line 12 (+768..+831)
+    uint64_t map_hot_ptr;            // +768
+    uint64_t set_hot_ptr;            // +776
+    uint64_t regexp_hot_ptr;         // +784
+    uint64_t dates_ptr;              // +792
+    uint64_t bf_chunk_ptrs_ptr;      // +800
+    uint64_t bf_free0_ptr;           // +808
+    uint64_t bf_free1_ptr;           // +816
+    uint64_t bf_free2_ptr;           // +824
+    // Cache Line 13 (+832..+895)
+    uint64_t bf_free3_ptr;           // +832
+    uint64_t call_poly_ptr;          // +840
+    uint64_t sunk_scratch_ptr;       // +848
+    uint32_t promise_ctor_slot;      // +856
+    uint32_t closure_hot_len;        // +860
+    uint32_t map_hot_len;            // +864
+    uint32_t set_hot_len;            // +868
+    uint32_t regexp_hot_len;         // +872
+    uint32_t dates_len;              // +876
+    uint32_t bf_chunk_ptrs_len;      // +880
+    uint32_t bf_free0_len;           // +884
+    uint32_t bf_free1_len;           // +888
+    uint32_t bf_free2_len;           // +892
+    // Cache Line 14 (+896..+919)
+    uint32_t bf_free3_len;           // +896
+    uint32_t call_poly_len;          // +900
+    uint32_t call_poly_cap;          // +904
+    uint32_t data_desc_shape;        // +908
+    uint32_t data_desc_slots;        // +912
+    uint32_t data_desc_op_shape;     // +916
 } AortaBaselineCtxC;
 
-_Static_assert(sizeof(AortaBaselineCtxC) == 1048, "AortaBaselineCtxC must be 1048 bytes");
-_Static_assert(offsetof(AortaBaselineCtxC, top_js_fp) == 704, "ctx.top_js_fp offset");
-_Static_assert(offsetof(AortaBaselineCtxC, stack_limit) == 712, "ctx.stack_limit offset");
-_Static_assert(offsetof(AortaBaselineCtxC, entry_code_block) == 720, "ctx.entry_code_block offset");
-_Static_assert(offsetof(AortaBaselineCtxC, entry_args_pad_count) == 728, "ctx.entry_args_pad_count offset");
-_Static_assert(offsetof(AortaBaselineCtxC, native_flags_pad) == 732, "ctx.native_flags_pad offset");
-_Static_assert(offsetof(AortaBaselineCtxC, sunk_scratch_ptr) == 1040, "ctx.sunk_scratch_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, call_poly_ptr) == 984, "ctx.call_poly_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, call_poly_len) == 992, "ctx.call_poly_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, call_poly_cap) == 996, "ctx.call_poly_cap offset");
-_Static_assert(offsetof(AortaBaselineCtxC, uv_nursery_free_ptr) == 1000, "ctx.uv_nursery_free_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, uv_nursery_log_ptr) == 1008, "ctx.uv_nursery_log_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, uv_nursery_free_len) == 1016, "ctx.uv_nursery_free_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, uv_nursery_log_len) == 1020, "ctx.uv_nursery_log_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, uv_nursery_log_cap) == 1024, "ctx.uv_nursery_log_cap offset");
-_Static_assert(offsetof(AortaBaselineCtxC, data_desc_shape) == 1028, "ctx.data_desc_shape offset");
-_Static_assert(offsetof(AortaBaselineCtxC, data_desc_slots) == 1032, "ctx.data_desc_slots offset");
-_Static_assert(offsetof(AortaBaselineCtxC, data_desc_op_shape) == 1036, "ctx.data_desc_op_shape offset");
-_Static_assert(offsetof(AortaBaselineCtxC, cells_ptr) == 16, "ctx.cells_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, cells_len) == 24, "ctx.cells_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_bump_ptr) == 272, "ctx.bf_bump_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_bump_word) == 280, "ctx.bf_bump_word offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_bump_limit) == 284, "ctx.bf_bump_limit offset");
+_Static_assert(sizeof(AortaBaselineCtxC) == 920, "AortaBaselineCtxC must be 920 bytes");
+_Static_assert(offsetof(AortaBaselineCtxC, cells_ptr) == 0, "ctx.cells_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, cells_len) == 8, "ctx.cells_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, upvals_all_ptr) == 16, "ctx.upvals_all_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, top_js_fp) == 24, "ctx.top_js_fp offset");
+_Static_assert(offsetof(AortaBaselineCtxC, stack_limit) == 32, "ctx.stack_limit offset");
+_Static_assert(offsetof(AortaBaselineCtxC, ret_val) == 40, "ctx.ret_val offset");
+_Static_assert(offsetof(AortaBaselineCtxC, resume_off) == 48, "ctx.resume_off offset");
+_Static_assert(offsetof(AortaBaselineCtxC, backedge_budget) == 52, "ctx.backedge_budget offset");
+_Static_assert(offsetof(AortaBaselineCtxC, status) == 56, "ctx.status offset");
+_Static_assert(offsetof(AortaBaselineCtxC, global_wp_epoch) == 60, "ctx.global_wp_epoch offset");
+_Static_assert(offsetof(AortaBaselineCtxC, vm_ptr) == AORTA_CTX_OFF_VM_PTR, "ctx.vm_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, fn_slow_op) == AORTA_CTX_OFF_FN_SLOW_OP, "ctx.fn_slow_op offset");
+_Static_assert(offsetof(AortaBaselineCtxC, slow_op_cb) == AORTA_CTX_OFF_SLOW_OP_CB, "ctx.slow_op_cb offset");
+_Static_assert(offsetof(AortaBaselineCtxC, entry_target) == 88, "ctx.entry_target offset");
+_Static_assert(offsetof(AortaBaselineCtxC, entry_code_block) == 96, "ctx.entry_code_block offset");
+_Static_assert(offsetof(AortaBaselineCtxC, entry_args_ptr) == 104, "ctx.entry_args_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, entry_argc_flags) == 112, "ctx.entry_argc_flags offset");
+_Static_assert(offsetof(AortaBaselineCtxC, entry_callee) == 120, "ctx.entry_callee offset");
+_Static_assert(offsetof(AortaBaselineCtxC, this_val) == 128, "ctx.this_val offset");
+_Static_assert(offsetof(AortaBaselineCtxC, deopt_sp) == 136, "ctx.deopt_sp offset");
+_Static_assert(offsetof(AortaBaselineCtxC, deopt_regs_ptr) == 144, "ctx.deopt_regs_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, deopt_plan_ptr) == 152, "ctx.deopt_plan_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, stub_load_ic) == 160, "ctx.stub_load_ic offset");
+_Static_assert(offsetof(AortaBaselineCtxC, stub_store_ic) == 168, "ctx.stub_store_ic offset");
+_Static_assert(offsetof(AortaBaselineCtxC, stub_call_ic) == 176, "ctx.stub_call_ic offset");
+_Static_assert(offsetof(AortaBaselineCtxC, stub_new_ic) == 184, "ctx.stub_new_ic offset");
+_Static_assert(offsetof(AortaBaselineCtxC, stub_deopt_common) == 192, "ctx.stub_deopt_common offset");
+_Static_assert(offsetof(AortaBaselineCtxC, fn_table_ptr) == 200, "ctx.fn_table_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, fn_table_len) == 208, "ctx.fn_table_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_bump_ptr) == 320, "ctx.bf_bump_ptr offset");
 _Static_assert(offsetof(AortaBaselineCtxC, bf_retired_ptr) == 328, "ctx.bf_retired_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_retired_len) == 336, "ctx.bf_retired_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_retired_cap) == 340, "ctx.bf_retired_cap offset");
-_Static_assert(offsetof(AortaBaselineCtxC, nursery_span_start) == 416, "ctx.nursery_span_start offset");
-_Static_assert(offsetof(AortaBaselineCtxC, jit_nursery_had_side_table) == 420, "ctx.jit_nursery_had_side_table offset");
-_Static_assert(offsetof(AortaBaselineCtxC, nursery_alloc_cap) == 428, "ctx.nursery_alloc_cap offset");
-_Static_assert(offsetof(AortaBaselineCtxC, nursery_log_ptr) == 432, "ctx.nursery_log_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, nursery_log_len) == 440, "ctx.nursery_log_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_active_chunk) == 444, "ctx.bf_active_chunk offset");
-_Static_assert(offsetof(AortaBaselineCtxC, large_bf_hdrs_ptr) == 448, "ctx.large_bf_hdrs_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, large_bf_hdrs_len) == 456, "ctx.large_bf_hdrs_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, closure_hot_ptr) == 464, "ctx.closure_hot_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, card_table_ptr) == 472, "ctx.card_table_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, uv_card_table_ptr) == 480, "ctx.uv_card_table_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, nursery_oid_cur) == 488, "ctx.nursery_oid_cur offset");
-_Static_assert(offsetof(AortaBaselineCtxC, nursery_oid_end) == 492, "ctx.nursery_oid_end offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_nursery_ptr) == 496, "ctx.bf_nursery_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_nursery_word) == 504, "ctx.bf_nursery_word offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_nursery_chunk) == 756, "ctx.bf_nursery_chunk offset");
-_Static_assert(offsetof(AortaBaselineCtxC, args_shape_strict) == 508, "ctx.args_shape_strict offset");
-_Static_assert(offsetof(AortaBaselineCtxC, map_hot_ptr) == 872, "ctx.map_hot_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, set_hot_ptr) == 880, "ctx.set_hot_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, regexp_hot_ptr) == 888, "ctx.regexp_hot_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, dates_ptr) == 896, "ctx.dates_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, closure_hot_len) == 904, "ctx.closure_hot_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, map_hot_len) == 908, "ctx.map_hot_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, set_hot_len) == 912, "ctx.set_hot_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, regexp_hot_len) == 916, "ctx.regexp_hot_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, dates_len) == 920, "ctx.dates_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_chunk_ptrs_len) == 924, "ctx.bf_chunk_ptrs_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_chunk_ptrs_ptr) == 928, "ctx.bf_chunk_ptrs_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_free0_ptr) == 936, "ctx.bf_free0_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_free1_ptr) == 944, "ctx.bf_free1_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_free2_ptr) == 952, "ctx.bf_free2_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_free3_ptr) == 960, "ctx.bf_free3_ptr offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_free0_len) == 968, "ctx.bf_free0_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_free1_len) == 972, "ctx.bf_free1_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_free2_len) == 976, "ctx.bf_free2_len offset");
-_Static_assert(offsetof(AortaBaselineCtxC, bf_free3_len) == 980, "ctx.bf_free3_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_nursery_ptr) == 336, "ctx.bf_nursery_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, large_bf_hdrs_ptr) == 344, "ctx.large_bf_hdrs_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, closure_hot_ptr) == 352, "ctx.closure_hot_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, card_table_ptr) == 360, "ctx.card_table_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, uv_card_table_ptr) == 368, "ctx.uv_card_table_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, nursery_log_ptr) == 376, "ctx.nursery_log_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, nursery_oid_cur) == 384, "ctx.nursery_oid_cur offset");
+_Static_assert(offsetof(AortaBaselineCtxC, nursery_oid_end) == 388, "ctx.nursery_oid_end offset");
+_Static_assert(offsetof(AortaBaselineCtxC, nursery_span_start) == 392, "ctx.nursery_span_start offset");
+_Static_assert(offsetof(AortaBaselineCtxC, jit_nursery_had_side_table) == 396, "ctx.jit_nursery_had_side_table offset");
+_Static_assert(offsetof(AortaBaselineCtxC, nursery_alloc_cap) == 400, "ctx.nursery_alloc_cap offset");
+_Static_assert(offsetof(AortaBaselineCtxC, nursery_log_len) == 404, "ctx.nursery_log_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_active_chunk) == 412, "ctx.bf_active_chunk offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_bump_word) == 416, "ctx.bf_bump_word offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_bump_limit) == 420, "ctx.bf_bump_limit offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_retired_len) == 424, "ctx.bf_retired_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_retired_cap) == 428, "ctx.bf_retired_cap offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_nursery_word) == 432, "ctx.bf_nursery_word offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_nursery_chunk) == 436, "ctx.bf_nursery_chunk offset");
+_Static_assert(offsetof(AortaBaselineCtxC, large_bf_hdrs_len) == 440, "ctx.large_bf_hdrs_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, entry_args_pad_count) == 444, "ctx.entry_args_pad_count offset");
+_Static_assert(offsetof(AortaBaselineCtxC, args_shape_strict) == 636, "ctx.args_shape_strict offset");
+_Static_assert(offsetof(AortaBaselineCtxC, map_hot_ptr) == 768, "ctx.map_hot_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, set_hot_ptr) == 776, "ctx.set_hot_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, regexp_hot_ptr) == 784, "ctx.regexp_hot_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, dates_ptr) == 792, "ctx.dates_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_chunk_ptrs_ptr) == 800, "ctx.bf_chunk_ptrs_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free0_ptr) == 808, "ctx.bf_free0_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free1_ptr) == 816, "ctx.bf_free1_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free2_ptr) == 824, "ctx.bf_free2_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free3_ptr) == 832, "ctx.bf_free3_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, call_poly_ptr) == 840, "ctx.call_poly_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, sunk_scratch_ptr) == 848, "ctx.sunk_scratch_ptr offset");
+_Static_assert(offsetof(AortaBaselineCtxC, closure_hot_len) == 860, "ctx.closure_hot_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, map_hot_len) == 864, "ctx.map_hot_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, set_hot_len) == 868, "ctx.set_hot_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, regexp_hot_len) == 872, "ctx.regexp_hot_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, dates_len) == 876, "ctx.dates_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_chunk_ptrs_len) == 880, "ctx.bf_chunk_ptrs_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free0_len) == 884, "ctx.bf_free0_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free1_len) == 888, "ctx.bf_free1_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free2_len) == 892, "ctx.bf_free2_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, bf_free3_len) == 896, "ctx.bf_free3_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, call_poly_len) == 900, "ctx.call_poly_len offset");
+_Static_assert(offsetof(AortaBaselineCtxC, call_poly_cap) == 904, "ctx.call_poly_cap offset");
+_Static_assert(offsetof(AortaBaselineCtxC, data_desc_shape) == 908, "ctx.data_desc_shape offset");
+_Static_assert(offsetof(AortaBaselineCtxC, data_desc_slots) == 912, "ctx.data_desc_slots offset");
+_Static_assert(offsetof(AortaBaselineCtxC, data_desc_op_shape) == 916, "ctx.data_desc_op_shape offset");
 
 // Reads property slot `slot` from `cell`: slots `0..3` ALWAYS live in `cell->s[0..3]`
 // (even when `inline_len == 5`), and slots `>= 4` live in overflow butterfly at `slot - 4`.
@@ -4705,73 +4675,34 @@ static uint64_t aorta_jit_alloc_fast(
         if ((meta->flags & AORTA_FN_META_FAST_UPVALS) == 0U) return AORTA_VAL_HOLE;
         uint32_t ucnt = (uint32_t)meta->upval_count;
         if (ucnt == 0U || ucnt > 8U) return AORTA_VAL_HOLE;
-        uint64_t cur_regs = (uint64_t)(uintptr_t)src_regs;
         uint32_t uids[8];
-        const uint32_t *p_uvs = (const uint32_t *)(uintptr_t)ctx->uv_ids_ptr;
-        uint32_t *ou_by_slot = (uint32_t *)(uintptr_t)ctx->open_upval_by_slot_ptr;
         for (uint32_t i = 0; i < ucnt; i++) {
             uint16_t packed = meta->uv[i];
             uint32_t idx = (uint32_t)(packed & 0x7FFFU);
             if ((packed & 0x8000U) == 0U) {
-                if (ctx->top_js_fp != 0ULL) {
-                    const uint64_t *fp = (const uint64_t *)(uintptr_t)ctx->top_js_fp;
-                    uint64_t callee_v = fp[2];
-                    if ((callee_v >> 48) != 0xFFFCULL) return AORTA_VAL_HOLE;
-                    uint32_t pcoid = (uint32_t)callee_v;
-                    if ((uint64_t)pcoid >= ctx->cells_len || ctx->closure_hot_ptr == 0ULL) return AORTA_VAL_HOLE;
-                    uint32_t pcid = cells[pcoid].aux;
-                    if (pcid >= ctx->closure_hot_len) return AORTA_VAL_HOLE;
-                    const AortaClosureHotC *pch = &((const AortaClosureHotC *)(uintptr_t)ctx->closure_hot_ptr)[pcid];
-                    if (idx >= pch->uv_len) return AORTA_VAL_HOLE;
-                    uint32_t uid;
-                    if (pch->uv_len <= 4U && pch->uv_ptr == 0ULL) {
-                        uid = pch->uv_inline[idx];
-                    } else {
-                        if (pch->uv_ptr == 0ULL) return AORTA_VAL_HOLE;
-                        uid = ((const uint32_t *)(uintptr_t)pch->uv_ptr)[idx];
-                    }
-                    if (uid == AORTA_NO_OBJ) return AORTA_VAL_HOLE;
-                    uids[i] = uid;
+                if (ctx->top_js_fp == 0ULL) return AORTA_VAL_HOLE;
+                const uint64_t *fp = (const uint64_t *)(uintptr_t)ctx->top_js_fp;
+                uint64_t callee_v = fp[2];
+                if ((callee_v >> 48) != 0xFFFCULL) return AORTA_VAL_HOLE;
+                uint32_t pcoid = (uint32_t)callee_v;
+                if ((uint64_t)pcoid >= ctx->cells_len || ctx->closure_hot_ptr == 0ULL) return AORTA_VAL_HOLE;
+                uint32_t pcid = cells[pcoid].aux;
+                if (pcid >= ctx->closure_hot_len) return AORTA_VAL_HOLE;
+                const AortaClosureHotC *pch = &((const AortaClosureHotC *)(uintptr_t)ctx->closure_hot_ptr)[pcid];
+                if (idx >= pch->uv_len) return AORTA_VAL_HOLE;
+                uint32_t uid;
+                if (pch->uv_len <= 4U && pch->uv_ptr == 0ULL) {
+                    uid = pch->uv_inline[idx];
                 } else {
-                    if ((uint64_t)idx >= ctx->uv_ids_len || p_uvs == NULL) return AORTA_VAL_HOLE;
-                    uint32_t uid = p_uvs[idx];
-                    if (uid == AORTA_NO_OBJ) return AORTA_VAL_HOLE;
-                    uids[i] = uid;
+                    if (pch->uv_ptr == 0ULL) return AORTA_VAL_HOLE;
+                    uid = ((const uint32_t *)(uintptr_t)pch->uv_ptr)[idx];
                 }
+                if (uid == AORTA_NO_OBJ) return AORTA_VAL_HOLE;
+                uids[i] = uid;
             } else {
-                if (src_regs != NULL && (src_regs[idx] >> 48) == 0xFFFFULL) {
-                    uids[i] = (uint32_t)src_regs[idx];
-                } else if (ctx->top_js_fp != 0ULL) {
-                    return AORTA_VAL_HOLE;
-                } else {
-                    if (ctx->all_regs_ptr == 0ULL || cur_regs < ctx->all_regs_ptr) return AORTA_VAL_HOLE;
-                    uint64_t base_reg = (cur_regs - ctx->all_regs_ptr) >> 3;
-                    uint64_t slot = base_reg + (uint64_t)idx;
-                    if (slot >= (uint64_t)ctx->open_upval_by_slot_len || ou_by_slot == NULL) return AORTA_VAL_HOLE;
-                    uint32_t uid = ou_by_slot[slot];
-                    if (uid == AORTA_NO_OBJ) {
-                        if (ctx->uv_nursery_free_len == 0U
-                            || ctx->uv_nursery_log_len >= ctx->uv_nursery_log_cap
-                            || ctx->uv_nursery_free_ptr == 0ULL
-                            || ctx->uv_nursery_log_ptr == 0ULL
-                            || ctx->upvals_all_ptr == 0ULL
-                            || slot > 0xFFFFFFFEULL) {
-                            return AORTA_VAL_HOLE;
-                        }
-                        uid = ((const uint32_t *)(uintptr_t)ctx->uv_nursery_free_ptr)[--ctx->uv_nursery_free_len];
-                        AortaUpvalueC *uv = &((AortaUpvalueC *)(uintptr_t)ctx->upvals_all_ptr)[uid];
-                        uv->is_open = 1U;
-                        uv->stack_slot = (uint32_t)slot;
-                        uv->val = AORTA_VAL_UNDEFINED;
-                        ou_by_slot[slot] = uid;
-                        ((uint64_t *)(uintptr_t)ctx->uv_nursery_log_ptr)[ctx->uv_nursery_log_len++] =
-                            ((uint64_t)(uint32_t)slot << 32) | (uint64_t)uid;
-                        if ((uint32_t)slot + 1U > ctx->slow_op_flags) {
-                            ctx->slow_op_flags = (uint32_t)slot + 1U;
-                        }
-                    }
-                    uids[i] = uid;
-                }
+                // D6 eager upvalue box: captured local holds TAG_UPVAL_BOX | uid!
+                if (src_regs == NULL || (src_regs[idx] >> 48) != 0xFFFFULL) return AORTA_VAL_HOLE;
+                uids[i] = (uint32_t)src_regs[idx];
             }
         }
         // Stash 1..8 u32 upvalue IDs in a Class-0/1 nursery slab block (drained into ClosureData by vm_drain_jit_nursery_and_wb).
@@ -4846,10 +4777,12 @@ static uint64_t aorta_jit_new_alloc(
     }
     uint32_t fidx = ccell->fast_id;
     if ((uint64_t)fidx >= ctx->fn_table_len) return AORTA_VAL_HOLE;
-    const AortaJitCallTargetC *tgt = &((const AortaJitCallTargetC *)(uintptr_t)ctx->fn_table_ptr)[fidx];
-    if (tgt->entry_addr == 0ULL
-        || (tgt->flags & (AORTA_CALL_TARGET_CAN_DIRECT | AORTA_CALL_TARGET_CLASS_CTOR)) == 0U
-        || (tgt->flags & AORTA_CALL_TARGET_DERIVED_CTOR) != 0U) {
+    uint64_t cb_addr = ((const uint64_t *)(uintptr_t)ctx->fn_table_ptr)[fidx];
+    if (cb_addr == 0ULL) return AORTA_VAL_HOLE;
+    const AortaNativeCodeBlockC *cb = (const AortaNativeCodeBlockC *)(uintptr_t)cb_addr;
+    if (cb->bl_entry_addr == 0ULL
+        || (cb->flags & (AORTA_CALL_TARGET_CAN_DIRECT | AORTA_CALL_TARGET_CLASS_CTOR)) == 0U
+        || (cb->flags & AORTA_CALL_TARGET_DERIVED_CTOR) != 0U) {
         return AORTA_VAL_HOLE;
     }
     uint32_t cshape = ccell->shape_id;
@@ -4888,7 +4821,7 @@ static uint64_t aorta_jit_alloc_args(
     (void)unused2;
     if (ctx->nursery_oid_cur >= ctx->nursery_oid_end
         || ctx->cells_ptr == 0ULL
-        || (ctx->top_js_fp == 0ULL && ctx->all_regs_ptr == 0ULL)
+        || ctx->top_js_fp == 0ULL
         || ctx->args_arr_proto_shape == AORTA_NO_SHAPE) {
         return AORTA_VAL_HOLE;
     }
@@ -4902,37 +4835,14 @@ static uint64_t aorta_jit_alloc_args(
         return AORTA_VAL_HOLE;
     }
 
-    uint32_t argc = 0U;
-    uint32_t closure_oid = AORTA_NO_OBJ;
-    const uint64_t *asrc = NULL;
-    if (ctx->top_js_fp != 0ULL) {
-        const uint64_t *fp = (const uint64_t *)(uintptr_t)ctx->top_js_fp;
-        uint64_t callee_v = fp[2];
-        closure_oid = ((callee_v >> 48) == 0xFFFCULL) ? (uint32_t)callee_v : AORTA_NO_OBJ;
-        uint64_t argc_flags = fp[4];
-        argc = (uint32_t)argc_flags;
-        uint32_t padded_n = (uint32_t)(argc_flags >> 48);
-        if (argc > padded_n) return AORTA_VAL_HOLE;
-        asrc = fp + 6;
-    } else {
-        uint32_t arg_start = ctx->top_arg_start;
-        argc = ctx->top_argc;
-        closure_oid = ctx->top_closure_oid;
-        if (ctx->native_sp > 0U) {
-            if (ctx->native_frames_ptr == 0ULL) return AORTA_VAL_HOLE;
-            const AortaJitNativeFrameC *nf = &((const AortaJitNativeFrameC *)(uintptr_t)ctx->native_frames_ptr)[ctx->native_sp - 1U];
-            arg_start = nf->arg_vals_start;
-            argc = nf->argc;
-            closure_oid = nf->closure_oid;
-        }
-        if (argc > 0U) {
-            if (ctx->all_regs_end < ctx->all_regs_ptr
-                || ((uint64_t)arg_start + (uint64_t)argc) * 8ULL > (ctx->all_regs_end - ctx->all_regs_ptr)) {
-                return AORTA_VAL_HOLE;
-            }
-            asrc = ((const uint64_t *)(uintptr_t)ctx->all_regs_ptr) + arg_start;
-        }
-    }
+    const uint64_t *fp = (const uint64_t *)(uintptr_t)ctx->top_js_fp;
+    uint64_t callee_v = fp[2];
+    uint32_t closure_oid = ((callee_v >> 48) == 0xFFFCULL) ? (uint32_t)callee_v : AORTA_NO_OBJ;
+    uint64_t argc_flags = fp[4];
+    uint32_t argc = (uint32_t)argc_flags;
+    uint32_t padded_n = (uint32_t)(argc_flags >> 48);
+    if (argc > padded_n) return AORTA_VAL_HOLE;
+    const uint64_t *asrc = fp + 6;
     int sloppy = (is_sloppy != 0ULL) && (closure_oid != AORTA_NO_OBJ);
     uint32_t target_shape = sloppy ? ctx->args_shape_sloppy : ctx->args_shape_strict;
     if (target_shape == AORTA_NO_SHAPE || argc > 64U) return AORTA_VAL_HOLE;
