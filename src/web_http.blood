@@ -1,0 +1,463 @@
+namespace aorta
+
+// ============================================================================
+// Native-Blood WHATWG HTTP Headers / Request / Response Arena
+// ============================================================================
+//
+// Greenfield storage layer for PR 3E-1. `NativeHeaders` keeps normalized
+// lowercase header name/value `StringId`s in a flat `Vec<(u32, u32)>` so the
+// common `<= 8` header case is a single-cache-line linear scan with zero JS
+// HashMap / Shape overhead. `NativeHttpMsg` is a flat `Copy` struct for O(1)
+// cloning, allocated from `WebHttpArena` free lists so PR 3E-1b can wire
+// `CELL_KIND_HEADERS/REQUEST/RESPONSE` (ObjKind 25..27) and GC sweep directly
+// onto these indices.
+
+pub const HEADERS_GUARD_NONE: u8 = 0
+pub const HEADERS_GUARD_REQUEST: u8 = 1
+pub const HEADERS_GUARD_REQUEST_NO_CORS: u8 = 2
+pub const HEADERS_GUARD_RESPONSE: u8 = 3
+pub const HEADERS_GUARD_IMMUTABLE: u8 = 4
+pub const HEADERS_GUARD_FREED: u8 = 255
+
+pub const HTTP_METHOD_GET: u8 = 0
+pub const HTTP_METHOD_HEAD: u8 = 1
+pub const HTTP_METHOD_POST: u8 = 2
+pub const HTTP_METHOD_PUT: u8 = 3
+pub const HTTP_METHOD_DELETE: u8 = 4
+pub const HTTP_METHOD_CONNECT: u8 = 5
+pub const HTTP_METHOD_OPTIONS: u8 = 6
+pub const HTTP_METHOD_TRACE: u8 = 7
+pub const HTTP_METHOD_PATCH: u8 = 8
+pub const HTTP_METHOD_CUSTOM: u8 = 255
+
+pub const HTTP_MSG_FLAG_BODY_BLOB: u8 = 1
+pub const HTTP_MSG_FLAG_BODY_STR: u8 = 2
+pub const HTTP_MSG_FLAG_CHUNKED: u8 = 4
+
+pub const HTTP_MSG_FREED_STATUS: u16 = 0xFFFF
+
+// ============================================================================
+// SIMD ASCII Lowercasing
+// ============================================================================
+
+/// Lowercases ASCII `A..=Z` in `src` into `dst` using `std.simd.u8x16.to_ascii_lower`
+/// for 16-byte chunks plus a scalar tail. Returns the number of bytes copied
+/// (`min(src.len(), dst.len())`). Non-ASCII bytes (>= 0x80) are preserved.
+@overflow(wrap)
+pub fn simd_ascii_lower_into(src: [u8], mut dst: [u8]) -> u64 {
+    let n = src.len()
+    let cap = if dst.len() < n { dst.len() } else { n }
+    let i: u64 = 0
+    if cap >= 16 {
+        while i + 16 <= cap {
+            let v: simd<u8, 16> = std.simd.u8x16.load_slice(src, i)
+            let lo: simd<u8, 16> = std.simd.u8x16.to_ascii_lower(v)
+            std.simd.u8x16.store_slice(lo, mut dst, i)
+            i += 16
+        }
+    }
+    while i < cap {
+        let c: u8 = src[i]
+        dst[i] = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        i += 1
+    }
+    cap
+}
+
+/// Lowercases ASCII `A..=Z` in `src` using SIMD + scalar tail, returning a new `Vec<u8>`.
+pub fn simd_ascii_lower(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out: Vec<u8> = Vec.filled<u8>(n, 0)
+    if n > 0 {
+        let _ = simd_ascii_lower_into(src, mut out.slice_mut(0, n))
+    }
+    out
+}
+
+/// Returns the lowercase normalized `StringId` for a header name. If `name_sid`
+/// is already lowercase, returns it unchanged without allocating.
+pub fn normalize_header_name_sid(mut pool: StringPool, name_sid: u32) -> u32 {
+    let (root, off, len, is_ascii) = pool.resolve_flat_span(name_sid)
+    if is_ascii {
+        let root_u: u64 = root.to_u64()
+        if root_u >= pool.items.len() {
+            return name_sid
+        }
+        let sb = pool.str_bytes_u64(root_u)
+        if off + len > sb.len() {
+            return name_sid
+        }
+        let span = sb[off..off + len]
+        let has_upper = false
+        for i in 0..len {
+            let c: u8 = span[i]
+            if c >= 'A' && c <= 'Z' {
+                has_upper = true
+                break
+            }
+        }
+        if !has_upper {
+            return name_sid
+        }
+        let lower: Vec<u8> = simd_ascii_lower(span)
+        return pool.alloc_ephemeral_ascii(lower.view_of())
+    }
+    // Non-ASCII header names are invalid per WHATWG, but preserve bytes and
+    // still lowercase any embedded ASCII letters.
+    let s = pool.to_utf8(name_sid)
+    let b: [u8] = s
+    let has_upper = false
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c >= 'A' && c <= 'Z' {
+            has_upper = true
+            break
+        }
+    }
+    if !has_upper {
+        return name_sid
+    }
+    let lower: Vec<u8> = simd_ascii_lower(b)
+    pool.alloc_ephemeral_bytes(lower.view_of())
+}
+
+priv fn header_name_is_set_cookie(mut pool: StringPool, name_sid: u32) -> bool {
+    let (root, off, len, is_ascii) = pool.resolve_flat_span(name_sid)
+    if !is_ascii || len != 10 {
+        return false
+    }
+    let root_u: u64 = root.to_u64()
+    if root_u >= pool.items.len() {
+        return false
+    }
+    let sb = pool.str_bytes_u64(root_u)
+    if off + 10 > sb.len() {
+        return false
+    }
+    std.bytes.eq(sb[off..off + 10], "set-cookie")
+}
+
+// ============================================================================
+// NativeHeaders
+// ============================================================================
+
+/// Compact WHATWG `Headers` backing store. `entries` holds normalized lowercase
+/// `(name_sid, value_sid)` pairs for regular headers; `set_cookies` holds each
+/// `Set-Cookie` value separately (since those must never be comma-joined).
+pub struct NativeHeaders {
+    pub entries: Vec<(u32, u32)>
+    pub set_cookies: Vec<u32>
+    pub guard: u8
+}
+
+pub fn NativeHeaders.new() -> NativeHeaders {
+    NativeHeaders {
+        entries: []
+        set_cookies: []
+        guard: HEADERS_GUARD_NONE
+    }
+}
+
+pub fn NativeHeaders.with_guard(guard: u8) -> NativeHeaders {
+    NativeHeaders {
+        entries: []
+        set_cookies: []
+        guard
+    }
+}
+
+/// Number of stored header values (regular entries + each Set-Cookie).
+pub fn NativeHeaders.len(headers: NativeHeaders) -> u64 {
+    headers.entries.len() + headers.set_cookies.len()
+}
+
+/// Returns the first value for `name`, or `.None` when absent.
+pub fn NativeHeaders.get(mut headers: NativeHeaders, mut pool: StringPool, name_sid: u32) -> Option<u32> {
+    let norm = normalize_header_name_sid(mut pool, name_sid)
+    if header_name_is_set_cookie(mut pool, norm) {
+        if headers.set_cookies.len() > 0 {
+            return .Some(headers.set_cookies[0])
+        }
+        return .None
+    }
+    for i in 0..headers.entries.len() {
+        let e = headers.entries[i]
+        if pool.eq(e.0, norm) {
+            return .Some(e.1)
+        }
+    }
+    .None
+}
+
+pub fn NativeHeaders.has(mut headers: NativeHeaders, mut pool: StringPool, name_sid: u32) -> bool {
+    let norm = normalize_header_name_sid(mut pool, name_sid)
+    if header_name_is_set_cookie(mut pool, norm) {
+        return headers.set_cookies.len() > 0
+    }
+    for i in 0..headers.entries.len() {
+        let e = headers.entries[i]
+        if pool.eq(e.0, norm) {
+            return true
+        }
+    }
+    false
+}
+
+/// Sets `name` to `value`, replacing any existing values. Returns `false` for
+/// immutable guards (no mutation).
+pub fn NativeHeaders.set(mut headers: NativeHeaders, mut pool: StringPool, name_sid: u32, value_sid: u32) -> bool {
+    if headers.guard == HEADERS_GUARD_IMMUTABLE {
+        return false
+    }
+    let norm = normalize_header_name_sid(mut pool, name_sid)
+    if header_name_is_set_cookie(mut pool, norm) {
+        headers.set_cookies.clear()
+        headers.set_cookies.push(value_sid)
+        return true
+    }
+    for i in 0..headers.entries.len() {
+        let e = headers.entries[i]
+        if pool.eq(e.0, norm) {
+            headers.entries[i] = (e.0, value_sid)
+            return true
+        }
+    }
+    headers.entries.push((norm, value_sid))
+    true
+}
+
+/// Appends `value` to `name`. Regular headers are joined with `", "`;
+/// `Set-Cookie` values are stored individually in `set_cookies`.
+pub fn NativeHeaders.append(mut headers: NativeHeaders, mut pool: StringPool, name_sid: u32, value_sid: u32) -> bool {
+    if headers.guard == HEADERS_GUARD_IMMUTABLE {
+        return false
+    }
+    let norm = normalize_header_name_sid(mut pool, name_sid)
+    if header_name_is_set_cookie(mut pool, norm) {
+        headers.set_cookies.push(value_sid)
+        return true
+    }
+    for i in 0..headers.entries.len() {
+        let e = headers.entries[i]
+        if pool.eq(e.0, norm) {
+            let joined = pool.concat_ascii(e.1, ", ")
+            let merged = pool.concat(joined, value_sid)
+            headers.entries[i] = (e.0, merged)
+            return true
+        }
+    }
+    headers.entries.push((norm, value_sid))
+    true
+}
+
+pub fn NativeHeaders.delete(mut headers: NativeHeaders, mut pool: StringPool, name_sid: u32) -> bool {
+    if headers.guard == HEADERS_GUARD_IMMUTABLE {
+        return false
+    }
+    let norm = normalize_header_name_sid(mut pool, name_sid)
+    if header_name_is_set_cookie(mut pool, norm) {
+        if headers.set_cookies.len() == 0 {
+            return false
+        }
+        headers.set_cookies.clear()
+        return true
+    }
+    for i in 0..headers.entries.len() {
+        let e = headers.entries[i]
+        if pool.eq(e.0, norm) {
+            let n = headers.entries.len()
+            let j = i
+            while j + 1 < n {
+                headers.entries[j] = headers.entries[j + 1]
+                j += 1
+            }
+            let _ = headers.entries.pop() catch { std.NotFound => (0u32, 0u32) }
+            return true
+        }
+    }
+    false
+}
+
+pub fn NativeHeaders.clear(mut headers: NativeHeaders) {
+    if headers.guard == HEADERS_GUARD_IMMUTABLE {
+        return
+    }
+    headers.entries.clear()
+    headers.set_cookies.clear()
+}
+
+/// Structural deep clone (independent `entries` and `set_cookies` vectors).
+pub fn NativeHeaders.clone_headers(headers: NativeHeaders) -> NativeHeaders {
+    let out = NativeHeaders {
+        entries: headers.entries.clone()
+        set_cookies: headers.set_cookies.clone()
+        guard: headers.guard
+    }
+    out
+}
+
+// ============================================================================
+// NativeHttpMsg + WebHttpArena
+// ============================================================================
+
+/// Flat request/response descriptor. All fields are scalar/NaN-box-sized, so
+/// `@derive(Copy, Eq)` makes `.clone()` a single O(1) bit copy.
+@derive(Copy, Eq)
+pub struct NativeHttpMsg {
+    pub url_sid: u32
+    pub method_id: u8
+    pub custom_method_sid: u32
+    pub status: u16
+    pub status_text_sid: u32
+    pub headers_oid: u32
+    pub body_blob_id: u32
+    pub body_str_sid: u32
+    pub body_used: bool
+    pub is_response: bool
+    pub flags: u8
+}
+
+pub fn NativeHttpMsg.new() -> NativeHttpMsg {
+    NativeHttpMsg {
+        url_sid: NO_STR
+        method_id: HTTP_METHOD_GET
+        custom_method_sid: NO_STR
+        status: 200
+        status_text_sid: NO_STR
+        headers_oid: NO_OBJ
+        body_blob_id: NO_STR
+        body_str_sid: NO_STR
+        body_used: false
+        is_response: false
+        flags: 0
+    }
+}
+
+pub fn NativeHttpMsg.is_freed(msg: NativeHttpMsg) -> bool {
+    msg.status == HTTP_MSG_FREED_STATUS
+}
+
+/// Arena owning compact `NativeHeaders` and `NativeHttpMsg` slots. Slots are
+/// recycled through `free_headers` / `free_msgs` free lists (O(1) alloc/free,
+/// GC trace helpers below for PR 3E-1b's Heap integration).
+pub struct WebHttpArena {
+    pub headers: Vec<NativeHeaders>
+    pub free_headers: Vec<u32>
+    pub msgs: Vec<NativeHttpMsg>
+    pub free_msgs: Vec<u32>
+}
+
+pub fn WebHttpArena.new() -> WebHttpArena {
+    WebHttpArena {
+        headers: []
+        free_headers: []
+        msgs: []
+        free_msgs: []
+    }
+}
+
+pub fn WebHttpArena.alloc_headers(mut arena: WebHttpArena, move h: NativeHeaders) -> u32 {
+    if arena.free_headers.len() > 0 {
+        let id: u32 = arena.free_headers.pop() catch { std.NotFound => 0u32 }
+        arena.headers[id.to_u64()] = move h
+        return id
+    }
+    let id: u32 = arena.headers.len().to_u32()
+    arena.headers.push(move h)
+    id
+}
+
+pub fn WebHttpArena.free_headers(mut arena: WebHttpArena, id: u32) -> bool {
+    let u: u64 = id.to_u64()
+    if u >= arena.headers.len() {
+        return false
+    }
+    if arena.headers[u].guard == HEADERS_GUARD_FREED {
+        return false
+    }
+    arena.headers[u] = NativeHeaders {
+        entries: []
+        set_cookies: []
+        guard: HEADERS_GUARD_FREED
+    }
+    arena.free_headers.push(id)
+    true
+}
+
+pub fn WebHttpArena.alloc_msg(mut arena: WebHttpArena, msg: NativeHttpMsg) -> u32 {
+    if arena.free_msgs.len() > 0 {
+        let id: u32 = arena.free_msgs.pop() catch { std.NotFound => 0u32 }
+        arena.msgs[id.to_u64()] = msg
+        return id
+    }
+    let id: u32 = arena.msgs.len().to_u32()
+    arena.msgs.push(msg)
+    id
+}
+
+pub fn WebHttpArena.free_msg(mut arena: WebHttpArena, id: u32) -> bool {
+    let u: u64 = id.to_u64()
+    if u >= arena.msgs.len() {
+        return false
+    }
+    if arena.msgs[u].status == HTTP_MSG_FREED_STATUS {
+        return false
+    }
+    arena.msgs[u] = NativeHttpMsg {
+        url_sid: NO_STR
+        method_id: 0
+        custom_method_sid: NO_STR
+        status: HTTP_MSG_FREED_STATUS
+        status_text_sid: NO_STR
+        headers_oid: NO_OBJ
+        body_blob_id: NO_STR
+        body_str_sid: NO_STR
+        body_used: false
+        is_response: false
+        flags: 0
+    }
+    arena.free_msgs.push(id)
+    true
+}
+
+/// Appends every `StringId` referenced by headers slot `id` to `out_sids`.
+/// Returns `true` when `id` names a live slot.
+pub fn WebHttpArena.gc_trace_headers(arena: WebHttpArena, id: u32, mut out_sids: Vec<u32>) -> bool {
+    let u: u64 = id.to_u64()
+    if u >= arena.headers.len() {
+        return false
+    }
+    let h = arena.headers[u]
+    if h.guard == HEADERS_GUARD_FREED {
+        return false
+    }
+    for i in 0..h.entries.len() {
+        let e = h.entries[i]
+        if e.0 != NO_STR { out_sids.push(e.0) }
+        if e.1 != NO_STR { out_sids.push(e.1) }
+    }
+    for i in 0..h.set_cookies.len() {
+        let v = h.set_cookies[i]
+        if v != NO_STR { out_sids.push(v) }
+    }
+    true
+}
+
+/// Appends every `StringId` / object id referenced by message slot `id` to
+/// `out_sids` / `out_oids`. Returns `true` when `id` names a live slot.
+pub fn WebHttpArena.gc_trace_msg(arena: WebHttpArena, id: u32, mut out_sids: Vec<u32>, mut out_oids: Vec<u32>) -> bool {
+    let u: u64 = id.to_u64()
+    if u >= arena.msgs.len() {
+        return false
+    }
+    let m = arena.msgs[u]
+    if m.status == HTTP_MSG_FREED_STATUS {
+        return false
+    }
+    if m.url_sid != NO_STR { out_sids.push(m.url_sid) }
+    if m.custom_method_sid != NO_STR { out_sids.push(m.custom_method_sid) }
+    if m.status_text_sid != NO_STR { out_sids.push(m.status_text_sid) }
+    if m.body_str_sid != NO_STR { out_sids.push(m.body_str_sid) }
+    if m.headers_oid != NO_OBJ { out_oids.push(m.headers_oid) }
+    true
+}
