@@ -1,0 +1,747 @@
+namespace aorta.cage
+
+/// Unified cross-OS virtual-memory service for Aorta's fixed-base 4 GiB `ObjCellCage`
+/// and 256 MiB `CageCardTable`. Marked `shareable` so concurrent GC workers can invoke
+/// OS VM primitives safely without single-thread confinement.
+pub shareable extern service CageSys {
+    @target(os: "linux", os: "macos")
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    @target(os: "linux", os: "macos")
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
+    @target(os: "linux", os: "macos")
+    fn mprotect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect"
+    @target(os: "linux", os: "macos")
+    fn madvise(addr: u64, len: u64, advice: i32) -> i32 = "madvise"
+    @target(os: "windows")
+    fn virtual_alloc(addr: u64, size: u64, alloc_type: u32, protect: u32) -> u64 = "VirtualAlloc"
+    @target(os: "windows")
+    fn virtual_free(addr: u64, size: u64, free_type: u32) -> i32 = "VirtualFree"
+    /// Pure-Blood `@c_fn` worker-thread trampoline so `std.sys.Thread.spawn` workers can open
+    /// `provide { std.Unsafe, CageSys }` on the newly spawned OS thread (`std.Unsafe` is non-Shareable).
+    fn run_worker_tramp(arg_handle: u64) = "aorta_nc_worker_tramp"
+}
+
+// OS virtual-memory constants.
+priv const POSIX_PROT_NONE: i32 = 0
+priv const POSIX_PROT_RW: i32 = 3
+priv const LINUX_MAP_PRIV_ANON: i32 = 0x22
+priv const DARWIN_MAP_PRIV_ANON: i32 = 0x1002
+priv const POSIX_MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Linux uses `MADV_DONTNEED = 4` (reclaims + zero-fills immediately).
+/// macOS MUST use `MADV_FREE_REUSABLE = 7` (4 is a lazy no-op on Darwin that leaves
+/// `phys_footprint` bloated; 7 immediately drops `phys_footprint` and does NOT guarantee
+/// zero-fill on reuse, so reused `BLOCK_FREE` blocks explicitly re-initialize headers).
+pub const LINUX_MADV_DONTNEED: i32 = 4
+pub const DARWIN_MADV_FREE_REUSABLE: i32 = 7
+
+priv const WIN_MEM_COMMIT: u32 = 0x0000_1000
+priv const WIN_MEM_RESERVE: u32 = 0x0000_2000
+priv const WIN_MEM_DECOMMIT: u32 = 0x0000_4000
+priv const WIN_MEM_RELEASE: u32 = 0x0000_8000
+priv const WIN_PAGE_NOACCESS: u32 = 0x01
+priv const WIN_PAGE_READWRITE: u32 = 0x04
+
+// Fixed 64-byte ObjCell cage geometry (`oid << 6` stride, 256-cell = 16 KiB Immix blocks).
+pub const CAGE_CELL_BYTES: u64 = 64
+pub const CAGE_CELL_SHIFT: u64 = 6
+pub const CAGE_BLOCK_CELLS: u64 = 256
+pub const CAGE_BLOCK_BYTES: u64 = 16_384
+pub const CAGE_BLOCK_SHIFT: u64 = 14
+pub const CAGE_PROD_RESERVE_BYTES: u64 = 0x1_0000_0000
+pub const CAGE_TEST_RESERVE_BYTES: u64 = 0x0400_0000
+pub const CAGE_INIT_COMMIT_BYTES: u64 = 65_536
+pub const CAGE_GROW_STEP_BYTES: u64 = 2_097_152
+
+// Concurrent-GC-ready fixed-base `CageCardTable` geometry (1 byte per 16 ObjCells).
+pub const CARD_CAGE_PROD_RESERVE_BYTES: u64 = 0x1000_0000
+pub const CARD_CAGE_TEST_RESERVE_BYTES: u64 = 0x0040_0000
+pub const CARD_CAGE_INIT_COMMIT_BYTES: u64 = 16_384
+pub const CARD_CAGE_GROW_STEP_BYTES: u64 = 131_072
+
+/// 3-state Riptide-compatible card byte protocol:
+/// - `CARD_CLEAN (0)`: no old->young reference recorded
+/// - `CARD_DIRTY (1)`: written unconditionally by JIT & Blood write barriers
+/// - `CARD_SCANNING (2)`: claimed atomically by concurrent marker before rescanning
+pub const CARD_CLEAN: u8 = 0
+pub const CARD_DIRTY: u8 = 1
+pub const CARD_SCANNING: u8 = 2
+
+// Exact `@repr(C)` field byte offsets inside 64-byte `aorta.ObjCell`.
+pub const CELL_OFF_SHAPE_ID: u64 = 0
+pub const CELL_OFF_PROTO: u64 = 4
+pub const CELL_OFF_FLAGS: u64 = 8
+pub const CELL_OFF_AUX: u64 = 12
+pub const CELL_OFF_FAST_ID: u64 = 16
+pub const CELL_OFF_BF_ID: u64 = 20
+pub const CELL_OFF_BF_PTR: u64 = 24
+pub const CELL_OFF_S0: u64 = 32
+pub const CELL_OFF_S1: u64 = 40
+pub const CELL_OFF_S2: u64 = 48
+pub const CELL_OFF_S3: u64 = 56
+
+/// Returns the OS-appropriate `madvise` release advice (`4` on Linux, `7` on macOS).
+@inline
+pub fn posix_madv_release() -> i32 {
+    if std.os.target() is .Linux {
+        LINUX_MADV_DONTNEED
+    } else {
+        DARWIN_MADV_FREE_REUSABLE
+    }
+}
+
+priv fn cage_os_reserve(bytes: u64) -> u64 needs { CageSys } {
+    if std.os.target() is .Windows {
+        let p: u64 = CageSys.virtual_alloc(0, bytes, WIN_MEM_RESERVE, WIN_PAGE_NOACCESS)
+        assert p != 0
+        return p
+    }
+    let flags: i32 = if std.os.target() is .Linux { LINUX_MAP_PRIV_ANON } else { DARWIN_MAP_PRIV_ANON }
+    let p: u64 = CageSys.mmap(0, bytes, POSIX_PROT_NONE, flags, -1i32, 0i64)
+    assert p != 0 && p != POSIX_MAP_FAILED
+    p
+}
+
+priv fn cage_os_commit(addr: u64, bytes: u64) needs { CageSys } {
+    if bytes == 0 { return }
+    if std.os.target() is .Windows {
+        let p: u64 = CageSys.virtual_alloc(addr, bytes, WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+        assert p != 0
+        return
+    }
+    let rc: i32 = CageSys.mprotect(addr, bytes, POSIX_PROT_RW)
+    assert rc == 0
+}
+
+priv fn cage_os_release_pages(addr: u64, bytes: u64) needs { CageSys } {
+    if bytes == 0 { return }
+    if std.os.target() is .Windows {
+        let ok: i32 = CageSys.virtual_free(addr, bytes, WIN_MEM_DECOMMIT)
+        assert ok != 0
+        return
+    }
+    let advice: i32 = if std.os.target() is .Linux { LINUX_MADV_DONTNEED } else { DARWIN_MADV_FREE_REUSABLE }
+    let _ = CageSys.madvise(addr, bytes, advice)
+}
+
+priv fn cage_os_unmap(base: u64, reserve_bytes: u64) needs { CageSys } {
+    if base == 0 || reserve_bytes == 0 { return }
+    if std.os.target() is .Windows {
+        let _ = CageSys.virtual_free(base, 0, WIN_MEM_RELEASE)
+        return
+    }
+    let _ = CageSys.munmap(base, reserve_bytes)
+}
+
+/// Fixed-base 64-byte-stride `ObjCell` cage (`addr = base + (oid << 6)`).
+/// Immovable `base` eliminates `Heap.objects` reallocations, `oid < cells_len` JIT bounds
+/// checks, and post-call `X20`/`R12` reloads.
+pub struct ObjCellCage {
+    pub base: u64
+    pub len: u64
+    pub committed_cells: u64
+    pub reserve_bytes: u64
+    pub committed_bytes: u64
+    pub block_committed: Vec<u64>
+}
+
+pub fn ObjCellCage.empty_shell() -> ObjCellCage {
+    ObjCellCage {
+        base: 0
+        len: 0
+        committed_cells: 0
+        reserve_bytes: 0
+        committed_bytes: 0
+        block_committed: []
+    }
+}
+
+/// Production constructor: reserves 4 GiB (`67,108,864` 64-byte cells) and commits initial 64 KiB
+/// (`1,024` cells = 4 Immix blocks) to preserve lean startup latency and RSS.
+pub fn ObjCellCage.new() -> ObjCellCage needs { std.Unsafe, CageSys } {
+    ObjCellCage.new_with_bytes(CAGE_PROD_RESERVE_BYTES)
+}
+
+/// Reserves `reserve_bytes` (rounded up to 16 KiB block alignment, minimum 64 KiB) and commits
+/// initial 64 KiB (`1,024` cells).
+@overflow(wrap)
+pub fn ObjCellCage.new_with_bytes(reserve_bytes: u64) -> ObjCellCage needs { std.Unsafe, CageSys } {
+    let aligned_res: u64 = ((reserve_bytes + CAGE_BLOCK_BYTES - 1) >> CAGE_BLOCK_SHIFT) << CAGE_BLOCK_SHIFT
+    if aligned_res < CAGE_INIT_COMMIT_BYTES {
+        aligned_res = CAGE_INIT_COMMIT_BYTES
+    }
+    let base: u64 = cage_os_reserve(aligned_res)
+    let init_bytes: u64 = CAGE_INIT_COMMIT_BYTES
+    cage_os_commit(base, init_bytes)
+    let init_blocks: u64 = init_bytes >> CAGE_BLOCK_SHIFT
+    let bm_words: u64 = (init_blocks + 63) >> 6
+    let block_committed: Vec<u64> = Vec.filled<u64>(bm_words, 0)
+    for b in 0..init_blocks {
+        block_committed[b >> 6] = block_committed[b >> 6] | (1u64 << (b & 63))
+    }
+    ObjCellCage {
+        base
+        len: 0
+        committed_cells: init_bytes >> CAGE_CELL_SHIFT
+        reserve_bytes: aligned_res
+        committed_bytes: init_bytes
+        block_committed
+    }
+}
+
+/// Unmaps the reserved virtual address space cleanly (`munmap` / `VirtualFree(MEM_RELEASE)`).
+pub fn ObjCellCage.destroy(mut c: ObjCellCage) needs { CageSys } {
+    if c.base != 0 && c.reserve_bytes != 0 {
+        cage_os_unmap(c.base, c.reserve_bytes)
+    }
+    c.base = 0
+    c.len = 0
+    c.committed_cells = 0
+    c.reserve_bytes = 0
+    c.committed_bytes = 0
+    c.block_committed.clear()
+}
+
+@inline
+pub fn ObjCellCage.len(c: ObjCellCage) -> u64 {
+    c.len
+}
+
+@inline
+pub fn ObjCellCage.cap(c: ObjCellCage) -> u64 {
+    c.committed_cells
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.is_block_committed(c: ObjCellCage, block_id: u64) -> bool {
+    let w: u64 = block_id >> 6
+    w < c.block_committed.len() && (c.block_committed[w] & (1u64 << (block_id & 63))) != 0
+}
+
+@inline
+@overflow(wrap)
+priv fn ObjCellCage.set_block_committed_bit(mut c: ObjCellCage, block_id: u64, committed: bool) {
+    let w: u64 = block_id >> 6
+    if w >= c.block_committed.len() {
+        let need: u64 = w + 1
+        let grow: u64 = need - c.block_committed.len()
+        c.block_committed.reserve(grow)
+        for _ in 0..grow {
+            c.block_committed.push(0)
+        }
+    }
+    let mask: u64 = 1u64 << (block_id & 63)
+    if committed {
+        c.block_committed[w] = c.block_committed[w] | mask
+    } else {
+        c.block_committed[w] = c.block_committed[w] & (~mask)
+    }
+}
+
+/// Ensures at least `min_cells` cells are committed, growing in 2 MiB (`32,768`-cell) steps.
+/// Returns `true` if new pages were committed.
+@overflow(wrap)
+pub fn ObjCellCage.ensure_committed(mut c: ObjCellCage, min_cells: u64) -> bool needs { std.Unsafe, CageSys } {
+    if min_cells <= c.committed_cells {
+        return false
+    }
+    let need_bytes: u64 = min_cells << CAGE_CELL_SHIFT
+    let delta: u64 = need_bytes - c.committed_bytes
+    let steps: u64 = (delta + CAGE_GROW_STEP_BYTES - 1) / CAGE_GROW_STEP_BYTES
+    let new_bytes: u64 = c.committed_bytes + steps * CAGE_GROW_STEP_BYTES
+    if new_bytes > c.reserve_bytes {
+        new_bytes = c.reserve_bytes
+    }
+    assert need_bytes <= new_bytes
+    let old_bytes: u64 = c.committed_bytes
+    cage_os_commit(c.base + old_bytes, new_bytes - old_bytes)
+    let old_blocks: u64 = old_bytes >> CAGE_BLOCK_SHIFT
+    let new_blocks: u64 = new_bytes >> CAGE_BLOCK_SHIFT
+    let need_words: u64 = (new_blocks + 63) >> 6
+    if need_words > c.block_committed.len() {
+        let grow: u64 = need_words - c.block_committed.len()
+        c.block_committed.reserve(grow)
+        for _ in 0..grow {
+            c.block_committed.push(0)
+        }
+    }
+    for b in old_blocks..new_blocks {
+        c.block_committed[b >> 6] = c.block_committed[b >> 6] | (1u64 << (b & 63))
+    }
+    c.committed_bytes = new_bytes
+    c.committed_cells = new_bytes >> CAGE_CELL_SHIFT
+    true
+}
+
+/// Releases fully free 16-KiB Immix blocks back to the OS (`MADV_FREE_REUSABLE` on macOS,
+/// `MADV_DONTNEED` on Linux, `MEM_DECOMMIT` on Windows), coalescing adjacent blocks into single
+/// OS calls. Never releases block 0 (intrinsic prototypes). Returns count of released blocks.
+@overflow(wrap)
+pub fn ObjCellCage.release_blocks(mut c: ObjCellCage, block_ids: [u32]) -> u64 needs { CageSys } {
+    if c.base == 0 || block_ids.len() == 0 {
+        return 0
+    }
+    let max_blocks: u64 = c.committed_bytes >> CAGE_BLOCK_SHIFT
+    let released: u64 = 0
+    let run_start: u64 = 0
+    let run_len: u64 = 0
+    for i in 0..block_ids.len() {
+        let b: u64 = block_ids[i].to_u64()
+        if b == 0 || b >= max_blocks || !c.is_block_committed(b) {
+            if run_len > 0 {
+                cage_os_release_pages(c.base + (run_start << CAGE_BLOCK_SHIFT), run_len << CAGE_BLOCK_SHIFT)
+                run_len = 0
+            }
+            continue
+        }
+        c.set_block_committed_bit(b, false)
+        released += 1
+        if run_len == 0 {
+            run_start = b
+            run_len = 1
+        } else if b == run_start + run_len {
+            run_len += 1
+        } else {
+            cage_os_release_pages(c.base + (run_start << CAGE_BLOCK_SHIFT), run_len << CAGE_BLOCK_SHIFT)
+            run_start = b
+            run_len = 1
+        }
+    }
+    if run_len > 0 {
+        cage_os_release_pages(c.base + (run_start << CAGE_BLOCK_SHIFT), run_len << CAGE_BLOCK_SHIFT)
+    }
+    released
+}
+
+/// Ensures a popped `BLOCK_FREE` 16-KiB Immix block is backed by writable memory and has valid
+/// poisoned free-cell headers (`shape_id = NO_SHAPE`, `flags = CELL_KIND_FREE`, `bf_id = NO_BF`,
+/// `bf_ptr = 0`) before bump allocation. On Windows, re-commits decommitted blocks via
+/// `VirtualAlloc(MEM_COMMIT, PAGE_READWRITE)`. Returns `true` if the block was re-initialized.
+@overflow(wrap)
+pub fn ObjCellCage.ensure_block_ready(mut c: ObjCellCage, block_id: u64) -> bool needs { std.Unsafe, CageSys } {
+    assert (block_id << CAGE_BLOCK_SHIFT) < c.committed_bytes
+    if c.is_block_committed(block_id) {
+        return false
+    }
+    let b_addr: u64 = c.base + (block_id << CAGE_BLOCK_SHIFT)
+    if std.os.target() is .Windows {
+        let p: u64 = CageSys.virtual_alloc(b_addr, CAGE_BLOCK_BYTES, WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+        assert p != 0
+    }
+    c.set_block_committed_bit(block_id, true)
+    // Explicitly re-initialize cell headers for all 256 cells in the block:
+    // - macOS `MADV_FREE_REUSABLE` does NOT zero-fill unpurged pages and DOES zero-fill purged pages
+    // - Linux `MADV_DONTNEED` and Windows `MEM_DECOMMIT` zero-fill (leaving `bf_id = 0 != NO_BF`)
+    let start_idx: u64 = block_id << 8
+    for off in 0..CAGE_BLOCK_CELLS {
+        let cell_addr: u64 = c.base + ((start_idx + off) << CAGE_CELL_SHIFT)
+        std.ffi.MutPtr.from_raw<u32>(cell_addr + CELL_OFF_SHAPE_ID).write(aorta.NO_SHAPE)
+        std.ffi.MutPtr.from_raw<u32>(cell_addr + CELL_OFF_FLAGS).write(aorta.CELL_KIND_FREE)
+        std.ffi.MutPtr.from_raw<u32>(cell_addr + CELL_OFF_FAST_ID).write(0u32)
+        std.ffi.MutPtr.from_raw<u32>(cell_addr + CELL_OFF_BF_ID).write(aorta.NO_BF)
+        std.ffi.MutPtr.from_raw<u64>(cell_addr + CELL_OFF_BF_PTR).write(0u64)
+    }
+    true
+}
+
+/// Appends one `ObjCell` at `c.len`, committing a new 2 MiB step if needed.
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.push(mut c: ObjCellCage, cell: aorta.ObjCell) needs { std.Unsafe, CageSys } {
+    let idx: u64 = c.len
+    if idx >= c.committed_cells {
+        let _ = c.ensure_committed(idx + 1)
+    }
+    c.write_cell(idx, cell)
+    c.len = idx + 1
+}
+
+/// Appends `count` poisoned free `ObjCell`s starting at `c.len` in one step.
+@overflow(wrap)
+pub fn ObjCellCage.push_free_cells(mut c: ObjCellCage, count: u64) needs { std.Unsafe, CageSys } {
+    if count == 0 { return }
+    let start: u64 = c.len
+    let end: u64 = start + count
+    if end > c.committed_cells {
+        let _ = c.ensure_committed(end)
+    }
+    let fc: aorta.ObjCell = aorta.ObjCell.free_cell()
+    for idx in start..end {
+        c.write_cell(idx, fc)
+    }
+    c.len = end
+}
+
+// ============================================================================
+// Hot-path direct field-granular & full-cell accessors (ZERO `Ptr.add` calls!)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.cell_addr(c: ObjCellCage, oidx: u64) -> u64 {
+    c.base + (oidx << CAGE_CELL_SHIFT)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.read_cell(c: ObjCellCage, oidx: u64) -> aorta.ObjCell needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<aorta.ObjCell>(c.base + (oidx << CAGE_CELL_SHIFT)).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.write_cell(mut c: ObjCellCage, oidx: u64, cell: aorta.ObjCell) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<aorta.ObjCell>(c.base + (oidx << CAGE_CELL_SHIFT)).write(cell)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.shape_id(c: ObjCellCage, oidx: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_SHAPE_ID).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_shape_id(mut c: ObjCellCage, oidx: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_SHAPE_ID).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.proto(c: ObjCellCage, oidx: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_PROTO).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_proto(mut c: ObjCellCage, oidx: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_PROTO).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.flags(c: ObjCellCage, oidx: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_FLAGS).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_flags(mut c: ObjCellCage, oidx: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_FLAGS).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.aux(c: ObjCellCage, oidx: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_AUX).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_aux(mut c: ObjCellCage, oidx: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_AUX).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.fast_id(c: ObjCellCage, oidx: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_FAST_ID).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_fast_id(mut c: ObjCellCage, oidx: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_FAST_ID).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.bf_id(c: ObjCellCage, oidx: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_BF_ID).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_bf_id(mut c: ObjCellCage, oidx: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_BF_ID).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.bf_ptr(c: ObjCellCage, oidx: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_BF_PTR).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_bf_ptr(mut c: ObjCellCage, oidx: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_BF_PTR).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.s0(c: ObjCellCage, oidx: u64) -> aorta.Val needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S0).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_s0(mut c: ObjCellCage, oidx: u64, v: aorta.Val) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S0).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.s1(c: ObjCellCage, oidx: u64) -> aorta.Val needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S1).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_s1(mut c: ObjCellCage, oidx: u64, v: aorta.Val) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S1).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.s2(c: ObjCellCage, oidx: u64) -> aorta.Val needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S2).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_s2(mut c: ObjCellCage, oidx: u64, v: aorta.Val) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S2).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.s3(c: ObjCellCage, oidx: u64) -> aorta.Val needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S3).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_s3(mut c: ObjCellCage, oidx: u64, v: aorta.Val) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S3).write(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.inline_slot(c: ObjCellCage, oidx: u64, slot: u64) -> aorta.Val needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S0 + (slot << 3)).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn ObjCellCage.set_inline_slot(mut c: ObjCellCage, oidx: u64, slot: u64, v: aorta.Val) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S0 + (slot << 3)).write(v)
+}
+
+// Derived single-u32 flag queries (never copy 64-byte ObjCell).
+@inline @overflow(wrap)
+pub fn ObjCellCage.kind_u32(c: ObjCellCage, oidx: u64) -> u32 needs { std.Unsafe } {
+    c.flags(oidx) & aorta.CELL_KIND_MASK
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.kind(c: ObjCellCage, oidx: u64) -> aorta.ObjKind needs { std.Unsafe } {
+    aorta.obj_kind_from_u32(c.flags(oidx))
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.alive(c: ObjCellCage, oidx: u64) -> bool needs { std.Unsafe } {
+    c.is_block_committed(oidx >> 8) && (c.flags(oidx) & aorta.CELL_FLAG_ALIVE) != 0
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.marked(c: ObjCellCage, oidx: u64) -> bool needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_FLAG_MARKED) != 0
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.extensible(c: ObjCellCage, oidx: u64) -> bool needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_FLAG_EXTENSIBLE) != 0
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.is_old(c: ObjCellCage, oidx: u64) -> bool needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_FLAG_OLD) != 0
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.is_remembered(c: ObjCellCage, oidx: u64) -> bool needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_FLAG_REMEMBERED) != 0
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.proto_watched(c: ObjCellCage, oidx: u64) -> bool needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_FLAG_PROTO_WATCHED) != 0
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.has_bf(c: ObjCellCage, oidx: u64) -> bool needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_FLAG_HAS_BF) != 0
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.inline_len(c: ObjCellCage, oidx: u64) -> u8 needs { std.Unsafe } {
+    ((c.flags(oidx) & aorta.CELL_INLINE_LEN_MASK) >> aorta.CELL_INLINE_LEN_SHIFT).to_u8()
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.set_inline_len(mut c: ObjCellCage, oidx: u64, len: u8) needs { std.Unsafe } {
+    let fl: u32 = c.flags(oidx)
+    c.set_flags(oidx, (fl & (~aorta.CELL_INLINE_LEN_MASK)) | ((len.to_u32() & 7u32) << aorta.CELL_INLINE_LEN_SHIFT))
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.elements_kind(c: ObjCellCage, oidx: u64) -> u8 needs { std.Unsafe } {
+    ((c.flags(oidx) & aorta.CELL_ELEM_KIND_MASK) >> aorta.CELL_ELEM_KIND_SHIFT).to_u8()
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.set_elements_kind(mut c: ObjCellCage, oidx: u64, ek: u8) needs { std.Unsafe } {
+    let fl: u32 = c.flags(oidx)
+    c.set_flags(oidx, (fl & (~aorta.CELL_ELEM_KIND_MASK)) | ((ek.to_u32() & 3u32) << aorta.CELL_ELEM_KIND_SHIFT))
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.get_inline_slot(c: ObjCellCage, oidx: u64, slot: u64) -> aorta.Val needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<aorta.Val>(c.base + (oidx << CAGE_CELL_SHIFT) + CELL_OFF_S0 + (slot << 3)).read()
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.fast_proto(c: ObjCellCage, oidx: u64) -> bool needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_FLAG_FAST_PROTO) != 0
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.no_has_instance(c: ObjCellCage, oidx: u64) -> bool needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_FLAG_NO_HAS_INSTANCE) != 0
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.has_nursery_bf(c: ObjCellCage, oidx: u64) -> bool needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_FLAG_NURSERY_BF) != 0
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.iter_kind(c: ObjCellCage, oidx: u64) -> u32 needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_ITER_KIND_MASK) >> aorta.CELL_ITER_KIND_SHIFT
+}
+
+@inline @overflow(wrap)
+pub fn ObjCellCage.gc_age(c: ObjCellCage, oidx: u64) -> u32 needs { std.Unsafe } {
+    (c.flags(oidx) & aorta.CELL_GC_AGE_MASK) >> aorta.CELL_GC_AGE_SHIFT
+}
+
+// ============================================================================
+// Concurrent-GC-ready fixed-base `CageCardTable` (`CARD_BASE`)
+// ============================================================================
+
+/// Fixed-base virtual-memory-backed card table (`1` byte per `16` `ObjCell`s).
+/// Reserves 256 MiB in production (4 MiB in tests), commits initial 16 KiB, and grows in
+/// 128 KiB steps in lockstep with `ObjCellCage` so `base` is immutable for JIT write barriers.
+pub struct CageCardTable {
+    pub base: u64
+    pub len: u64
+    pub committed_bytes: u64
+    pub reserve_bytes: u64
+}
+
+pub fn CageCardTable.empty_shell() -> CageCardTable {
+    CageCardTable {
+        base: 0
+        len: 0
+        committed_bytes: 0
+        reserve_bytes: 0
+    }
+}
+
+pub fn CageCardTable.new() -> CageCardTable needs { CageSys } {
+    CageCardTable.new_with_bytes(CARD_CAGE_PROD_RESERVE_BYTES)
+}
+
+@overflow(wrap)
+pub fn CageCardTable.new_with_bytes(reserve_bytes: u64) -> CageCardTable needs { CageSys } {
+    let aligned_res: u64 = ((reserve_bytes + CAGE_BLOCK_BYTES - 1) >> CAGE_BLOCK_SHIFT) << CAGE_BLOCK_SHIFT
+    if aligned_res < CARD_CAGE_INIT_COMMIT_BYTES {
+        aligned_res = CARD_CAGE_INIT_COMMIT_BYTES
+    }
+    let base: u64 = cage_os_reserve(aligned_res)
+    let init_bytes: u64 = CARD_CAGE_INIT_COMMIT_BYTES
+    cage_os_commit(base, init_bytes)
+    CageCardTable {
+        base
+        len: init_bytes
+        committed_bytes: init_bytes
+        reserve_bytes: aligned_res
+    }
+}
+
+pub fn CageCardTable.destroy(mut ct: CageCardTable) needs { CageSys } {
+    if ct.base != 0 && ct.reserve_bytes != 0 {
+        cage_os_unmap(ct.base, ct.reserve_bytes)
+    }
+    ct.base = 0
+    ct.len = 0
+    ct.committed_bytes = 0
+    ct.reserve_bytes = 0
+}
+
+@inline
+pub fn CageCardTable.len(ct: CageCardTable) -> u64 {
+    ct.len
+}
+
+@inline
+pub fn CageCardTable.cap(ct: CageCardTable) -> u64 {
+    ct.committed_bytes
+}
+
+/// Ensures at least `min_cards` card bytes are committed, growing in 128 KiB steps.
+@overflow(wrap)
+pub fn CageCardTable.ensure_len(mut ct: CageCardTable, min_cards: u64) needs { CageSys } {
+    if min_cards <= ct.committed_bytes {
+        if min_cards > ct.len {
+            ct.len = ct.committed_bytes
+        }
+        return
+    }
+    let delta: u64 = min_cards - ct.committed_bytes
+    let steps: u64 = (delta + CARD_CAGE_GROW_STEP_BYTES - 1) / CARD_CAGE_GROW_STEP_BYTES
+    let new_bytes: u64 = ct.committed_bytes + steps * CARD_CAGE_GROW_STEP_BYTES
+    if new_bytes > ct.reserve_bytes {
+        new_bytes = ct.reserve_bytes
+    }
+    assert min_cards <= new_bytes
+    cage_os_commit(ct.base + ct.committed_bytes, new_bytes - ct.committed_bytes)
+    ct.committed_bytes = new_bytes
+    ct.len = new_bytes
+}
+
+@inline
+@overflow(wrap)
+pub fn CageCardTable.get(ct: CageCardTable, idx: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(ct.base + idx).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn CageCardTable.set(mut ct: CageCardTable, idx: u64, val: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(ct.base + idx).write(val)
+}
+
+@inline
+@overflow(wrap)
+pub fn CageCardTable.get_u64(ct: CageCardTable, word_idx: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(ct.base + (word_idx << 3)).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn CageCardTable.set_u64(mut ct: CageCardTable, word_idx: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(ct.base + (word_idx << 3)).write(val)
+}
