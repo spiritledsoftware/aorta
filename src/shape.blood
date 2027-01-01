@@ -42,7 +42,10 @@ pub const SHAPE_EMPTY: u32 = 0
 /// Sentinel shape ID indicating an uninitialized/empty inline cache or no parent shape.
 pub const NO_SHAPE: u32 = 0xFFFF_FFFF
 
-/// Sentinel indicating a `Shape` has no allocated `index_map` in `ShapeTable.index_maps`.
+/// Sentinel indicating a `Shape` has no allocated entry chain (0-property root shape).
+pub const NO_CHAIN: u32 = 0xFFFF_FFFF
+
+/// Sentinel indicating a chain has no allocated `index_map` in `ShapeTable.index_maps`.
 pub const NO_INDEX_MAP: u32 = 0xFFFF_FFFF
 
 /// Sentinel indicating a `Shape` has no allocated `ShapeEnumCache` in `ShapeTable.enum_caches`.
@@ -54,11 +57,6 @@ pub const ENUM_FLAG_HAS_ACC: u8 = 2
 pub const ENUM_FLAG_HAS_IDX: u8 = 4
 pub const ENUM_FLAG_HAS_TO_JSON: u8 = 8
 pub const ENUM_FLAG_ANY_ACC: u8 = 16
-
-// Per-Shape prototype watchpoint state (Wave 3A Pillar 4).
-pub const SHAPE_WP_CLEAR: u8 = 0
-pub const SHAPE_WP_WATCHED: u8 = 1
-pub const SHAPE_WP_INVALIDATED: u8 = 2
 
 priv const INDEX_MAP_THRESHOLD: u64 = 8
 
@@ -78,24 +76,25 @@ pub struct ShapeEnumCache {
     pub slots: Vec<u32>
 }
 
-/// Hidden class describing the property layout and prototype of a JS object (compact <= 56 bytes).
+/// Hidden class describing the property layout and prototype of a JS object.
 ///
-/// `index_map_id` indexes `ShapeTable.index_maps` (`NO_INDEX_MAP` when `entries.len() <= 8`
-/// or transferred to a child transition). `enum_cache_id` indexes `ShapeTable.enum_caches`
-/// (`NO_ENUM_CACHE` until first enumeration with >= 1 enumerable own string key).
+/// Immutable shapes share a copy-on-write lineage `entry_chains[chain_id]` and see only
+/// `0..prop_count`; linear `transition_add` appends in O(1) with zero cloning and branching
+/// copies only `0..parent.prop_count` into a new chain. Dictionary-mode shapes (`id != SHAPE_EMPTY
+/// && parent == NO_SHAPE`) own an exclusive `chain_id` and may be recycled via `free_dict_shapes`.
+/// `wp_set_id` lazily points into `Heap.watchpoints` (`NO_WP_SET` = 0 bytes for unwatched shapes).
 pub struct Shape {
     pub id: u32
     pub parent: u32
     pub proto_oid: u32 = NO_OBJ
+    pub chain_id: u32 = NO_CHAIN
     pub prop_count: u32
-    pub index_map_id: u32
     pub enum_cache_id: u32
     pub enum_flags: u8
-    pub watchpoint_state: u8 = SHAPE_WP_CLEAR
+    pub wp_set_id: u32 = NO_WP_SET
     pub has_async_id: bool = false
     pub is_custom_proto: bool = false
     pub is_dead_proto: bool = false
-    pub entries: Vec<PropEntry>
 }
 
 /// Transition cache key for adding `(key, attrs)` to `parent`.
@@ -125,11 +124,15 @@ pub struct RootFastTrans {
     pub key: u64
 }
 
-/// Arena of hidden classes and their property-addition transition graph.
+/// Arena of hidden classes, COW shared-lineage property entry chains, and transition graphs.
 pub struct ShapeTable {
     pub shapes: Vec<Shape>
     /// Dense 1:1 flat mirror of `shapes[i].proto_oid` for 1-load GC/JIT/C prototype lookup.
     pub shape_protos: Vec<u32>
+    /// Copy-on-write shared lineage property arrays (`shapes[s].chain_id` indexes this).
+    pub entry_chains: Vec<Vec<PropEntry>>
+    /// 1:1 with `entry_chains`: `index_maps` ID for each chain (`NO_INDEX_MAP` when `len <= 8`).
+    pub chain_index_maps: Vec<u32>
     /// Maps `proto_oid -> 0-prop root shape_id` (`NO_OBJ` always maps to `SHAPE_EMPTY = 0`).
     pub proto_root_shapes: Map<u32, u32>
     /// Maps `(shape_id, new_proto_oid) -> transitioned shape_id` preserving own properties & slots.
@@ -141,9 +144,10 @@ pub struct ShapeTable {
     pub transitions: Map<ShapeTransKey, u32>
     pub fast_trans: Vec<FastTrans>
     pub root_fast_trans: Vec<RootFastTrans>
+    /// Recycled dead dictionary-mode shape IDs for O(1) reuse in `heap_ensure_dict_shape`.
+    pub free_dict_shapes: Vec<u32>
     pub async_id_key: u64
     pub has_async_id_shape: bool
-    priv linear_lookups: Vec<u16>
     priv dict_free_slots: Map<u32, Vec<u32>>
 }
 
@@ -189,35 +193,100 @@ priv fn build_index_map(entries: [PropEntry]) -> Map<u64, u32> {
     }
     let m: Map<u64, u32> = Map.with_capacity<u64, u32>(entries.len())
     for i in 0..entries.len() {
-        m.insert(entries[i].key, i.to_u32())
+        if entries[i].key != NO_PROP_KEY {
+            m.insert(entries[i].key, i.to_u32())
+        }
     }
     m
 }
 
+@inline
+pub fn ShapeTable.is_dict(st: ShapeTable, shape_id: u32) -> bool {
+    if shape_id == SHAPE_EMPTY || shape_id == NO_SHAPE {
+        return false
+    }
+    let sidx: u64 = shape_id.to_u64()
+    sidx < st.shapes.len() && st.shapes[sidx].parent == NO_SHAPE
+}
+
+/// Returns the number of visible entries in `shape_id`.
+/// For immutable shapes this is `prop_count`; for dictionary shapes this is the backing chain len
+/// (including any `NO_PROP_KEY` tombstones prior to compaction).
+@inline
+pub fn ShapeTable.entries_len(st: ShapeTable, shape_id: u32) -> u64 {
+    if shape_id == SHAPE_EMPTY || shape_id == NO_SHAPE {
+        return 0
+    }
+    let sidx: u64 = shape_id.to_u64()
+    if sidx >= st.shapes.len() {
+        return 0
+    }
+    let cid: u32 = st.shapes[sidx].chain_id
+    if cid == NO_CHAIN {
+        return 0
+    }
+    if st.shapes[sidx].parent == NO_SHAPE {
+        st.entry_chains[cid.to_u64()].len()
+    } else {
+        st.shapes[sidx].prop_count.to_u64()
+    }
+}
+
+/// Returns the `PropEntry` at index `idx` (`0 <= idx < entries_len(shape_id)`).
+@inline
+pub fn ShapeTable.entry_at(st: ShapeTable, shape_id: u32, idx: u64) -> PropEntry {
+    let cid: u64 = st.shapes[shape_id.to_u64()].chain_id.to_u64()
+    st.entry_chains[cid][idx]
+}
+
+/// Returns the side-pool `index_map` ID for `shape_id`'s chain (`NO_INDEX_MAP` if unallocated).
+@inline
+pub fn ShapeTable.shape_index_map_id(st: ShapeTable, shape_id: u32) -> u32 {
+    let sidx: u64 = shape_id.to_u64()
+    if sidx >= st.shapes.len() {
+        return NO_INDEX_MAP
+    }
+    let cid: u32 = st.shapes[sidx].chain_id
+    if cid == NO_CHAIN || cid.to_u64() >= st.chain_index_maps.len() {
+        return NO_INDEX_MAP
+    }
+    st.chain_index_maps[cid.to_u64()]
+}
+
 priv fn find_entry_index(st: ShapeTable, sidx: u64, key: u64) -> Option<u64> {
-    let mid: u32 = st.shapes[sidx].index_map_id
+    let cid: u32 = st.shapes[sidx].chain_id
+    if cid == NO_CHAIN {
+        return .None
+    }
+    let cu: u64 = cid.to_u64()
+    let is_dict: bool = sidx != SHAPE_EMPTY.to_u64() && st.shapes[sidx].parent == NO_SHAPE
+    let limit: u64 = if is_dict {
+        st.entry_chains[cu].len()
+    } else {
+        st.shapes[sidx].prop_count.to_u64()
+    }
+    if limit == 0 {
+        return .None
+    }
+    let mid: u32 = st.chain_index_maps[cu]
     if mid != NO_INDEX_MAP {
         if st.index_maps[mid.to_u64()].lookup(key) is .Some(idx) {
-            return .Some(idx.to_u64())
+            let iu: u64 = idx.to_u64()
+            if iu < limit {
+                return .Some(iu)
+            }
         }
         return .None
     }
-    let entries = st.shapes[sidx].entries.view_of()
-    for i in 0..entries.len() {
+    let entries = st.entry_chains[cu].view_of()
+    let i: u64 = 0
+    while i < limit {
         if entries[i].key == key {
             return .Some(i)
         }
+        i += 1
     }
     .None
-}
-
-priv fn next_free_slot(entries: [PropEntry]) -> u32 {
-    let len: u64 = entries.len()
-    if len == 0 {
-        0
-    } else {
-        entries[len - 1].slot + 1
-    }
 }
 
 @inline
@@ -258,12 +327,13 @@ priv fn shape_record_fast_trans(mut st: ShapeTable, shape_id: u32, key: u64, att
     }
 }
 
-/// Creates a new `ShapeTable` containing the root empty shape `SHAPE_EMPTY = 0`.
 /// Zero-allocation empty `ShapeTable` shell for parking `Vm` across C-ABI JIT slow-op bridges.
 pub fn ShapeTable.empty_shell() -> ShapeTable {
     ShapeTable {
         shapes: []
         shape_protos: []
+        entry_chains: []
+        chain_index_maps: []
         proto_root_shapes: Map.new()
         proto_transitions: Map.new()
         custom_proto_shapes: Map.new()
@@ -272,37 +342,41 @@ pub fn ShapeTable.empty_shell() -> ShapeTable {
         transitions: Map.new()
         fast_trans: []
         root_fast_trans: []
+        free_dict_shapes: []
         async_id_key: NO_PROP_KEY
         has_async_id_shape: false
-        linear_lookups: []
         dict_free_slots: Map.new()
     }
 }
 
+/// Creates a new `ShapeTable` containing the root empty shape `SHAPE_EMPTY = 0`.
 pub fn ShapeTable.new() -> ShapeTable {
     let shapes: Vec<Shape> = Vec.with_capacity<Shape>(64)
     shapes.push(Shape {
         id: SHAPE_EMPTY
         parent: NO_SHAPE
         proto_oid: NO_OBJ
+        chain_id: NO_CHAIN
         prop_count: 0
-        index_map_id: NO_INDEX_MAP
         enum_cache_id: NO_ENUM_CACHE
         enum_flags: ENUM_FLAG_BUILT
-        watchpoint_state: SHAPE_WP_CLEAR
+        wp_set_id: NO_WP_SET
         has_async_id: false
         is_custom_proto: false
         is_dead_proto: false
-        entries: []
     })
     let shape_protos: Vec<u32> = Vec.with_capacity<u32>(64)
     shape_protos.push(NO_OBJ)
+    let entry_chains: Vec<Vec<PropEntry>> = Vec.with_capacity<Vec<PropEntry>>(32)
+    let chain_index_maps: Vec<u32> = Vec.with_capacity<u32>(32)
     let fast_trans: Vec<FastTrans> = Vec.with_capacity<FastTrans>(64)
     fast_trans.push(fast_trans_empty())
     let root_fast_trans: Vec<RootFastTrans> = Vec.filled<RootFastTrans>(64, root_fast_trans_empty())
     ShapeTable {
         shapes: move shapes
         shape_protos: move shape_protos
+        entry_chains: move entry_chains
+        chain_index_maps: move chain_index_maps
         proto_root_shapes: Map.new()
         proto_transitions: Map.new()
         custom_proto_shapes: Map.new()
@@ -311,11 +385,20 @@ pub fn ShapeTable.new() -> ShapeTable {
         transitions: Map.new()
         fast_trans: move fast_trans
         root_fast_trans: move root_fast_trans
+        free_dict_shapes: []
         async_id_key: NO_PROP_KEY
         has_async_id_shape: false
-        linear_lookups: []
         dict_free_slots: Map.new()
     }
+}
+
+/// Allocates a new COW entry chain with optional prebuilt `index_map_id`.
+@inline
+pub fn ShapeTable.alloc_chain(mut st: ShapeTable, move entries: Vec<PropEntry>, index_map_id: u32) -> u32 {
+    let cid: u32 = st.entry_chains.len().to_u32()
+    st.entry_chains.push(move entries)
+    st.chain_index_maps.push(index_map_id)
+    cid
 }
 
 /// Registers a shape ID under `custom_proto_shapes[proto_oid]` for weak-proto GC retirement.
@@ -340,6 +423,153 @@ pub fn ShapeTable.push_shape(mut st: ShapeTable, move shape: Shape) -> u32 {
         shape_register_custom_proto(mut st, p, new_id)
     }
     new_id
+}
+
+/// Allocates (or recycles from `free_dict_shapes` in O(1)) a private dictionary-mode `Shape`
+/// with its own exclusive entry chain and index map.
+pub fn ShapeTable.alloc_dict_shape(
+    mut st: ShapeTable,
+    proto_oid: u32,
+    is_custom: bool,
+    has_async_id: bool,
+    live_count: u32,
+    move entries: Vec<PropEntry>,
+    move idx_map: Map<u64, u32>,
+) -> u32 {
+    if st.free_dict_shapes.len() > 0 {
+        let reused: u32 = st.free_dict_shapes.pop() catch { NotFound => NO_SHAPE }
+        if reused != NO_SHAPE && reused.to_u64() < st.shapes.len() {
+            let ru: u64 = reused.to_u64()
+            let cid: u32 = st.shapes[ru].chain_id
+            if cid != NO_CHAIN && cid.to_u64() < st.entry_chains.len() {
+                let cu: u64 = cid.to_u64()
+                st.entry_chains[cu] = move entries
+                let mid: u32 = st.chain_index_maps[cu]
+                if mid != NO_INDEX_MAP && mid.to_u64() < st.index_maps.len() {
+                    st.index_maps[mid.to_u64()] = move idx_map
+                } else {
+                    st.chain_index_maps[cu] = st.alloc_index_map(move idx_map)
+                }
+            } else {
+                let mid: u32 = st.alloc_index_map(move idx_map)
+                st.shapes[ru].chain_id = st.alloc_chain(move entries, mid)
+            }
+            st.shapes[ru].parent = NO_SHAPE
+            st.shapes[ru].proto_oid = proto_oid
+            st.shapes[ru].prop_count = live_count
+            st.shapes[ru].enum_flags = 0
+            st.shapes[ru].wp_set_id = NO_WP_SET
+            st.shapes[ru].has_async_id = has_async_id
+            st.shapes[ru].is_custom_proto = is_custom
+            st.shapes[ru].is_dead_proto = false
+            st.shape_protos[ru] = proto_oid
+            st.invalidate_enum_cache(reused)
+            st.clear_dict_free_slots(reused)
+            if is_custom && proto_oid != NO_OBJ {
+                shape_register_custom_proto(mut st, proto_oid, reused)
+            }
+            return reused
+        }
+    }
+    let mid: u32 = st.alloc_index_map(move idx_map)
+    let cid: u32 = st.alloc_chain(move entries, mid)
+    st.push_shape(Shape {
+        id: 0
+        parent: NO_SHAPE
+        proto_oid
+        chain_id: cid
+        prop_count: live_count
+        enum_cache_id: NO_ENUM_CACHE
+        enum_flags: 0
+        wp_set_id: NO_WP_SET
+        has_async_id
+        is_custom_proto: is_custom
+        is_dead_proto: false
+    })
+}
+
+/// Recycles a dead dictionary-mode `shape_id` onto `free_dict_shapes` during GC sweep.
+/// Fires & recycles any attached `WatchpointSet`, clears entries/index_map/enum_cache/free_slots.
+pub fn ShapeTable.recycle_dict_shape(mut st: ShapeTable, mut wt: WatchpointTable, shape_id: u32) {
+    if shape_id == SHAPE_EMPTY || shape_id == NO_SHAPE {
+        return
+    }
+    let sidx: u64 = shape_id.to_u64()
+    if sidx >= st.shapes.len() || st.shapes[sidx].parent != NO_SHAPE || st.shapes[sidx].is_dead_proto {
+        return
+    }
+    let wp_id: u32 = st.shapes[sidx].wp_set_id
+    if wp_id != NO_WP_SET {
+        let _ = wt.fire(wp_id, .ObjectSwept)
+        wt.free_set_ids.push(wp_id)
+        st.shapes[sidx].wp_set_id = NO_WP_SET
+    }
+    let cid: u32 = st.shapes[sidx].chain_id
+    if cid != NO_CHAIN && cid.to_u64() < st.entry_chains.len() {
+        let cu: u64 = cid.to_u64()
+        if st.entry_chains[cu].cap() > 128 {
+            st.entry_chains[cu] = []
+        } else {
+            st.entry_chains[cu].clear()
+        }
+        let mid: u32 = st.chain_index_maps[cu]
+        if mid != NO_INDEX_MAP && mid.to_u64() < st.index_maps.len() {
+            st.index_maps[mid.to_u64()].clear()
+        }
+    }
+    st.invalidate_enum_cache(shape_id)
+    st.clear_dict_free_slots(shape_id)
+    st.shapes[sidx].proto_oid = NO_OBJ
+    st.shape_protos[sidx] = NO_OBJ
+    st.shapes[sidx].prop_count = 0
+    st.shapes[sidx].has_async_id = false
+    st.shapes[sidx].is_custom_proto = false
+    st.shapes[sidx].is_dead_proto = true
+    st.free_dict_shapes.push(shape_id)
+}
+
+/// Ensures `shape_id` has an active (non-invalidated) `WatchpointSet` in `wt` and returns its ID.
+pub fn ShapeTable.ensure_wp_set(mut st: ShapeTable, mut wt: WatchpointTable, shape_id: u32) -> u32 {
+    let sidx: u64 = shape_id.to_u64()
+    if sidx >= st.shapes.len() {
+        return NO_WP_SET
+    }
+    let cur: u32 = st.shapes[sidx].wp_set_id
+    if cur != NO_WP_SET && WatchpointTable.is_valid(wt, cur) {
+        return cur
+    }
+    if cur != NO_WP_SET {
+        wt.free_set_ids.push(cur)
+    }
+    let nid: u32 = wt.alloc_set()
+    st.shapes[sidx].wp_set_id = nid
+    nid
+}
+
+/// Attaches `target` to `shape_id`'s lazy `WatchpointSet`, allocating one on first watch.
+pub fn ShapeTable.watch_shape(mut st: ShapeTable, mut wt: WatchpointTable, shape_id: u32, target: WatchpointTarget) -> bool {
+    let wp_id: u32 = st.ensure_wp_set(mut wt, shape_id)
+    if wp_id == NO_WP_SET {
+        return false
+    }
+    wt.watch(wp_id, target)
+}
+
+/// Fires `shape_id`'s `WatchpointSet` (if any) with `reason` and returns the fired target count.
+@inline
+pub fn ShapeTable.fire_wp(mut st: ShapeTable, mut wt: WatchpointTable, shape_id: u32, reason: WatchpointFireReason) -> u64 {
+    let sidx: u64 = shape_id.to_u64()
+    if sidx >= st.shapes.len() {
+        return 0
+    }
+    let wp_id: u32 = st.shapes[sidx].wp_set_id
+    if wp_id == NO_WP_SET {
+        return 0
+    }
+    let fired: u64 = wt.fire(wp_id, reason)
+    wt.free_set_ids.push(wp_id)
+    st.shapes[sidx].wp_set_id = NO_WP_SET
+    fired
 }
 
 /// O(1) prototype lookup for `shape_id` from the flat `shape_protos` mirror.
@@ -378,23 +608,28 @@ pub fn ShapeTable.shape_for_proto(mut st: ShapeTable, proto_oid: u32, is_custom:
         id: 0
         parent: SHAPE_EMPTY
         proto_oid
+        chain_id: NO_CHAIN
         prop_count: 0
-        index_map_id: NO_INDEX_MAP
         enum_cache_id: NO_ENUM_CACHE
         enum_flags: ENUM_FLAG_BUILT
-        watchpoint_state: SHAPE_WP_CLEAR
+        wp_set_id: NO_WP_SET
         has_async_id: false
         is_custom_proto: is_custom
         is_dead_proto: false
-        entries: []
     })
     st.proto_root_shapes.insert(proto_oid, new_id)
     new_id
 }
 
 /// Transitions `shape_id` to a shape with identical own properties, slot offsets, and attributes
-/// but `proto_oid = new_proto_oid`. Handles root shapes, immutable shapes, and dictionary shapes.
-pub fn ShapeTable.transition_proto(mut st: ShapeTable, shape_id: u32, new_proto_oid: u32, is_custom: bool) -> u32 {
+/// but `proto_oid = new_proto_oid`. Immutable shapes share their COW `chain_id` with zero cloning!
+pub fn ShapeTable.transition_proto(
+    mut st: ShapeTable,
+    mut wt: WatchpointTable,
+    shape_id: u32,
+    new_proto_oid: u32,
+    is_custom: bool,
+) -> u32 {
     if shape_id == NO_SHAPE || shape_id.to_u64() >= st.shapes.len() {
         return st.shape_for_proto(new_proto_oid, is_custom)
     }
@@ -413,46 +648,51 @@ pub fn ShapeTable.transition_proto(mut st: ShapeTable, shape_id: u32, new_proto_
                 return cached
             }
         }
+        let cid: u32 = st.shapes[sidx].chain_id
+        let prop_count: u32 = st.shapes[sidx].prop_count
+        let has_aid: bool = st.shapes[sidx].has_async_id
+        let new_id: u32 = st.push_shape(Shape {
+            id: 0
+            parent: shape_id
+            proto_oid: new_proto_oid
+            chain_id: cid
+            prop_count
+            enum_cache_id: NO_ENUM_CACHE
+            enum_flags: 0
+            wp_set_id: NO_WP_SET
+            has_async_id: has_aid
+            is_custom_proto: is_custom
+            is_dead_proto: false
+        })
+        st.proto_transitions.insert((shape_id, new_proto_oid), new_id)
+        return new_id
     }
 
-    let old_len: u64 = st.shapes[sidx].entries.len()
+    // Dictionary-mode prototype transition: copy into a fresh exclusive dict shape and recycle old.
+    let old_cid: u32 = st.shapes[sidx].chain_id
+    let old_len: u64 = if old_cid != NO_CHAIN { st.entry_chains[old_cid.to_u64()].len() } else { 0 }
     let new_entries: Vec<PropEntry> = Vec.with_capacity<PropEntry>(old_len)
+    let idx_map: Map<u64, u32> = Map.with_capacity<u64, u32>(old_len + 8)
+    let live_count: u32 = 0
     for i in 0..old_len {
-        new_entries.push(st.shapes[sidx].entries[i])
-    }
-    let prop_count: u32 = st.shapes[sidx].prop_count
-    let has_aid: bool = st.shapes[sidx].has_async_id
-    let index_map_id: u32 = if is_dict {
-        let idx_map: Map<u64, u32> = Map.with_capacity<u64, u32>(old_len + 8)
-        for i in 0..old_len {
-            let e: PropEntry = new_entries[i]
-            if e.key != NO_PROP_KEY {
-                idx_map.insert(e.key, i.to_u32())
-            }
+        let e: PropEntry = st.entry_chains[old_cid.to_u64()][i]
+        if e.key != NO_PROP_KEY {
+            idx_map.insert(e.key, new_entries.len().to_u32())
+            new_entries.push(e)
+            live_count += 1
         }
-        st.alloc_index_map(move idx_map)
-    } else {
-        st.alloc_index_map(build_index_map(new_entries.view_of()))
     }
-    let new_id: u32 = st.push_shape(Shape {
-        id: 0
-        parent: if is_dict { NO_SHAPE } else { shape_id }
-        proto_oid: new_proto_oid
-        prop_count
-        index_map_id
-        enum_cache_id: NO_ENUM_CACHE
-        enum_flags: 0
-        watchpoint_state: SHAPE_WP_CLEAR
-        has_async_id: has_aid
-        is_custom_proto: is_custom
-        is_dead_proto: false
-        entries: move new_entries
-    })
-    if is_dict {
-        let _ = st.fire_watchpoint(shape_id)
-    } else {
-        st.proto_transitions.insert((shape_id, new_proto_oid), new_id)
-    }
+    let has_aid: bool = st.shapes[sidx].has_async_id
+    let _ = st.fire_wp(mut wt, shape_id, .PrototypeChanged)
+    let new_id: u32 = st.alloc_dict_shape(
+        new_proto_oid,
+        is_custom,
+        has_aid,
+        live_count,
+        move new_entries,
+        move idx_map,
+    )
+    st.recycle_dict_shape(mut wt, shape_id)
     new_id
 }
 
@@ -461,7 +701,7 @@ pub fn ShapeTable.transition_proto(mut st: ShapeTable, shape_id: u32, new_proto_
 /// and purges `proto_root_shapes`, `proto_transitions`, `fast_trans`, and `root_fast_trans`
 /// so future `oid` reuse can NEVER ABA-alias a retired prototype shape.
 @overflow(wrap)
-pub fn ShapeTable.retire_dead_proto(mut st: ShapeTable, dead_oid: u32) {
+pub fn ShapeTable.retire_dead_proto(mut st: ShapeTable, mut wt: WatchpointTable, dead_oid: u32) {
     if dead_oid == NO_OBJ {
         return
     }
@@ -470,8 +710,8 @@ pub fn ShapeTable.retire_dead_proto(mut st: ShapeTable, dead_oid: u32) {
     let had_any: bool = removed_root.is_some()
     if removed_root is .Some(rsh) {
         let ru: u64 = rsh.to_u64()
-        if ru < st.shapes.len() {
-            let _ = st.fire_watchpoint(rsh)
+        if ru < st.shapes.len() && st.shapes[ru].proto_oid == dead_oid {
+            let _ = st.fire_wp(mut wt, rsh, .ObjectSwept)
             st.shapes[ru].is_dead_proto = true
             st.shapes[ru].proto_oid = NO_OBJ
             st.shape_protos[ru] = NO_OBJ
@@ -487,8 +727,8 @@ pub fn ShapeTable.retire_dead_proto(mut st: ShapeTable, dead_oid: u32) {
         for i in 0..dead_shapes.len() {
             let sh: u32 = dead_shapes[i]
             let su: u64 = sh.to_u64()
-            if su < st.shapes.len() {
-                let _ = st.fire_watchpoint(sh)
+            if su < st.shapes.len() && st.shapes[su].proto_oid == dead_oid {
+                let _ = st.fire_wp(mut wt, sh, .ObjectSwept)
                 st.shapes[su].is_dead_proto = true
                 st.shapes[su].proto_oid = NO_OBJ
                 st.shape_protos[su] = NO_OBJ
@@ -541,16 +781,21 @@ pub fn ShapeTable.alloc_index_map(mut st: ShapeTable, move m: Map<u64, u32>) -> 
     id
 }
 
-/// Replaces or allocates the side-pool `index_map` for `shape_id` in place.
+/// Replaces or allocates the side-pool `index_map` for `shape_id`'s chain in place.
 pub fn ShapeTable.set_index_map(mut st: ShapeTable, shape_id: u32, move m: Map<u64, u32>) {
     let sidx: u64 = shape_id.to_u64()
     if sidx >= st.shapes.len() {
         return
     }
-    let mid: u32 = st.shapes[sidx].index_map_id
+    let cid: u32 = st.shapes[sidx].chain_id
+    if cid == NO_CHAIN || cid.to_u64() >= st.chain_index_maps.len() {
+        return
+    }
+    let cu: u64 = cid.to_u64()
+    let mid: u32 = st.chain_index_maps[cu]
     if m.len() == 0 {
         if mid != NO_INDEX_MAP {
-            st.index_maps[mid.to_u64()] = Map.new()
+            st.index_maps[mid.to_u64()].clear()
         }
         return
     }
@@ -559,18 +804,14 @@ pub fn ShapeTable.set_index_map(mut st: ShapeTable, shape_id: u32, move m: Map<u
     } else {
         let new_mid: u32 = st.index_maps.len().to_u32()
         st.index_maps.push(move m)
-        st.shapes[sidx].index_map_id = new_mid
+        st.chain_index_maps[cu] = new_mid
     }
 }
 
 /// Returns the number of entries in `shape_id`'s side-pool `index_map` (0 if unallocated).
 @inline
 pub fn ShapeTable.index_map_len(st: ShapeTable, shape_id: u32) -> u64 {
-    let sidx: u64 = shape_id.to_u64()
-    if sidx >= st.shapes.len() {
-        return 0
-    }
-    let mid: u32 = st.shapes[sidx].index_map_id
+    let mid: u32 = st.shape_index_map_id(shape_id)
     if mid == NO_INDEX_MAP {
         0
     } else {
@@ -578,28 +819,42 @@ pub fn ShapeTable.index_map_len(st: ShapeTable, shape_id: u32) -> u64 {
     }
 }
 
-/// Looks up `key` in `shape_id`'s side-pool `index_map`.
+/// Looks up `key` in `shape_id`'s side-pool `index_map` (respecting `prop_count` for shared lineages).
 @inline
 pub fn ShapeTable.index_map_lookup(st: ShapeTable, shape_id: u32, key: u64) -> Option<u32> {
     let sidx: u64 = shape_id.to_u64()
     if sidx >= st.shapes.len() {
         return .None
     }
-    let mid: u32 = st.shapes[sidx].index_map_id
+    let cid: u32 = st.shapes[sidx].chain_id
+    if cid == NO_CHAIN {
+        return .None
+    }
+    let mid: u32 = st.chain_index_maps[cid.to_u64()]
     if mid == NO_INDEX_MAP {
         return .None
     }
-    st.index_maps[mid.to_u64()].lookup(key)
+    if st.index_maps[mid.to_u64()].lookup(key) is .Some(idx) {
+        if st.shapes[sidx].parent == NO_SHAPE || idx < st.shapes[sidx].prop_count {
+            return .Some(idx)
+        }
+    }
+    .None
 }
 
-/// Inserts `(key, entry_idx)` into `shape_id`'s side-pool `index_map`, allocating a pool slot if needed.
+/// Inserts `(key, entry_idx)` into a dictionary shape's side-pool `index_map`.
 @inline
 pub fn ShapeTable.index_map_insert(mut st: ShapeTable, shape_id: u32, key: u64, entry_idx: u32) {
     let sidx: u64 = shape_id.to_u64()
     if sidx >= st.shapes.len() {
         return
     }
-    let mid: u32 = st.shapes[sidx].index_map_id
+    let cid: u32 = st.shapes[sidx].chain_id
+    if cid == NO_CHAIN {
+        return
+    }
+    let cu: u64 = cid.to_u64()
+    let mid: u32 = st.chain_index_maps[cu]
     if mid != NO_INDEX_MAP {
         st.index_maps[mid.to_u64()].insert(key, entry_idx)
     } else {
@@ -607,21 +862,63 @@ pub fn ShapeTable.index_map_insert(mut st: ShapeTable, shape_id: u32, key: u64, 
         m.insert(key, entry_idx)
         let new_mid: u32 = st.index_maps.len().to_u32()
         st.index_maps.push(move m)
-        st.shapes[sidx].index_map_id = new_mid
+        st.chain_index_maps[cu] = new_mid
     }
 }
 
-/// Removes `key` from `shape_id`'s side-pool `index_map` if present.
+/// Removes `key` from a dictionary shape's side-pool `index_map` if present.
 @inline
 pub fn ShapeTable.index_map_remove(mut st: ShapeTable, shape_id: u32, key: u64) {
     let sidx: u64 = shape_id.to_u64()
     if sidx >= st.shapes.len() {
         return
     }
-    let mid: u32 = st.shapes[sidx].index_map_id
+    let cid: u32 = st.shapes[sidx].chain_id
+    if cid == NO_CHAIN {
+        return
+    }
+    let mid: u32 = st.chain_index_maps[cid.to_u64()]
     if mid != NO_INDEX_MAP {
         let _ = st.index_maps[mid.to_u64()].remove(key)
     }
+}
+
+/// Appends an entry to a dictionary shape's exclusive chain and returns its entry index.
+@inline
+pub fn ShapeTable.dict_push_entry(mut st: ShapeTable, shape_id: u32, entry: PropEntry) -> u32 {
+    let cid: u64 = st.shapes[shape_id.to_u64()].chain_id.to_u64()
+    let idx: u32 = st.entry_chains[cid].len().to_u32()
+    st.entry_chains[cid].push(entry)
+    idx
+}
+
+/// Updates attributes of an existing entry in a dictionary shape's exclusive chain.
+@inline
+pub fn ShapeTable.dict_set_entry_attrs(mut st: ShapeTable, shape_id: u32, entry_idx: u64, attrs: u8) {
+    let cid: u64 = st.shapes[shape_id.to_u64()].chain_id.to_u64()
+    st.entry_chains[cid][entry_idx].attrs = attrs
+}
+
+/// Marks an entry in a dictionary shape's exclusive chain as a tombstone (`NO_PROP_KEY`).
+@inline
+pub fn ShapeTable.dict_tombstone_entry(mut st: ShapeTable, shape_id: u32, entry_idx: u64) {
+    let cid: u64 = st.shapes[shape_id.to_u64()].chain_id.to_u64()
+    st.entry_chains[cid][entry_idx].key = NO_PROP_KEY
+    st.entry_chains[cid][entry_idx].attrs = 0
+}
+
+/// Replaces a dictionary shape's exclusive entry chain (used during sparse tombstone compaction).
+@inline
+pub fn ShapeTable.dict_replace_entries(mut st: ShapeTable, shape_id: u32, move entries: Vec<PropEntry>) {
+    let cid: u64 = st.shapes[shape_id.to_u64()].chain_id.to_u64()
+    st.entry_chains[cid] = move entries
+}
+
+/// Moves out a dictionary shape's exclusive entry chain for in-place compaction.
+@inline
+pub fn ShapeTable.dict_take_entries(mut st: ShapeTable, shape_id: u32) -> Vec<PropEntry> {
+    let cid: u64 = st.shapes[shape_id.to_u64()].chain_id.to_u64()
+    std.mem.replace(mut st.entry_chains[cid], [])
 }
 
 /// Stores `(keys, slots)` in `ShapeTable.enum_caches` for `shape_id`, reusing any existing cache slot.
@@ -703,26 +1000,6 @@ pub fn ShapeTable.clear_dict_free_slots(mut st: ShapeTable, shape_id: u32) {
     }
 }
 
-/// Marks `shape_id` as prototype-watched so mutations fire watchpoint invalidation cleanly.
-@inline
-pub fn ShapeTable.mark_watchpoint(mut st: ShapeTable, shape_id: u32) {
-    let sidx: u64 = shape_id.to_u64()
-    if sidx < st.shapes.len() && st.shapes[sidx].watchpoint_state == SHAPE_WP_CLEAR {
-        st.shapes[sidx].watchpoint_state = SHAPE_WP_WATCHED
-    }
-}
-
-/// Fires a prototype shape watchpoint when a watched shape mutates; returns true if previously watched.
-@inline
-pub fn ShapeTable.fire_watchpoint(mut st: ShapeTable, shape_id: u32) -> bool {
-    let sidx: u64 = shape_id.to_u64()
-    if sidx < st.shapes.len() && st.shapes[sidx].watchpoint_state == SHAPE_WP_WATCHED {
-        st.shapes[sidx].watchpoint_state = SHAPE_WP_INVALIDATED
-        return true
-    }
-    false
-}
-
 /// Invalidates the lazy `enum_keys` cache on a dictionary-mode shape after in-place mutation.
 @inline
 pub fn ShapeTable.invalidate_enum_cache(mut st: ShapeTable, shape_id: u32) {
@@ -783,19 +1060,19 @@ pub fn ShapeTable.create_bulk_shape_with_proto(
         }
     }
     let index_map_id: u32 = st.alloc_index_map(build_index_map(entries.view_of()))
+    let cid: u32 = st.alloc_chain(move entries, index_map_id)
     st.push_shape(Shape {
         id: 0
         parent: SHAPE_EMPTY
         proto_oid
+        chain_id: cid
         prop_count
-        index_map_id
         enum_cache_id: NO_ENUM_CACHE
         enum_flags: 0
-        watchpoint_state: SHAPE_WP_CLEAR
+        wp_set_id: NO_WP_SET
         has_async_id: has_aid
         is_custom_proto: is_custom
         is_dead_proto: false
-        entries: move entries
     })
 }
 
@@ -804,27 +1081,41 @@ pub fn ShapeTable.create_bulk_shape(mut st: ShapeTable, move entries: Vec<PropEn
     st.create_bulk_shape_with_proto(move entries, NO_OBJ, false)
 }
 
-/// Looks up `key` in `shape_id`. Uses `index_map` when populated (`entries.len() > 8`).
+/// Looks up `key` in `shape_id`. Uses shared lineage `chain_index_maps[chain_id]` when populated
+/// (`chain.len() > 8`), hitting iff `idx < shape.prop_count` (zero map stealing!).
 @overflow(wrap)
 pub fn ShapeTable.find(st: ShapeTable, shape_id: u32, key: u64) -> Option<PropEntry> {
-    if shape_id == SHAPE_EMPTY {
+    if shape_id == SHAPE_EMPTY || shape_id == NO_SHAPE {
         return .None
     }
     let sidx: u64 = shape_id.to_u64()
     if sidx >= st.shapes.len() || st.shapes[sidx].prop_count == 0 {
         return .None
     }
-    let mid: u32 = st.shapes[sidx].index_map_id
+    let cid: u32 = st.shapes[sidx].chain_id
+    if cid == NO_CHAIN {
+        return .None
+    }
+    let cu: u64 = cid.to_u64()
+    let is_dict: bool = st.shapes[sidx].parent == NO_SHAPE
+    let limit: u64 = if is_dict {
+        st.entry_chains[cu].len()
+    } else {
+        st.shapes[sidx].prop_count.to_u64()
+    }
+    let mid: u32 = st.chain_index_maps[cu]
     if mid != NO_INDEX_MAP {
         if st.index_maps[mid.to_u64()].lookup(key) is .Some(idx) {
-            return .Some(st.shapes[sidx].entries[idx.to_u64()])
+            let iu: u64 = idx.to_u64()
+            if iu < limit {
+                return .Some(st.entry_chains[cu][iu])
+            }
         }
         return .None
     }
-    let entries = st.shapes[sidx].entries.view_of()
-    let n: u64 = entries.len()
+    let entries = st.entry_chains[cu].view_of()
     let i: u64 = 0
-    while i < n {
+    while i < limit {
         if entries[i].key == key {
             return .Some(entries[i])
         }
@@ -833,59 +1124,20 @@ pub fn ShapeTable.find(st: ShapeTable, shape_id: u32, key: u64) -> Option<PropEn
     .None
 }
 
-/// Looks up `key` in `shape_id`, lazily rebuilding `index_map` after 4 linear scans
-/// on shapes whose `index_map` was previously transferred to a child transition.
+/// Alias for `ShapeTable.find` (shared lineage `chain_index_maps` never steal parent maps,
+/// so no lazy map rebuild is ever needed).
+@inline
 @overflow(wrap)
 pub fn ShapeTable.find_mut(mut st: ShapeTable, shape_id: u32, key: u64) -> Option<PropEntry> {
-    if shape_id == SHAPE_EMPTY {
-        return .None
-    }
-    let sidx: u64 = shape_id.to_u64()
-    if sidx >= st.shapes.len() || st.shapes[sidx].prop_count == 0 {
-        return .None
-    }
-    let mid: u32 = st.shapes[sidx].index_map_id
-    if mid != NO_INDEX_MAP {
-        if st.index_maps[mid.to_u64()].lookup(key) is .Some(idx) {
-            return .Some(st.shapes[sidx].entries[idx.to_u64()])
-        }
-        return .None
-    }
-    let n: u64 = st.shapes[sidx].entries.len()
-    if n > INDEX_MAP_THRESHOLD {
-        while st.linear_lookups.len() <= sidx {
-            st.linear_lookups.push(0)
-        }
-        let cnt: u16 = st.linear_lookups[sidx] + 1
-        st.linear_lookups[sidx] = cnt
-        if cnt >= 4 {
-            let rebuilt: Map<u64, u32> = build_index_map(st.shapes[sidx].entries.view_of())
-            let new_mid: u32 = st.alloc_index_map(move rebuilt)
-            st.shapes[sidx].index_map_id = new_mid
-            if new_mid != NO_INDEX_MAP {
-                if st.index_maps[new_mid.to_u64()].lookup(key) is .Some(idx) {
-                    return .Some(st.shapes[sidx].entries[idx.to_u64()])
-                }
-            }
-            return .None
-        }
-    }
-    let entries = st.shapes[sidx].entries.view_of()
-    let i: u64 = 0
-    while i < n {
-        if entries[i].key == key {
-            return .Some(entries[i])
-        }
-        i += 1
-    }
-    .None
+    st.find(shape_id, key)
 }
 
 /// Transitions `shape_id` by adding property `(key, attrs)`.
 /// Returns `(new_shape_id, slot)`.
 ///
-/// If `key` already exists on `shape_id`, updates attributes if needed and returns its
-/// existing slot. Otherwise reuses an existing cached transition or creates a new shape.
+/// Linear transitions (`parent.prop_count == entry_chains[chain_id].len()`) append in O(1)
+/// with ZERO cloning and update the shared lineage `chain_index_maps[chain_id]` in place.
+/// Branching transitions copy-on-write only `0..parent.prop_count` into a new chain.
 @overflow(wrap)
 pub fn ShapeTable.transition_add(mut st: ShapeTable, shape_id: u32, key: u64, attrs: u8) -> (u32, u32) {
     if st.try_fast_transition(shape_id, key, attrs) is .Some(hit) {
@@ -893,7 +1145,7 @@ pub fn ShapeTable.transition_add(mut st: ShapeTable, shape_id: u32, key: u64, at
     }
 
     if !shape_is_root_empty(st, shape_id) {
-        if st.find_mut(shape_id, key) is .Some(existing) {
+        if st.find(shape_id, key) is .Some(existing) {
             if existing.attrs == attrs {
                 return (shape_id, existing.slot)
             }
@@ -906,8 +1158,9 @@ pub fn ShapeTable.transition_add(mut st: ShapeTable, shape_id: u32, key: u64, at
     if st.transitions.lookup(trans_key) is .Some(target_id) {
         let tu: u64 = target_id.to_u64()
         if tu < st.shapes.len() && !st.shapes[tu].is_dead_proto {
-            let target = st.shapes[tu]
-            let slot: u32 = target.entries[target.entries.len() - 1].slot
+            let pcnt: u64 = st.shapes[tu].prop_count.to_u64()
+            let tcid: u64 = st.shapes[tu].chain_id.to_u64()
+            let slot: u32 = st.entry_chains[tcid][pcnt - 1].slot
             shape_record_fast_trans(mut st, shape_id, key, attrs, target_id, slot)
             return (target_id, slot)
         }
@@ -917,30 +1170,43 @@ pub fn ShapeTable.transition_add(mut st: ShapeTable, shape_id: u32, key: u64, at
     let is_root: bool = shape_is_root_empty(st, shape_id)
     let parent_proto: u32 = st.shapes[p_idx].proto_oid
     let parent_custom: bool = st.shapes[p_idx].is_custom_proto
-    let old_len: u64 = st.shapes[p_idx].entries.len()
-    let new_entries: Vec<PropEntry> = Vec.with_capacity<PropEntry>(old_len + 1)
-    for i in 0..old_len {
-        new_entries.push(st.shapes[p_idx].entries[i])
-    }
-    let slot: u32 = next_free_slot(new_entries.view_of())
-    new_entries.push(PropEntry { key, slot, attrs })
-
-    let prop_count: u32 = new_entries.len().to_u32()
-    // Only transfer parent's `index_map_id` along unbranched linear transition chains where the
-    // parent has no prior outgoing transition and has not been queried repeatedly (O(1) u32 steal).
-    let parent_has_branch: bool = p_idx < st.fast_trans.len() && st.fast_trans[p_idx].t0 != NO_SHAPE
-    let parent_hot: bool = p_idx < st.linear_lookups.len() && st.linear_lookups[p_idx] >= 4
-    let p_mid: u32 = st.shapes[p_idx].index_map_id
-    let index_map_id: u32 = if new_entries.len() <= INDEX_MAP_THRESHOLD {
-        NO_INDEX_MAP
-    } else if p_mid != NO_INDEX_MAP && !parent_has_branch && !parent_hot {
-        st.shapes[p_idx].index_map_id = NO_INDEX_MAP
-        st.index_maps[p_mid.to_u64()].insert(key, old_len.to_u32())
-        p_mid
+    let p_cid: u32 = st.shapes[p_idx].chain_id
+    let old_len: u64 = st.shapes[p_idx].prop_count.to_u64()
+    let slot: u32 = if old_len == 0 {
+        0
     } else {
-        st.alloc_index_map(build_index_map(new_entries.view_of()))
+        st.entry_chains[p_cid.to_u64()][old_len - 1].slot + 1
     }
 
+    let new_entry = PropEntry { key, slot, attrs }
+    let child_cid: u32 = if p_cid != NO_CHAIN && old_len == st.entry_chains[p_cid.to_u64()].len() {
+        // Linear extension along the shared lineage: O(1) zero-clone append!
+        let cu: u64 = p_cid.to_u64()
+        st.entry_chains[cu].push(new_entry)
+        let new_len: u64 = old_len + 1
+        let cur_mid: u32 = st.chain_index_maps[cu]
+        if cur_mid != NO_INDEX_MAP {
+            st.index_maps[cur_mid.to_u64()].insert(key, old_len.to_u32())
+        } else if new_len > INDEX_MAP_THRESHOLD {
+            let built: Map<u64, u32> = build_index_map(st.entry_chains[cu].view_of())
+            st.chain_index_maps[cu] = st.alloc_index_map(move built)
+        }
+        p_cid
+    } else {
+        // Root start or COW branch: clone only `0..parent.prop_count` into a new chain.
+        let new_entries: Vec<PropEntry> = Vec.with_capacity<PropEntry>(old_len + 1)
+        if old_len > 0 && p_cid != NO_CHAIN {
+            let pcu: u64 = p_cid.to_u64()
+            for i in 0..old_len {
+                new_entries.push(st.entry_chains[pcu][i])
+            }
+        }
+        new_entries.push(new_entry)
+        let new_mid: u32 = st.alloc_index_map(build_index_map(new_entries.view_of()))
+        st.alloc_chain(move new_entries, new_mid)
+    }
+
+    let prop_count: u32 = (old_len + 1).to_u32()
     let has_aid: bool = st.shapes[p_idx].has_async_id || (st.async_id_key != NO_PROP_KEY && key == st.async_id_key)
     if has_aid {
         st.has_async_id_shape = true
@@ -950,15 +1216,14 @@ pub fn ShapeTable.transition_add(mut st: ShapeTable, shape_id: u32, key: u64, at
         id: 0
         parent: shape_id
         proto_oid: parent_proto
+        chain_id: child_cid
         prop_count
-        index_map_id
         enum_cache_id: NO_ENUM_CACHE
         enum_flags: 0
-        watchpoint_state: SHAPE_WP_CLEAR
+        wp_set_id: NO_WP_SET
         has_async_id: has_aid
         is_custom_proto: parent_custom
         is_dead_proto: false
-        entries: move new_entries
     })
     if is_root {
         st.transitions.insert(trans_key, new_id)
@@ -968,19 +1233,21 @@ pub fn ShapeTable.transition_add(mut st: ShapeTable, shape_id: u32, key: u64, at
 }
 
 /// Transitions `shape_id` by updating the attributes of existing property `key` to `new_attrs`.
-/// Preserves property order and slot assignments. Returns `shape_id` if `key` is absent or unchanged.
+/// Preserves property order and slot assignments. Allocates a fresh COW chain so shared
+/// ancestors/siblings are unaffected. Returns `shape_id` if `key` is absent or unchanged.
 pub fn ShapeTable.transition_attrs(mut st: ShapeTable, shape_id: u32, key: u64, new_attrs: u8) -> u32 {
     let sidx: u64 = shape_id.to_u64()
     let idx_opt: Option<u64> = find_entry_index(st, sidx, key)
     let .Some(idx) = idx_opt else { return shape_id }
-    if st.shapes[sidx].entries[idx].attrs == new_attrs {
+    let old_cid: u64 = st.shapes[sidx].chain_id.to_u64()
+    if st.entry_chains[old_cid][idx].attrs == new_attrs {
         return shape_id
     }
 
-    let old_len: u64 = st.shapes[sidx].entries.len()
+    let old_len: u64 = st.shapes[sidx].prop_count.to_u64()
     let new_entries: Vec<PropEntry> = Vec.with_capacity<PropEntry>(old_len)
     for i in 0..old_len {
-        let e: PropEntry = st.shapes[sidx].entries[i]
+        let e: PropEntry = st.entry_chains[old_cid][i]
         if i == idx {
             new_entries.push(PropEntry { key: e.key, slot: e.slot, attrs: new_attrs })
         } else {
@@ -993,60 +1260,64 @@ pub fn ShapeTable.transition_attrs(mut st: ShapeTable, shape_id: u32, key: u64, 
     let parent_custom: bool = st.shapes[sidx].is_custom_proto
     let has_aid: bool = st.shapes[sidx].has_async_id
     let index_map_id: u32 = st.alloc_index_map(build_index_map(new_entries.view_of()))
+    let new_cid: u32 = st.alloc_chain(move new_entries, index_map_id)
 
-    let new_id: u32 = st.push_shape(Shape {
+    st.push_shape(Shape {
         id: 0
         parent: shape_id
         proto_oid: parent_proto
+        chain_id: new_cid
         prop_count
-        index_map_id
         enum_cache_id: NO_ENUM_CACHE
         enum_flags: 0
-        watchpoint_state: SHAPE_WP_CLEAR
+        wp_set_id: NO_WP_SET
         has_async_id: has_aid
         is_custom_proto: parent_custom
         is_dead_proto: false
-        entries: move new_entries
     })
-    new_id
 }
 
 /// Transitions `shape_id` by deleting property `key`.
 /// Returns `(new_shape_id, .Some(removed_slot))` if present, or `(shape_id, .None)` if absent.
-/// Preserves insertion order and existing slot indices of all remaining properties.
+/// Preserves ES2015 insertion order and existing slot indices of all remaining properties.
 pub fn ShapeTable.transition_delete(mut st: ShapeTable, shape_id: u32, key: u64) -> (u32, Option<u32>) {
     let sidx: u64 = shape_id.to_u64()
     let idx_opt: Option<u64> = find_entry_index(st, sidx, key)
     let .Some(idx) = idx_opt else { return (shape_id, .None) }
 
-    let removed_slot: u32 = st.shapes[sidx].entries[idx].slot
-    let old_len: u64 = st.shapes[sidx].entries.len()
-    let new_entries: Vec<PropEntry> = Vec.with_capacity<PropEntry>(old_len - 1)
-    for i in 0..old_len {
-        if i != idx {
-            new_entries.push(st.shapes[sidx].entries[i])
-        }
-    }
-
-    let prop_count: u32 = new_entries.len().to_u32()
+    let old_cid: u64 = st.shapes[sidx].chain_id.to_u64()
+    let removed_slot: u32 = st.entry_chains[old_cid][idx].slot
+    let old_len: u64 = st.shapes[sidx].prop_count.to_u64()
+    let new_len: u64 = old_len - 1
     let parent_proto: u32 = st.shapes[sidx].proto_oid
     let parent_custom: bool = st.shapes[sidx].is_custom_proto
     let has_aid: bool = st.shapes[sidx].has_async_id && key != st.async_id_key
-    let index_map_id: u32 = st.alloc_index_map(build_index_map(new_entries.view_of()))
+
+    let new_cid: u32 = if new_len == 0 {
+        NO_CHAIN
+    } else {
+        let new_entries: Vec<PropEntry> = Vec.with_capacity<PropEntry>(new_len)
+        for i in 0..old_len {
+            if i != idx {
+                new_entries.push(st.entry_chains[old_cid][i])
+            }
+        }
+        let index_map_id: u32 = st.alloc_index_map(build_index_map(new_entries.view_of()))
+        st.alloc_chain(move new_entries, index_map_id)
+    }
 
     let new_id: u32 = st.push_shape(Shape {
         id: 0
         parent: shape_id
         proto_oid: parent_proto
-        prop_count
-        index_map_id
+        chain_id: new_cid
+        prop_count: new_len.to_u32()
         enum_cache_id: NO_ENUM_CACHE
         enum_flags: 0
-        watchpoint_state: SHAPE_WP_CLEAR
+        wp_set_id: NO_WP_SET
         has_async_id: has_aid
         is_custom_proto: parent_custom
         is_dead_proto: false
-        entries: move new_entries
     })
     (new_id, .Some(removed_slot))
 }

@@ -103,6 +103,7 @@ pub struct WatchpointTable {
     pub free_set_ids: Vec<u32>
     pub prop_wps: Map<PropWpKey, u32>
     pub adaptive_props: Vec<AdaptivePropWp>
+    pub global_key_wps: Map<u32, u32>
     pub fired_scratch: Vec<WatchpointTarget>
     pub fire_count: u64
 }
@@ -114,6 +115,7 @@ pub fn WatchpointTable.empty_shell() -> WatchpointTable {
         free_set_ids: []
         prop_wps: Map.new()
         adaptive_props: []
+        global_key_wps: Map.new()
         fired_scratch: []
         fire_count: 0
     }
@@ -125,6 +127,7 @@ pub fn WatchpointTable.new() -> WatchpointTable {
         free_set_ids: []
         prop_wps: Map.new()
         adaptive_props: Vec.with_capacity<AdaptivePropWp>(16)
+        global_key_wps: Map.new()
         fired_scratch: Vec.with_capacity<WatchpointTarget>(16)
         fire_count: 0
     }
@@ -301,6 +304,41 @@ pub fn WatchpointTable.notify_holder_mutated(
     0
 }
 
+/// Fires any active `AdaptivePropWp` on `(holder_oid, key_id)` AND records a permanent
+/// `active = false` tombstone so future `watch_prop_value` calls never constant-fold it
+/// (used before installing a direct JIT `global_set_stub` that bypasses `Heap.set_slot`).
+pub fn WatchpointTable.mark_prop_unfoldable(
+    mut wt: WatchpointTable,
+    holder_oid: u32,
+    key_id: u32,
+    reason: WatchpointFireReason,
+) -> u64 {
+    let key = PropWpKey { holder_oid, key_id }
+    if wt.prop_wps.lookup(key) is .Some(pidx) {
+        let idx: u64 = pidx.to_u64()
+        if idx < wt.adaptive_props.len() {
+            if !wt.adaptive_props[idx].active {
+                return 0
+            }
+            wt.adaptive_props[idx].active = false
+            let set_id: u32 = wt.adaptive_props[idx].wp_set_id
+            return WatchpointTable.fire(mut wt, set_id, reason)
+        }
+    }
+    let idx: u32 = wt.adaptive_props.len().to_u32()
+    wt.adaptive_props.push(AdaptivePropWp {
+        holder_oid
+        key_id
+        slot: 0
+        inferred_val: Val.undefined()
+        wp_set_id: NO_WP_SET
+        shape_wp_id: NO_WP_SET
+        active: false
+    })
+    wt.prop_wps.insert(key, idx)
+    0
+}
+
 /// Fires and removes every `AdaptivePropWp` owned by a swept/dead `holder_oid`.
 /// Prevents `oid` ABA aliasing: a reused `oid` never inherits stale watchpoints.
 pub fn WatchpointTable.retire_holder(mut wt: WatchpointTable, holder_oid: u32) -> u64 {
@@ -343,12 +381,118 @@ pub fn WatchpointTable.retire_holder(mut wt: WatchpointTable, holder_oid: u32) -
     fired
 }
 
+/// Notifies a direct slot write on a watched `holder_oid` (e.g. `Heap.set_slot`).
+/// Fires `.PropertyValueChanged` only for active `AdaptivePropWp` entries matching
+/// `(holder_oid, slot)` whose inferred constant value actually changed.
+pub fn WatchpointTable.notify_holder_slot_write(
+    mut wt: WatchpointTable,
+    holder_oid: u32,
+    slot: u32,
+    new_val: Val,
+) -> u64 {
+    if wt.adaptive_props.len() == 0 {
+        return 0
+    }
+    let fired: u64 = 0
+    let n: u64 = wt.adaptive_props.len()
+    for i in 0..n {
+        if wt.adaptive_props[i].holder_oid == holder_oid
+            && wt.adaptive_props[i].slot == slot
+            && wt.adaptive_props[i].active
+            && wt.adaptive_props[i].inferred_val.bits != new_val.bits
+        {
+            wt.adaptive_props[i].active = false
+            let set_id: u32 = wt.adaptive_props[i].wp_set_id
+            fired += WatchpointTable.fire(mut wt, set_id, .PropertyValueChanged)
+        }
+    }
+    fired
+}
+
+/// Fires every active `AdaptivePropWp` owned by `holder_oid` (e.g., prototype change, freeze/seal).
+pub fn WatchpointTable.notify_holder_all_mutated(
+    mut wt: WatchpointTable,
+    holder_oid: u32,
+    reason: WatchpointFireReason,
+) -> u64 {
+    if wt.adaptive_props.len() == 0 {
+        return 0
+    }
+    let fired: u64 = 0
+    let n: u64 = wt.adaptive_props.len()
+    for i in 0..n {
+        if wt.adaptive_props[i].holder_oid == holder_oid && wt.adaptive_props[i].active {
+            wt.adaptive_props[i].active = false
+            let set_id: u32 = wt.adaptive_props[i].wp_set_id
+            fired += WatchpointTable.fire(mut wt, set_id, reason)
+        }
+    }
+    fired
+}
+
+/// Attaches `target` to the surgical per-key global watchpoint set for `key_id`.
+pub fn WatchpointTable.watch_global_key(
+    mut wt: WatchpointTable,
+    key_id: u32,
+    target: WatchpointTarget,
+) -> u32 {
+    if wt.global_key_wps.lookup(key_id) is .Some(sid) {
+        if WatchpointTable.is_valid(wt, sid) && WatchpointTable.watch(mut wt, sid, target) {
+            return sid
+        }
+    }
+    let sid: u32 = WatchpointTable.alloc_set(mut wt)
+    let _ = WatchpointTable.watch(mut wt, sid, target)
+    wt.global_key_wps.insert(key_id, sid)
+    sid
+}
+
+/// Fires the surgical per-key global watchpoint set for `key_id` (and recycles its set ID).
+pub fn WatchpointTable.fire_global_key(
+    mut wt: WatchpointTable,
+    key_id: u32,
+    reason: WatchpointFireReason,
+) -> u64 {
+    if wt.global_key_wps.len() == 0 {
+        return 0
+    }
+    if wt.global_key_wps.remove(key_id) is .Some(sid) {
+        let n: u64 = WatchpointTable.fire(mut wt, sid, reason)
+        wt.free_set_ids.push(sid)
+        return n
+    }
+    0
+}
+
+/// Fires ALL surgical global watchpoint sets (e.g. on global lexical rebuild or global prototype change).
+pub fn WatchpointTable.fire_all_globals(
+    mut wt: WatchpointTable,
+    reason: WatchpointFireReason,
+) -> u64 {
+    if wt.global_key_wps.len() == 0 {
+        return 0
+    }
+    let set_ids: Vec<u32> = Vec.with_capacity<u32>(wt.global_key_wps.len())
+    wt.global_key_wps.for_each { _, sid =>
+        set_ids.push(sid)
+    }
+    wt.global_key_wps.clear()
+    let fired: u64 = 0
+    for i in 0..set_ids.len() {
+        let sid: u32 = set_ids[i]
+        fired += WatchpointTable.fire(mut wt, sid, reason)
+        wt.free_set_ids.push(sid)
+    }
+    fired
+}
+
 /// Resets all watchpoint tables cleanly.
 pub fn WatchpointTable.reset(mut wt: WatchpointTable) {
     wt.sets.clear()
     wt.free_set_ids.clear()
     wt.prop_wps.clear()
     wt.adaptive_props.clear()
+    wt.global_key_wps.clear()
     wt.fired_scratch.clear()
     wt.fire_count = 0
 }
