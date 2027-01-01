@@ -1,0 +1,405 @@
+namespace aorta
+
+// Separate-RW anonymous memory pool for Aorta's inline caches, call-site records and 4-way mega cache.
+// NEVER uses `MAP_JIT`, NEVER maps `PROT_EXEC`, and NEVER toggles `pthread_jit_write_protect_np`.
+// Chunks are immovable once mapped; `destroy()` unmaps every chunk cleanly.
+
+pub const RW_POOL_CHUNK_BYTES: u64 = 65_536
+
+priv const RW_POSIX_PROT_RW: i32 = 3
+priv const RW_LINUX_MAP_PRIV_ANON: i32 = 0x22
+priv const RW_DARWIN_MAP_PRIV_ANON: i32 = 0x1002
+priv const RW_POSIX_MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv const RW_WIN_MEM_COMMIT: u32 = 0x0000_1000
+priv const RW_WIN_MEM_RESERVE: u32 = 0x0000_2000
+priv const RW_WIN_MEM_RELEASE: u32 = 0x0000_8000
+priv const RW_WIN_PAGE_READWRITE: u32 = 0x04
+
+// ============================================================================
+// 16-byte DataIC layout & state/flag constants
+// ============================================================================
+
+pub const IC_STATE_UNINIT: u32 = 0xFFFF_FFFF
+pub const IC_STATE_STUB: u32 = 0xFFFF_FFFE
+pub const IC_STATE_MEGA: u32 = 0xFFFF_FFFD
+pub const IC_FLAG_INLINE: u32 = 0x0100_0000
+pub const IC_FLAG_READONLY: u32 = 0x0200_0000
+pub const IC_FLAG_GLOBAL: u32 = 0x0400_0000
+pub const IC_SLOT_MASK: u32 = 0x00FF_FFFF
+pub const DATA_IC_BYTES: u64 = 16
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct DataIC {
+    pub shape_or_tag: u32
+    pub slot_and_flags: u32
+    pub handler_ptr: u64
+}
+
+pub fn DataIC.uninit(miss_stub: u64) -> DataIC {
+    DataIC {
+        shape_or_tag: IC_STATE_UNINIT
+        slot_and_flags: 0
+        handler_ptr: miss_stub
+    }
+}
+
+// ============================================================================
+// 16-byte 4-way set-associative mega cache entry & geometry
+// ============================================================================
+
+pub const MEGA4_NUM_SETS: u64 = 1024
+pub const MEGA4_WAYS: u64 = 4
+pub const MEGA4_ENTRY_BYTES: u64 = 16
+pub const MEGA4_SET_BYTES: u64 = 64
+pub const MEGA4_TOTAL_BYTES: u64 = 65_536
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct Mega4WayEntry {
+    pub shape_id: u32
+    pub key_id: u32
+    pub aux_id: u32
+    pub version_tag_slot: u32
+}
+
+// ============================================================================
+// OS anonymous RW mapping primitives (NO PROT_EXEC / NO MAP_JIT / NO PAGE_EXECUTE)
+// ============================================================================
+
+priv fn rw_os_alloc(bytes: u64) -> u64 needs { aorta.cage.CageSys } {
+    if bytes == 0 {
+        return 0
+    }
+    if std.os.target() is .Windows {
+        let p: u64 = aorta.cage.CageSys.virtual_alloc(0, bytes, RW_WIN_MEM_COMMIT | RW_WIN_MEM_RESERVE, RW_WIN_PAGE_READWRITE)
+        return p
+    }
+    let flags: i32 = if std.os.target() is .Linux { RW_LINUX_MAP_PRIV_ANON } else { RW_DARWIN_MAP_PRIV_ANON }
+    let p: u64 = aorta.cage.CageSys.mmap(0, bytes, RW_POSIX_PROT_RW, flags, -1i32, 0i64)
+    if p == RW_POSIX_MAP_FAILED {
+        return 0
+    }
+    p
+}
+
+priv fn rw_os_free(base: u64, size: u64) needs { aorta.cage.CageSys } {
+    if base == 0 || size == 0 {
+        return
+    }
+    if std.os.target() is .Windows {
+        let _ = aorta.cage.CageSys.virtual_free(base, 0, RW_WIN_MEM_RELEASE)
+        return
+    }
+    let _ = aorta.cage.CageSys.munmap(base, size)
+}
+
+// ============================================================================
+// Immovable RW chunk pool
+// ============================================================================
+
+pub struct RwChunk {
+    pub base: u64
+    pub size: u64
+    pub used: u64
+}
+
+pub struct RwPool {
+    pub chunks: Vec<RwChunk>
+    pub total_bytes: u64
+    pub mega_cache_base: u64
+}
+
+/// Lazy constructor: performs zero mmap until the first allocation.
+pub fn RwPool.new() -> RwPool needs { std.Unsafe, aorta.cage.CageSys } {
+    RwPool.empty_shell()
+}
+
+pub fn RwPool.empty_shell() -> RwPool needs { std.Unsafe, aorta.cage.CageSys } {
+    RwPool {
+        chunks: []
+        total_bytes: 0
+        mega_cache_base: 0
+    }
+}
+
+@overflow(wrap)
+priv fn RwPool.alloc_dedicated(mut pool: RwPool, req: u64, align: u64) -> u64 needs { std.Unsafe, aorta.cage.CageSys } {
+    let min_size: u64 = (req + 4095) & (~4095u64)
+    let map_size: u64 = if align > 4096 { min_size + align } else { min_size }
+    let base: u64 = rw_os_alloc(map_size)
+    if base == 0 {
+        return 0
+    }
+    let aligned: u64 = (base + align - 1) & (~(align - 1))
+    let off: u64 = aligned - base
+    if off + req > map_size {
+        rw_os_free(base, map_size)
+        return 0
+    }
+    pool.chunks.push(RwChunk { base: base, size: map_size, used: off + req })
+    pool.total_bytes += map_size
+    aligned
+}
+
+/// Allocates `bytes` of zeroed, immovable, RW-only memory aligned to `align` (power of 2, >= 8).
+/// Rounds up to a dedicated chunk when `bytes > RW_POOL_CHUNK_BYTES`. Returns 0 only on OS failure.
+@overflow(wrap)
+pub fn RwPool.alloc_aligned(mut pool: RwPool, bytes: u64, align: u64) -> u64 needs { std.Unsafe, aorta.cage.CageSys } {
+    let a: u64 = if align < 8 { 8 } else { align }
+    let req: u64 = if bytes == 0 { 8 } else { bytes }
+    if req > RW_POOL_CHUNK_BYTES || a > RW_POOL_CHUNK_BYTES {
+        return pool.alloc_dedicated(req, a)
+    }
+    let i: u64 = 0
+    while i < pool.chunks.len() {
+        let ch_base: u64 = pool.chunks[i].base
+        let ch_size: u64 = pool.chunks[i].size
+        let ch_used: u64 = pool.chunks[i].used
+        let abs_start: u64 = ch_base + ch_used
+        let aligned: u64 = (abs_start + a - 1) & (~(a - 1))
+        let off: u64 = aligned - ch_base
+        if off + req <= ch_size {
+            pool.chunks[i].used = off + req
+            return aligned
+        }
+        i += 1
+    }
+    // Fresh 64 KiB chunk.
+    let base: u64 = rw_os_alloc(RW_POOL_CHUNK_BYTES)
+    if base == 0 {
+        return 0
+    }
+    let aligned: u64 = (base + a - 1) & (~(a - 1))
+    let off: u64 = aligned - base
+    if off + req > RW_POOL_CHUNK_BYTES {
+        // OS page alignment was smaller than the requested alignment; map with slack.
+        rw_os_free(base, RW_POOL_CHUNK_BYTES)
+        let bigger: u64 = RW_POOL_CHUNK_BYTES + a
+        let base2: u64 = rw_os_alloc(bigger)
+        if base2 == 0 {
+            return 0
+        }
+        let aligned2: u64 = (base2 + a - 1) & (~(a - 1))
+        let off2: u64 = aligned2 - base2
+        pool.chunks.push(RwChunk { base: base2, size: bigger, used: off2 + req })
+        pool.total_bytes += bigger
+        return aligned2
+    }
+    pool.chunks.push(RwChunk { base: base, size: RW_POOL_CHUNK_BYTES, used: off + req })
+    pool.total_bytes += RW_POOL_CHUNK_BYTES
+    aligned
+}
+
+/// Allocates `count` `DataIC` slots (16 B each, 16-B aligned), initialized to `DataIC.uninit(0)`.
+pub fn RwPool.alloc_data_ics(mut pool: RwPool, count: u64) -> u64 needs { std.Unsafe, aorta.cage.CageSys } {
+    pool.alloc_data_ics_with_miss(count, 0)
+}
+
+/// Allocates `count` `DataIC` slots (16 B each, 16-B aligned), initialized to `DataIC.uninit(default_miss_stub)`.
+@overflow(wrap)
+pub fn RwPool.alloc_data_ics_with_miss(mut pool: RwPool, count: u64, default_miss_stub: u64) -> u64 needs { std.Unsafe, aorta.cage.CageSys } {
+    if count == 0 {
+        return 0
+    }
+    if count > (0xFFFF_FFFF_FFFF_FFFFu64 / DATA_IC_BYTES) {
+        return 0
+    }
+    let bytes: u64 = count * DATA_IC_BYTES
+    let base: u64 = pool.alloc_aligned(bytes, 16)
+    if base == 0 {
+        return 0
+    }
+    let init_ic: DataIC = DataIC.uninit(default_miss_stub)
+    for i in 0..count {
+        data_ic_write(base, i, init_ic)
+    }
+    base
+}
+
+/// Allocates `count` `CallLinkInfo` slots (32 B each, 32-B aligned), initialized to `CallLinkInfo.empty()`.
+@overflow(wrap)
+pub fn RwPool.alloc_call_ics(mut pool: RwPool, count: u64) -> u64 needs { std.Unsafe, aorta.cage.CageSys } {
+    if count == 0 {
+        return 0
+    }
+    if count > (0xFFFF_FFFF_FFFF_FFFFu64 / 32u64) {
+        return 0
+    }
+    let bytes: u64 = count * 32u64
+    let base: u64 = pool.alloc_aligned(bytes, 32)
+    if base == 0 {
+        return 0
+    }
+    let empty_ci: aorta.jit_ffi.CallLinkInfo = aorta.jit_ffi.CallLinkInfo.empty()
+    for i in 0..count {
+        std.ffi.MutPtr.from_raw<aorta.jit_ffi.CallLinkInfo>(base + (i * 32u64)).write(empty_ci)
+    }
+    base
+}
+
+/// Lazily allocates the 64-B-aligned, 64 KiB 4-way set-associative mega cache once and caches its
+/// immutable address in `pool.mega_cache_base`. All entries start with `shape_id = NO_SHAPE`
+/// and `version_tag_slot = 0`.
+pub fn RwPool.ensure_mega_cache(mut pool: RwPool) -> u64 needs { std.Unsafe, aorta.cage.CageSys } {
+    if pool.mega_cache_base != 0 {
+        return pool.mega_cache_base
+    }
+    let base: u64 = pool.alloc_aligned(MEGA4_TOTAL_BYTES, 64)
+    if base == 0 {
+        return 0
+    }
+    let empty_entry: Mega4WayEntry = Mega4WayEntry {
+        shape_id: NO_SHAPE
+        key_id: 0
+        aux_id: 0
+        version_tag_slot: 0
+    }
+    for set_idx in 0..MEGA4_NUM_SETS {
+        for way in 0..MEGA4_WAYS {
+            mega4_write(base, set_idx, way, empty_entry)
+        }
+    }
+    pool.mega_cache_base = base
+    base
+}
+
+/// Idempotently unmaps all chunks and resets pool accounting.
+pub fn RwPool.destroy(mut pool: RwPool) needs { std.Unsafe, aorta.cage.CageSys } {
+    let i: u64 = 0
+    while i < pool.chunks.len() {
+        rw_os_free(pool.chunks[i].base, pool.chunks[i].size)
+        i += 1
+    }
+    pool.chunks.clear()
+    pool.mega_cache_base = 0
+    pool.total_bytes = 0
+}
+
+// ============================================================================
+// DataIC typed accessors (field-granular, ZERO `Ptr.add`!)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn data_ic_read(base: u64, idx: u64) -> DataIC needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<DataIC>(base + (idx * DATA_IC_BYTES)).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn data_ic_write(base: u64, idx: u64, ic: DataIC) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<DataIC>(base + (idx * DATA_IC_BYTES)).write(ic)
+}
+
+/// Exact 2-store watchpoint invalidation (`shape_or_tag = IC_STATE_UNINIT`, `handler_ptr = miss_stub`).
+/// Leaves `slot_and_flags` untouched.
+@inline
+pub fn data_ic_reset(ic_ptr: u64, miss_stub: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(ic_ptr).write(IC_STATE_UNINIT)
+    std.ffi.MutPtr.from_raw<u64>(ic_ptr + 8u64).write(miss_stub)
+}
+
+@inline
+pub fn data_ic_set_mono(ic_ptr: u64, shape_id: u32, slot_and_flags: u32, miss_stub: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(ic_ptr + 8u64).write(miss_stub)
+    std.ffi.MutPtr.from_raw<u32>(ic_ptr + 4u64).write(slot_and_flags)
+    std.ffi.MutPtr.from_raw<u32>(ic_ptr).write(shape_id)
+}
+
+@inline
+pub fn data_ic_set_stub(ic_ptr: u64, key_id: u32, stub_addr: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(ic_ptr + 8u64).write(stub_addr)
+    std.ffi.MutPtr.from_raw<u32>(ic_ptr + 4u64).write(key_id)
+    std.ffi.MutPtr.from_raw<u32>(ic_ptr).write(IC_STATE_STUB)
+}
+
+@inline
+pub fn data_ic_set_mega(ic_ptr: u64, key_id: u32, mega_stub_addr: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(ic_ptr + 8u64).write(mega_stub_addr)
+    std.ffi.MutPtr.from_raw<u32>(ic_ptr + 4u64).write(key_id)
+    std.ffi.MutPtr.from_raw<u32>(ic_ptr).write(IC_STATE_MEGA)
+}
+
+// ============================================================================
+// 4-way set-associative mega cache helpers (1,024 sets x 4 ways x 16 B = 64 KiB)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn mega4_set_index(shape_id: u32, key_id: u32) -> u64 {
+    (((shape_id ^ key_id) * 0x9E37_79B1u32) >> 22).to_u64() & 0x3FF
+}
+
+@inline
+@overflow(wrap)
+pub fn mega4_pack(version_lo16: u16, tag4: u8, slot12: u16) -> u32 {
+    (version_lo16.to_u32() << 16) | ((tag4.to_u32() & 0xFu32) << 12) | (slot12.to_u32() & 0xFFFu32)
+}
+
+@inline
+@overflow(wrap)
+pub fn mega4_entry_addr(mega_base: u64, set_idx: u64, way: u64) -> u64 {
+    mega_base + (set_idx * MEGA4_SET_BYTES) + (way * MEGA4_ENTRY_BYTES)
+}
+
+@inline
+@overflow(wrap)
+pub fn mega4_read(mega_base: u64, set_idx: u64, way: u64) -> Mega4WayEntry needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<Mega4WayEntry>(mega4_entry_addr(mega_base, set_idx, way)).read()
+}
+
+@inline
+@overflow(wrap)
+pub fn mega4_write(mega_base: u64, set_idx: u64, way: u64, entry: Mega4WayEntry) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Mega4WayEntry>(mega4_entry_addr(mega_base, set_idx, way)).write(entry)
+}
+
+@overflow(wrap)
+pub fn mega4_lookup(mega_base: u64, shape_id: u32, key_id: u32, version_lo16: u16) -> Option<Mega4WayEntry> needs { std.Unsafe } {
+    if mega_base == 0 {
+        return .None
+    }
+    let set_idx: u64 = mega4_set_index(shape_id, key_id)
+    let want_ver: u32 = version_lo16.to_u32()
+    let way: u64 = 0
+    while way < MEGA4_WAYS {
+        let e: Mega4WayEntry = mega4_read(mega_base, set_idx, way)
+        if e.shape_id == shape_id && e.key_id == key_id && (e.version_tag_slot >> 16) == want_ver {
+            return .Some(e)
+        }
+        way += 1
+    }
+    .None
+}
+
+/// Inserts `entry` into its set. Reuses a matching `(shape_id, key_id)` way, then an empty
+/// (`shape_id == NO_SHAPE`) or stale-version way, else evicts `victim_way & 3`.
+@overflow(wrap)
+pub fn mega4_insert(mega_base: u64, entry: Mega4WayEntry, victim_way: u64) needs { std.Unsafe } {
+    if mega_base == 0 {
+        return
+    }
+    let set_idx: u64 = mega4_set_index(entry.shape_id, entry.key_id)
+    let incoming_ver: u32 = entry.version_tag_slot >> 16
+    let way: u64 = 0
+    while way < MEGA4_WAYS {
+        let e: Mega4WayEntry = mega4_read(mega_base, set_idx, way)
+        if e.shape_id == entry.shape_id && e.key_id == entry.key_id {
+            mega4_write(mega_base, set_idx, way, entry)
+            return
+        }
+        way += 1
+    }
+    way = 0
+    while way < MEGA4_WAYS {
+        let e: Mega4WayEntry = mega4_read(mega_base, set_idx, way)
+        if e.shape_id == NO_SHAPE || (e.version_tag_slot >> 16) != incoming_ver {
+            mega4_write(mega_base, set_idx, way, entry)
+            return
+        }
+        way += 1
+    }
+    mega4_write(mega_base, set_idx, victim_way & 3u64, entry)
+}
