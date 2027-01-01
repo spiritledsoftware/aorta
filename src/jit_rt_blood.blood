@@ -1,0 +1,2273 @@
+namespace aorta
+
+// ============================================================================
+// Direct Blood JIT Runtime (PR 2C greenfield pre-work)
+//
+// Pure-Blood replacements for the non-IC C-ABI runtime helpers in
+// `csrc/jit_mem.c` buckets 8 & 9:
+//   - Zero-copy re-entrant `std.hot` harness over a 1-element `Vec<Vm>`.
+//   - Bare `@c_fn` leaf Date ISO formatter (zero `std.hot`).
+//   - Runtime helpers operating on `mut vm: Vm` + native Blood slices.
+//   - `@c_fn("aorta_rt_*")` entry wrappers leasing the live `Vm` from
+//     `ctx.vm_ptr` via `std.hot`.
+// ============================================================================
+
+/// Sentinel returned when an iterator has no further elements (`VAL_ITER_DONE`).
+pub const RT_VAL_ITER_DONE_BITS: u64 = 0xFFFA_0000_0000_0005
+
+/// Returns `true` when `v` is the `VAL_ITER_DONE` iterator sentinel.
+@inline
+pub fn rt_is_iter_done(v: Val) -> bool {
+    v.bits == RT_VAL_ITER_DONE_BITS
+}
+
+/// Returns the `VAL_ITER_DONE` iterator sentinel.
+@inline
+pub fn rt_iter_done_val() -> Val {
+    Val { bits: RT_VAL_ITER_DONE_BITS }
+}
+
+/// Precomputed `std.hot.BoxKey` for zero-BLAKE3 `Vec<Vm>` leasing.
+priv const RT_VM_BOX_KEY: std.hot.BoxKey<Vec<Vm>> = std.hot.box_key<Vec<Vm>>()
+
+/// Parks the live 1-element `Vec<Vm>` in a fresh `std.hot` slot (24-byte Vec header move,
+/// zero bytes of the 91.6 KB `Vm` copied).
+@inline
+pub fn rt_vm_park(move vm_vec: Vec<Vm>) -> u64 {
+    std.hot.box_new<Vec<Vm>>(move vm_vec)
+}
+
+/// Reclaims a parked `Vec<Vm>` and frees its `std.hot` handle.
+@inline
+pub fn rt_vm_unpark(handle: u64) -> Vec<Vm> {
+    std.hot.box_into_inner<Vec<Vm>>(handle)
+}
+
+/// Non-trapping scoped lease: runs `f(mut vm_vec)` while `handle` is exclusively held;
+/// returns `.None` for invalid, stale, or busy handles.
+@inline
+pub fn rt_try_with_vm<R: ?Discard>(handle: u64, f: |mut Vec<Vm>| -> R) -> Option<R> {
+    match std.hot.try_box_lease<Vec<Vm>>(handle, RT_VM_BOX_KEY) {
+        .Claimed { value: pair } => {
+            let (lease, vm_vec) = move pair
+            let r: R = f(mut vm_vec)
+            std.hot.box_restore<Vec<Vm>>(move lease, move vm_vec)
+            .Some(r)
+        }
+        .Invalid => .None
+        .Busy => .None
+    }
+}
+
+/// Trapping scoped lease; invalid/stale/busy handles trap via `assert false`.
+pub fn rt_with_vm<R: ?Discard>(handle: u64, f: |mut Vec<Vm>| -> R) -> R {
+    match rt_try_with_vm<R>(handle, f) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            let empty: Vec<Vm> = []
+            f(mut empty)
+        }
+    }
+}
+
+/// Re-entrant push: moves the live `Vec<Vm>` out of the currently leased `vm_vec` slot and parks
+/// it under a fresh `std.hot` handle so nested JS -> Blood RT callbacks lease a distinct idle box
+/// instead of colliding with the outer lease's `.Busy`.
+pub fn rt_vm_swap_out(mut vm_vec: Vec<Vm>) -> u64 {
+    let moved: Vec<Vm> = std.mem.replace(mut vm_vec, [])
+    rt_vm_park(move moved)
+}
+
+/// Re-entrant pop: reclaims the nested handle's `Vec<Vm>` and restores it into `vm_vec`.
+pub fn rt_vm_swap_in(mut vm_vec: Vec<Vm>, handle: u64) {
+    let restored: Vec<Vm> = rt_vm_unpark(handle)
+    let _old: Vec<Vm> = std.mem.replace(mut vm_vec, move restored)
+}
+
+/// Convenience wrapper: parks `vm_vec` under a fresh inner handle, runs `body(inner_handle)`,
+/// then swaps the live `Vec<Vm>` back into `vm_vec`.
+pub fn rt_vm_with_inner<R: ?Discard>(mut vm_vec: Vec<Vm>, body: |u64| -> R) -> R {
+    let inner: u64 = rt_vm_swap_out(mut vm_vec)
+    let r: R = body(inner)
+    rt_vm_swap_in(mut vm_vec, inner)
+    r
+}
+
+// ============================================================================
+// Bare @c_fn leaf helper: Date.prototype.toISOString formatter (zero std.hot)
+// ============================================================================
+
+/// Formats `ms` (ECMAScript time value in milliseconds, valid `+-8.64e15`) as ISO-8601 into
+/// `out_buf` (>= 27 bytes). Returns 24 for ordinary 4-digit years, 27 for extended `+-YYYYYY`
+/// years, or 0 for NaN / non-finite / out-of-range timestamps.
+@c_fn("aorta_rt_date_to_iso_buf")
+@overflow(wrap)
+pub fn rt_date_to_iso_buf(ms: f64, out_buf: std.ffi.MutPtr<u8>) -> i32 {
+    let tmp: [u8; 27] = [0u8; 27]
+    let n: u64 = format_iso_bytes(ms, mut tmp[0..27])
+    if n == 0u64 || out_buf.is_null() {
+        return 0i32
+    }
+    provide { std.Unsafe } {
+        let base: u64 = out_buf.raw()
+        for i in 0..n {
+            std.ffi.MutPtr.from_raw<u8>(base + i).write(tmp[i])
+        }
+    }
+    n.to_i32()
+}
+
+// ============================================================================
+// Shared internal helpers
+// ============================================================================
+
+/// ECMAScript ToIntegerOrInfinity saturated to i32 (exact C `aorta_val_to_int_index` contract).
+@inline
+@overflow(wrap)
+priv fn rt_val_to_int_index(v: Val) -> Option<i64> {
+    let tag: i64 = v.bits.to_i64() >> 48
+    if tag == -7 {
+        return .Some(v.as_int32().to_i64())
+    }
+    if tag < -7 || tag > -2 {
+        let d: f64 = std.f64.from_bits(v.bits)
+        if std.f64.is_nan(d) || d == 0.0 {
+            return .Some(0)
+        }
+        if std.f64.is_infinite(d) {
+            if d > 0.0 {
+                return .Some(2147483647)
+            }
+            return .Some(-2147483648)
+        }
+        let t: f64 = std.f64.trunc(d)
+        if t > 2147483647.0 {
+            return .Some(2147483647)
+        }
+        if t < -2147483648.0 {
+            return .Some(-2147483648)
+        }
+        return .Some(t.to_i64())
+    }
+    if v.bits == VAL_UNDEFINED || v.bits == VAL_NULL || v.bits == VAL_FALSE {
+        return .Some(0)
+    }
+    if v.bits == VAL_TRUE {
+        return .Some(1)
+    }
+    .None
+}
+
+@inline
+priv fn rt_clamp_rel(s: i64, len: i64) -> i64 {
+    if s < 0 {
+        let v: i64 = len + s
+        if v < 0 { 0 } else { v }
+    } else if s > len {
+        len
+    } else {
+        s
+    }
+}
+
+@inline
+priv fn rt_clamp_abs(s: i64, len: i64) -> i64 {
+    if s < 0 { 0 } else if s > len { len } else { s }
+}
+
+@inline
+priv fn rt_arg(args: [Val], argc: u64, i: u64) -> Val {
+    if i < argc && i < args.len() { args[i] } else { Val.undefined() }
+}
+
+@inline
+priv fn rt_this_string(vm: Vm, v: Val) -> Option<u32> needs { std.Unsafe, aorta.cage.CageSys } {
+    if !v.is_string() {
+        return .None
+    }
+    let sid: u32 = v.as_id()
+    if sid.to_u64() >= vm.heap.strings.items.len() {
+        return .None
+    }
+    .Some(sid)
+}
+
+@inline
+priv fn rt_str_valid(vm: Vm, sid: u32) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
+    sid.to_u64() < vm.heap.strings.items.len()
+}
+
+@inline
+priv fn rt_str_len_u64(vm: Vm, sid: u32) -> u64 needs { std.Unsafe, aorta.cage.CageSys } {
+    vm.heap.strings.items[sid.to_u64()].utf16_len.to_u64()
+}
+
+/// Validates a live object id and returns its `CELL_KIND_*` discriminant.
+@inline
+priv fn rt_obj_kind_u32(vm: Vm, oid: u32) -> Option<u32> needs { std.Unsafe, aorta.cage.CageSys } {
+    let oidx: u64 = oid.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.obj_alive(oidx) {
+        return .None
+    }
+    .Some(vm.heap.objects.kind_u32(oidx))
+}
+
+/// True when Array.prototype/Object.prototype chain has no polluted indexed properties.
+@inline
+priv fn rt_arr_proto_clean(vm: Vm) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
+    !vm.heap.proto_has_indexed_prop
+        && vm.heap.obj_proto(vm.heap.array_proto.to_u64()) == vm.heap.object_proto
+        && vm.heap.obj_proto(vm.heap.object_proto.to_u64()) == NO_OBJ
+}
+
+/// True when Array[Symbol.species] is the untouched default `get [Symbol.species]() { return this }`.
+@overflow(wrap)
+priv fn rt_array_species_default(vm: Vm) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
+    if vm.array_ctor == NO_OBJ {
+        return false
+    }
+    let ap_idx: u64 = vm.heap.array_proto.to_u64()
+    if vm.heap.get_own_prop_entry(vm.heap.array_proto, prop_key_str(STR_CONSTRUCTOR)) is .Some(ce) {
+        if (ce.attrs & ATTR_ACCESSOR) != 0 {
+            return false
+        }
+        if ce.slot.to_u64() >= vm.heap.slot_len(ap_idx) {
+            return false
+        }
+        if vm.heap.get_slot(ap_idx, ce.slot.to_u64()).bits != Val.object(vm.array_ctor).bits {
+            return false
+        }
+        let ac_idx: u64 = vm.array_ctor.to_u64()
+        if vm.heap.get_own_prop_entry(vm.array_ctor, prop_key_sym(SYM_SPECIES)) is .Some(se) {
+            if (se.attrs & ATTR_ACCESSOR) == 0 || se.slot.to_u64() >= vm.heap.slot_len(ac_idx) {
+                return false
+            }
+            let spair = vm.heap.get_accessor(vm.heap.get_slot(ac_idx, se.slot.to_u64()))
+            if !spair.getter.is_object() {
+                return false
+            }
+            let sg_idx: u64 = spair.getter.as_id().to_u64()
+            if sg_idx >= vm.heap.objects.len() || vm.heap.obj_kind(sg_idx) != .NativeFn {
+                return false
+            }
+            let sg_nid: u64 = vm.heap.obj_extra_id(sg_idx).to_u64()
+            return sg_nid < vm.heap.native_fns.len() && vm.heap.native_fns[sg_nid].fn_id == 485
+        }
+        return false
+    }
+    false
+}
+
+/// Dense root-shape Array with clean prototype chain (read-only fast path precondition).
+@inline
+priv fn rt_array_read_ok(vm: Vm, oid: u32) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
+    let oidx: u64 = oid.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.obj_alive(oidx) {
+        return false
+    }
+    if vm.heap.objects.kind_u32(oidx) != CELL_KIND_ARRAY {
+        return false
+    }
+    if vm.heap.obj_shape(oidx) != vm.heap.shape_root_array {
+        return false
+    }
+    rt_arr_proto_clean(vm)
+}
+
+@inline
+priv fn rt_array_mut_ok(vm: Vm, oid: u32) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
+    rt_array_read_ok(vm, oid) && vm.heap.obj_extensible(oid.to_u64())
+}
+
+@inline
+priv fn rt_is_ascii_ws(b: u8) -> bool {
+    b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+@overflow(wrap)
+priv fn rt_str_last_index_of(mut vm: Vm, hay: u32, needle: u32, start: u64) -> i64 needs { std.Unsafe, aorta.cage.CageSys } {
+    vm.heap.strings.flatten(hay)
+    vm.heap.strings.flatten(needle)
+    let hlen: u64 = rt_str_len_u64(vm, hay)
+    let nlen: u64 = rt_str_len_u64(vm, needle)
+    let start_c: u64 = if start > hlen { hlen } else { start }
+    if nlen == 0 {
+        return start_c.to_i64()
+    }
+    if nlen > hlen {
+        return -1
+    }
+    let max_i: u64 = hlen - nlen
+    if start_c < max_i {
+        max_i = start_c
+    }
+    let h_ascii: bool = vm.heap.strings.items[hay.to_u64()].is_ascii()
+    let n_ascii: bool = vm.heap.strings.items[needle.to_u64()].is_ascii()
+    if h_ascii && n_ascii {
+        let hb: [u8] = vm.heap.strings.str_bytes(hay)
+        let nb: [u8] = vm.heap.strings.str_bytes(needle)
+        let limit: u64 = max_i + nlen
+        if std.bytes.rfind(hb[0..limit], nb) is .Some(pos) {
+            return pos.to_i64()
+        }
+        return -1
+    }
+    if !h_ascii && !n_ascii {
+        let hu: [u16] = vm.heap.strings.str_utf16(hay)
+        let nu: [u16] = vm.heap.strings.str_utf16(needle)
+        let first: u16 = nu[0]
+        let i: i64 = max_i.to_i64()
+        while i >= 0 {
+            let iu: u64 = i.to_u64()
+            if hu[iu] == first {
+                if nlen == 1u64 {
+                    return i
+                }
+                let j: u64 = 1
+                let ok: bool = true
+                while j < nlen {
+                    if hu[iu + j] != nu[j] {
+                        ok = false
+                        break
+                    }
+                    j += 1
+                }
+                if ok {
+                    return i
+                }
+            }
+            i -= 1
+        }
+        return -1
+    }
+    if !h_ascii && n_ascii {
+        let hu: [u16] = vm.heap.strings.str_utf16(hay)
+        let nb: [u8] = vm.heap.strings.str_bytes(needle)
+        let first: u16 = nb[0].to_u16()
+        let i: i64 = max_i.to_i64()
+        while i >= 0 {
+            let iu: u64 = i.to_u64()
+            if hu[iu] == first {
+                if nlen == 1u64 {
+                    return i
+                }
+                let j: u64 = 1
+                let ok: bool = true
+                while j < nlen {
+                    if hu[iu + j] != nb[j].to_u16() {
+                        ok = false
+                        break
+                    }
+                    j += 1
+                }
+                if ok {
+                    return i
+                }
+            }
+            i -= 1
+        }
+        return -1
+    }
+    let hb: [u8] = vm.heap.strings.str_bytes(hay)
+    let nu: [u16] = vm.heap.strings.str_utf16(needle)
+    let first: u16 = nu[0]
+    if first >= 128u16 {
+        return -1
+    }
+    let i: i64 = max_i.to_i64()
+    while i >= 0 {
+        let iu: u64 = i.to_u64()
+        if hb[iu].to_u16() == first {
+            if nlen == 1u64 {
+                return i
+            }
+            let j: u64 = 1
+            let ok: bool = true
+            while j < nlen {
+                if hb[iu + j].to_u16() != nu[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok {
+                return i
+            }
+        }
+        i -= 1
+    }
+    -1
+}
+
+// ============================================================================
+// Pure-Blood runtime helpers (operating on live `mut vm: Vm` + native slices)
+// ============================================================================
+
+/// `OP_INSTANCEOF` (mode 0) fast path. Returns `VAL_TRUE`/`VAL_FALSE` on hit, `VAL_HOLE` when
+/// the slow path (`vm_instanceof`) must run.
+@overflow(wrap)
+pub fn rt_instanceof(mut vm: Vm, lhs_val: Val, rhs_val: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if vm.heap.proto_has_custom_has_instance {
+        return Val.hole()
+    }
+    if !rhs_val.is_object() {
+        return Val.hole()
+    }
+    let roid: u32 = rhs_val.as_id()
+    let roidx: u64 = roid.to_u64()
+    if roidx >= vm.heap.objects.len() || !vm.heap.obj_alive(roidx) {
+        return Val.hole()
+    }
+    let rflags: u32 = vm.heap.objects.flags(roidx)
+    let rkind: u32 = rflags & CELL_KIND_MASK
+    if rkind != CELL_KIND_FUNCTION && rkind != CELL_KIND_NATIVE_FN {
+        return Val.hole()
+    }
+    if (rflags & CELL_FLAG_NO_HAS_INSTANCE) == 0 {
+        return Val.hole()
+    }
+    let fn_proto: u32 = vm.heap.function_proto
+    let rp: u32 = vm.heap.obj_proto(roidx)
+    let inherits_fn: bool = false
+    let hop: u32 = 0
+    while hop < 8 && rp != NO_OBJ {
+        if rp == fn_proto {
+            inherits_fn = true
+            break
+        }
+        let rpu: u64 = rp.to_u64()
+        if rpu >= vm.heap.objects.len() {
+            return Val.hole()
+        }
+        if !vm.heap.obj_alive(rpu) {
+            return Val.hole()
+        }
+        let rpflags: u32 = vm.heap.objects.flags(rpu)
+        if (rpflags & (CELL_FLAG_ALIVE | CELL_FLAG_NO_HAS_INSTANCE)) != (CELL_FLAG_ALIVE | CELL_FLAG_NO_HAS_INSTANCE) {
+            return Val.hole()
+        }
+        let rpk: u32 = rpflags & CELL_KIND_MASK
+        if rpk == CELL_KIND_PROXY || rpk == CELL_KIND_FREE {
+            return Val.hole()
+        }
+        rp = vm.heap.obj_proto(rpu)
+        hop += 1
+    }
+    if !inherits_fn {
+        return Val.hole()
+    }
+    if !lhs_val.is_object() {
+        return Val.bool(false)
+    }
+    let rshape: u32 = vm.heap.obj_shape(roidx)
+    if rshape == NO_SHAPE {
+        return Val.hole()
+    }
+    let pk: u64 = prop_key_str(STR_PROTOTYPE)
+    let .Some(pe) = vm.heap.get_own_prop_entry(roid, pk) else { return Val.hole() }
+    if (pe.attrs & ATTR_ACCESSOR) != 0 {
+        return Val.hole()
+    }
+    if pe.slot.to_u64() >= vm.heap.slot_len(roidx) {
+        return Val.hole()
+    }
+    let tproto_val: Val = vm.heap.get_slot(roidx, pe.slot.to_u64())
+    if !tproto_val.is_object() {
+        return Val.hole()
+    }
+    let target_proto: u32 = tproto_val.as_id()
+    let loid: u32 = lhs_val.as_id()
+    let loidx: u64 = loid.to_u64()
+    if loidx >= vm.heap.objects.len() || !vm.heap.obj_alive(loidx) {
+        return Val.hole()
+    }
+    let lk: u32 = vm.heap.objects.kind_u32(loidx)
+    if lk == CELL_KIND_PROXY || lk == CELL_KIND_FREE {
+        return Val.hole()
+    }
+    let cur: u32 = vm.heap.obj_proto(loidx)
+    let hops: u32 = 0
+    while cur != NO_OBJ && hops < 32 {
+        if cur == target_proto {
+            return Val.bool(true)
+        }
+        let cu: u64 = cur.to_u64()
+        if cu >= vm.heap.objects.len() || !vm.heap.obj_alive(cu) {
+            return Val.hole()
+        }
+        let ck: u32 = vm.heap.objects.kind_u32(cu)
+        if ck == CELL_KIND_PROXY || ck == CELL_KIND_FREE {
+            return Val.hole()
+        }
+        cur = vm.heap.obj_proto(cu)
+        hops += 1
+    }
+    if cur == NO_OBJ {
+        return Val.bool(false)
+    }
+    Val.hole()
+}
+
+/// `OP_ADD` string fast path (`str+str`, `str+i32`, `i32+str`) for flat ASCII results <= 31 bytes.
+/// Zero heap allocations besides the resulting ephemeral JS string.
+@overflow(wrap)
+pub fn rt_str_add(mut vm: Vm, lhs: Val, rhs: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    let ltag: i64 = lhs.bits.to_i64() >> 48
+    let rtag: i64 = rhs.bits.to_i64() >> 48
+    if ltag == -5 && rtag == -5 {
+        let lsid: u32 = lhs.as_id()
+        let rsid: u32 = rhs.as_id()
+        if !rt_str_valid(vm, lsid) || !rt_str_valid(vm, rsid) {
+            return Val.hole()
+        }
+        let llen: u64 = rt_str_len_u64(vm, lsid)
+        let rlen: u64 = rt_str_len_u64(vm, rsid)
+        if llen == 0 {
+            return rhs
+        }
+        if rlen == 0 {
+            return lhs
+        }
+        if !vm.heap.strings.items[lsid.to_u64()].is_ascii() || !vm.heap.strings.items[rsid.to_u64()].is_ascii() {
+            return Val.hole()
+        }
+        if !vm.heap.strings.is_flat(lsid) || !vm.heap.strings.is_flat(rsid) {
+            return Val.hole()
+        }
+        let total: u64 = llen + rlen
+        if total > 31 {
+            return Val.hole()
+        }
+        let tmp: [u8; 32] = [0u8; 32]
+        {
+            let lb: [u8] = vm.heap.strings.str_bytes(lsid)
+            let rb: [u8] = vm.heap.strings.str_bytes(rsid)
+            let _ = std.slice.copy_bytes(mut tmp[0..llen], lb)
+            let _ = std.slice.copy_bytes(mut tmp[llen..llen + rlen], rb)
+        }
+        let nsid: u32 = vm.heap.strings.alloc_ephemeral_ascii(tmp[0..total])
+        return Val.string(nsid)
+    }
+    if (ltag == -5 && rtag == -7) || (ltag == -7 && rtag == -5) {
+        let str_first: bool = ltag == -5
+        let sv: Val = if str_first { lhs } else { rhs }
+        let iv: i32 = if str_first { rhs.as_int32() } else { lhs.as_int32() }
+        let ssid: u32 = sv.as_id()
+        if !rt_str_valid(vm, ssid) {
+            return Val.hole()
+        }
+        if !vm.heap.strings.items[ssid.to_u64()].is_ascii() || !vm.heap.strings.is_flat(ssid) {
+            return Val.hole()
+        }
+        let slen: u64 = rt_str_len_u64(vm, ssid)
+        let nbuf: [u8; 12] = [0u8; 12]
+        let pos: u64 = 12
+        let u: u32 = if iv < 0 {
+            0u32 - iv.to_u32()
+        } else {
+            iv.to_u32()
+        }
+        loop {
+            let q: u32 = u / 10u32
+            pos -= 1
+            nbuf[pos] = (48u32 + (u - q * 10u32)).to_u8()
+            u = q
+            if u == 0 {
+                break
+            }
+        }
+        if iv < 0 {
+            pos -= 1
+            nbuf[pos] = 45u8
+        }
+        let nlen: u64 = 12 - pos
+        let total: u64 = slen + nlen
+        if total > 31 {
+            return Val.hole()
+        }
+        if total == 1 {
+            return Val.string(vm.heap.strings.ascii_char_id(nbuf[pos]))
+        }
+        let tmp: [u8; 32] = [0u8; 32]
+        {
+            if str_first {
+                if slen > 0 {
+                    let sb: [u8] = vm.heap.strings.str_bytes(ssid)
+                    let _ = std.slice.copy_bytes(mut tmp[0..slen], sb)
+                }
+                let _ = std.slice.copy_bytes(mut tmp[slen..slen + nlen], nbuf[pos..pos + nlen])
+            } else {
+                let _ = std.slice.copy_bytes(mut tmp[0..nlen], nbuf[pos..pos + nlen])
+                if slen > 0 {
+                    let sb: [u8] = vm.heap.strings.str_bytes(ssid)
+                    let _ = std.slice.copy_bytes(mut tmp[nlen..nlen + slen], sb)
+                }
+            }
+        }
+        let nsid: u32 = vm.heap.strings.alloc_ephemeral_ascii(tmp[0..total])
+        return Val.string(nsid)
+    }
+    Val.hole()
+}
+
+/// Advances a `CELL_KIND_ITERATOR` one step. Returns the next `Val`, the `VAL_ITER_DONE` sentinel
+/// when exhausted, or `VAL_HOLE` when the slow iterator path must run.
+@overflow(wrap)
+pub fn rt_iter_step(mut vm: Vm, iter_val: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !iter_val.is_object() {
+        return Val.hole()
+    }
+    let ioid: u32 = iter_val.as_id()
+    let ioidx: u64 = ioid.to_u64()
+    if ioidx >= vm.heap.objects.len() || !vm.heap.obj_alive(ioidx) {
+        return Val.hole()
+    }
+    if vm.heap.objects.kind_u32(ioidx) != CELL_KIND_ITERATOR {
+        return Val.hole()
+    }
+    let idx: u32 = vm.heap.objects.fast_id(ioidx)
+    if idx == 0xFFFF_FFFFu32 {
+        return rt_iter_done_val()
+    }
+    let ikind: u32 = vm.heap.objects.iter_kind(ioidx)
+    let toid: u32 = vm.heap.objects.aux(ioidx)
+    if toid == NO_OBJ || toid.to_u64() >= vm.heap.objects.len() {
+        return Val.hole()
+    }
+    let toidx: u64 = toid.to_u64()
+    if !vm.heap.obj_alive(toidx) {
+        return Val.hole()
+    }
+    if ikind == CELL_ITER_ARRAY_VALS || ikind == CELL_ITER_ARRAY_KEYS || ikind == CELL_ITER_ARRAY_ENTRIES {
+        if !rt_arr_proto_clean(vm) {
+            return Val.hole()
+        }
+        if vm.heap.objects.kind_u32(toidx) != CELL_KIND_ARRAY {
+            return Val.hole()
+        }
+        if vm.heap.obj_proto(toidx) != vm.heap.array_proto {
+            return Val.hole()
+        }
+        let tshape: u32 = vm.heap.obj_shape(toidx)
+        if tshape != vm.heap.shape_root_array {
+            if vm.arr_has_indexed_shape_prop || vm.heap.objects.elements_kind(toidx) == ELEM_KIND_HOLEY {
+                return Val.hole()
+            }
+        }
+        let len: u32 = vm.heap.obj_array_len(toidx)
+        if idx >= len {
+            vm.heap.objects.set_fast_id(ioidx, 0xFFFF_FFFFu32)
+            return rt_iter_done_val()
+        }
+        if ikind == CELL_ITER_ARRAY_KEYS {
+            vm.heap.objects.set_fast_id(ioidx, idx + 1)
+            return Val.int32(idx.to_i32())
+        }
+        let elen: u64 = vm.heap.elem_len(toidx)
+        if idx.to_u64() >= elen {
+            return Val.hole()
+        }
+        let ev: Val = vm.heap.elem_get(toidx, idx.to_u64())
+        if ev.is_hole() {
+            return Val.hole()
+        }
+        if ikind == CELL_ITER_ARRAY_ENTRIES {
+            let pair_oid: u32 = vm.heap.alloc_array([Val.int32(idx.to_i32()), ev])
+            vm.heap.objects.set_fast_id(ioidx, idx + 1)
+            return Val.object(pair_oid)
+        }
+        vm.heap.objects.set_fast_id(ioidx, idx + 1)
+        return ev
+    }
+    if ikind == CELL_ITER_MAP_KEYS || ikind == CELL_ITER_MAP_VALS || ikind == CELL_ITER_MAP_ENTRIES {
+        if vm.heap.objects.kind_u32(toidx) != CELL_KIND_MAP {
+            return Val.hole()
+        }
+        let mid: u64 = vm.heap.objects.aux(toidx).to_u64()
+        if mid >= vm.heap.maps.len() {
+            return Val.hole()
+        }
+        let elen: u64 = vm.heap.maps[mid].entries.len()
+        let cur: u64 = idx.to_u64()
+        while cur < elen && vm.heap.maps[mid].entries[cur].deleted {
+            cur += 1
+        }
+        if cur >= elen {
+            vm.heap.objects.set_fast_id(ioidx, 0xFFFF_FFFFu32)
+            return rt_iter_done_val()
+        }
+        let ent = vm.heap.maps[mid].entries[cur]
+        if ikind == CELL_ITER_MAP_ENTRIES {
+            let pair_oid: u32 = vm.heap.alloc_array([ent.key, ent.value])
+            vm.heap.objects.set_fast_id(ioidx, (cur + 1).to_u32())
+            return Val.object(pair_oid)
+        }
+        vm.heap.objects.set_fast_id(ioidx, (cur + 1).to_u32())
+        if ikind == CELL_ITER_MAP_KEYS {
+            return ent.key
+        }
+        return ent.value
+    }
+    if ikind == CELL_ITER_SET_VALS || ikind == CELL_ITER_SET_ENTRIES {
+        if vm.heap.objects.kind_u32(toidx) != CELL_KIND_SET {
+            return Val.hole()
+        }
+        let sid: u64 = vm.heap.objects.aux(toidx).to_u64()
+        if sid >= vm.heap.sets.len() {
+            return Val.hole()
+        }
+        let elen: u64 = vm.heap.sets[sid].entries.len()
+        let cur: u64 = idx.to_u64()
+        while cur < elen && vm.heap.sets[sid].entries[cur].is_hole() {
+            cur += 1
+        }
+        if cur >= elen {
+            vm.heap.objects.set_fast_id(ioidx, 0xFFFF_FFFFu32)
+            return rt_iter_done_val()
+        }
+        let sv: Val = vm.heap.sets[sid].entries[cur]
+        if ikind == CELL_ITER_SET_ENTRIES {
+            let pair_oid: u32 = vm.heap.alloc_array([sv, sv])
+            vm.heap.objects.set_fast_id(ioidx, (cur + 1).to_u32())
+            return Val.object(pair_oid)
+        }
+        vm.heap.objects.set_fast_id(ioidx, (cur + 1).to_u32())
+        return sv
+    }
+    Val.hole()
+}
+
+/// Fused `for-of` iterator next (`fn_id == 362` contract): returns the next value, the
+/// `VAL_ITER_DONE` sentinel when exhausted, or `VAL_HOLE` on slow fallback.
+@overflow(wrap)
+pub fn rt_arr_iter_next(mut vm: Vm, iter_val: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    rt_iter_step(mut vm, iter_val)
+}
+
+/// Fast nursery/allocator path for `OP_NEW_OBJECT_LIT` (mode 0), `OP_NEW_ARRAY` (mode 1),
+/// `OP_NEW_OBJECT` (mode 3), `OP_NEW_BOX` (mode 4), `OP_REBOX_BOX` (mode 5).
+/// Mode 2 (closure capture) is intentionally delegated to the slow path (`VAL_HOLE`).
+@overflow(wrap)
+pub fn rt_alloc_fast(
+    mut vm: Vm,
+    mode: u32,
+    shape_id: u32,
+    count: u32,
+    args: [Val],
+) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if mode == 0u32 {
+        if shape_id == NO_SHAPE || shape_id.to_u64() >= vm.heap.shapes.shapes.len() {
+            return Val.hole()
+        }
+        if count.to_u64() > args.len() {
+            return Val.hole()
+        }
+        if count.to_u64() > 4u64 + BF_SLAB_MAX_DATA_WORDS {
+            return Val.hole()
+        }
+        let oid: u32 = vm.heap.alloc_plain_shaped_from_regs(shape_id, args, 0, count.to_u64())
+        return Val.object(oid)
+    }
+    if mode == 1u32 {
+        if shape_id != NO_SHAPE && shape_id != vm.heap.shape_root_array {
+            return Val.hole()
+        }
+        if count.to_u64() > args.len() {
+            return Val.hole()
+        }
+        let oid: u32 = vm.heap.alloc_array_from_regs(args, 0, count.to_u64())
+        return Val.object(oid)
+    }
+    if mode == 2u32 {
+        return Val.hole()
+    }
+    if mode == 3u32 {
+        let sz: u32 = if shape_id == NO_SHAPE { vm.heap.shape_root_object } else { shape_id }
+        if sz == NO_SHAPE || sz.to_u64() >= vm.heap.shapes.shapes.len() {
+            return Val.hole()
+        }
+        let oid: u32 = vm.heap.alloc_plain()
+        if sz != vm.heap.obj_shape(oid.to_u64()) {
+            vm.heap.obj_set_shape_raw(oid.to_u64(), sz)
+        }
+        return Val.object(oid)
+    }
+    if mode == 4u32 || mode == 5u32 {
+        let init: Val = if args.len() > 0 { args[0] } else { Val.undefined() }
+        if mode == 5u32 {
+            if args.len() == 0 || !val_is_upval_box(args[0]) {
+                return Val.hole()
+            }
+            let uid: u64 = val_as_upval_box_id(args[0]).to_u64()
+            if uid >= vm.heap.upvalues.len() {
+                return Val.hole()
+            }
+            init = vm.heap.upvalues[uid].val
+        }
+        let new_uid: u32 = vm.heap.alloc_upvalue(Upvalue.closed(init))
+        return val_upval_box(new_uid)
+    }
+    Val.hole()
+}
+
+/// `OP_NEW` constructor validation + instance allocation using cached proto-root shapes.
+@overflow(wrap)
+pub fn rt_new_alloc(mut vm: Vm, ctor_val: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !ctor_val.is_object() {
+        return Val.hole()
+    }
+    let coid: u32 = ctor_val.as_id()
+    let cidx: u64 = coid.to_u64()
+    if cidx >= vm.heap.objects.len() || !vm.heap.obj_alive(cidx) {
+        return Val.hole()
+    }
+    let cflags: u32 = vm.heap.objects.flags(cidx)
+    if (cflags & (CELL_FLAG_ALIVE | CELL_FLAG_IS_CTOR | CELL_KIND_MASK))
+        != (CELL_FLAG_ALIVE | CELL_FLAG_IS_CTOR | CELL_KIND_FUNCTION)
+    {
+        return Val.hole()
+    }
+    let cshape: u32 = vm.heap.obj_shape(cidx)
+    if cshape == NO_SHAPE {
+        return Val.hole()
+    }
+    let pk: u64 = prop_key_str(STR_PROTOTYPE)
+    let .Some(pe) = vm.heap.get_own_prop_entry(coid, pk) else { return Val.hole() }
+    if (pe.attrs & ATTR_ACCESSOR) != 0 {
+        return Val.hole()
+    }
+    if pe.slot.to_u64() >= vm.heap.slot_len(cidx) {
+        return Val.hole()
+    }
+    let pval: Val = vm.heap.get_slot(cidx, pe.slot.to_u64())
+    let inst_proto: u32 = if pval.is_object() { pval.as_id() } else { vm.heap.object_proto }
+    if inst_proto != NO_OBJ && inst_proto.to_u64() >= vm.heap.objects.len() {
+        return Val.hole()
+    }
+    let inst_shape: u32 = NO_SHAPE
+    if inst_proto == vm.heap.object_proto {
+        inst_shape = vm.heap.shape_root_object
+    } else if inst_proto != NO_OBJ {
+        let pu: u64 = inst_proto.to_u64()
+        let pflags: u32 = vm.heap.objects.flags(pu)
+        let rsh: u32 = vm.heap.objects.alloc_meta(pu)
+        if (pflags & CELL_FLAG_PROTO_WATCHED) != 0
+            && rsh != 0u32
+            && rsh != NO_SHAPE
+            && rsh.to_u64() < vm.heap.shapes.shape_protos.len()
+            && vm.heap.shapes.shape_proto(rsh) == inst_proto
+        {
+            inst_shape = rsh
+        } else {
+            inst_shape = vm.heap.shape_for_proto_fast(inst_proto)
+        }
+    } else {
+        inst_shape = SHAPE_EMPTY
+    }
+    if inst_shape == NO_SHAPE {
+        return Val.hole()
+    }
+    let oid: u32 = vm.heap.alloc_obj(inst_proto, .Plain)
+    if vm.heap.obj_shape(oid.to_u64()) != inst_shape {
+        vm.heap.obj_set_shape_raw(oid.to_u64(), inst_shape)
+    }
+    Val.object(oid)
+}
+
+/// `OP_LOAD_ARGUMENTS` fast allocator (strict & sloppy).
+@overflow(wrap)
+pub fn rt_alloc_args(
+    mut vm: Vm,
+    closure_oid: u32,
+    argc: u32,
+    args: [Val],
+    is_strict: bool,
+) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    let n: u64 = argc.to_u64()
+    if n > args.len() {
+        return Val.hole()
+    }
+    let sloppy: bool = !is_strict && closure_oid != NO_OBJ
+    let ap_idx: u64 = vm.heap.array_proto.to_u64()
+    if (vm.lazy_inited & LAZY_GRP_STR_ARR_OBJ) != 0
+        && vm.args_arr_proto_shape != NO_SHAPE
+        && vm.heap.obj_shape(ap_idx) == vm.args_arr_proto_shape
+        && vm.args_iter_slot.to_u64() < vm.heap.slot_len(ap_idx)
+        && vm.heap.get_slot(ap_idx, vm.args_iter_slot.to_u64()).bits == vm.args_iter_val.bits
+    {
+        let target_shape: u32 = if sloppy { vm.args_shape_sloppy } else { vm.args_shape_strict }
+        if target_shape != NO_SHAPE {
+            let args_obj: u32 = vm.heap.alloc_obj(vm.heap.object_proto, .Arguments)
+            let aidx: u64 = args_obj.to_u64()
+            let elems: Vec<Val> = Vec.with_capacity<Val>(n)
+            for i in 0..n {
+                elems.push(args[i])
+            }
+            vm.heap.elem_set_vec(aidx, move elems)
+            vm.heap.obj_set_array_len(aidx, argc)
+            vm.heap.obj_set_shape_raw(aidx, target_shape)
+            vm.heap.push_slot(aidx, Val.int32(argc.to_i32()))
+            vm.heap.push_slot(aidx, vm.args_iter_val)
+            if sloppy {
+                vm.heap.push_slot(aidx, Val.object(closure_oid))
+            }
+            return Val.object(args_obj)
+        }
+    }
+    let args_obj: u32 = vm.heap.alloc_obj(vm.heap.object_proto, .Arguments)
+    let aidx: u64 = args_obj.to_u64()
+    let elems: Vec<Val> = Vec.with_capacity<Val>(n)
+    for i in 0..n {
+        elems.push(args[i])
+    }
+    vm.heap.elem_set_vec(aidx, move elems)
+    vm.heap.obj_set_array_len(aidx, argc)
+    let lenkey: u64 = prop_key_str(STR_LENGTH)
+    let _ = vm.heap.define_own_data_prop(args_obj, lenkey, Val.int32(argc.to_i32()), ATTR_WRITABLE | ATTR_CONFIGURABLE)
+    let itkey: u64 = prop_key_sym(SYM_ITERATOR)
+    if vm.heap.get_own_prop_entry(vm.heap.array_proto, itkey) is .Some(ie) {
+        if (ie.attrs & ATTR_ACCESSOR) == 0 && ie.slot.to_u64() < vm.heap.slot_len(ap_idx) {
+            let iv: Val = vm.heap.get_slot(ap_idx, ie.slot.to_u64())
+            let _ = vm.heap.define_own_data_prop(args_obj, itkey, iv, ATTR_WRITABLE | ATTR_CONFIGURABLE)
+        }
+    }
+    if sloppy {
+        let _ = vm.heap.define_own_data_prop(args_obj, prop_key_str(STR_CALLEE), Val.object(closure_oid), ATTR_WRITABLE | ATTR_CONFIGURABLE)
+    }
+    Val.object(args_obj)
+}
+
+/// `OPT_MAT_OBJ` materialization: allocates a Plain object with `shape_id` and `field_count`
+/// inline/overflow property slots copied from `vals`.
+@overflow(wrap)
+pub fn rt_new_obj_mat(
+    mut vm: Vm,
+    shape_id: u32,
+    field_count: u32,
+    vals: [Val],
+) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if shape_id == NO_SHAPE || shape_id.to_u64() >= vm.heap.shapes.shapes.len() {
+        return Val.hole()
+    }
+    if field_count.to_u64() > vals.len() {
+        return Val.hole()
+    }
+    if field_count.to_u64() > 4u64 + BF_SLAB_MAX_DATA_WORDS {
+        return Val.hole()
+    }
+    let oid: u32 = vm.heap.alloc_plain_shaped_from_regs(shape_id, vals, 0, field_count.to_u64())
+    Val.object(oid)
+}
+
+/// `Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true })`
+/// standard data-descriptor fast path. Returns `obj_val` on success, `VAL_HOLE` otherwise.
+@overflow(wrap)
+pub fn rt_obj_define_prop(
+    mut vm: Vm,
+    obj_val: Val,
+    key_val: Val,
+    desc_val: Val,
+) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !obj_val.is_object() || !desc_val.is_object() {
+        return Val.hole()
+    }
+    let key: u64 = if key_val.is_string() {
+        let sid: u32 = key_val.as_id()
+        if vm.heap.strings.parse_array_index(sid).is_some() {
+            return Val.hole()
+        }
+        prop_key_str(sid)
+    } else if key_val.is_symbol() {
+        prop_key_sym(key_val.as_id())
+    } else {
+        return Val.hole()
+    }
+    let toid: u32 = obj_val.as_id()
+    let toidx: u64 = toid.to_u64()
+    if toid < 64u32 || toidx >= vm.heap.objects.len() {
+        return Val.hole()
+    }
+    if !vm.heap.obj_alive(toidx)
+        || vm.heap.objects.kind_u32(toidx) != CELL_KIND_PLAIN
+        || !vm.heap.obj_extensible(toidx)
+        || vm.heap.obj_dict_ic_watched(toidx) != false
+    {
+        return Val.hole()
+    }
+    let doid: u32 = desc_val.as_id()
+    let doidx: u64 = doid.to_u64()
+    let op_oid: u32 = vm.heap.object_proto
+    if doidx >= vm.heap.objects.len()
+        || !vm.heap.obj_alive(doidx)
+        || vm.heap.objects.kind_u32(doidx) != CELL_KIND_PLAIN
+        || vm.heap.obj_proto(doidx) != op_oid
+        || vm.heap.obj_proto(op_oid.to_u64()) != NO_OBJ
+    {
+        return Val.hole()
+    }
+    if vm.heap.get_own_prop_entry(doid, prop_key_str(STR_GET)).is_some()
+        || vm.heap.get_own_prop_entry(doid, prop_key_str(STR_SET)).is_some()
+    {
+        return Val.hole()
+    }
+    let dlen: u64 = vm.heap.slot_len(doidx)
+    let kw: u64 = prop_key_str(STR_WRITABLE)
+    let ke: u64 = prop_key_str(STR_ENUMERABLE)
+    let kc: u64 = prop_key_str(STR_CONFIGURABLE)
+    let kv: u64 = prop_key_str(STR_VALUE)
+    let .Some(we) = vm.heap.get_own_prop_entry(doid, kw) else { return Val.hole() }
+    let .Some(ee) = vm.heap.get_own_prop_entry(doid, ke) else { return Val.hole() }
+    let .Some(ce) = vm.heap.get_own_prop_entry(doid, kc) else { return Val.hole() }
+    let .Some(ve) = vm.heap.get_own_prop_entry(doid, kv) else { return Val.hole() }
+    if (we.attrs & ATTR_ACCESSOR) != 0 || (ee.attrs & ATTR_ACCESSOR) != 0
+        || (ce.attrs & ATTR_ACCESSOR) != 0 || (ve.attrs & ATTR_ACCESSOR) != 0
+    {
+        return Val.hole()
+    }
+    if we.slot.to_u64() >= dlen || ee.slot.to_u64() >= dlen
+        || ce.slot.to_u64() >= dlen || ve.slot.to_u64() >= dlen
+    {
+        return Val.hole()
+    }
+    if vm.heap.get_slot(doidx, we.slot.to_u64()).bits != VAL_TRUE
+        || vm.heap.get_slot(doidx, ee.slot.to_u64()).bits != VAL_TRUE
+        || vm.heap.get_slot(doidx, ce.slot.to_u64()).bits != VAL_TRUE
+    {
+        return Val.hole()
+    }
+    let val: Val = vm.heap.get_slot(doidx, ve.slot.to_u64())
+    if !vm.heap.define_own_data_prop(toid, key, val, ATTR_DEFAULT) {
+        return Val.hole()
+    }
+    obj_val
+}
+
+/// `Array.prototype.push` slow-growth path for a single value: returns the new length as `int32`,
+/// or `VAL_HOLE` if full slow dispatch is needed.
+@overflow(wrap)
+pub fn rt_arr_push_slow(mut vm: Vm, arr_oid: u32, val: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !arr_mut_ok_for_push(vm, arr_oid) {
+        return Val.hole()
+    }
+    let oidx: u64 = arr_oid.to_u64()
+    let len: u64 = vm.heap.obj_array_len(oidx).to_u64()
+    let new_len: u64 = len + 1u64
+    if new_len > 0x7FFFFFFFu64 {
+        return Val.hole()
+    }
+    let pushed: u32 = vm.heap.array_push(arr_oid, val)
+    Val.int32(pushed.to_i32())
+}
+
+@inline
+priv fn arr_mut_ok_for_push(vm: Vm, oid: u32) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
+    rt_array_mut_ok(vm, oid)
+}
+
+// ============================================================================
+// Native builtin fast paths (fn_id dispatch for `rt_call_native_fast`)
+// ============================================================================
+
+priv const RT_BI_ARR_IS_ARRAY: u32 = 171
+priv const RT_BI_ARR_PUSH: u32 = 174
+priv const RT_BI_ARR_POP: u32 = 175
+priv const RT_BI_ARR_SHIFT: u32 = 176
+priv const RT_BI_ARR_UNSHIFT: u32 = 177
+priv const RT_BI_ARR_SLICE: u32 = 178
+priv const RT_BI_ARR_CONCAT: u32 = 180
+priv const RT_BI_ARR_JOIN: u32 = 181
+priv const RT_BI_ARR_INDEX_OF: u32 = 184
+priv const RT_BI_ARR_INCLUDES: u32 = 186
+priv const RT_BI_STR_CHAR_AT: u32 = 224
+priv const RT_BI_STR_CHAR_CODE_AT: u32 = 225
+priv const RT_BI_STR_CODE_POINT_AT: u32 = 226
+priv const RT_BI_STR_SLICE: u32 = 227
+priv const RT_BI_STR_SUBSTRING: u32 = 228
+priv const RT_BI_STR_INDEX_OF: u32 = 230
+priv const RT_BI_STR_LAST_INDEX_OF: u32 = 231
+priv const RT_BI_STR_INCLUDES: u32 = 232
+priv const RT_BI_STR_STARTS_WITH: u32 = 233
+priv const RT_BI_STR_ENDS_WITH: u32 = 234
+priv const RT_BI_STR_SPLIT: u32 = 235
+priv const RT_BI_STR_TRIM: u32 = 240
+priv const RT_BI_STR_TO_LOWER: u32 = 246
+priv const RT_BI_STR_TO_UPPER: u32 = 247
+priv const RT_BI_RE_EXEC: u32 = 281
+priv const RT_BI_RE_TEST: u32 = 282
+priv const RT_BI_DATE_TO_ISO: u32 = 305
+priv const RT_BI_MAP_GET: u32 = 342
+priv const RT_BI_MAP_SET: u32 = 343
+priv const RT_BI_MAP_HAS: u32 = 344
+priv const RT_BI_MAP_DELETE: u32 = 345
+priv const RT_BI_MAP_CLEAR: u32 = 346
+priv const RT_BI_SET_ADD: u32 = 353
+priv const RT_BI_SET_HAS: u32 = 354
+priv const RT_BI_SET_DELETE: u32 = 355
+priv const RT_BI_SET_CLEAR: u32 = 356
+
+@overflow(wrap)
+priv fn rt_native_str_char(mut vm: Vm, fn_id: u32, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    let sid: u32 = match rt_this_string(vm, this_val) {
+        .Some(s) => s,
+        .None => return Val.hole(),
+    }
+    let len: u64 = rt_str_len_u64(vm, sid)
+    let idx: i64 = 0
+    if argc >= 1u64 && !args[0].is_undefined() {
+        idx = match rt_val_to_int_index(args[0]) {
+            .Some(v) => v,
+            .None => return Val.hole(),
+        }
+    }
+    if idx < 0 || idx.to_u64() >= len {
+        if fn_id == RT_BI_STR_CHAR_CODE_AT {
+            return Val.nan()
+        }
+        if fn_id == RT_BI_STR_CODE_POINT_AT {
+            return Val.undefined()
+        }
+        return Val.string(STR_EMPTY)
+    }
+    let iu: u64 = idx.to_u64()
+    if fn_id == RT_BI_STR_CHAR_CODE_AT {
+        if vm.heap.strings.char_code_at(sid, iu) is .Some(cu) {
+            return Val.int32(cu.to_i32())
+        }
+        return Val.nan()
+    }
+    if fn_id == RT_BI_STR_CODE_POINT_AT {
+        if vm.heap.strings.code_point_at(sid, iu) is .Some(cp) {
+            return Val.int32(cp.to_i32())
+        }
+        return Val.undefined()
+    }
+    if vm.heap.strings.char_code_at(sid, iu) is .Some(cu) {
+        if cu < 128u16 {
+            return Val.string(vm.heap.strings.ascii_char_id(cu.to_u8()))
+        }
+    }
+    Val.string(vm.heap.strings.slice_utf16(sid, iu, iu + 1))
+}
+
+@overflow(wrap)
+priv fn rt_native_str_slice(mut vm: Vm, fn_id: u32, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    let sid: u32 = match rt_this_string(vm, this_val) {
+        .Some(s) => s,
+        .None => return Val.hole(),
+    }
+    if argc > 2u64 {
+        return Val.hole()
+    }
+    let len: i64 = rt_str_len_u64(vm, sid).to_i64()
+    let raw_a: i64 = if fn_id == RT_BI_STR_SUBSTRING { 0 } else { 0 }
+    if fn_id == RT_BI_STR_SUBSTRING {
+        if argc >= 1u64 && !args[0].is_undefined() {
+            raw_a = match rt_val_to_int_index(args[0]) {
+                .Some(v) => v,
+                .None => return Val.hole(),
+            }
+        }
+        let raw_b: i64 = len
+        if argc == 2u64 && !args[1].is_undefined() {
+            raw_b = match rt_val_to_int_index(args[1]) {
+                .Some(v) => v,
+                .None => return Val.hole(),
+            }
+        }
+        let cs: i64 = rt_clamp_abs(raw_a, len)
+        let ce: i64 = rt_clamp_abs(raw_b, len)
+        let from: i64 = if cs < ce { cs } else { ce }
+        let to: i64 = if cs < ce { ce } else { cs }
+        if from == to {
+            return Val.string(STR_EMPTY)
+        }
+        if from == 0 && to == len {
+            return this_val
+        }
+        return Val.string(vm.heap.strings.slice_utf16(sid, from.to_u64(), to.to_u64()))
+    }
+    if argc >= 1u64 && !args[0].is_undefined() {
+        raw_a = match rt_val_to_int_index(args[0]) {
+            .Some(v) => v,
+            .None => return Val.hole(),
+        }
+    }
+    let raw_b: i64 = len
+    if argc == 2u64 && !args[1].is_undefined() {
+        raw_b = match rt_val_to_int_index(args[1]) {
+            .Some(v) => v,
+            .None => return Val.hole(),
+        }
+    }
+    let from: i64 = rt_clamp_rel(raw_a, len)
+    let to: i64 = rt_clamp_rel(raw_b, len)
+    if from >= to {
+        return Val.string(STR_EMPTY)
+    }
+    if from == 0 && to == len {
+        return this_val
+    }
+    Val.string(vm.heap.strings.slice_utf16(sid, from.to_u64(), to.to_u64()))
+}
+
+@overflow(wrap)
+priv fn rt_native_str_search(mut vm: Vm, fn_id: u32, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    let sid: u32 = match rt_this_string(vm, this_val) {
+        .Some(s) => s,
+        .None => return Val.hole(),
+    }
+    if argc < 1u64 || argc > 2u64 {
+        return Val.hole()
+    }
+    if !args[0].is_string() {
+        return Val.hole()
+    }
+    let nsid: u32 = args[0].as_id()
+    if !rt_str_valid(vm, nsid) {
+        return Val.hole()
+    }
+    let hlen: u64 = rt_str_len_u64(vm, sid)
+    let nlen: u64 = rt_str_len_u64(vm, nsid)
+    if fn_id == RT_BI_STR_LAST_INDEX_OF {
+        let start: u64 = hlen
+        if argc == 2u64 && !args[1].is_undefined() {
+            let pv: Val = args[1]
+            let ptag: i64 = pv.bits.to_i64() >> 48
+            if ptag == -7 {
+                let pi: i32 = pv.as_int32()
+                start = if pi <= 0 { 0 } else { pi.to_u64() }
+            } else if ptag < -7 || ptag > -2 {
+                let d: f64 = std.f64.from_bits(pv.bits)
+                if !std.f64.is_nan(d) {
+                    if d <= 0.0 {
+                        start = 0
+                    } else if std.f64.is_infinite(d) || d >= 2147483647.0 {
+                        start = hlen
+                    } else {
+                        start = std.f64.trunc(d).to_u64()
+                    }
+                }
+            } else if pv.bits == VAL_NULL || pv.bits == VAL_FALSE {
+                start = 0
+            } else if pv.bits == VAL_TRUE {
+                start = 1
+            } else {
+                return Val.hole()
+            }
+        }
+        let idx: i64 = rt_str_last_index_of(mut vm, sid, nsid, start)
+        return Val.int32(idx.to_i32())
+    }
+    let pos: i64 = 0
+    if argc == 2u64 && !args[1].is_undefined() {
+        pos = match rt_val_to_int_index(args[1]) {
+            .Some(v) => v,
+            .None => return Val.hole(),
+        }
+    }
+    if fn_id == RT_BI_STR_INDEX_OF || fn_id == RT_BI_STR_INCLUDES {
+        let start: u64 = if pos <= 0 {
+            0
+        } else if pos.to_u64() > hlen {
+            hlen
+        } else {
+            pos.to_u64()
+        }
+        let idx: i64 = vm.heap.strings.index_of_mut(sid, nsid, start)
+        if fn_id == RT_BI_STR_INCLUDES {
+            return Val.bool(idx >= 0)
+        }
+        return Val.int32(idx.to_i32())
+    }
+    if fn_id == RT_BI_STR_STARTS_WITH {
+        let start: u64 = if pos <= 0 {
+            0
+        } else if pos.to_u64() > hlen {
+            hlen
+        } else {
+            pos.to_u64()
+        }
+        if nlen == 0 {
+            return Val.bool(true)
+        }
+        if nlen > hlen || start > hlen - nlen {
+            return Val.bool(false)
+        }
+        let idx: i64 = vm.heap.strings.index_of_mut(sid, nsid, start)
+        return Val.bool(idx == start.to_i64())
+    }
+    if fn_id == RT_BI_STR_ENDS_WITH {
+        let endp: u64 = hlen
+        if argc == 2u64 && !args[1].is_undefined() {
+            endp = if pos <= 0 {
+                0
+            } else if pos.to_u64() > hlen {
+                hlen
+            } else {
+                pos.to_u64()
+            }
+        }
+        if nlen == 0 {
+            return Val.bool(true)
+        }
+        if nlen > endp {
+            return Val.bool(false)
+        }
+        let start: u64 = endp - nlen
+        let idx: i64 = vm.heap.strings.index_of_mut(sid, nsid, start)
+        return Val.bool(idx == start.to_i64())
+    }
+    Val.hole()
+}
+
+@overflow(wrap)
+priv fn rt_native_str_case(mut vm: Vm, to_upper: bool, this_val: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    let sid: u32 = match rt_this_string(vm, this_val) {
+        .Some(s) => s,
+        .None => return Val.hole(),
+    }
+    let (root, off, len, is_ascii) = vm.heap.strings.resolve_flat_span(sid)
+    if !is_ascii {
+        return Val.hole()
+    }
+    if len == 0u64 {
+        return Val.string(STR_EMPTY)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let changed: bool = false
+    {
+        let sb: [u8] = vm.heap.strings.str_bytes(root)
+        for i in 0..len {
+            let b: u8 = sb[off + i]
+            if to_upper {
+                if b >= 97u8 && b <= 122u8 {
+                    out.push(b - 32u8)
+                    changed = true
+                } else {
+                    out.push(b)
+                }
+            } else {
+                if b >= 65u8 && b <= 90u8 {
+                    out.push(b + 32u8)
+                    changed = true
+                } else {
+                    out.push(b)
+                }
+            }
+        }
+    }
+    if !changed {
+        return this_val
+    }
+    Val.string(vm.heap.strings.alloc_ephemeral_ascii(out.view_of()))
+}
+
+@overflow(wrap)
+priv fn rt_native_str_trim(mut vm: Vm, this_val: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    let sid: u32 = match rt_this_string(vm, this_val) {
+        .Some(s) => s,
+        .None => return Val.hole(),
+    }
+    let (root, off, len, is_ascii) = vm.heap.strings.resolve_flat_span(sid)
+    if !is_ascii {
+        return Val.hole()
+    }
+    if len == 0u64 {
+        return Val.string(STR_EMPTY)
+    }
+    let start: u64 = 0
+    let end: u64 = len
+    {
+        let sb: [u8] = vm.heap.strings.str_bytes(root)
+        while start < len && rt_is_ascii_ws(sb[off + start]) {
+            start += 1
+        }
+        while end > start && rt_is_ascii_ws(sb[off + end - 1u64]) {
+            end -= 1
+        }
+    }
+    if start == 0 && end == len {
+        return this_val
+    }
+    if start >= end {
+        return Val.string(STR_EMPTY)
+    }
+    Val.string(vm.heap.strings.slice_utf16(sid, start, end))
+}
+
+@overflow(wrap)
+priv fn rt_native_str_split(mut vm: Vm, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    let sid: u32 = match rt_this_string(vm, this_val) {
+        .Some(s) => s,
+        .None => return Val.hole(),
+    }
+    if argc > 2u64 {
+        return Val.hole()
+    }
+    let sep_v: Val = if argc >= 1u64 { args[0] } else { Val.undefined() }
+    let lim_v: Val = if argc >= 2u64 { args[1] } else { Val.undefined() }
+    let lim: u32 = 0xFFFF_FFFFu32
+    if !lim_v.is_undefined() {
+        if lim_v.is_int32() {
+            let li: i32 = lim_v.as_int32()
+            if li < 0 {
+                return Val.hole()
+            }
+            lim = li.to_u32()
+        } else {
+            return Val.hole()
+        }
+    }
+    if sep_v.is_object() {
+        return Val.hole()
+    }
+    if sep_v.is_undefined() {
+        let elems: Vec<Val> = []
+        if lim == 0u32 {
+            return Val.object(vm.heap.alloc_array(move elems))
+        }
+        elems.push(Val.string(sid))
+        return Val.object(vm.heap.alloc_array(move elems))
+    }
+    if !sep_v.is_string() {
+        return Val.hole()
+    }
+    let sep_sid: u32 = sep_v.as_id()
+    if !rt_str_valid(vm, sep_sid) {
+        return Val.hole()
+    }
+    let elems: Vec<Val> = []
+    if lim == 0u32 {
+        return Val.object(vm.heap.alloc_array(move elems))
+    }
+    vm.heap.strings.flatten(sid)
+    vm.heap.strings.flatten(sep_sid)
+    let slen: u64 = rt_str_len_u64(vm, sid)
+    let sep_len: u64 = rt_str_len_u64(vm, sep_sid)
+    if sep_len == 0u64 {
+        let count: u64 = if slen < lim.to_u64() { slen } else { lim.to_u64() }
+        for i in 0..count {
+            elems.push(Val.string(vm.heap.strings.slice_utf16(sid, i, i + 1u64)))
+        }
+        return Val.object(vm.heap.alloc_array(move elems))
+    }
+    let p: u64 = 0
+    loop {
+        let idx: i64 = vm.heap.strings.index_of_mut(sid, sep_sid, p)
+        if idx < 0 {
+            elems.push(Val.string(vm.heap.strings.slice_utf16(sid, p, slen)))
+            break
+        }
+        let u: u64 = idx.to_u64()
+        elems.push(Val.string(vm.heap.strings.slice_utf16(sid, p, u)))
+        if elems.len() >= lim.to_u64() {
+            break
+        }
+        p = u + sep_len
+    }
+    Val.object(vm.heap.alloc_array(move elems))
+}
+
+// --- Array builtins ---
+
+@overflow(wrap)
+priv fn rt_native_arr_push(mut vm: Vm, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oid: u32 = this_val.as_id()
+    if !rt_array_mut_ok(vm, oid) {
+        return Val.hole()
+    }
+    let oidx: u64 = oid.to_u64()
+    let len: u64 = vm.heap.obj_array_len(oidx).to_u64()
+    if len + argc > 0x7FFFFFFFu64 {
+        return Val.hole()
+    }
+    let new_len: u32 = len.to_u32()
+    for i in 0..argc {
+        new_len = vm.heap.array_push(oid, args[i])
+    }
+    Val.int32(new_len.to_i32())
+}
+
+@overflow(wrap)
+priv fn rt_native_arr_pop(mut vm: Vm, this_val: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oid: u32 = this_val.as_id()
+    if !rt_array_mut_ok(vm, oid) {
+        return Val.hole()
+    }
+    if vm.heap.obj_array_len(oid.to_u64()) == 0u32 {
+        return Val.undefined()
+    }
+    vm.heap.array_pop(oid)
+}
+
+@overflow(wrap)
+priv fn rt_native_arr_shift(mut vm: Vm, this_val: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oid: u32 = this_val.as_id()
+    if !rt_array_mut_ok(vm, oid) {
+        return Val.hole()
+    }
+    let oidx: u64 = oid.to_u64()
+    let len: u64 = vm.heap.obj_array_len(oidx).to_u64()
+    if len == 0u64 {
+        return Val.undefined()
+    }
+    if vm.heap.elem_len(oidx) != len {
+        return Val.hole()
+    }
+    let first: Val = vm.heap.elem_get(oidx, 0)
+    if first.is_hole() {
+        return Val.hole()
+    }
+    let i: u64 = 1
+    while i < len {
+        let v: Val = vm.heap.elem_get(oidx, i)
+        vm.heap.elem_set(oidx, i - 1u64, v)
+        i += 1
+    }
+    vm.heap.elem_truncate_raw(oidx, len - 1u64)
+    vm.heap.obj_set_array_len_raw(oidx, (len - 1u64).to_u32())
+    vm.heap.notify_proto_mutated(oid)
+    first
+}
+
+@overflow(wrap)
+priv fn rt_native_arr_unshift(mut vm: Vm, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oid: u32 = this_val.as_id()
+    if !rt_array_mut_ok(vm, oid) {
+        return Val.hole()
+    }
+    let oidx: u64 = oid.to_u64()
+    let len: u64 = vm.heap.obj_array_len(oidx).to_u64()
+    let new_len: u64 = len + argc
+    if new_len > 0x7FFFFFFFu64 {
+        return Val.hole()
+    }
+    if argc == 0u64 {
+        return Val.int32(len.to_i32())
+    }
+    if vm.heap.elem_len(oidx) != len {
+        return Val.hole()
+    }
+    let out: Vec<Val> = Vec.with_capacity<Val>(new_len)
+    for i in 0..argc {
+        out.push(args[i])
+    }
+    for i in 0..len {
+        out.push(vm.heap.elem_get(oidx, i))
+    }
+    vm.heap.elem_set_vec(oidx, move out)
+    vm.heap.obj_set_array_len_raw(oidx, new_len.to_u32())
+    vm.heap.notify_proto_mutated(oid)
+    Val.int32(new_len.to_i32())
+}
+
+@overflow(wrap)
+priv fn rt_native_arr_slice(mut vm: Vm, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oid: u32 = this_val.as_id()
+    if !rt_array_read_ok(vm, oid) {
+        return Val.hole()
+    }
+    if !rt_array_species_default(vm) {
+        return Val.hole()
+    }
+    if argc > 2u64 {
+        return Val.hole()
+    }
+    let oidx: u64 = oid.to_u64()
+    let len: i64 = vm.heap.obj_array_len(oidx).to_i64()
+    if vm.heap.elem_len(oidx) != len.to_u64() {
+        return Val.hole()
+    }
+    if vm.heap.objects.elements_kind(oidx) == ELEM_KIND_HOLEY {
+        return Val.hole()
+    }
+    let raw_a: i64 = 0
+    if argc >= 1u64 && !args[0].is_undefined() {
+        raw_a = match rt_val_to_int_index(args[0]) {
+            .Some(v) => v,
+            .None => return Val.hole(),
+        }
+    }
+    let raw_b: i64 = len
+    if argc == 2u64 && !args[1].is_undefined() {
+        raw_b = match rt_val_to_int_index(args[1]) {
+            .Some(v) => v,
+            .None => return Val.hole(),
+        }
+    }
+    let from: i64 = rt_clamp_rel(raw_a, len)
+    let to: i64 = rt_clamp_rel(raw_b, len)
+    let count_i: i64 = if to > from { to - from } else { 0 }
+    let count: u64 = count_i.to_u64()
+    if count > 64u64 {
+        return Val.hole()
+    }
+    let vals: [Val; 64] = [Val.hole(); 64]
+    for i in 0..count {
+        let ev: Val = vm.heap.elem_get(oidx, from.to_u64() + i)
+        if ev.is_hole() {
+            return Val.hole()
+        }
+        vals[i] = ev
+    }
+    let new_oid: u32 = vm.heap.alloc_array_from_regs(vals[0..count], 0, count)
+    Val.object(new_oid)
+}
+
+@overflow(wrap)
+priv fn rt_native_arr_search(mut vm: Vm, fn_id: u32, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oid: u32 = this_val.as_id()
+    if !rt_array_read_ok(vm, oid) {
+        return Val.hole()
+    }
+    if argc > 2u64 {
+        return Val.hole()
+    }
+    let oidx: u64 = oid.to_u64()
+    let len: u64 = vm.heap.obj_array_len(oidx).to_u64()
+    if vm.heap.elem_len(oidx) != len {
+        return Val.hole()
+    }
+    let needle: Val = if argc >= 1u64 { args[0] } else { Val.undefined() }
+    let from: i64 = 0
+    if argc == 2u64 && !args[1].is_undefined() {
+        from = match rt_val_to_int_index(args[1]) {
+            .Some(v) => v,
+            .None => return Val.hole(),
+        }
+    }
+    let start_i: i64 = if from < 0 { len.to_i64() + from } else { from }
+    if start_i < 0 {
+        from = 0
+    } else if start_i.to_u64() >= len {
+        if fn_id == RT_BI_ARR_INCLUDES {
+            return Val.bool(false)
+        }
+        return Val.int32(-1)
+    } else {
+        from = start_i
+    }
+    let i: u64 = from.to_u64()
+    while i < len {
+        let ev: Val = vm.heap.elem_get(oidx, i)
+        if ev.is_hole() {
+            return Val.hole()
+        }
+        let eq: bool = if fn_id == RT_BI_ARR_INCLUDES {
+            vm.heap.val_same_value_zero(ev, needle)
+        } else {
+            vm.heap.val_strict_eq(ev, needle)
+        }
+        if eq {
+            if fn_id == RT_BI_ARR_INCLUDES {
+                return Val.bool(true)
+            }
+            return Val.int32(i.to_i32())
+        }
+        i += 1
+    }
+    if fn_id == RT_BI_ARR_INCLUDES {
+        return Val.bool(false)
+    }
+    Val.int32(-1)
+}
+
+@overflow(wrap)
+priv fn rt_native_arr_join(mut vm: Vm, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oid: u32 = this_val.as_id()
+    if !rt_array_read_ok(vm, oid) {
+        return Val.hole()
+    }
+    let oidx: u64 = oid.to_u64()
+    let len: u64 = vm.heap.obj_array_len(oidx).to_u64()
+    if vm.heap.elem_len(oidx) != len {
+        return Val.hole()
+    }
+    let sep_v: Val = if argc >= 1u64 { args[0] } else { Val.undefined() }
+    let sep_sid: u32 = STR_EMPTY
+    if sep_v.is_undefined() {
+        sep_sid = vm.heap.strings.intern(",")
+    } else if sep_v.is_string() {
+        sep_sid = sep_v.as_id()
+    } else {
+        return Val.hole()
+    }
+    if !rt_str_valid(vm, sep_sid) {
+        return Val.hole()
+    }
+    let (sroot, soff, slen, sascii) = vm.heap.strings.resolve_flat_span(sep_sid)
+    if !sascii {
+        return Val.hole()
+    }
+    if len == 0u64 {
+        return Val.string(STR_EMPTY)
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let i: u64 = 0
+    while i < len {
+        if i > 0u64 && slen > 0u64 {
+            let sb: [u8] = vm.heap.strings.str_bytes(sroot)
+            out.push_bytes(sb[soff..soff + slen])
+        }
+        let ev: Val = vm.heap.elem_get(oidx, i)
+        if !ev.is_hole() && !ev.is_undefined() && !ev.is_null() {
+            if ev.is_int32() {
+                out.push_i64(ev.as_int32().to_i64())
+            } else if ev.is_string() {
+                let esid: u32 = ev.as_id()
+                if !rt_str_valid(vm, esid) {
+                    return Val.hole()
+                }
+                let (eroot, eoff, elen, eascii) = vm.heap.strings.resolve_flat_span(esid)
+                if !eascii {
+                    return Val.hole()
+                }
+                let eb: [u8] = vm.heap.strings.str_bytes(eroot)
+                out.push_bytes(eb[eoff..eoff + elen])
+            } else {
+                return Val.hole()
+            }
+        }
+        i += 1
+    }
+    if out.len() > 268_435_440u64 {
+        return Val.hole()
+    }
+    Val.string(vm.heap.strings.alloc_ephemeral_ascii(out.view_of()))
+}
+
+@overflow(wrap)
+priv fn rt_native_arr_concat(mut vm: Vm, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oid: u32 = this_val.as_id()
+    if !rt_array_read_ok(vm, oid) {
+        return Val.hole()
+    }
+    if !rt_array_species_default(vm) {
+        return Val.hole()
+    }
+    let spread_key: u64 = prop_key_sym(SYM_IS_CONCAT_SPREADABLE)
+    if vm.heap.get_own_prop_entry(oid, spread_key).is_some()
+        || vm.heap.get_own_prop_entry(vm.heap.array_proto, spread_key).is_some()
+        || vm.heap.get_own_prop_entry(vm.heap.object_proto, spread_key).is_some()
+    {
+        return Val.hole()
+    }
+    let out: Vec<Val> = []
+    let oidx: u64 = oid.to_u64()
+    let self_len: u64 = vm.heap.obj_array_len(oidx).to_u64()
+    if vm.heap.elem_len(oidx) != self_len {
+        return Val.hole()
+    }
+    for i in 0..self_len {
+        let ev: Val = vm.heap.elem_get(oidx, i)
+        if ev.is_hole() {
+            return Val.hole()
+        }
+        out.push(ev)
+    }
+    for ai in 0..argc {
+        let item: Val = args[ai]
+        if item.is_object() {
+            let ioid: u32 = item.as_id()
+            let ioidx: u64 = ioid.to_u64()
+            if ioidx >= vm.heap.objects.len() || !vm.heap.obj_alive(ioidx) {
+                return Val.hole()
+            }
+            let ik: u32 = vm.heap.objects.kind_u32(ioidx)
+            if vm.heap.get_own_prop_entry(ioid, spread_key).is_some() {
+                return Val.hole()
+            }
+            if ik == CELL_KIND_ARRAY {
+                if !rt_array_read_ok(vm, ioid) {
+                    return Val.hole()
+                }
+                let l: u64 = vm.heap.obj_array_len(ioidx).to_u64()
+                if vm.heap.elem_len(ioidx) != l {
+                    return Val.hole()
+                }
+                if out.len() + l > 0xFFFF_FFFFu64 {
+                    return Val.hole()
+                }
+                for i in 0..l {
+                    let ev: Val = vm.heap.elem_get(ioidx, i)
+                    if ev.is_hole() {
+                        return Val.hole()
+                    }
+                    out.push(ev)
+                }
+            } else {
+                if vm.heap.obj_proto(ioidx) != vm.heap.object_proto {
+                    return Val.hole()
+                }
+                out.push(item)
+            }
+        } else {
+            out.push(item)
+        }
+    }
+    if out.len() > 0xFFFF_FFFFu64 {
+        return Val.hole()
+    }
+    let res_oid: u32 = vm.heap.alloc_array(move out)
+    Val.object(res_oid)
+}
+
+// --- Map / Set builtins ---
+
+@overflow(wrap)
+priv fn rt_native_map(mut vm: Vm, fn_id: u32, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oid: u32 = this_val.as_id()
+    let oidx: u64 = oid.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.obj_alive(oidx) {
+        return Val.hole()
+    }
+    let kind: u32 = vm.heap.objects.kind_u32(oidx)
+    if kind != CELL_KIND_MAP && kind != CELL_KIND_WEAKMAP {
+        return Val.hole()
+    }
+    let mid: u64 = vm.heap.objects.aux(oidx).to_u64()
+    if mid >= vm.heap.maps.len() {
+        return Val.hole()
+    }
+    let key: Val = if argc >= 1u64 { args[0] } else { Val.undefined() }
+    if kind == CELL_KIND_WEAKMAP && !key.is_object() {
+        return Val.hole()
+    }
+    if fn_id == RT_BI_MAP_GET {
+        if vm.heap.map_get_mut(oid, key) is .Some(v) {
+            return v
+        }
+        return Val.undefined()
+    }
+    if fn_id == RT_BI_MAP_HAS {
+        return Val.bool(vm.heap.map_get_mut(oid, key).is_some())
+    }
+    if fn_id == RT_BI_MAP_SET {
+        let val: Val = if argc >= 2u64 { args[1] } else { Val.undefined() }
+        vm.heap.map_set(oid, key, val)
+        return this_val
+    }
+    if fn_id == RT_BI_MAP_DELETE {
+        return Val.bool(vm_map_delete(mut vm, oid, key))
+    }
+    if fn_id == RT_BI_MAP_CLEAR {
+        vm_map_clear(mut vm, oid)
+        return Val.undefined()
+    }
+    Val.hole()
+}
+
+@overflow(wrap)
+priv fn rt_native_set(mut vm: Vm, fn_id: u32, this_val: Val, args: [Val], argc: u64) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oid: u32 = this_val.as_id()
+    let oidx: u64 = oid.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.obj_alive(oidx) {
+        return Val.hole()
+    }
+    let kind: u32 = vm.heap.objects.kind_u32(oidx)
+    if kind != CELL_KIND_SET && kind != CELL_KIND_WEAKSET {
+        return Val.hole()
+    }
+    let sid: u64 = vm.heap.objects.aux(oidx).to_u64()
+    if sid >= vm.heap.sets.len() {
+        return Val.hole()
+    }
+    let val: Val = if argc >= 1u64 { args[0] } else { Val.undefined() }
+    if kind == CELL_KIND_WEAKSET && !val.is_object() {
+        return Val.hole()
+    }
+    if fn_id == RT_BI_SET_HAS {
+        return Val.bool(vm.heap.set_has_mut(oid, val))
+    }
+    if fn_id == RT_BI_SET_ADD {
+        vm.heap.set_add(oid, val)
+        return this_val
+    }
+    if fn_id == RT_BI_SET_DELETE {
+        return Val.bool(vm_set_delete(mut vm, oid, val))
+    }
+    if fn_id == RT_BI_SET_CLEAR {
+        vm_set_clear(mut vm, oid)
+        return Val.undefined()
+    }
+    Val.hole()
+}
+
+@overflow(wrap)
+priv fn rt_native_date_iso(mut vm: Vm, this_val: Val) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    if !this_val.is_object() {
+        return Val.hole()
+    }
+    let oidx: u64 = this_val.as_id().to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.obj_alive(oidx) {
+        return Val.hole()
+    }
+    if vm.heap.objects.kind_u32(oidx) != CELL_KIND_DATE {
+        return Val.hole()
+    }
+    let did: u64 = vm.heap.objects.aux(oidx).to_u64()
+    if did >= vm.heap.dates.len() {
+        return Val.hole()
+    }
+    let t: f64 = vm.heap.dates[did]
+    let buf: [u8; 27] = [0u8; 27]
+    let n: u64 = format_iso_bytes(t, mut buf[0..27])
+    if n == 0u64 {
+        return Val.hole()
+    }
+    Val.string(vm.heap.strings.alloc_ephemeral_ascii(buf[0..n]))
+}
+
+/// Hot native builtin dispatcher. `callee_oid` identifies a `CELL_KIND_NATIVE_FN` cell whose
+/// `fast_id` is the builtin `fn_id`. Returns `VAL_HOLE` whenever the full slow path must run.
+@overflow(wrap)
+pub fn rt_call_native_fast(
+    mut vm: Vm,
+    callee_oid: u32,
+    this_val: Val,
+    argc: u32,
+    args: [Val],
+) -> Val needs { std.Unsafe, aorta.cage.CageSys } {
+    let cidx: u64 = callee_oid.to_u64()
+    if cidx >= vm.heap.objects.len() || !vm.heap.obj_alive(cidx) {
+        return Val.hole()
+    }
+    if vm.heap.objects.kind_u32(cidx) != CELL_KIND_NATIVE_FN {
+        return Val.hole()
+    }
+    let n: u64 = argc.to_u64()
+    if n > args.len() {
+        return Val.hole()
+    }
+    let fn_id: u32 = vm.heap.objects.fast_id(cidx)
+    if fn_id == RT_BI_STR_CHAR_AT || fn_id == RT_BI_STR_CHAR_CODE_AT || fn_id == RT_BI_STR_CODE_POINT_AT {
+        return rt_native_str_char(mut vm, fn_id, this_val, args, n)
+    }
+    if fn_id == RT_BI_STR_SLICE || fn_id == RT_BI_STR_SUBSTRING {
+        return rt_native_str_slice(mut vm, fn_id, this_val, args, n)
+    }
+    if fn_id == RT_BI_STR_INDEX_OF || fn_id == RT_BI_STR_LAST_INDEX_OF || fn_id == RT_BI_STR_INCLUDES
+        || fn_id == RT_BI_STR_STARTS_WITH || fn_id == RT_BI_STR_ENDS_WITH
+    {
+        return rt_native_str_search(mut vm, fn_id, this_val, args, n)
+    }
+    if fn_id == RT_BI_STR_TO_LOWER {
+        return rt_native_str_case(mut vm, false, this_val)
+    }
+    if fn_id == RT_BI_STR_TO_UPPER {
+        return rt_native_str_case(mut vm, true, this_val)
+    }
+    if fn_id == RT_BI_STR_TRIM {
+        return rt_native_str_trim(mut vm, this_val)
+    }
+    if fn_id == RT_BI_STR_SPLIT {
+        return rt_native_str_split(mut vm, this_val, args, n)
+    }
+    if fn_id == RT_BI_ARR_PUSH {
+        return rt_native_arr_push(mut vm, this_val, args, n)
+    }
+    if fn_id == RT_BI_ARR_POP {
+        return rt_native_arr_pop(mut vm, this_val)
+    }
+    if fn_id == RT_BI_ARR_SHIFT {
+        return rt_native_arr_shift(mut vm, this_val)
+    }
+    if fn_id == RT_BI_ARR_UNSHIFT {
+        return rt_native_arr_unshift(mut vm, this_val, args, n)
+    }
+    if fn_id == RT_BI_ARR_SLICE {
+        return rt_native_arr_slice(mut vm, this_val, args, n)
+    }
+    if fn_id == RT_BI_ARR_INDEX_OF || fn_id == RT_BI_ARR_INCLUDES {
+        return rt_native_arr_search(mut vm, fn_id, this_val, args, n)
+    }
+    if fn_id == RT_BI_ARR_JOIN {
+        return rt_native_arr_join(mut vm, this_val, args, n)
+    }
+    if fn_id == RT_BI_ARR_CONCAT {
+        return rt_native_arr_concat(mut vm, this_val, args, n)
+    }
+    if fn_id == RT_BI_MAP_GET || fn_id == RT_BI_MAP_SET || fn_id == RT_BI_MAP_HAS
+        || fn_id == RT_BI_MAP_DELETE || fn_id == RT_BI_MAP_CLEAR
+    {
+        return rt_native_map(mut vm, fn_id, this_val, args, n)
+    }
+    if fn_id == RT_BI_SET_ADD || fn_id == RT_BI_SET_HAS || fn_id == RT_BI_SET_DELETE || fn_id == RT_BI_SET_CLEAR {
+        return rt_native_set(mut vm, fn_id, this_val, args, n)
+    }
+    if fn_id == RT_BI_DATE_TO_ISO {
+        return rt_native_date_iso(mut vm, this_val)
+    }
+    // RegExp.prototype.exec / test fall back to the existing slow path.
+    Val.hole()
+}
+
+// ============================================================================
+// @c_fn entry wrappers (lease live `mut vm` from `ctx.vm_ptr` via std.hot)
+// ============================================================================
+
+@inline
+priv fn rt_ctx_vm_handle(ctx_ptr: u64) -> u64 needs { aorta.jit_ffi.JitMem } {
+    if ctx_ptr == 0u64 {
+        return 0u64
+    }
+    aorta.jit_ffi.JitMem.ctx_read_u64(ctx_ptr, aorta.jit.CTX_OFF_VM_PTR.to_u64())
+}
+
+@c_fn("aorta_rt_instanceof")
+pub fn aorta_rt_instanceof(ctx_ptr: u64, lhs_bits: u64, rhs_bits: u64) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_instanceof(mut vv[0], Val { bits: lhs_bits }, Val { bits: rhs_bits })
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+@c_fn("aorta_rt_str_add")
+pub fn aorta_rt_str_add(ctx_ptr: u64, lhs_bits: u64, rhs_bits: u64) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_str_add(mut vv[0], Val { bits: lhs_bits }, Val { bits: rhs_bits })
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+@c_fn("aorta_rt_iter_step")
+pub fn aorta_rt_iter_step(ctx_ptr: u64, iter_bits: u64) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_iter_step(mut vv[0], Val { bits: iter_bits })
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+@c_fn("aorta_rt_arr_iter_next")
+pub fn aorta_rt_arr_iter_next(ctx_ptr: u64, iter_bits: u64) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_arr_iter_next(mut vv[0], Val { bits: iter_bits })
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+@c_fn("aorta_rt_alloc_fast")
+pub fn aorta_rt_alloc_fast(
+    ctx_ptr: u64,
+    mode: u32,
+    shape_id: u32,
+    count: u32,
+    args: [Val],
+) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_alloc_fast(mut vv[0], mode, shape_id, count, args)
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+@c_fn("aorta_rt_new_alloc")
+pub fn aorta_rt_new_alloc(ctx_ptr: u64, ctor_bits: u64) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_new_alloc(mut vv[0], Val { bits: ctor_bits })
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+@c_fn("aorta_rt_alloc_args")
+pub fn aorta_rt_alloc_args(
+    ctx_ptr: u64,
+    closure_oid: u32,
+    argc: u32,
+    is_strict: u32,
+    args: [Val],
+) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_alloc_args(mut vv[0], closure_oid, argc, args, is_strict != 0u32)
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+@c_fn("aorta_rt_new_obj_mat")
+pub fn aorta_rt_new_obj_mat(ctx_ptr: u64, shape_id: u32, field_count: u32, vals: [Val]) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_new_obj_mat(mut vv[0], shape_id, field_count, vals)
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+@c_fn("aorta_rt_obj_define_prop")
+pub fn aorta_rt_obj_define_prop(ctx_ptr: u64, obj_bits: u64, key_bits: u64, desc_bits: u64) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_obj_define_prop(
+                mut vv[0],
+                Val { bits: obj_bits },
+                Val { bits: key_bits },
+                Val { bits: desc_bits },
+            )
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+@c_fn("aorta_rt_arr_push_slow")
+pub fn aorta_rt_arr_push_slow(ctx_ptr: u64, arr_oid: u32, val_bits: u64) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_arr_push_slow(mut vv[0], arr_oid, Val { bits: val_bits })
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+@c_fn("aorta_rt_call_native_fast")
+pub fn aorta_rt_call_native_fast(
+    ctx_ptr: u64,
+    callee_oid: u32,
+    this_bits: u64,
+    argc: u32,
+    args: [Val],
+) -> u64 {
+    let handle: u64 = provide { aorta.jit_ffi.JitMem } { rt_ctx_vm_handle(ctx_ptr) }
+    if handle == 0u64 {
+        return VAL_HOLE
+    }
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        match rt_try_with_vm<Val>(handle, |mut vv: Vec<Vm>| -> Val {
+            rt_call_native_fast(mut vv[0], callee_oid, Val { bits: this_bits }, argc, args)
+        }) {
+            .Some(v) => v.bits,
+            .None => VAL_HOLE,
+        }
+    }
+}
+
+/// `@c_symbol` address table for the `aorta_rt_*` `@c_fn` entry points (replaces C `helper_addr`).
+pub extern service RtBloodSyms {
+    @c_symbol("aorta_rt_date_to_iso_buf")
+    fn date_to_iso_buf() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_instanceof")
+    fn instanceof() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_str_add")
+    fn str_add() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_iter_step")
+    fn iter_step() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_arr_iter_next")
+    fn arr_iter_next() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_alloc_fast")
+    fn alloc_fast() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_new_alloc")
+    fn new_alloc() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_alloc_args")
+    fn alloc_args() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_new_obj_mat")
+    fn new_obj_mat() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_obj_define_prop")
+    fn obj_define_prop() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_arr_push_slow")
+    fn arr_push_slow() -> std.ffi.CFn<u64>
+    @c_symbol("aorta_rt_call_native_fast")
+    fn call_native_fast() -> std.ffi.CFn<u64>
+}
