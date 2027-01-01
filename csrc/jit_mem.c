@@ -4732,7 +4732,7 @@ void aorta_jit_slow_op_unpack(uint64_t ctx_ptr, uint64_t *out, size_t out_len) {
 
 // Wave 1E: Bulk slow-op fast refresh (replaces ~31 per-field JitMem effect dispatches with 1 call!).
 void aorta_jit_ctx_fast_refresh(uint64_t ctx_ptr, const uint64_t *in, size_t in_len) {
-    if (ctx_ptr == 0ULL || in == NULL || in_len < 21) return;
+    if (ctx_ptr == 0ULL || in == NULL || in_len < 22) return;
     AortaBaselineCtxC *ctx = (AortaBaselineCtxC *)(uintptr_t)ctx_ptr;
     ctx->cells_len = in[0];
     ctx->fn_table_len = in[1];
@@ -4773,6 +4773,7 @@ void aorta_jit_ctx_fast_refresh(uint64_t ctx_ptr, const uint64_t *in, size_t in_
         ctx->bf_free2_len = (uint32_t)in[20];
         ctx->bf_free3_len = (uint32_t)(in[20] >> 32);
     }
+    ctx->shape_protos_len = (uint32_t)in[21];
 }
 
 // Zero-yield C-ABI nursery allocator writing directly into canonical `ObjCell` + `bf_chunks`
