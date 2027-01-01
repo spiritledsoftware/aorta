@@ -37,8 +37,8 @@ Scripts starting with a `#!` shebang have the shebang line stripped automaticall
 | `-C`, `--conditions COND` | Add a custom package `"exports"` resolution condition |
 | `--experimental-package-map PATH` | Load a package map file for ESM resolution |
 | `--env-file PATH` | Load environment variables from a `.env` file before execution |
-| `--env-file-if-exists PATH` | Load a `.env` file if present |
-| `-v`, `--version` | Print `aorta 0.4.0` and exit |
+| `--env-file-if-exists PATH` | Accepted as a value flag; not implemented (only `--env-file PATH` loads a `.env` file) |
+| `-v`, `--version` | Print `aorta 0.5.0` and exit |
 | `-h`, `--help` | Print CLI usage summary and exit |
 
 ## Engine, GC, and JIT flags
@@ -73,14 +73,14 @@ Scripts starting with a `#!` shebang have the shebang line stripped automaticall
 | Flag | Behavior |
 | :--- | :--- |
 | `--use-system-ca`, `--no-use-system-ca` | Enable or disable OS root certificates (`std.sys.TlsRoots`) |
-| `--use-bundled-ca`, `--no-use-bundled-ca` | Toggle bundled root CA loading |
-| `--use-openssl-ca` | Select OpenSSL CA compatibility mode |
+| `--use-bundled-ca`, `--no-use-bundled-ca` | Accepted; bundled root CAs are always loaded, so these flags have no effect |
+| `--use-openssl-ca` | Accepted; only suppresses `NODE_DEBUG_NATIVE` crypto certificate-loading diagnostics |
 | `--tls-min-v1.0`, `--tls-min-v1.1`, `--tls-min-v1.2`, `--tls-min-v1.3` | Set minimum TLS protocol version |
 | `--tls-max-v1.2`, `--tls-max-v1.3` | Set maximum TLS protocol version (errors if lower than `--tls-min-*`) |
 | `--tls-cipher-list`, `--tls-keylog`, `--tls-groups` | Configure TLS cipher list, keylog output, and key-exchange groups |
 | `--secure-heap N`, `--secure-heap-min N` | Validate power-of-two secure heap sizes |
 | `--permission`, `--experimental-permission` | Enable the Node.js permission model |
-| `--allow-fs-read`, `--allow-fs-write`, `--allow-child-process`, `--allow-env` | Grant specific permission scopes when permission mode is enabled |
+| `--allow-fs-read`, `--allow-fs-write`, `--allow-child-process`, `--allow-env` | `--allow-fs-read` and `--allow-child-process` are enforced in permission mode; `--allow-env` is only reported by `process.permission.has('env', ...)`; `--allow-fs-write` is accepted but has no effect |
 
 ## Package manager and forced Aorta runtime (`--aorta`)
 

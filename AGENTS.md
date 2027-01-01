@@ -52,6 +52,7 @@ Aorta is an ECMAScript (JavaScript) engine written in Blood (`v0.0.28`), targeti
 - `src/jit_ir.blood` (`namespace aorta.jit`): Architecture-neutral `CompiledBaselineFn`, `BaselineAnalysis`, `DataIcFeedback`, liveness/capture masks and loop/function dataflow analyzers shared across backends.
 - `src/jit_rt_blood.blood` (`namespace aorta`): Pure-Blood `@c_fn` JIT runtime helpers (Date ISO formatting, etc.).
 - `src/jit_opt.blood` (`namespace aorta.jit`): Architecture-neutral Tier-2 optimizing JIT CFG-SSA IR, Maglev KNA, GVN/CSE, LICM and live-range register allocator.
+- `src/jit_ssa.blood` (`namespace aorta.jit`) & `src/jit_ssa_opt.blood`: 2-mode speculative SSA IR (`OptMode.T2Fast`/`T3Deep`), stackmaps, and multi-frame delta-VLQ deopt tables.
 - `src/arm64_asm.blood` (`namespace aorta.arm64`): ARM64 machine code assembler + `JitPool` `MAP_JIT` code buffer; `src/jit_baseline_arm64.blood`, `src/jit_opt_arm64.blood`, `src/jit_ic_stubs_arm64.blood`, `src/jit_regexp_arm64.blood`: ARM64 baseline/optimizing/IC-stub/RegExp JIT backends.
 - `src/x86_64_asm.blood` (`namespace aorta.x86_64`): x86_64 machine code assembler supporting System V AMD64 and Windows x64 ABIs; `src/jit_baseline_x86_64.blood`, `src/jit_opt_x86_64.blood`, `src/jit_ic_stubs_x86_64.blood`, `src/jit_regexp_x86_64.blood`: x86_64 baseline/optimizing/IC-stub/RegExp JIT backends.
 - `src/jit_regexp.blood` (`namespace aorta.jit`): Native RegExp JIT frontend and arch dispatch.

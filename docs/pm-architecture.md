@@ -1,12 +1,11 @@
 # Aorta Pure-Blood JavaScript/Node.js Package Manager — Architecture & Module Contracts
 
-**Status:** Implemented, Verified & Ready for Merge (100% Pure-Blood; Wave 6B `PASS WITH NITS`, 0 `P0` / 0 `P1`, 16/16 benchmark sweep @ `cdf63d2`)  
+**Status:** Live architecture and module-contract reference for Aorta `0.5.0` (Blood `v0.0.28`); Section 7 preserves the dated historical Wave 6B (`cdf63d2`) benchmark record.\
 **Implementation:** 10 Core PM Modules + 10 Unit Test Suites in `namespace aorta`, plus TLS 1.3 hardening & E2E/Bench harnesses  
-**Blood Compiler Baseline:** `0.0.23` (`package.blood` & `csrc/` unchanged — zero new C/FFI)  
+**Blood Compiler Baseline:** `0.0.28` (`package.blood` & `csrc/`; zero PM-specific C/FFI)\
 **Verified Inputs:**
-- Blood v0.0.23 stdlib & Aorta `src/` audit (`aorta-pm-stdlib-audit.md`)
-- Live `pnpm 12.30.1` / `bun 1.5.0` / `aube 2.13.0` / `aubr` probe & baseline benchmarks (`aorta-pm-baseline-bench.md`)
-- `src/main.blood` & `src/tls13.blood` live source inspection
+- Historical Wave 2/6 design inputs (`aorta-pm-stdlib-audit.md`, `aorta-pm-baseline-bench.md`) are not tracked in this repository.
+- Current-tree inspection of `src/pm_*.blood`, `src/main.blood`, `src/tls13.blood`, `tools/test_pm_e2e.py`, and `tools/bench_pm.py`.
 
 ---
 
@@ -20,10 +19,10 @@ Every Wave 2 worker **MUST** obey all constraints below. Violations fail review 
 3. **Sole permitted child-process API:** `std.sys.run_raw_inherit(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptions) -> std.sys.Exit` is used **ONLY** for:
    - User scripts (`run`, `test`, `start`, `stop`, `restart`, script shorthand),
    - `exec` / `dlx` (`x`) binary invocations, and
-   - Explicitly opted-in package lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepare`).
+   - Explicitly opted-in package lifecycle scripts (`preinstall`, `install`, `postinstall`).
 4. **Pre-VM dispatch in `src/main.blood`:** PM invocations MUST intercept inside `cli_main()` immediately after `let args = std.os.args()` and **before** `let vm = Vm.new()`. No `Vm`, `Heap`, `Shape`, or JS/Node builtins are ever allocated on PM code paths.
 
-### 1.2 Blood v0.0.23 Language & Stdlib Rules (Mandatory for All 10 Modules)
+### 1.2 Blood v0.0.28 Language & Stdlib Rules (Mandatory for All 10 Modules)
 - **Comments:** `//` and `///` ONLY. Block comments `/* ... */` are a syntax error.
 - **Mutability:** NO `let mut` — all `let` bindings are mutable by default. Use `mut` ONLY on function parameters (`mut x: T`) and call sites (`foo(mut x)`).
 - **Numeric casts:** NO `as` casts. Use `.to_u64()`, `.to_i64()`, `.to_i32()`, `.to_u32()`, `.to_u16()`, `.to_u8()`, `.to_f64()`.
@@ -35,7 +34,7 @@ Every Wave 2 worker **MUST** obey all constraints below. Violations fail review 
 - **OS threads (`std.sys.Thread.spawn`):** Worker entry functions MUST capture **zero locals**, take `move arg: A` (`std.Portable`), return `T: std.Portable`, and declare ONLY `shareable` services in `needs { ... }`:
   - **Shareable (ALLOWED in threads):** `std.sys.Fs`, `std.sys.Clock`, `std.sys.Process`, `std.sys.Net`, `std.sys.Dns`, `std.sys.Poll`, `std.sys.Stdio`, `std.sys.Random`, `std.sys.TlsRoots`, `std.sys.Threads`.
   - **Non-shareable (FORBIDDEN in threads):** `std.sys.Host` (contains non-shareable services), `std.sys.Env`, `std.sys.Unix`, `std.sys.Signals`, `std.sys.Tty`. Read all env vars on the main thread and pass strings explicitly in worker structs.
-- **Verified stdlib idioms (from `aorta-pm-stdlib-audit.md`):**
+- **Verified stdlib idioms (current tree):**
   - Current directory: `std.sys.Fs.resolve(".")` (NOT `std.sys.cwd()`).
   - Stat: `std.sys.Fs.stat(p)` / `Fs.lstat(p)` is `lstat` (does not follow symlinks); use `Fs.stat_follow_os(OsPath.from_str(p))` to follow symlinks. Mtime nanoseconds: `st.modified.ns: i64`.
   - Atomic write (fast, no `fsync`): `std.sys.Fs.write_atomic(path, bytes)`.
@@ -79,51 +78,49 @@ Why `aube_gvs` (75 ms) still takes >10 ms on Large (270 pkgs): it creates 270 lo
 
 1. **Content-Addressable Store (CAS):** `~/.aorta/store/v1/`
    - `files/<h0..2>/<sha512-hex>`: immutable raw unpacked files (deduplicated across every package version on the machine).
-   - `index/<h0..2>/<pkg-sri-hex>.apkg`: compact binary package manifest listing `(relpath, mode_u16, size_u64, file_sha512_32_or_64, is_bin_u8)`.
+   - `index/<h0..2>/<sri-hex>.apkg`: JSON package manifest (`pkg_key`, `integrity`, optional `source_dir`, `has_install_script`, `bins`, `files[{rel_path, mode, size, sha512_hex}]`); the binary aggregate cache is `<store_dir>/cas_index.bin` (`AOCAS001`).
 2. **Pre-Linked Global Virtual Store (GVS):** `~/.aorta/gvs/v1/<sanitized-name>@<version>-<gvs_hash16>/`
    - Contains `node_modules/<pkg_name>/` (CoW-cloned or hardlinked from CAS blobs) **plus sibling symlinks** inside `node_modules/<dep_name> -> ../../../<dep-gvs-dir>/node_modules/<dep_name>` for every resolved transitive dependency of that node!
    - `gvs_key` is computed bottom-up (deterministic topological post-order; cycles broken canonically by sorted strongly-connected component key):
-     ```
-     gvs_hash64 = wyhash(pkg_integrity || "\0" || sorted[(dep_name, dep_gvs_hash64)])
-     gvs_hash16 = lower_hex_16(gvs_hash64)
-     ```
+     - Non-cyclic node: `gvs_hash64 = wyhash(pkg_key || "\0" || integrity || "\0" || sorted[(alias_name, hex16(dep_gvs_hash64)) with "=" between pair and "\0" terminator], PM_RES_GVS_SEED)`.
+     - Cyclic SCC: canonical `SCC:` buffer over sorted members' `snapshot_key`, `pkg_key`, `integrity`, and `INT:`/`EXT:` edge tags, then per-node `wyhash(snapshot_key || "\0" || scc_hex, PM_RES_GVS_SEED)`.
+     - `gvs_hash16 = lower_hex_16(gvs_hash64)`
    - Because `gvs_hash16` cryptographically commits to the package's exact tarball SRI **and** its complete transitive dependency closure (including peer sets & overrides), every GVS directory is **100% immutable and globally shareable across all projects**.
 3. **Single Binary GVS Index:** `~/.aorta/gvs/index.bin`
-   - Fixed 32-byte header (`magic = "AOGVS001"`, `version = 1u32`, `entry_count: u32`, `str_pool_bytes: u32`, `checksum_wyhash: u64`, `reserved: u64`) followed by sorted `GvsIndexEntry` records (32 bytes each: `gvs_hash64`, `sri_hash64`, `dir_name_off`, `dir_name_len`, `bin_off`, `bin_count`, `flags`) + UTF-8 string pool.
+   - Fixed 32-byte header (`magic = "AOGVS001"`, `version = 1u32`, `entry_count: u32`, `total_bins: u32`, `pool_len: u32`, `checksum: u64`) followed by sorted 36-byte `GvsIndexEntry` records (`gvs_hash64`, `sri_hash64`, `dir_name_off`, `dir_name_len`, `bin_first`, `bin_count`, `flags`), a `total_bins × 16-byte` bin-record array (`name_off`, `name_len`, `rel_off`, `rel_len`), and a UTF-8 string pool; checksum is `wyhash(entries + bin_records + pool, PM_ST_GVS_SEED)` (`src/pm_store.blood:1993-2097`).
    - Loaded in **one** `Fs.read` syscall (~50 µs for 10,000 cached packages), binary-searched in memory. Zero per-package `stat()` syscalls during warm installs!
 4. **O(direct_deps) Project Materialization (`--node-linker gvs`, default):**
    - For each importer (root or workspace member), Aorta creates ONLY:
      - `node_modules/<direct_dep> -> <gvs_dir>/node_modules/<direct_dep>` (for external deps)
      - `node_modules/<ws_dep> -> <relative_path_to_workspace_pkg>` (for `workspace:*` deps)
      - `node_modules/.bin/<bin_name>` shims for direct deps' `bin` entries
-     - `node_modules/.modules.yaml` (compact JSON matching `pnpm` `layoutVersion: 5`)
+     - `node_modules/.modules.yaml` (YAML text matching `pnpm` `layoutVersion: 5`)
      - `node_modules/.aorta-state` (binary state header)
    - On Large (270 total pkgs, 10 direct deps): **10 symlinks + ~4 bin shims + 2 metadata files = <25 syscalls total -> <10 ms wall time!**
-   - Fallback linkers: `--node-linker isolated` (local `node_modules/.aorta/` virtual store with APFS CoW `copy_file_with`) and `--node-linker hoisted` (flat `node_modules/` via CoW `copy_file_with`) + `--shamefully-hoist` (hoists transitive deps into root `node_modules/` alongside GVS/isolated).
+   - Fallback linkers: `--node-linker isolated` (local `node_modules/.pnpm/` virtual store with APFS CoW `copy_file_with`) and `--node-linker hoisted` (flat `node_modules/` via CoW `copy_file_with`) + `--shamefully-hoist` (hoists transitive deps into root `node_modules/` alongside GVS/isolated).
 
 #### Pillar 2: Binary Lockfile Acceleration Sidecar (`~/.aorta/cache/lock/<hash16>.ablock`)
 Parsing a 300-package YAML lockfile takes 5–15 ms even in native code. Aorta caches the parsed, validated `Lockfile` + precomputed `gvs_hash64` keys in a flat binary sidecar:
 - Cache path: `~/.aorta/cache/lock/<wyhash_hex16(canonical_project_root)>.ablock`.
-- Header (64 bytes):
-  - `magic: [u8; 8] = "AOBLK001"`
-  - `format_version: u32 = 1`
-  - `lockfile_format: u8` (`LockfileFormat` tag), `flags: u8`, `reserved: u16`
-  - `fingerprint_count: u32`, `importer_count: u32`, `package_count: u32`, `snapshot_count: u32`, `str_pool_len: u32`
-  - `graph_hash: u64`, `payload_wyhash: u64`
-- Fingerprint table (`fingerprint_count` × 32 bytes): for `package.json`, lockfile (`pnpm-lock.yaml` / `aube-lock.yaml` / `bun.lock` / `package-lock.json`), `pnpm-workspace.yaml`, and each workspace member `package.json`:
-  - `(path_hash: u64, size: u64, mtime_sec: i64, mtime_nsec: u32, fast_hash: u64)` (where `mtime_sec = st.modified.ns / 1_000_000_000` and `mtime_nsec = (st.modified.ns % 1_000_000_000).to_u32()`).
-- Validation on warm install: `Fs.stat` each fingerprinted path (~3 µs/file). If `(size, mtime_sec, mtime_nsec)` match for all inputs, decode the flat string pool + fixed records directly in **<0.3 ms** (zero YAML parsing!). If any file changed (or `--no-cache` is set), re-parse YAML/JSON and atomically refresh `.ablock` via `Fs.write_atomic`.
+- Header (64 bytes, `AOBLK002`, version `2`):
+  - `[0..8]` magic `"AOBLK002"`, `[8..12]` version `u32 = 2`, `[12]` format tag `u8`, `[13]` settings flags `u8` (bit 0 `auto_install_peers`, bit 1 `exclude_links_from_lockfile`), `[14..16]` reserved `u16`
+  - `[16..20]` `fp_count`, `[20..24]` `importer_count`, `[24..28]` `package_count`, `[28..32]` `snapshot_count`
+  - `[32..36]` `str_count`, `[36..40]` `str_table_bytes`, `[40..44]` `catalog_count`, `[44..48]` `override_count`
+  - `[48..56]` `graph_hash: u64`, `[56..64]` `checksum: u64` (`wyhash(payload, wyhash(header[0..56], PM_LF_SEED_PAYLOAD))`)
+- Payload: string table (`str_count × ([u32 len][utf8 bytes])`), then body (`lv_str_idx` + fingerprints + catalogs + overrides + importers + packages + snapshots).
+- Fingerprint body records are 40 bytes each (`path` string index `u32`, `path_hash: u64`, `size: u64`, `mtime_sec: u64`, `mtime_nsec: u32`, `fast_hash: u64`) for `package.json`, lockfile (`pnpm-lock.yaml` / `aube-lock.yaml` / `bun.lock` / `package-lock.json`), `pnpm-workspace.yaml`, and each workspace member `package.json`.
+- Validation on warm install: `Fs.stat` each fingerprinted path (~3 µs/file). If `(size, mtime_sec, mtime_nsec)` match for all inputs, decode the flat string pool + fixed records directly in **<0.3 ms** (zero YAML parsing!); small files (`size <= 262_144`) with a non-zero `fast_hash` are also re-read and `wyhash`-verified (`src/pm_lockfile.blood:4880-4887`). If any file changed (or `--no-cache` is set), re-parse YAML/JSON and atomically refresh `.ablock` via `Fs.write_atomic`.
 
 #### Pillar 3: Binary `node_modules/.aorta-state` Header (<4 ms No-Op Install)
 - Written atomically to `<project_root>/node_modules/.aorta-state` at the end of every install:
-  - Fixed 64-byte header (`magic = "AORTAST1"`, `version = 1u32`, `linker_mode: u8`, `shamefully_hoist: u8`, `prod_only: u8`, `dev_only: u8`, `no_optional: u8`, `flags: [u8; 3]`, `graph_hash: u64`, `gvs_index_mtime_ns: i64`, `direct_dep_count: u32`, `importer_count: u32`, `input_count: u32`, `reserved: u32`, `header_wyhash: u64`).
-  - Followed by `input_count` × 28-byte `(path_off: u32, path_len: u32, size: u64, mtime_sec: i64, mtime_nsec: u32)` + path string bytes.
+  - Fixed 64-byte header (`magic = "AORTAST1"` `[0..8]`, `version = 1u32` `[8..12]`, `linker_mode: u8` `[12]`, `shamefully_hoist` `[13]`, `prod_only` `[14]`, `dev_only` `[15]`, `no_optional` `[16]`, three zero bytes `[17..20]`, `input_count: u32` `[20..24]`, `graph_hash: u64` `[24..32]`, `gvs_index_mtime_ns: i64` `[32..40]`, `cfg_hash: u64` `[40..48]`, `direct_dep_count: u32` `[48..52]`, `importer_count: u32` `[52..56]`, `header_wyhash: u64` `[56..64]`).
+  - Followed by `input_count` × 36-byte records (`path_off: u32`, `path_len: u32`, `size: u64`, `mtime_sec: u64`, `mtime_nsec: u32`, `fast_hash: u64`) + path string bytes. Missing inputs use `size = u64.MAX`; small files (`<= 32_768`) store `fast_hash` and are re-hashed by `pm_state_is_fresh` (`src/pm_store.blood:4187-4460`).
 - On `aorta install` (without `--force`):
   1. `Fs.read("node_modules/.aorta-state")` (1 syscall).
-  2. Verify `magic`, `linker_mode`, install option flags (`--prod`/`--dev`/`--no-optional`/`--shamefully-hoist`).
+  2. Verify `magic`, `version`, `linker_mode`, install option flags (`--prod`/`--dev`/`--no-optional`/`--shamefully-hoist`) and `cfg_hash`.
   3. `Fs.stat` each recorded input (`package.json`, lockfile, `pnpm-workspace.yaml`, workspace manifests) + verify `Fs.exists` on `node_modules/.modules.yaml` (and if `gvs`, verify `~/.aorta/gvs/index.bin` exists).
   4. If all match -> print nothing (or concise status if TTY) and exit `0` in **<4 ms** and **<=4 MiB RSS**!
-- `aorta run` does **NOT** read lockfiles or `.ablock` at all; it reads only `package.json` via single-pass `std.json.Doc` / `Cursor`, builds `PATH` (prepending `node_modules/.bin` walking up to workspace root), and invokes `std.sys.run_raw_inherit`.
+- `aorta run` parses `package.json` via `std.json.Doc` (including dependency-section presence and `pre`/`post` hooks) and auto-syncs when `node_modules/.aorta-state` is missing or stale unless `--no-sync` is passed; lockfile detection/stat occurs only on that auto-sync path. Fast-path execution on macOS/Linux uses `ProcSys.execve` with the runtime shim, falling back to `run_raw_inherit` for shell fallback/pre-post scripts.
 
 #### Pillar 4: Zero-Temp-File Streaming Cold Pipeline
 Cold install latency is dominated by TLS handshakes, packument JSON parsing, and tarball download + decompress + extract + hash + disk writes. Aorta pipelines all of them across OS threads with **zero `.tgz` temp files**:
@@ -131,7 +128,7 @@ Cold install latency is dominated by TLS handshakes, packument JSON parsing, and
 ```
 Main Thread: resolve workspace & manifests -> load cached OS CA roots once (roots_der, denied_der)
     │
-    ▼ (std.sys.Thread.spawn, W = min(8, batch_size) workers, shareable needs ONLY)
+    ▼ (std.sys.Thread.spawn, worker pool: default concurrency 8 -> up to 28 TLS workers, 5 non-TLS macOS / 8 else; explicit concurrency capped at 32, shareable needs ONLY)
 Worker Thread (persistent keep-alive TLS 1.3 connection to registry host):
     ├─ Phase A (Metadata): GET /<pkg> with Accept: application/vnd.npm.install-v1+json
     │    + If-None-Match: <etag> (uses ~/.aorta/cache/meta/<hash16>.meta cache)
@@ -139,32 +136,33 @@ Worker Thread (persistent keep-alive TLS 1.3 connection to registry host):
     │    + Streams headers via nnc_find_crlfcrlf, parses via std.json.Doc, drops Doc immediately
     │
     └─ Phase B (Tarball Pipeline — ZERO temp .tgz on disk):
-         TLS 1.3 recv (16 KiB) ──► TlsClient.feed_rx ──► HTTP body slice (Content-Length / chunked)
+         TLS 1.3 recv (32 KiB) ──► TlsClient.feed_rx ──► HTTP body slice (Content-Length / chunked)
                                                               │
                                     ┌─────────────────────────┴──────────────────────────┐
                                     ▼                                                    ▼
                       std.crypto.Sha512.update()                     std.compress.gzip.Decoder.push_bounded()
-                      (in-flight SRI verification)                   (64 KiB inflate buffer, 256 MiB cap)
+                      (in-flight SRI verification)                   (32 KiB read/inflate chunks, 256 MiB cap)
                                                                                          │
                                                                                          ▼
                                                                      TarStreamParser.feed() (512B USTAR/PAX/GNU)
                                                                      • validates path & symlink safety
                                                                      • computes per-file SHA-512
-                                                                     • buffers/stages file blobs in memory (<=4 MiB
-                                                                       spill-free per pkg; >4 MiB staged to CAS tmp)
+                                                                     • streams each entry directly to disk in the
+                                                                       per-process stage dir
+                                                                       (`<store_dir>/pkgs/.stage-<pid>-<nonce>/`)
                                                                                          │
                                     ┌────────────────────────────────────────────────────┘
                                     ▼
                       On EOF: verify Sha512.finish() == lockfile SRI BEFORE committing!
-                      • Mismatch -> discard everything, fail with PmErrorKind.IntegrityMismatch
-                      • Match -> atomic Fs.write_atomic blobs to CAS + .apkg index + build GVS dir
+                      • Mismatch -> abort deletes stage dir, fail with PmErrorKind.IntegrityMismatch
+                      • Match -> commit/rename extracted dir (`source_dir`) + merge `cas_index.bin`
 ```
 
 #### Pillar 5: Startup & Peak RSS Discipline
 - **Zero VM init:** Pre-VM hook in `src/main.blood` ensures `Vm`, `Heap`, `Shape`, `AtomTable`, and JS builtins are never touched.
 - **No retained raw JSON/YAML buffers:** Packument `std.json.Doc` and raw HTTP response buffers are dropped per-package immediately after extracting compact `PackumentSummary` structs.
-- **Bounded worker count & buffers:** Max 8 TLS worker threads (default `min(8, tasks)`), 16 KiB TLS rx scratch, 64 KiB gzip inflate scratch -> keeps peak RSS **<9 MiB** on warm/no-op installs and **<22 MiB** on 86-pkg cold installs.
-- **Fast `run` path:** Single `Fs.read("package.json")` + `std.json.Cursor` scan for `"scripts"` only (skips parsing dependencies/devDependencies/etc.) + `std.sys.run_raw_inherit` -> targets **<=2–4 MiB** parent RSS and **<10 ms** wall on `true`.
+- **Bounded worker count & buffers:** Default concurrency `8` scales the resolver pool to up to 28 TLS workers (5 non-TLS on macOS / 8 otherwise; explicit concurrency capped at 32), 32 KiB read/inflate chunks -> keeps peak RSS **<9 MiB** on warm/no-op installs and **<22 MiB** on 86-pkg cold installs.
+- **Fast `run` path:** Single `package.json` read + `std.json.Doc` scan for `"scripts"` and dependency-section presence, auto-sync check when `.aorta-state` is missing/stale (unless `--no-sync`), and `ProcSys.execve` with runtime shim (falling back to `run_raw_inherit`) -> targets **<=2–4 MiB** parent RSS and **<10 ms** wall on `true`.
 
 ---
 
@@ -172,7 +170,7 @@ Worker Thread (persistent keep-alive TLS 1.3 connection to registry host):
 
 ### 3.1 `argv[0]` & Subcommand Dispatch Precedence
 
-`src/main.blood` extracts `argv[0]` via `std.os.argv0_bytes()`, strips directory path to basename (handling `/` and `\`), and calls `pm_try_dispatch(argv0_raw, args.view_of()) -> Option<u8>`:
+`src/main.blood` extracts `argv[0]` via `std.os.argv0_bytes()`, strips directory path to basename (handling `/` and `\`), and calls `pm_try_dispatch_exec(argv0_raw, args.view_of()) -> Option<u8>` (the production pre-VM entry point; `pm_try_dispatch` is the test-only entry that never invokes `execve`):
 
 | `argv[0]` Basename | Dispatch Behavior |
 | --- | --- |
@@ -185,7 +183,7 @@ Worker Thread (persistent keep-alive TLS 1.3 connection to registry host):
 1. If `args.len() == 0` -> return `.None` (fall through to existing Aorta REPL/banner).
 2. If `args[0] == "pm"` -> strip `"pm"`, dispatch remaining args in PM mode, return `.Some(rc)`.
 3. If `args[0]` starts with `"-"` -> check if it is a PM-only workspace prefix flag (`-r`, `--recursive`, `-F`, `--filter`, `--filter-prod`, `-C`, `--dir`, `-w`, `--workspace-root`) followed by a PM command; if so, dispatch PM mode. Otherwise (e.g., `-e`, `-p`, `-v`, `--version`, `--help`, `--allow-natives-syntax`, `--no-jit`, etc.) -> return `.None` immediately (zero filesystem calls!).
-4. If `args[0]` is a built-in PM command (`install`, `i`, `add`, `remove`, `rm`, `uninstall`, `un`, `uni`, `update`, `up`, `ci`, `clean-install`, `run`, `exec`, `dlx`, `x`, `list`, `ls`, `why`, `outdated`, `prune`, `store`, `config`, `init`, `pack`, `verify`, `test`, `start`, `stop`, `restart`):
+4. If `args[0]` is a built-in PM command (`install`, `i`, `add`, `remove`, `rm`, `uninstall`, `un`, `uni`, `update`, `up`, `ci`, `clean-install`, `run`, `exec`, `dlx`, `x`, `list`, `ls`, `why`, `outdated`, `prune`, `store`, `config`, `init`, `pack`, `verify`, `migrate`, `lockfile`, `test`, `start`, `stop`, `restart`):
    - **File-safety guard:** If `args[0]` contains a path separator (`/` or `\`) OR ends with `.js`/`.mjs`/`.cjs`/`.ts`/`.mts`/`.cts`/`.wasm` -> return `.None` (JS runtime). Otherwise dispatch PM mode!
 5. **Script shorthand fallback:** If `args[0]` is NOT a flag, NOT a built-in PM command, does NOT contain `/` or `\`, does NOT exist on disk (`!std.sys.Fs.exists(args[0])`), AND `./package.json` exists and contains `scripts[args[0]]` -> dispatch as `run <args[0]> <args[1..]>` and return `.Some(rc)`.
 6. Otherwise -> return `.None` (fall through to Aorta JS/TS/WASM runtime).
@@ -212,7 +210,9 @@ Worker Thread (persistent keep-alive TLS 1.3 connection to registry host):
 | `init` | — | Scaffold minimal `package.json` (`-y`/`--yes`). |
 | `pack` | — | Create deterministic `<name>-<ver>.tgz` honoring `files`, `.npmignore`/`.gitignore`, `package.json`, `README*`, `LICENSE*` using `pm_tar_create_gzip` (`--pack-destination`). |
 | `verify` | — | Re-verify every installed package in `node_modules`, GVS, and CAS against lockfile SRI SHA-512 digests & symlink boundaries. Exits `0` if clean, `1` on tamper/drift. |
-| `pm cache dir\|ls\|clean` | — | Manage `~/.aorta/cache` (metadata cache, `.ablock` sidecars, `dlx` cache). |
+| `migrate` | — | Convert pnpm/aube/bun/npm lockfile to plain-text `# aorta-lock v1` `aorta.lock` (options `--from`, `-o/--output`, `--force`, `--dry-run`, `--remove-old`, `--json`). |
+| `lockfile inspect [path]` | — | Inspect/verify text `aorta.lock` or `.ablock` (`--json`, `-C`). |
+| `pm cache dir\|ls\|clean` | — | Manage `~/.aorta/cache` (metadata cache, `.ablock` sidecars, node shims). |
 
 #### Global & Command Flags
 | Flag | Alias / Env | Semantics |
@@ -224,17 +224,28 @@ Worker Thread (persistent keep-alive TLS 1.3 connection to registry host):
 | `--frozen-lockfile` / `--no-frozen-lockfile` | `CI=true` (auto-enables) | Fail if lockfile is missing or out of sync with `package.json` / `pnpm-workspace.yaml`. |
 | `--lockfile-only` | — | Update lockfile without materializing `node_modules`. |
 | `--prefer-frozen-lockfile` | — | Skip resolution when lockfile satisfies manifests (default: `true`). |
-| `--node-linker <mode>` | `npm_config_node_linker` | `gvs` (default, immutable global virtual store), `isolated` (local `node_modules/.aorta/`), `hoisted` (flat `node_modules/`). |
+| `--node-linker <mode>` | `npm_config_node_linker` | `gvs` (default, immutable global virtual store), `isolated` (local `node_modules/.pnpm/`), `hoisted` (flat `node_modules/`). |
 | `--shamefully-hoist` | `shamefully-hoist=true` | Hoist all transitive packages to root `node_modules/` alongside virtual store. |
 | `--package-import-method <m>` | — | `auto` (default: CoW clonefile -> hardlink -> copy), `clone`, `hardlink`, `copy`. |
 | `--prod` / `--dev` / `--no-optional` | `-P`, `-D` (on `install`/`ls`) | Filter dependency groups during install/prune/list. |
 | `--save-dev` / `--save-optional` / `--save-peer` / `--save-exact` | `-D`, `-O`, `-E` (on `add`) | Target dependency section & exact pinning on `add`. |
 | `--offline` / `--prefer-offline` | — | Never hit network (`--offline`) or prefer cached metadata/CAS (`--prefer-offline`). |
 | `--min-release-age <dur>` | `--minimum-release-age` | Reject package versions published more recently than `<dur>` (seconds integer or `1h`/`24h`/`7d` suffix). |
-| `--allow-scripts` / `--allow-build=<pkg>` / `--ignore-scripts` | — | Control lifecycle script execution (default-deny; see Section 5). |
-| `--store-dir <path>` / `--cache-dir <path>` / `--registry <url>` | `AORTA_STORE_DIR`, `NPM_CONFIG_REGISTRY` | Override store, cache, or default registry URL. |
+| `--allow-scripts` / `--allow-build=<pkg>` / `--ignore-scripts` / `--no-ignore-scripts` / `--deny-build=<pkg>` | — | Control lifecycle script execution (default-deny; see Section 5). |
+| `--store-dir <path>` / `--cache-dir <path>` / `--registry <url>` | `AORTA_STORE_DIR`, `AORTA_CACHE_DIR`, `AORTA_REGISTRY`, `NPM_CONFIG_REGISTRY` | Override store, cache, or default registry URL. |
 | `--force` | `-f` | Bypass `.aorta-state` no-op check and re-materialize `node_modules`. |
-| `--silent` / `--json` / `--parallel` / `--no-sort` / `--workspace-concurrency <n>` | `-s` | Output & workspace execution controls. Note `-s` works both globally and after `run`. |
+| `--silent` / `-q` / `--quiet` / `--json` / `--parallel` / `--no-sort` / `--stream` / `--workspace-concurrency <n>` / `--reporter <v>` | `-s` | Output & workspace execution controls. Note `-s` works both globally and after `run`. |
+| `--if-present` / `--no-sync` | — | `run`: exit 0 if script missing / skip auto-sync. |
+| `--ignore-workspace-root-check` | `-W` | Allow `add`/`remove` on workspace root. |
+| `--no-cache` | — | Disable metadata/lockfile caches. |
+| `--config.<key>=<value>` | — | Override any config key inline. |
+| `--aorta` / `--no-aorta` | `AORTA_FORCE_RUNTIME`, `npm_config_runtime`, `runtime` config | Force/disable `node` scripts on Aorta. |
+| `-p` / `--package <pkg>` | — | `dlx`: package to run. |
+| `--location project\|user` / `-g` / `--global` | — | `config` location control (`--global` sets `user`). |
+| `--lockfile-format pnpm\|aube\|npm\|bun\|aorta` | — | Select lockfile format for read/write/migrate. |
+| `--from` / `-o` / `--output` / `--dry-run` / `--remove-old` | — | `migrate` source/output/verification controls. |
+| `--pack-destination <dir>` / `-y` / `--yes` | — | `pack` output directory / `init` defaults. |
+| Environment | `AORTA_GVS_DIR`, `AORTA_DLX_DIR` | Override GVS/dlx directories (with `AORTA_STORE_DIR`, `AORTA_CACHE_DIR`, `AORTA_REGISTRY`, `AORTA_FORCE_RUNTIME`). |
 
 ### 3.3 Configuration & Workspace Resolution Order (Highest -> Lowest Priority)
 1. **CLI flags** (`--registry`, `--node-linker`, `--min-release-age`, `--frozen-lockfile`, `--allow-scripts`, `--store-dir`, etc.)
@@ -244,33 +255,34 @@ Worker Thread (persistent keep-alive TLS 1.3 connection to registry host):
    - `catalog: { pkg: range }` (stored as `"default"` catalog)
    - `catalogs: { name: { pkg: range } }`
    - `overrides: { selector: range }`
-   - `onlyBuiltDependencies: [...]` / `ignoredBuiltDependencies: [...]`
+   - `onlyBuiltDependencies: [...]` / `ignoredBuiltDependencies: [...]` / `neverBuiltDependencies: [...]`
+   - `allowBuilds: { pkg: bool }` (mapped into allow/deny lists)
    - `enableGlobalVirtualStore: bool` AND `virtualStoreType: 'global' | 'local'` (accepts both `pnpm 12` and `pnpm 13` keys!)
-   - `nodeLinker`, `shamefullyHoist`, `autoInstallPeers`, `minimumReleaseAge`, `minimumReleaseAgeExcludes`, `hoistPattern`, `publicHoistPattern`
-4. **Root `package.json`** (`#pnpm.{overrides, onlyBuiltDependencies, neverBuiltDependencies, peerDependencyRules}`, `#trustedDependencies` Bun compat, `#workspaces` array or `{ packages, catalog, catalogs }`)
+   - `nodeLinker`, `shamefullyHoist`, `autoInstallPeers`, `minimumReleaseAge`, `minimumReleaseAgeExcludes`, `hoistPattern`, `publicHoistPattern`, `peerDependencyRules`
+4. **Root `package.json`** (`#pnpm.{overrides, onlyBuiltDependencies, ignoredBuiltDependencies, neverBuiltDependencies, allowBuilds, hoistPattern, publicHoistPattern, peerDependencyRules}`, top-level `#overrides`, `#trustedDependencies` Bun compat, `#workspaces` array or `{ packages, catalog, catalogs }`)
 5. **Project `.npmrc`** (directory + workspace root)
-6. **User `~/.npmrc` & `~/.config/aorta/config.ini`**
+6. **`/etc/npmrc`, user `~/.npmrc` & `~/.config/aorta/config.ini`** (lowest file priority: `/etc/npmrc`)
 7. **Built-in defaults:**
    - `registry = "https://registry.npmjs.org"`
    - `node_linker = NodeLinker.Gvs`
    - `import_method = ImportMethod.Auto`
    - `auto_install_peers = true`
-   - `ignore_scripts = true` (default-deny; allowed packages execute via `onlyBuiltDependencies`/`trustedDependencies`/`--allow-scripts`)
+   - `ignore_scripts = false` (default-deny is enforced by the empty allow list; allowed packages execute via `onlyBuiltDependencies`/`trustedDependencies`/`--allow-build`, or `--allow-scripts`/`--ignore-scripts` overrides)
    - `store_dir = "$HOME/.aorta/store/v1"`
    - `gvs_dir = "$HOME/.aorta/gvs/v1"`
    - `cache_dir = "$HOME/.aorta/cache"`
 
 ### 3.4 Multi-Lockfile Interoperability & Exact `pnpm-lock.yaml` v9.0 Schema
 
-**Detection precedence** (in workspace/project root unless `--lockfile-format` specified):
-1. `pnpm-lock.yaml` (read v9.0 and v6.0; write byte-exact v9.0)
-2. `aube-lock.yaml` (identical v9.0 schema; read & write v9.0)
-3. `aorta.lock` (binary native lockfile; read & write)
+**Detection precedence** (in workspace/project root unless `--lockfile-format` specified; `src/pm_lockfile.blood:611-646`):
+1. `aorta.lock` (plain-text `# aorta-lock v1` git-diff-friendly lockfile; read & write; legacy binary `AOBLK` is rejected)
+2. `pnpm-lock.yaml` (read v9.0 and v6.0; write byte-exact v9.0)
+3. `aube-lock.yaml` (identical v9.0 schema; read & write v9.0)
 4. `bun.lock` (JSONC `lockfileVersion: 2`, `configVersion: 1`; read with comment/trailing-comma stripper + `std.json`, write JSONC)
 5. `package-lock.json` (npm v2/v3; read & write v3 via `std.json`)
 6. If no lockfile exists -> default to writing `pnpm-lock.yaml` v9.0.
 
-**Byte-exact `pnpm-lock.yaml` v9.0 serialization rules** (verified against `pnpm 12.30.1` and `aube 2.13.0` producing zero `diff -u`):
+**Byte-exact `pnpm-lock.yaml` v9.0 serialization rules** (verified against `pnpm 12.30.1` and `aube 2.13.0`):
 - Top-level section order: `lockfileVersion` -> `settings` -> `catalogs` (only if non-empty; unnamed `catalog:` under `default:`) -> `overrides` (only if non-empty) -> `importers` (`.` first, then sorted lexically) -> `packages` (sorted lexically) -> `snapshots` (sorted lexically).
 - Blank line after each top-level section header and between entries inside `importers`, `packages`, and `snapshots`.
 - Single-quoted `lockfileVersion: '9.0'`, single-quoted scoped keys (`'@sindresorhus/is@7.2.0'`), single-quoted `'catalog:'` (trailing colon), single-quoted version ranges starting with special YAML chars (`'>=18'`, `'*'`).
@@ -283,7 +295,7 @@ Worker Thread (persistent keep-alive TLS 1.3 connection to registry host):
 
 ## 4. Exact Blood Module Layout & Interface Contracts
 
-All 10 modules declare `namespace aorta` (flat shared namespace across `src/*.blood`). Every `pub struct`, `pub enum`, `pub const`, and `pub fn` below has **one unique owning file** so all 4 Wave 2 worker groups merge and compile cleanly on the first attempt.
+All 10 modules declare `namespace aorta` (flat shared namespace across `src/*.blood`). Each symbol has **one unique owning file**; the blocks below document the contracted core, while the source files listed in each heading remain authoritative for additional current public helpers.
 
 ### 4.1 Acyclic Module Dependency DAG & Worker Assignment
 
@@ -417,6 +429,7 @@ pub fn YamlValue.from_str(s: str) -> YamlValue
 pub fn YamlValue.from_seq(items: Vec<YamlValue>) -> YamlValue
 pub fn YamlValue.from_map(entries: Vec<YamlEntry>) -> YamlValue
 
+pub fn pm_yaml_parse_all(src: str) -> Result<Vec<YamlValue>, PmError>
 pub fn pm_yaml_parse(src: str) -> Result<YamlValue, PmError>
 pub fn pm_yaml_get(v: YamlValue, key: str) -> Option<YamlValue>
 pub fn pm_yaml_as_str(v: YamlValue) -> Option<str>
@@ -461,8 +474,8 @@ pub fn TarExtractLimits.default() -> TarExtractLimits
 
 pub struct TarStreamParser {
     pub limits: TarExtractLimits,
-    pub header_buf: Vec<u8>,
-    pub cur_data: Vec<u8>,
+    pub header_buf: std.bytes.Bytes,
+    pub cur_data: std.bytes.Bytes,
     pub cur_remaining: u64,
     pub cur_pad: u64,
     pub total_bytes: u64,
@@ -541,6 +554,12 @@ pub enum DepKind {
     PeerOptional,
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum PmRuntimeMode {
+    Default,
+    Aorta,
+}
+
 pub struct DepSpec {
     pub name: str,
     pub specifier: str,
@@ -550,6 +569,12 @@ pub struct DepSpec {
 pub struct BinEntry {
     pub name: str,
     pub rel_path: str,
+}
+
+pub struct PeerDependencyRules {
+    pub ignore_missing: Vec<str> = [],
+    pub allowed_versions: Vec<(str, str)> = [],
+    pub allow_any: Vec<str> = [],
 }
 
 pub struct Manifest {
@@ -572,6 +597,9 @@ pub struct Manifest {
     pub workspaces_catalog: Vec<(str, str)>,
     pub workspaces_catalogs: Vec<(str, Vec<(str, str)>)>,
     pub raw_json: str,
+    pub pnpm_hoist_pattern: Option<Vec<str>> = .None,
+    pub pnpm_public_hoist_pattern: Option<Vec<str>> = .None,
+    pub pnpm_peer_dep_rules: PeerDependencyRules = PeerDependencyRules { ignore_missing: [], allowed_versions: [], allow_any: [] },
 }
 
 pub struct WorkspaceConfig {
@@ -589,6 +617,9 @@ pub struct WorkspaceConfig {
     pub auto_install_peers: Option<bool>,
     pub min_release_age_sec: Option<u64>,
     pub min_release_age_excludes: Vec<str>,
+    pub hoist_pattern: Option<Vec<str>> = .None,
+    pub public_hoist_pattern: Option<Vec<str>> = .None,
+    pub peer_dep_rules: PeerDependencyRules = PeerDependencyRules { ignore_missing: [], allowed_versions: [], allow_any: [] },
 }
 
 pub struct RegistryAuth {
@@ -629,7 +660,26 @@ pub struct PmConfig {
     pub is_ci: bool,
     pub lockfile_format: Option<LockfileFormat>,
     pub workspace: WorkspaceConfig,
+    pub no_cache: bool = false,
+    pub runtime: PmRuntimeMode = PmRuntimeMode.Default,
+    pub runtime_explicit_disable: bool = false,
+    pub hoist_pattern: Vec<str> = ["*"],
+    pub public_hoist_pattern: Vec<str> = [],
+    pub peer_dep_rules: PeerDependencyRules = PeerDependencyRules { ignore_missing: [], allowed_versions: [], allow_any: [] },
 }
+
+pub fn pm_cfg_parse_u64(s: str) -> Option<u64>
+pub fn pm_cfg_parse_duration_sec(s: str) -> Option<u64>
+pub fn pm_cfg_parse_linker(s: str) -> Option<NodeLinker>
+pub fn pm_cfg_parse_import_method(s: str) -> Option<ImportMethod>
+pub fn pm_cfg_parse_runtime(s: str) -> Option<PmRuntimeMode>
+pub fn pm_cfg_parse_force_runtime_env(s: str) -> Option<bool>
+pub fn pm_cfg_runtime_str(r: PmRuntimeMode) -> str
+pub fn pm_resolve_force_runtime(
+    cli_flag: Option<bool>,
+    env_raw: Option<str>,
+    cfg_runtime: PmRuntimeMode,
+) -> bool
 
 pub fn pm_config_load(start_dir: str) -> Result<PmConfig, PmError> needs { std.sys.Fs, std.sys.Env }
 pub fn pm_config_parse_npmrc(src: str, env_vars: [(str, str)]) -> Vec<(str, str)>
@@ -720,11 +770,16 @@ pub fn pm_check_release_age(
 
 pub fn pm_validate_package_name(name: str) -> Result<(), PmError>
 pub fn pm_validate_symlink_within(root_dir: str, link_rel: str, target: str) -> Result<(), PmError>
+pub fn pm_sec_glob_match(pat: str, text: str) -> bool
+pub fn pm_script_is_explicitly_denied(policy: ScriptPolicy, pkg_name: str) -> bool
+pub fn pm_sec_symlink_within_any(roots: [str], link_abs: str, target: str) -> bool
+pub fn pm_sec_verify_pkg_dir_symlinks(pkg_root: str, cur_dir: str, rel_prefix: str, depth: u64, mut checked_files: u64) -> Option<str> needs { std.sys.Fs }
 pub fn pm_verify_project(cfg: PmConfig, lock: Lockfile) -> Result<VerifyReport, PmError> needs { std.sys.Fs }
+pub fn pm_verify_project_base(cfg: PmConfig, lock: Lockfile, bin_cas: Map<str, CasPackageIndex>) -> Result<VerifyReport, PmError> needs { std.sys.Fs }
 ```
 
 #### Module 6: `src/pm_lockfile.blood`
-Owns the unified `Lockfile` IR, multi-format readers/writers (`pnpm-lock.yaml` v9.0 & v6.0, `aube-lock.yaml`, `package-lock.json` v2/v3, `bun.lock` v2 JSONC, `aorta.lock`), and the binary `.ablock` acceleration sidecar.
+Owns the unified `Lockfile` IR, multi-format readers/writers (`pnpm-lock.yaml` v9.0 & v6.0, `aube-lock.yaml`, `package-lock.json` v2/v3, `bun.lock` v2 JSONC, plain-text `# aorta-lock v1` `aorta.lock`; legacy binary `AOBLK` is rejected), and the binary `.ablock` acceleration sidecar.
 
 ```blood
 namespace aorta
@@ -755,6 +810,8 @@ pub struct LockPackage {
     pub peer_deps: Vec<(str, str)>,
     pub peer_deps_optional: Vec<str>,
     pub optional: bool,
+    pub libc_list: Vec<str> = [],
+    pub requires_build: bool = false,
 }
 
 pub struct LockSnapshot {
@@ -805,7 +862,20 @@ pub fn pm_lockfile_serialize_bun_v2(lock: Lockfile, manifests: [Manifest]) -> st
 
 pub fn pm_lockfile_make_pkg_key(name: str, version: str) -> str
 pub fn pm_lockfile_parse_pkg_key(key: str) -> Result<(str, str), PmError>
+pub fn pm_lockfile_format_name(fmt: LockfileFormat) -> str
 pub fn pm_lockfile_matches_manifests(lock: Lockfile, manifests: [Manifest], ws: WorkspaceConfig) -> bool
+
+// Plain-text `# aorta-lock v1` codec (current `aorta.lock`)
+pub fn pm_lockfile_serialize_aorta_text(lock: Lockfile) -> str
+pub fn pm_lockfile_parse_aorta_text(src: str) -> Result<Lockfile, PmError>
+pub fn pm_lockfile_encode_aorta(lock: Lockfile) -> Vec<u8>
+pub fn pm_lockfile_decode_aorta(buf: [u8]) -> Result<Lockfile, PmError>
+pub fn pm_lockfile_inspect_binary(buf: [u8]) -> Result<AortaLockInspectInfo, PmError>
+pub fn pm_lockfile_write_with_manifests(path: str, lock: Lockfile, manifests: [Manifest]) -> Result<(), PmError> needs { std.sys.Fs }
+pub fn pm_lockfile_is_legacy_bun_lockb_bytes(buf: [u8]) -> bool
+pub fn pm_lockfile_is_legacy_bun_lockb(path: str) -> bool needs { std.sys.Fs }
+pub fn pm_lockfile_legacy_bun_lockb_error(path: str) -> PmError
+pub fn pm_lockfile_check_legacy_bun_lockb(workspace_root: str) -> Result<(), PmError> needs { std.sys.Fs }
 
 // Binary .ablock sidecar (<0.3ms warm load)
 pub fn pm_fingerprint_file(path: str, compute_hash: bool) -> Result<AblockFingerprint, PmError> needs { std.sys.Fs }
@@ -816,23 +886,14 @@ pub fn pm_ablock_save(sidecar_path: str, fingerprints: [AblockFingerprint], lock
 
 ---
 
-### 4.4 Group 3: `src/pm_registry.blood`, `src/pm_resolver.blood`, and `src/tls13.blood` Narrowing Plan
+### 4.4 Group 3: `src/pm_registry.blood`, `src/pm_resolver.blood`, and Completed `src/tls13.blood` Narrowing
 
-#### Exact `src/tls13.blood` `needs` Narrowing Plan (Group 3 Prerequisite)
-`src/tls13.blood` currently annotates 28 functions with `needs { std.sys.Host }`, even though it uses ONLY 5 `shareable` services (`Clock`, `Dns`, `Net`, `Random`, `TlsRoots`) and ZERO non-shareable services (`Env`, `Unix`, `Signals`, `Tty`). Narrowing these signatures keeps 100% backward compatibility with all existing callers (`std.sys.Host` provides all 5) while unlocking `std.sys.Thread.spawn` parallel HTTPS workers:
+#### `src/tls13.blood` `needs` Narrowing (Completed)
+The former Group 3 prerequisite plan is now implemented in the current tree: `src/tls13.blood` has **zero** `std.sys.Host` needs clauses. Public entry points are narrowed to the specific shareable services they use (`TlsClient.new` at L5347 -> `Random`; `tls_connect_tcp` at L6788 and `tls_https_request` at L6923 -> `Clock, Dns, Net, Random, TlsRoots`), unlocking `std.sys.Thread.spawn` parallel HTTPS workers.
 
-1. **Narrow to `needs { std.sys.Random }`:**
-   - `random_bytes_32` (L222), `random_bytes_8` (L233), `generate_self_signed_ed25519_cert` (L1290), `nnc_crypto_gen_prime` (L2141), RSA-PSS signer (L2584), `sign_tls_cert_verify` (L3051), `TlsClient.new` (L4522), `TlsClient.new_with_ciphers` (L4527), `TlsClient.new_with_opts` (L4532), `TlsServer.new_with_config` (L5088), `TlsServer.new` (L5127), `TlsServer.handle_client_hello` (L5212), `TlsServer.process_handshake_msg` (L5403), `TlsServer.drain_handshake_buf` (L5508), `TlsServer.feed_rx_inner` (L5528), `TlsServer.feed_rx` (L5618).
-2. **Narrow to `needs { std.sys.TlsRoots }` / `needs { std.sys.Clock, std.sys.TlsRoots }`:**
-   - `load_trust_roots` (L3720) -> `needs { std.sys.TlsRoots }`
-   - `verify_cert_chain` (L3742), `verify_cert_chain_v2` (L3783), `TlsClient.process_handshake_msg` (L4677), `TlsClient.drain_handshake_buf` (L4899), `TlsClient.feed_rx_inner` (L4920), `TlsClient.feed_rx` (L5012) -> `needs { std.sys.Clock, std.sys.TlsRoots }`
-3. **Narrow to `needs { std.sys.Net }` / `needs { std.sys.Dns }` / shareable 5-tuple:**
-   - `raw_fd_close` (L5631), `raw_fd_send_all` (L5638), `raw_fd_recv_upto` (L5648), `tls_close_tcp` (L5744) -> `needs { std.sys.Net }`
-   - `resolve_socket_addrs` (L5658) -> `needs { std.sys.Dns }`
-   - `tls_connect_tcp` (L5681), `tls_https_request` (L5830) -> `needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }`
-4. **System CA root caching (without dropping OS-denied certs):**
-   - Add `pub denied_der: Vec<Vec<u8>> = []` to `TlsConfig` (default-initialized so zero existing struct literals break) and update `load_trust_roots` to accept `denied_der` when `ca_der.len() > 0`.
-   - Export `pub fn tls_load_system_roots_cached() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) needs { std.sys.TlsRoots } fails { TlsErr }` so `pm_registry` loads the macOS Keychain / system PEM bundle **once** per CLI run and shares it into every worker's `TlsConfig`.
+- `TlsConfig.denied_der` already exists (L110) and is threaded into `load_trust_roots` and certificate-chain verification.
+- `tls_load_system_roots_cached()` already exists (L4365) and loads OS roots once as `(roots_der, denied_der)`.
+- `pm_registry` loads and caches these roots (`pm_tls_roots_load_fast`), shares them into worker `TlsConfig`s, and caches verified chains with `TlsVerifiedChain`.
 
 #### Module 7: `src/pm_registry.blood`
 Owns pooled keep-alive HTTP/1.1 + TLS 1.3 client, parallel packument fetcher with ETag disk cache, and zero-temp-file streaming tarball downloader (streaming straight into `Sha512` + `gzip.Decoder` + `TarStreamParser` -> CAS).
@@ -843,6 +904,10 @@ namespace aorta
 pub struct TlsRootCache {
     pub roots_der: Vec<Vec<u8>>,
     pub denied_der: Vec<Vec<u8>>,
+    pub trust_sha256: Option<[u8; 32]> = .None,
+    pub pre_dns_host: str = "",
+    pub pre_dns_port: u16 = 0u16,
+    pub pre_dns_addrs: Vec<std.sys.SocketAddr> = [],
 }
 
 pub struct KeepAliveConn {
@@ -850,9 +915,19 @@ pub struct KeepAliveConn {
     pub host: str,
     pub port: u16,
     pub raw_fd: i32,
-    pub tls: Option<aorta.tls13.TlsClient>,
-    pub rx_buf: Vec<u8>,
+    pub has_tls: bool,
+    pub tls: aorta.tls13.TlsClient,
+    pub rx_buf: std.bytes.Bytes,
+    pub rx_off: u64,
     pub connected: bool,
+    pub cached_host: str,
+    pub cached_port: u16,
+    pub cached_addrs: Vec<std.sys.SocketAddr>,
+    pub verified_chains: Vec<aorta.tls13.TlsVerifiedChain>,
+    pub fallback_roots_loaded: bool,
+    pub meta_dir_ready: bool,
+    pub meta_cache_empty: bool,
+    pub skip_meta_disk_write: bool = false,
 }
 
 pub struct VersionMeta {
@@ -868,7 +943,7 @@ pub struct VersionMeta {
     pub engines_node: str,
     pub os_list: Vec<str>,
     pub cpu_list: Vec<str>,
-    pub has_install_script: bool,  // preinstall / install / postinstall / prepare present
+    pub has_install_script: bool,  // preinstall / install / postinstall present
     pub published_iso: str,        // RFC 3339 from packument `time[ver]` when available
     pub deprecated: str,
 }
@@ -878,6 +953,7 @@ pub struct PackumentSummary {
     pub etag: str,
     pub dist_tags: Vec<(str, str)>, // ("latest", "7.8.6")
     pub versions: Vec<VersionMeta>,
+    pub filtered: bool = false,
 }
 
 pub struct TarballDownloadSpec {
@@ -898,10 +974,16 @@ pub struct VerifiedTarball {
 }
 
 pub fn pm_tls_roots_load() -> Result<TlsRootCache, PmError> needs { std.sys.TlsRoots }
+pub fn pm_tls_roots_load_fast() -> Result<TlsRootCache, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.TlsRoots }
+pub fn pm_cfg_needs_tls(cfg: PmConfig) -> bool
 pub fn pm_registry_encode_pkg_name(name: str) -> str // "@scope/pkg" -> "@scope%2fpkg"
 pub fn pm_registry_default_tarball_url(registry: str, name: str, version: str) -> str
 pub fn pm_keepalive_new() -> KeepAliveConn
 pub fn pm_keepalive_close(mut conn: KeepAliveConn) needs { std.sys.Net }
+pub fn pm_reg_dns_prefetch_start(host: str, port: u16) -> Option<PmDnsPending> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
+pub fn pm_reg_dns_prefetch_finish(move pending: PmDnsPending) -> Option<Vec<std.sys.SocketAddr>> needs { std.sys.Net, std.sys.Poll }
+pub fn pm_reg_resolve_addrs_pub(host: str, port: u16) -> Result<Vec<std.sys.SocketAddr>, PmError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+pub fn pm_reg_flush_meta_write(dw: PmDeferredMetaWrite, mut dir_ready: bool) needs { std.sys.Fs }
 
 // Single-package packument fetch (uses abbreviated Accept header unless `need_time_map` is true, plus ETag cache).
 pub fn pm_registry_fetch_packument(
@@ -912,7 +994,36 @@ pub fn pm_registry_fetch_packument(
 ) -> Result<PackumentSummary, PmError>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
 
-// Parallel packument batch fetch using `std.sys.Thread.spawn` (capped at `cfg.concurrency`, default 8) with keep-alive TLS 1.3.
+pub fn pm_registry_fetch_packument_deferred_meta(
+    mut conn: KeepAliveConn,
+    cfg: PmConfig,
+    roots: TlsRootCache,
+    pkg_name: str,
+    need_time_map: bool,
+    hint_spec: str,
+) -> (Result<PackumentSummary, PmError>, Option<PmDeferredMetaWrite>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
+
+pub fn pm_registry_fetch_packument_with_conn_hint(
+    mut conn: KeepAliveConn,
+    cfg: PmConfig,
+    roots: TlsRootCache,
+    pkg_name: str,
+    need_time_map: bool,
+    hint_spec: str,
+) -> Result<PackumentSummary, PmError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
+
+pub fn pm_registry_fetch_packument_with_conn(
+    mut conn: KeepAliveConn,
+    cfg: PmConfig,
+    roots: TlsRootCache,
+    pkg_name: str,
+    need_time_map: bool,
+) -> Result<PackumentSummary, PmError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
+
+// Parallel packument batch fetch using `std.sys.Thread.spawn` (resolver pool scaling: default concurrency 8 -> up to 28 TLS workers; explicit concurrency capped at 32) with keep-alive TLS 1.3.
 pub fn pm_registry_fetch_packuments_parallel(
     cfg: PmConfig,
     roots: TlsRootCache,
@@ -930,6 +1041,17 @@ pub fn pm_registry_stream_tarball_verified(
     limits: TarExtractLimits,
 ) -> Result<VerifiedTarball, PmError>
     needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
+
+// Direct-to-disk variant used by cold install: streams entries into the per-process stage dir,
+// verifies SRI at EOF, then commits/renames and returns CasPackageIndex with `source_dir`.
+pub fn pm_registry_stream_tarball_to_dir(
+    mut conn: KeepAliveConn,
+    roots: TlsRootCache,
+    spec: TarballDownloadSpec,
+    limits: TarExtractLimits,
+    stage_root: str,
+) -> Result<(CasPackageIndex, u64), PmError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots }
 ```
 
 #### Module 8: `src/pm_resolver.blood`
@@ -1005,7 +1127,21 @@ pub fn pm_resolve_from_lockfile(
     opts: ResolveOptions,
 ) -> Result<ResolvedGraph, PmError>
 
-// Full resolution (incremental against `existing_lock` if provided): parallel batched packument fetches.
+// Full cold resolution + tarball ingest (incremental against `existing_lock` if provided).
+pub fn pm_resolve_and_ingest_cold(
+    cfg: PmConfig,
+    roots: TlsRootCache,
+    manifests: [Manifest],
+    existing_lock: Option<Lockfile>,
+    opts: ResolveOptions,
+    preloaded_packs: [PackumentSummary],
+    prefetch_tarballs: bool,
+    mut gvs_index: GvsIndex,
+    build_gvs_inline: bool,
+) -> Result<(ResolvedGraph, Lockfile, Map<str, CasPackageIndex>), PmError>
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+
+// Resolution-only wrapper around the cold path.
 pub fn pm_resolve_graph(
     cfg: PmConfig,
     roots: TlsRootCache,
@@ -1013,8 +1149,24 @@ pub fn pm_resolve_graph(
     existing_lock: Option<Lockfile>,
     opts: ResolveOptions,
 ) -> Result<(ResolvedGraph, Lockfile), PmError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
 
+pub fn pm_res_host_cpu() -> str
+pub fn pm_peer_rule_ignore_missing(rules: PeerDependencyRules, peer_name: str) -> bool
+pub fn pm_peer_rule_allow_any(rules: PeerDependencyRules, peer_name: str) -> bool
+pub fn pm_peer_rule_allowed_range(
+    rules: PeerDependencyRules,
+    parent_name: str,
+    parent_ver: str,
+    peer_name: str,
+) -> Option<str>
+pub fn pm_res_apply_overrides(
+    overrides: [(str, str)],
+    ancestors: [(str, str)],
+    dep_name: str,
+    dep_spec: str,
+    root_manifest: Option<Manifest>,
+) -> str
 pub fn pm_compute_gvs_keys(mut graph: ResolvedGraph)
 pub fn pm_compute_graph_hash(graph: ResolvedGraph) -> u64
 pub fn pm_resolve_why(graph: ResolvedGraph, target_pkg: str) -> Vec<WhyChain>
@@ -1025,7 +1177,7 @@ pub fn pm_resolve_outdated(
     lock: Option<Lockfile>,
     filter_pkgs: [str],
 ) -> Result<Vec<OutdatedEntry>, PmError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
 
 // Topological sort of workspace manifests (dependencies before dependents) for `-r run`.
 pub fn pm_topo_sort_workspace(manifests: [Manifest]) -> Vec<u64>
@@ -1054,6 +1206,7 @@ pub struct CasPackageIndex {
     pub bins: Vec<BinEntry>,
     pub has_install_script: bool,
     pub files: Vec<CasFileEntry>,
+    pub source_dir: str = "",
 }
 
 pub struct GvsIndexEntry {
@@ -1109,6 +1262,9 @@ pub struct TarballIngestOutcome {
 // CAS operations (shareable Fs only — safe to call directly from worker threads!)
 pub fn pm_cas_index_path(store_dir: str, integrity: str) -> str
 pub fn pm_cas_blob_path(store_dir: str, sha512_hex: str) -> str
+pub fn pm_cas_bin_index_path(store_dir: str) -> str
+pub fn pm_cas_bin_index_load(store_dir: str) -> Map<str, CasPackageIndex> needs { std.sys.Fs }
+pub fn pm_cas_bin_index_merge_save(store_dir: str, new_entries: Map<str, CasPackageIndex>, store_was_empty: bool) -> Result<(), PmError> needs { std.sys.Fs }
 pub fn pm_cas_has_package(store_dir: str, integrity: str) -> bool needs { std.sys.Fs }
 pub fn pm_cas_read_pkg_index(store_dir: str, integrity: str) -> Result<CasPackageIndex, PmError> needs { std.sys.Fs }
 pub fn pm_cas_commit_entries(
@@ -1117,8 +1273,21 @@ pub fn pm_cas_commit_entries(
     integrity: str,
     entries: [TarEntry],
 ) -> Result<CasPackageIndex, PmError> needs { std.sys.Fs }
+pub fn pm_cas_commit_entries_cached(
+    store_dir: str,
+    pkg_key: str,
+    integrity: str,
+    entries: [TarEntry],
+    mut sc: PmShardCache,
+) -> Result<CasPackageIndex, PmError> needs { std.sys.Fs }
 
-// Parallel worker pool: per-worker KeepAliveConn -> pm_registry_stream_tarball_verified -> pm_cas_commit_entries (drops entries per-pkg to bound RSS).
+// Streaming direct-to-disk extraction into the per-process stage dir.
+pub fn pm_st_stream_extract_begin(stage_root: str, pkg_key: str, integrity_hint: str) -> Result<PmStreamExtractCtx, PmError> needs { std.sys.Fs, std.sys.Clock }
+pub fn pm_st_stream_extract_abort(ctx: PmStreamExtractCtx) needs { std.sys.Fs }
+pub fn pm_st_stream_extract_flush(mut ctx: PmStreamExtractCtx, mut entries: Vec<TarEntry>) -> Result<(), PmError> needs { std.sys.Fs }
+pub fn pm_st_stream_extract_commit(ctx: PmStreamExtractCtx, final_integrity: str) -> Result<CasPackageIndex, PmError> needs { std.sys.Fs }
+
+// Parallel worker pool: per-worker KeepAliveConn -> direct-extract streaming -> CasPackageIndex (drops entries per-pkg to bound RSS).
 pub fn pm_store_fetch_and_ingest_parallel(
     cfg: PmConfig,
     roots: TlsRootCache,
@@ -1134,14 +1303,28 @@ pub fn pm_gvs_index_upsert(mut idx: GvsIndex, entry: GvsIndexEntry)
 pub fn pm_gvs_index_save(gvs_dir: str, idx: GvsIndex) -> Result<(), PmError> needs { std.sys.Fs }
 
 // Materialization (GVS O(direct_deps) default, plus isolated & hoisted modes)
+pub fn pm_st_build_one_gvs_dir(
+    store_dir: str,
+    gvs_dir: str,
+    method: ImportMethod,
+    spec: PmStGvsBuildSpec,
+) -> PmStGvsBuildOutcome needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock }
+pub fn pm_materialize_project_with_cache(
+    cfg: PmConfig,
+    graph: ResolvedGraph,
+    mut gvs_index: GvsIndex,
+    lock: Lockfile,
+    cas_cache: Map<str, CasPackageIndex>,
+) -> Result<MaterializeStats, PmError> needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Threads }
 pub fn pm_materialize_project(
     cfg: PmConfig,
     graph: ResolvedGraph,
     mut gvs_index: GvsIndex,
     lock: Lockfile,
-) -> Result<MaterializeStats, PmError> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads }
+) -> Result<MaterializeStats, PmError> needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Threads }
 
 // Binary `node_modules/.aorta-state` fast-path (<4ms no-op install)
+pub fn pm_state_read_header_flags(cfg: PmConfig) -> Option<(u8, bool, bool, bool, bool)> needs { std.sys.Fs }
 pub fn pm_state_is_fresh(
     cfg: PmConfig,
     input_paths: [str],
@@ -1160,11 +1343,19 @@ pub fn pm_state_write(
 
 // Hardened POSIX `.bin` shim (`command -p` guarded, mode 0o755 via std.sys.set_file_mode)
 pub fn pm_write_bin_shim(bin_path: str, rel_target: str, node_path_dir: str) -> Result<(), PmError> needs { std.sys.Fs }
+pub fn pm_write_modules_yaml_with_patterns(node_modules_dir: str, virtual_store_dir: str, linker: NodeLinker, hoist_pattern: [str], public_hoist_pattern: [str]) -> Result<(), PmError> needs { std.sys.Fs }
 pub fn pm_write_modules_yaml(node_modules_dir: str, virtual_store_dir: str, linker: NodeLinker) -> Result<(), PmError> needs { std.sys.Fs }
+pub fn pm_run_lifecycle_scripts(
+    cfg: PmConfig,
+    root_manifest: Manifest,
+    packages_with_scripts: [(str, str)],
+    node_bin_dir: str,
+) -> Result<(Vec<str>, Vec<str>), PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process }
 
 // Store & cache maintenance
 pub fn pm_store_status(cfg: PmConfig) -> Result<StoreStatus, PmError> needs { std.sys.Fs }
 pub fn pm_store_prune(cfg: PmConfig) -> Result<StorePruneResult, PmError> needs { std.sys.Fs }
+pub fn pm_verify_installed(cfg: PmConfig, lock: Lockfile) -> Result<VerifyReport, PmError> needs { std.sys.Fs }
 pub fn pm_cache_list(cache_dir: str) -> Result<Vec<(str, u64)>, PmError> needs { std.sys.Fs }
 pub fn pm_cache_clean(cache_dir: str) -> Result<u64, PmError> needs { std.sys.Fs }
 ```
@@ -1210,6 +1401,10 @@ pub enum PmCommand {
     CacheDir,
     CacheLs,
     CacheClean,
+    Migrate,
+    MigrateHelp,
+    LockfileInspect,
+    LockfileHelp,
     Help,
     Version,
 }
@@ -1224,6 +1419,8 @@ pub struct FilterSelector {
     pub pattern: str,
 }
 
+pub const PM_CLI_VERSION: str = "0.5.0"
+
 pub struct PmCliInvocation {
     pub mode: PmInvokeMode,
     pub command: PmCommand,
@@ -1232,24 +1429,32 @@ pub struct PmCliInvocation {
     pub dir_override: Option<str>,
     pub recursive: bool,
     pub workspace_root_flag: bool,
+    pub ignore_workspace_root_check: bool,
     pub filters: Vec<FilterSelector>,
     pub prod_only: bool,
     pub dev_only: bool,
     pub no_optional: bool,
+    pub save_prod: bool,
     pub save_dev: bool,
     pub save_optional: bool,
     pub save_peer: bool,
     pub save_exact: bool,
     pub frozen_lockfile: Option<bool>,
+    pub prefer_frozen_lockfile: Option<bool>,
     pub lockfile_only: bool,
     pub offline: bool,
     pub prefer_offline: bool,
+    pub no_cache: bool,
     pub force: bool,
     pub silent: bool,
     pub json_output: bool,
     pub if_present: bool,
+    pub no_sync: bool,
     pub parallel: bool,
     pub no_sort: bool,
+    pub stream: bool,
+    pub workspace_concurrency: Option<u64>,
+    pub reporter: Option<str>,
     pub depth: Option<u64>,
     pub update_latest: bool,
     pub node_linker: Option<NodeLinker>,
@@ -1266,11 +1471,31 @@ pub struct PmCliInvocation {
     pub dlx_packages: Vec<str>,
     pub init_yes: bool,
     pub pack_dest: Option<str>,
+    pub config_overrides: Vec<(str, str)>,
+    pub config_location: str,
+    pub lockfile_format: Option<LockfileFormat>,
+    pub migrate_from: Option<str> = .None,
+    pub output_path: Option<str> = .None,
+    pub dry_run: bool = false,
+    pub remove_old: bool = false,
+    pub force_aorta: Option<bool> = .None,
 }
 
-// Entry hook called from `src/main.blood` BEFORE `Vm.new()`.
-// Returns `.None` if invocation belongs to Aorta JS/TS/WASM runtime; `.Some(exit_code)` if handled by PM.
-pub fn pm_try_dispatch(argv0: str, args: [str]) -> Option<u8> needs { std.sys.Host, std.sys.Threads }
+// Production pre-VM entry hook called from `src/main.blood` BEFORE `Vm.new()`.
+pub fn pm_try_dispatch_exec(argv0: str, args: [str]) -> Option<u8> needs { std.sys.Host, std.sys.Threads, std.sys.ProcSys, std.sys.FsSys }
+
+// Test-only entry hook (never invokes `execve`).
+pub fn pm_try_dispatch(argv0: str, args: [str]) -> Option<u8> needs { std.sys.Host, std.sys.Threads, std.sys.FsSys }
+
+pub fn pm_cli_should_dispatch_aorta(args: [str], cwd: str) -> Option<(PmInvokeMode, Vec<str>)> needs { std.sys.Fs }
+pub fn pm_parse_duration_sec(raw: str) -> Option<u64>
+pub fn pm_is_node_argv0(argv0: str) -> bool
+pub fn pm_format_windows_node_cmd(exe_path: str) -> Result<str, PmError>
+pub fn pm_cli_prepare_runtime_shim(force_aorta: bool, explicit_disable: bool, cache_dir: str) -> Result<(Option<str>, Option<str>, Option<str>), PmError> needs { std.sys.Fs, std.sys.Process }
+pub fn pm_parse_node_shebang_line(first_line: str) -> Option<Vec<str>>
+pub fn pm_detect_file_node_shebang(file_path: str) -> Option<Vec<str>> needs { std.sys.Fs }
+pub fn pm_cli_init_project(dir: str, force: bool) -> Result<str, PmError> needs { std.sys.Fs }
+pub fn pm_cli_pack_project(dir: str, dest_dir_opt: Option<str>) -> Result<(str, u64, u64), PmError> needs { std.sys.Fs }
 
 pub fn pm_detect_invoke_mode(argv0: str) -> PmInvokeMode
 pub fn pm_parse_args(mode: PmInvokeMode, args: [str]) -> Result<PmCliInvocation, PmError>
@@ -1295,25 +1520,49 @@ pub fn pm_exec_bin(
     bin_name: str,
     args: [str],
 ) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+pub fn pm_exec_bin_with_runtime(
+    cwd: str,
+    workspace_root: str,
+    bin_name: str,
+    args: [str],
+    force_aorta: bool,
+    shim_dir: Option<str>,
+    shim_node_exe: Option<str>,
+    strip_cache_dir: Option<str>,
+) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+pub fn pm_exec_script_with_runtime(
+    pkg_dir: str,
+    workspace_root: str,
+    script_name: str,
+    script_cmd: str,
+    extra_args: [str],
+    pkg_name: str,
+    pkg_version: str,
+    force_aorta: bool,
+    shim_dir: Option<str>,
+    shim_node_exe: Option<str>,
+    strip_cache_dir: Option<str>,
+) -> Result<u8, PmError> needs { std.sys.Fs, std.sys.Env, std.sys.Process }
 ```
 
-#### Exact `src/main.blood` Pre-VM Dispatch Hook (7 Lines)
-Inserted in `src/main.blood` inside `cli_main()` immediately after `let args = std.os.args()` (line 462) and **before** both the empty-args banner (line 463) and `let vm = Vm.new()` (line 468):
+#### `src/main.blood` Pre-VM Dispatch Hook
+Located in `src/main.blood` inside `cli_main()` immediately after `let args = std.os.args()` (line 466) and **before** both the empty-args banner (line 475) and `let vm = Vm.new()` (line 479):
 
 ```blood
-priv fn cli_main() -> u8 needs { std.sys.Host, std.sys.Threads, aorta.jit_ffi.JitMem } {
+priv fn cli_main() -> u8 needs { std.sys.Host, std.sys.Threads, aorta.jit_ffi.JitMem, aorta.jit_os.JitOsSys, aorta.jit_os.JitCall, aorta.RtBloodSyms, std.sys.ProcSys, std.sys.FsSys, std.Unsafe, aorta.cage.CageSys } {
     let args = std.os.args()
     let argv0_raw = match std.os.argv0_bytes() {
         .Some(a0b) => std.text.from_utf8_slice(a0b.view_of()) ?? "aorta",
         .None => "aorta",
     }
-    if pm_try_dispatch(argv0_raw, args.view_of()) is .Some(pm_rc) {
+    if pm_try_dispatch_exec(argv0_raw, args.view_of()) is .Some(pm_rc) {
         return pm_rc
     }
     if args.len() == 0 && std.sys.Stdio.is_tty(0) {
         let _ = std.sys.Stdio.write_out(std.bytes.of_str("aorta 0.1.0\n").view_of()) ?? ()
         return 0
     }
+
     let vm = Vm.new()
 ```
 
@@ -1324,7 +1573,7 @@ priv fn cli_main() -> u8 needs { std.sys.Host, std.sys.Threads, aorta.jit_ffi.Ji
 Aorta is **secure by default** without sacrificing `pnpm` ergonomics:
 
 1. **Default-Deny Lifecycle Scripts:**
-   - `preinstall`, `install`, `postinstall`, and `prepare` scripts inside transitive/direct dependencies NEVER execute by default.
+   - `preinstall`, `install`, and `postinstall` scripts inside transitive/direct dependencies NEVER execute by default.
    - Execution is permitted **only** for packages explicitly listed in:
      - `pnpm-workspace.yaml#onlyBuiltDependencies`,
      - `package.json#pnpm.onlyBuiltDependencies`,
@@ -1351,7 +1600,7 @@ Aorta is **secure by default** without sacrificing `pnpm` ergonomics:
    - `tls_load_system_roots_fast()` (`src/tls13.blood`) uses `/etc/ssl/cert.pem` **only** on macOS when `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `NODE_EXTRA_CA_CERTS` are unset, `HOME` is non-empty, and `tls_mac_trust_settings_empty("/Library/Security/Trust Settings", "$HOME/Library/Security/Trust Settings")` finds no `.plist` files (case-insensitive) and no non-`NotFound` errors — failing closed to `std.sys.TlsRoots.system_roots()` otherwise so OS-distrusted certificates (`denied_der`) and admin/user CAs are never bypassed.
    - Binds cross-thread `TlsVerifiedChain` cache hits to `(server_name, chain_sha256, trust_sha256, full-chain validity)` while still enforcing live TLS 1.3 `CertificateVerify`, `Finished` MAC, SNI hostname, Name Constraints, expiry, and SPKI blocklist on every handshake, and rejects `https://` -> `http://` redirect downgrades.
 8. **State Invalidation & Concurrency Safety:**
-   - `.aorta-state` hashes all security & resolution flags (`--min-release-age`, `--allow-scripts`/`--allow-build`/`--ignore-scripts`, `auto_install_peers`, registries, `.npmrc`), and bypasses the no-op fast path whenever `--min-release-age > 0`.
+   - `.aorta-state` hashes the resolved config fields in `pm_st_compute_config_hash` (linker, `shamefully_hoist`, prod/dev/optional flags, `ignore_scripts`, `allow_all_scripts`, `auto_install_peers`, `min_release_age_sec`, `store_dir`, `gvs_dir`, registry, `min_release_age_excludes`, `allow_build_pkgs`, `deny_build_pkgs`, `scoped_registries`), and bypasses the no-op fast path whenever `--min-release-age > 0` (`src/pm_store.blood:4187-4234`; `src/pm_cli.blood:3594,3617,3678`).
    - Cold streaming extraction stages into per-process unique `<store_dir>/pkgs/.stage-<pid>-<nonce>/` (promoting unclaimed multi-node packages to immutable `<store_dir>/pkgs/<hex24>` and cleaning staging dirs on all exit paths), while `cas_index.bin` and `gvs/index.bin` read-merge-write cycles are serialized via POSIX `flock` (`cas_index.lock` / `gvs/index.lock`) + atomic rename.
    - Transitive packages with permitted lifecycle scripts in GVS mode localize both the built package and its ancestor chain under `node_modules/.aorta/` so dependents resolve to the project-local built copy.
 
@@ -1376,11 +1625,11 @@ All unit tests run remotely via `offrig --ro -- blood test src/<file>_tests.bloo
 | `src/pm_cli_tests.blood` | `argv[0]` detection (`pnpm`, `pnpx`, `aube`, `aubr`, `aorta`), script shorthand vs existing file safety guard, all CLI flags, `-F`/`--filter` selectors (`...`, `^`, `{./dir}`, `!`). |
 
 ### 6.2 End-to-End Test Suite (`tools/test_pm_e2e.py`)
-Runs against compiled `target/aorta` binary using both a deterministic local mock registry server (zero flakiness, fast CI) and an opt-in `--live` flag against `registry.npmjs.org`:
+Runs against compiled `target/aorta` binary using a deterministic local mock registry server; live `registry.npmjs.org` and live pnpm round-trip tests are enabled by default and skipped with `--offline-only`:
 1. Single-package & monorepo (`workspace:*`, `catalog:`, `catalogs`, `overrides`) install -> verify `node -e "require(...)"` AND ESM `import(...)` pass.
-2. `diff -u` on generated `pnpm-lock.yaml` v9.0 vs `pnpm 12.30.1` baseline -> **zero diff**.
+2. Bidirectional pnpm `install` / `--frozen-lockfile` round-trip on `pnpm-lock.yaml` v9.0 with both tools (and monorepo round-trip).
 3. Multi-lockfile migration: install cleanly from existing `package-lock.json` v3 and `bun.lock` v2.
-4. Lifecycle & workspace commands: `add`, `remove`, `update`, `list`, `why`, `outdated`, `prune`, `run`, `exec`, `dlx`, `pack`, `init`, `config`, `store path|status|prune`, `pm cache`, `-r`, `-F`.
+4. Lifecycle & workspace commands: `add`, `remove`, `update`, `list`, `why`, `outdated`, `prune`, `run`, `exec`, `dlx`, `pack`, `init`, `config`, `store path|status|prune`, `pm cache`, `migrate`, `lockfile inspect`, `-r`, `-F`.
 5. Security E2E: default-deny blocks malicious `postinstall`; `--allow-build` runs it; `--min-release-age` rejects brand-new mock version; tampering a CAS/GVS file makes `aorta verify` exit `1`; tar with `../escape` fails closed.
 6. Symlink `argv[0]` parity: symlinks `pnpm -> aorta`, `pnpx -> aorta`, `aubr -> aorta` dispatch cleanly; existing Aorta JS commands (`aorta -e "1+1"`, `aorta app.js`) remain 100% unaffected.
 
@@ -1393,11 +1642,13 @@ Runs locally on Apple Silicon (release build `BLOOD_JOBS=2 BLOOD_CPU=native bloo
   3. Isolated cold install (fresh `HOME`/store/cache per run)
   4. Script run (`true` and `node -e "console.log(1)"`)
   5. Monorepo warm install & `-r run ping`
-- Fails CI/gate check if any target in Section 2.1 regresses behind the current best-in-class leader.
+- Exits nonzero if any benchmark run is not `OK`; baseline targets are displayed in reports for comparison, not enforced as a regression gate (`tools/bench_pm.py:1302-1304,1490,1521`).
 
 ---
 
-## 7. Verified Benchmarks & Final Status
+## 7. Historical Wave 6B Benchmarks & Final Status (`cdf63d2`)
+
+Historical record only: these measurements and verification results were recorded for Wave 6B (`cdf63d2`, Blood v0.0.23 era) and do not describe current `0.5.0` / Blood `0.0.28` measurements.
 
 Measured on Apple Silicon (`macOS-27.2.1-arm64`, 8 CPUs, `BLOOD_CPU=native blood build --opt 3 --lto thin` at `cdf63d2`) using fair sequential `os.wait4()` timing across 5 runs (1 warmup), full dataset in `/Users/ianpascoe/src/hq/ops/reports/aorta-pm-bench-final.md` (124/124 rows `OK` and post-run verified; `aube_gvs` run with `--enable-global-virtual-store` and `verify_gvs_active()` enforced).
 
@@ -1426,7 +1677,7 @@ Measured on Apple Silicon (`macOS-27.2.1-arm64`, 8 CPUs, `BLOOD_CPU=native blood
 
 *Non-PM bare baselines: `bare_sh` (`5.42 ms` / `2.85 ms` CPU / `2.05 MiB`) and `bare_node` (`32.63 ms` / `29.80 ms` CPU / `50.84 MiB`).*
 
-**Final Verification Status:**
+**Historical Final Verification Status (Wave 6B @ `cdf63d2`):**
 - **Pure-Blood Compliance:** `git diff main..cdf63d2 -- package.blood csrc/` is empty; zero new FFI/extern symbols or non-Blood runtime dependencies.
 - **Unit Tests (offrig):** `blood check` PASS; 25/25 unit suites (333+ tests, 0 failures; all 11 PM+TLS suites **76/76 PASS**).
 - **End-to-End Suite (Apple Silicon `--opt 3 --lto thin`):** **41/41 PASS** (`0 failed`, `0 skipped`); root checkout `/Users/ianpascoe/src/aorta/target/aorta` rebuilt.
