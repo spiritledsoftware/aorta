@@ -27,11 +27,11 @@ Only the latest release gets fixes, and `main`. There are no release branches.
 
 ## Scope
 
-`aorta` executes JavaScript, TypeScript, WebAssembly, and Node.js-compatible code natively, including an ARM64 JIT
-compiler and a pure-Blood TLS 1.3 / crypto implementation. These are in scope, among others:
+`aorta` executes JavaScript, TypeScript, WebAssembly, and Node.js-compatible code natively, including ARM64 and
+x86_64 JIT compilers and a pure-Blood TLS 1.3 / crypto implementation. These are in scope, among others:
 
-- VM, bytecode compiler, GC, or ARM64 JIT memory safety bugs (out-of-bounds reads/writes, use-after-free, type confusion);
-- JIT executable memory / `MAP_JIT` W^X (`csrc/jit_mem.c`) violations or code-generation escapes;
+- VM, bytecode compiler, GC, or JIT memory safety bugs (out-of-bounds reads/writes, use-after-free, type confusion);
+- JIT executable memory / `MAP_JIT` W^X (`src/jit_os.blood`) violations or code-generation escapes;
 - WebAssembly linear-memory or bounds-check bypasses;
 - TLS 1.3 handshake, X.509 certificate verification, or cryptographic implementation flaws;
 - crashes or memory corruption triggered by untrusted JavaScript input under default flags.

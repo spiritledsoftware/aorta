@@ -20,8 +20,8 @@ you spend time on it.
 You need:
 
 - [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.28) `v0.0.28`
-- `clang` and `lld` (for linking and compiling `csrc/jit_mem.c`)
-- macOS (Apple Silicon arm64 for native ARM64 JIT tests) or Linux (`x86_64`)
+- `clang` and `lld` (for linking and compiling `csrc/jit_mem.c` and `csrc/proc_exit.c`)
+- macOS (Apple Silicon arm64 for native ARM64 JIT tests), Linux (`x86_64`, `arm64`), or Windows (`x86_64` with MSVC + LLVM, as in CI)
 
 ```sh
 # Type-check the codebase

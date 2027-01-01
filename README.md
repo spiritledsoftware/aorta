@@ -48,8 +48,8 @@ Measured with the direct native Mach-O binary (`@spiritledsoftware/aorta-darwin-
 
 - **Core 10-suite Node geomean.** `5.12x` faster than Node.js `v26.15.1` (`10/10`) and `2.14x` faster than Bun `1.5.0` (`10/10`), plus `2.79x` faster than JSCore on compute, `32/33` script wins vs Bun and `33/33` vs Node in the 36-benchmark release suite, and `124,669 req/s` sustained `node:http` at `11.5 MB` RSS.
 - **Memory.** `5.12x` geomean less peak RAM than Node (`1.73 MB` minimal startup RSS vs Node at `12.96 MB`, `4.78x` less RAM than JSCore), winning `36/36` memory benchmarks against both Bun (`3.66x` less) and Node (`5.56x` less), including Express 5.3.0 (`16.8 MB` cold vs Bun at `17.3 MB`, `39.4 MB` sustained RSS vs Bun at `90.6 MB`).
-- **Compliance.** `6,360 / 6,360` (`100%`) passing across all 3 upstream V8 `mjsunit` suites and all 25 official Node.js test suites (`0` failures, `0` crashes, `0` timeouts), plus `283` pure-Blood unit tests.
-- **Binary size.** One `16 MB` native binary (`15.25 MiB`) written in pure [Blood](https://blood-lang.org) (`v0.0.28`, plus a 108-line `MAP_JIT` C trampoline).
+- **Compliance.** `6,360 / 6,360` (`100%`) passing across all 3 upstream V8 `mjsunit` suites and all 25 official Node.js test suites (`0` failures, `0` crashes, `0` timeouts), plus `745` pure-Blood unit tests.
+- **Binary size.** One `16 MB` native binary (`15.25 MiB`) written in pure [Blood](https://blood-lang.org) (`v0.0.28`, plus 39 lines of C in `csrc/jit_mem.c` and `csrc/proc_exit.c`; `MAP_JIT`/W^X lives in pure-Blood `src/jit_os.blood`).
 
 Full benchmark methodology, per-suite memory and retired-instruction tables, and all 28 compliance suites live in [Benchmarks](https://aorta.spiritledsoftware.com/docs/benchmarks/) and [Architecture](https://aorta.spiritledsoftware.com/docs/architecture/).
 
