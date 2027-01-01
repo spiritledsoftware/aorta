@@ -2116,12 +2116,41 @@ static AORTA_NOINLINE uint64_t aorta_jit_obj_define_prop_c(
 // Plain[0..1023] (`mode == 2`), and non-i32/non-str key (`mode == 3`: Symbol.iterator on
 // Array/Arguments, integer-valued f64 including -0.0 on Array/Arguments/Plain).
 // Returns Val (or TRUE/FALSE for mode==1) on hit, AORTA_VAL_HOLE on miss.
+typedef struct {
+    uint32_t s[4];
+    uint32_t v[4];
+    uint32_t a[4];
+    uint32_t m[4];
+} AortaPic4C;
+
+static inline void aorta_pic4_try_insert(
+    AortaPic4C *pic,
+    uint32_t shape,
+    uint32_t v,
+    uint32_t a,
+    uint32_t m
+) {
+    if (pic == NULL || pic->s[3] != AORTA_NO_SHAPE) return;
+    for (int i = 0; i < 4; i++) {
+        if (pic->s[i] == shape) return;
+        if (pic->s[i] == AORTA_NO_SHAPE) {
+            pic->s[i] = shape;
+            pic->v[i] = v;
+            pic->a[i] = a;
+            pic->m[i] = m;
+            return;
+        }
+    }
+}
+
 static uint64_t aorta_jit_mega_get_elem(
     const AortaBaselineCtxC *ctx,
     uint32_t oid,
     uint64_t key_or_val,
     uint64_t mode
 ) {
+    AortaPic4C *pic = (mode >= 4096ULL) ? (AortaPic4C *)(uintptr_t)mode : NULL;
+    if (mode >= 4096ULL) mode = 0ULL;
     if ((uint64_t)oid >= ctx->cells_len || ctx->cells_ptr == 0ULL) return AORTA_VAL_HOLE;
     const AortaObjCellC *cells = (const AortaObjCellC *)(uintptr_t)ctx->cells_ptr;
     const AortaObjCellC *cell = &cells[oid];
@@ -2210,6 +2239,10 @@ static uint64_t aorta_jit_mega_get_elem(
         uint32_t slot = me->epoch_and_slot & 0x0FFFU;
         uint64_t sv = 0ULL;
         if (aorta_cell_slot_ro(ctx, cell, slot, &sv)) {
+            uint32_t mtag = (me->epoch_and_slot >> 12) & 0xFU;
+            if (pic != NULL && mtag <= AORTA_MEGA_TAG_SET_OWN) {
+                aorta_pic4_try_insert(pic, shape, slot, 0U, 0U);
+            }
             return sv;
         }
         return AORTA_VAL_HOLE;
@@ -4552,15 +4585,68 @@ static uint64_t aorta_jit_arr_iter_next(
     return done ? AORTA_VAL_ITER_DONE : val;
 }
 
+// Wave 1E: Upvalue free-list fast-path cache keyed by `upvals_all_ptr` (zero JitBaselineCtx layout change!).
+typedef struct {
+    uint64_t upvals_ptr;
+    uint64_t free_ptr;
+    uint32_t free_len;
+    uint32_t _pad;
+} AortaUvFreeCacheC;
+
+static AortaUvFreeCacheC g_aorta_uv_free = { 0ULL, 0ULL, 0U, 0U };
+
+void aorta_jit_uv_free_set(uint64_t upvals_ptr, uint64_t free_ptr, uint32_t free_len) {
+    g_aorta_uv_free.upvals_ptr = upvals_ptr;
+    g_aorta_uv_free.free_ptr = free_ptr;
+    g_aorta_uv_free.free_len = free_len;
+}
+
+uint32_t aorta_jit_uv_free_get_len(uint64_t upvals_ptr) {
+    if (upvals_ptr != 0ULL && g_aorta_uv_free.upvals_ptr == upvals_ptr && g_aorta_uv_free.free_ptr != 0ULL) {
+        return g_aorta_uv_free.free_len;
+    }
+    return 0xFFFFFFFFU;
+}
+
 // Zero-yield C-ABI nursery allocator writing directly into canonical `ObjCell` + `bf_chunks`
-// for OP_NEW_OBJECT_LIT (mode 0), OP_NEW_ARRAY (mode 1), OP_MAKE_CLOSURE (mode 2), and OP_NEW_OBJECT (mode 3).
-// Returns boxed Val.object(oid) on hit, AORTA_VAL_HOLE on miss/nursery-empty (caller yields).
+// for OP_NEW_OBJECT_LIT (mode 0), OP_NEW_ARRAY (mode 1), OP_MAKE_CLOSURE (mode 2), OP_NEW_OBJECT (mode 3),
+// OP_NEW_BOX (mode 4), and OP_REBOX_BOX (mode 5).
+// Returns boxed Val.object(oid) / TAG_UPVAL_BOX|uid on hit, AORTA_VAL_HOLE on miss/nursery-empty (caller yields).
 static uint64_t aorta_jit_alloc_fast(
     AortaBaselineCtxC *ctx,
     uint64_t mode,
     uint64_t arg2,
     const uint64_t *src_regs
 ) {
+    if (mode == 4ULL || mode == 5ULL) {
+        // Wave 1E: Zero-yield D6 OP_NEW_BOX (mode 4: arg2=init_val) / OP_REBOX_BOX (mode 5: arg2=cur_box_val).
+        uint64_t uptr = ctx->upvals_all_ptr;
+        if (uptr == 0ULL || g_aorta_uv_free.upvals_ptr != uptr
+            || g_aorta_uv_free.free_ptr == 0ULL || g_aorta_uv_free.free_len == 0U) {
+            return AORTA_VAL_HOLE;
+        }
+        AortaUpvalueC *uvs = (AortaUpvalueC *)(uintptr_t)uptr;
+        uint64_t init_val = arg2;
+        if (mode == 5ULL) {
+            if ((arg2 >> 48) == 0xFFFFULL) {
+                init_val = uvs[(uint32_t)arg2].val;
+            }
+        }
+        uint32_t new_len = g_aorta_uv_free.free_len - 1U;
+        g_aorta_uv_free.free_len = new_len;
+        uint32_t uid = ((const uint32_t *)(uintptr_t)g_aorta_uv_free.free_ptr)[new_len];
+        AortaUpvalueC *dst = &uvs[uid];
+        dst->is_open = 0U;
+        dst->stack_slot = 0U;
+        dst->val = init_val;
+        // 4-tag generational write barrier: heap-ref tag in -5..-2 marks uv_card_table[uid >> 4] = 1!
+        int64_t vtag = (int64_t)init_val >> 48;
+        if ((uint64_t)(vtag + 5) <= 3ULL && ctx->uv_card_table_ptr != 0ULL) {
+            ((uint8_t *)(uintptr_t)ctx->uv_card_table_ptr)[uid >> 4] = 1U;
+        }
+        return 0xFFFF000000000000ULL | (uint64_t)uid;
+    }
+
     if (ctx->nursery_oid_cur >= ctx->nursery_oid_end || ctx->cells_ptr == 0ULL) {
         return AORTA_VAL_HOLE;
     }
