@@ -68,9 +68,10 @@ pub const BLOCK_OLD: u8 = 3
 
 pub const BLOCK_HAS_SIDE_TABLE: u8 = 1
 
-/// Card-backed incremental old-gen GC state machine phases & pacing constants (Round 8 PR 4).
+/// Card-backed incremental & concurrent old-gen GC state machine phases & pacing constants.
 pub const GC_PHASE_IDLE: u8 = 0
 pub const GC_PHASE_MARK: u8 = 1
+pub const GC_PHASE_CONC_MARK: u8 = 1
 pub const GC_PHASE_SWEEP: u8 = 2
 pub const GC_MARK_SLICE_MIN: u64 = 65_536
 pub const GC_MARK_SLICE_MAX: u64 = 262_144
@@ -137,6 +138,29 @@ pub struct Heap {
     pub mark_bitmap: Vec<std.sync.Atomic<u64>>
     pub gc_deferred_free_bfs: Vec<Vec<Val>>
     pub gc_deferred_free_maps: Vec<Vec<MapEntry>>
+    pub gc_deferred_free_sets: Vec<Vec<Val>>
+    pub gc_deferred_free_slab_bfs: Vec<u32>
+    pub gc_deferred_free_large_bf_ids: Vec<u32>
+    pub gc_deferred_free_map_ids: Vec<u32>
+    pub gc_deferred_free_set_ids: Vec<u32>
+    pub gc_deferred_free_upvals: Vec<Vec<Upvalue>>
+    pub conc_gc_enabled: bool
+    pub conc_gc_threads: u32
+    pub conc_pool_handle: u64
+    pub conc_mark_active: bool
+    pub conc_mark_oid_limit: u64
+    pub conc_bm_bit_cap: u64
+    pub conc_str_mark_limit: u64
+    pub conc_upval_mark_limit: u64
+    pub conc_large_bf_limit: u64
+    pub conc_map_limit: u64
+    pub conc_set_limit: u64
+    pub conc_alloc_black_tail: Vec<u32>
+    pub gc_conc_cycles: u64
+    pub gc_conc_objects_marked: u64
+    pub gc_conc_cards_scanned: u64
+    pub gc_conc_minor_pauses: u64
+    pub gc_conc_deferred_oids: u64
     pub gc_card_shaded: Vec<u64>
     pub gc_mark_epoch: u16
     priv minor_mark_bitmap: Vec<u64>
@@ -412,6 +436,29 @@ pub fn Heap.empty_shell() -> Heap {
         mark_bitmap: []
         gc_deferred_free_bfs: []
         gc_deferred_free_maps: []
+        gc_deferred_free_sets: []
+        gc_deferred_free_slab_bfs: []
+        gc_deferred_free_large_bf_ids: []
+        gc_deferred_free_map_ids: []
+        gc_deferred_free_set_ids: []
+        gc_deferred_free_upvals: []
+        conc_gc_enabled: true
+        conc_gc_threads: 0
+        conc_pool_handle: 0
+        conc_mark_active: false
+        conc_mark_oid_limit: 0
+        conc_bm_bit_cap: 0
+        conc_str_mark_limit: 0
+        conc_upval_mark_limit: 0
+        conc_large_bf_limit: 0
+        conc_map_limit: 0
+        conc_set_limit: 0
+        conc_alloc_black_tail: []
+        gc_conc_cycles: 0
+        gc_conc_objects_marked: 0
+        gc_conc_cards_scanned: 0
+        gc_conc_minor_pauses: 0
+        gc_conc_deferred_oids: 0
         gc_card_shaded: []
         gc_mark_epoch: 0
         minor_mark_bitmap: []
@@ -650,12 +697,36 @@ pub fn Heap.new_test() -> Heap needs { std.Unsafe, aorta.cage.CageSys } {
     Heap.new_with_cage(aorta.cage.CAGE_TEST_RESERVE_BYTES, aorta.cage.CARD_CAGE_TEST_RESERVE_BYTES)
 }
 
-/// Releases all OS virtual-memory reservations held by `Heap` (`ObjCellCage` + `CageCardTable`).
+/// Releases all OS virtual-memory reservations and concurrent GC workers held by `Heap`.
 pub fn Heap.destroy(mut h: Heap) needs { aorta.cage.CageSys } {
+    h.conc_gc_shutdown()
     h.objects.destroy()
     h.card_table.destroy()
     h.gc_deferred_free_bfs.clear()
     h.gc_deferred_free_maps.clear()
+    h.gc_deferred_free_sets.clear()
+    h.gc_deferred_free_slab_bfs.clear()
+    h.gc_deferred_free_large_bf_ids.clear()
+    h.gc_deferred_free_map_ids.clear()
+    h.gc_deferred_free_set_ids.clear()
+    h.gc_deferred_free_upvals.clear()
+    h.conc_alloc_black_tail.clear()
+}
+
+/// Shuts down and joins any lazily-spawned persistent concurrent GC marker threads cleanly.
+pub fn Heap.conc_gc_shutdown(mut h: Heap) needs { aorta.cage.CageSys } {
+    if h.conc_pool_handle != 0 {
+        let ph: u64 = h.conc_pool_handle
+        h.conc_pool_handle = 0
+        h.conc_mark_active = false
+        let _ = aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_SHUTDOWN, ph)
+    }
+}
+
+/// Returns `true` when a concurrent old-gen mark cycle is currently active on worker threads.
+@inline
+pub fn Heap.is_conc_marking(h: Heap) -> bool {
+    h.gc_phase == GC_PHASE_MARK && h.conc_mark_active
 }
 
 /// Concurrent-GC deferred side-table free helpers (drained strictly at STW remark/major GC).
@@ -673,12 +744,59 @@ pub fn Heap.defer_free_map_entries(mut h: Heap, move entries: Vec<MapEntry>) {
     }
 }
 
-pub fn Heap.drain_deferred_side_tables(mut h: Heap) {
+@inline
+pub fn Heap.defer_free_set_entries(mut h: Heap, move entries: Vec<Val>) {
+    if h.gc_phase == GC_PHASE_MARK {
+        h.gc_deferred_free_sets.push(move entries)
+    }
+}
+
+@inline
+pub fn Heap.defer_free_upvals(mut h: Heap, move uvs: Vec<Upvalue>) {
+    if h.gc_phase == GC_PHASE_MARK {
+        h.gc_deferred_free_upvals.push(move uvs)
+    }
+}
+
+pub fn Heap.drain_deferred_side_tables(mut h: Heap) needs { std.Unsafe, aorta.cage.CageSys } {
     if h.gc_deferred_free_bfs.len() > 0 {
         h.gc_deferred_free_bfs.clear()
     }
     if h.gc_deferred_free_maps.len() > 0 {
         h.gc_deferred_free_maps.clear()
+    }
+    if h.gc_deferred_free_sets.len() > 0 {
+        h.gc_deferred_free_sets.clear()
+    }
+    if h.gc_deferred_free_upvals.len() > 0 {
+        h.gc_deferred_free_upvals.clear()
+    }
+    if h.gc_deferred_free_slab_bfs.len() > 0 {
+        let slab_ids: Vec<u32> = std.mem.take(mut h.gc_deferred_free_slab_bfs)
+        let saved_conc: bool = h.conc_mark_active
+        h.conc_mark_active = false
+        for i in 0..slab_ids.len() {
+            bf_free_raw(mut h, slab_ids[i])
+        }
+        h.conc_mark_active = saved_conc
+    }
+    if h.gc_deferred_free_large_bf_ids.len() > 0 {
+        let lids: Vec<u32> = std.mem.take(mut h.gc_deferred_free_large_bf_ids)
+        for i in 0..lids.len() {
+            h.free_large_bfs.push(lids[i])
+        }
+    }
+    if h.gc_deferred_free_map_ids.len() > 0 {
+        let mids: Vec<u32> = std.mem.take(mut h.gc_deferred_free_map_ids)
+        for i in 0..mids.len() {
+            h.free_maps.push(mids[i])
+        }
+    }
+    if h.gc_deferred_free_set_ids.len() > 0 {
+        let sids: Vec<u32> = std.mem.take(mut h.gc_deferred_free_set_ids)
+        for i in 0..sids.len() {
+            h.free_sets.push(sids[i])
+        }
     }
 }
 
@@ -727,6 +845,29 @@ pub fn Heap.new_with_cage(obj_reserve_bytes: u64, card_reserve_bytes: u64) -> He
         mark_bitmap: std.Vec.zeroed_atomic_u64(16)
         gc_deferred_free_bfs: []
         gc_deferred_free_maps: []
+        gc_deferred_free_sets: []
+        gc_deferred_free_slab_bfs: []
+        gc_deferred_free_large_bf_ids: []
+        gc_deferred_free_map_ids: []
+        gc_deferred_free_set_ids: []
+        gc_deferred_free_upvals: []
+        conc_gc_enabled: true
+        conc_gc_threads: 0
+        conc_pool_handle: 0
+        conc_mark_active: false
+        conc_mark_oid_limit: 0
+        conc_bm_bit_cap: 0
+        conc_str_mark_limit: 0
+        conc_upval_mark_limit: 0
+        conc_large_bf_limit: 0
+        conc_map_limit: 0
+        conc_set_limit: 0
+        conc_alloc_black_tail: []
+        gc_conc_cycles: 0
+        gc_conc_objects_marked: 0
+        gc_conc_cards_scanned: 0
+        gc_conc_minor_pauses: 0
+        gc_conc_deferred_oids: 0
         gc_card_shaded: []
         gc_mark_epoch: 0
         minor_mark_bitmap: Vec.filled<u64>(16, 0)
@@ -1230,7 +1371,7 @@ pub fn Heap.ensure_card_table_cap(mut h: Heap) needs { aorta.cage.CageSys, std.U
         }
     }
     let need_bm_words: u64 = need_blocks * 4
-    if need_bm_words > h.mark_bitmap.len() {
+    if !h.conc_mark_active && need_bm_words > h.mark_bitmap.len() {
         let grow_w: u64 = need_bm_words - h.mark_bitmap.len()
         h.mark_bitmap.reserve(grow_w)
         for _ in 0..grow_w {
@@ -1279,7 +1420,7 @@ pub fn Heap.ensure_block_meta_len(mut h: Heap, min_cells: u64) needs { std.Unsaf
         }
     }
     let need_bm: u64 = need_blocks * 4
-    if need_bm > h.mark_bitmap.len() {
+    if !h.conc_mark_active && need_bm > h.mark_bitmap.len() {
         let grow_w: u64 = need_bm - h.mark_bitmap.len()
         h.mark_bitmap.reserve(grow_w)
         for _ in 0..grow_w {
@@ -1330,6 +1471,16 @@ priv fn poison_free_cell_hdr(mut h: Heap, idx: u64) needs { std.Unsafe, aorta.ca
 @inline
 @overflow(wrap)
 pub fn Heap.mark_bit_get(h: Heap, idx: u64) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
+    if h.conc_mark_active {
+        if idx >= h.conc_bm_bit_cap {
+            return true
+        }
+        let req = aorta.gc_conc.BitOpReq { pool_handle: h.conc_pool_handle, idx }
+        if std.hot.try_box_new<aorta.gc_conc.BitOpReq>(move req) is .Ok(rh) {
+            return aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_MARK_BIT_GET, rh) != 0
+        }
+        return false
+    }
     let w: u64 = idx >> 6
     w < h.mark_bitmap.len() && (std.sync.Atomic.load(h.mark_bitmap[w], std.sync.Ordering.Relaxed) & (1u64 << (idx & 63))) != 0
 }
@@ -1337,6 +1488,17 @@ pub fn Heap.mark_bit_get(h: Heap, idx: u64) -> bool needs { std.Unsafe, aorta.ca
 @inline
 @overflow(wrap)
 priv fn Heap.mark_bit_set(mut h: Heap, idx: u64) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
+    if h.conc_mark_active {
+        if idx >= h.conc_bm_bit_cap {
+            h.conc_alloc_black_tail.push(idx.to_u32())
+            return true
+        }
+        let req = aorta.gc_conc.BitOpReq { pool_handle: h.conc_pool_handle, idx }
+        if std.hot.try_box_new<aorta.gc_conc.BitOpReq>(move req) is .Ok(rh) {
+            return aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_MARK_BIT_SET, rh) != 0
+        }
+        return false
+    }
     let w: u64 = idx >> 6
     let bit: u64 = 1u64 << (idx & 63)
     let cur: u64 = std.sync.Atomic.load(h.mark_bitmap[w], std.sync.Ordering.Relaxed)
@@ -1861,6 +2023,8 @@ pub fn Heap.bf_free_retired(mut h: Heap, bf_id: u32) needs { std.Unsafe, aorta.c
 }
 
 /// Recycles a slab or large butterfly back to its size-class free list (or `free_large_bfs`).
+/// During concurrent old-gen marking (`h.conc_mark_active`), defers slab/large reuse & old
+/// `Vec<Val>` deallocation until STW remark so concurrent marker reads stay 100% race-free (H3).
 @overflow(wrap)
 priv fn bf_free_raw(mut h: Heap, bf_id: u32) needs { std.Unsafe, aorta.cage.CageSys } {
     if bf_id == NO_BF {
@@ -1869,6 +2033,17 @@ priv fn bf_free_raw(mut h: Heap, bf_id: u32) needs { std.Unsafe, aorta.cage.Cage
     if (bf_id & BF_LARGE_FLAG) != 0 {
         let lidx: u64 = (bf_id & (~BF_LARGE_FLAG)).to_u64()
         if lidx < h.large_bfs.len() {
+            if h.conc_mark_active && lidx < h.conc_large_bf_limit {
+                let old_s: Vec<Val> = std.mem.replace(mut h.large_bfs[lidx].slots, [])
+                if old_s.len() > 0 { h.defer_free_bf_buf(move old_s) }
+                let old_e: Vec<Val> = std.mem.replace(mut h.large_bfs[lidx].elems, [])
+                if old_e.len() > 0 { h.defer_free_bf_buf(move old_e) }
+                if lidx < h.large_bf_hdrs.len() {
+                    h.large_bf_hdrs[lidx] = aorta.jit_ffi.LargeBfHdr.empty()
+                }
+                h.gc_deferred_free_large_bf_ids.push(lidx.to_u32())
+                return
+            }
             h.large_bfs[lidx].slots = []
             let ecap: u64 = h.large_bfs[lidx].elems.cap()
             if ecap > 0 && ecap <= 262_144 && ecap >= h.recycled_elems.cap() {
@@ -1881,6 +2056,10 @@ priv fn bf_free_raw(mut h: Heap, bf_id: u32) needs { std.Unsafe, aorta.cage.Cage
             }
             h.free_large_bfs.push(lidx.to_u32())
         }
+        return
+    }
+    if h.conc_mark_active {
+        h.gc_deferred_free_slab_bfs.push(bf_id)
         return
     }
     let c: u64 = (bf_id >> BF_CHUNK_SHIFT).to_u64()
@@ -1900,21 +2079,41 @@ priv fn bf_free_raw(mut h: Heap, bf_id: u32) needs { std.Unsafe, aorta.cage.Cage
 }
 
 /// Attaches a slab butterfly handle `bf_id` onto `h.objects[oidx]`, sets/clears `CELL_FLAG_NURSERY_BF`,
-/// and updates `bf_ptr` (or queues pinning).
+/// and publishes `bf_ptr` with release semantics on old-gen cells so concurrent markers see
+/// initialized headers & payload words (H3).
 @inline
 @overflow(wrap)
 priv fn bf_attach_slab_gen(mut h: Heap, oidx: u64, bf_id: u32, is_nursery: bool) needs { std.Unsafe, aorta.cage.CageSys } {
     h.objects.set_bf_id(oidx, bf_id)
+    let fl_now: u32 = h.objects.flags(oidx)
+    let is_old_obj: bool = (fl_now & CELL_FLAG_OLD) != 0
     if is_nursery {
-        h.objects.set_flags(oidx, h.objects.flags(oidx) | CELL_FLAG_HAS_BF | CELL_FLAG_NURSERY_BF)
+        h.objects.set_flags(oidx, fl_now | CELL_FLAG_HAS_BF | CELL_FLAG_NURSERY_BF)
     } else {
-        h.objects.set_flags(oidx, (h.objects.flags(oidx) | CELL_FLAG_HAS_BF) & (~CELL_FLAG_NURSERY_BF))
+        h.objects.set_flags(oidx, (fl_now | CELL_FLAG_HAS_BF) & (~CELL_FLAG_NURSERY_BF))
         h.mark_block_side_table(oidx.to_u32())
     }
     let c: u64 = (bf_id >> BF_CHUNK_SHIFT).to_u64()
     let woff: u64 = (bf_id & BF_WORD_OFF_MASK).to_u64()
+    if !is_nursery && c < h.bf_chunks.len() && h.bf_chunks[c].len() == BF_CHUNK_WORDS {
+        while h.bf_chunk_ptrs.len() <= c {
+            h.bf_chunk_ptrs.push(0)
+        }
+        if h.bf_chunk_ptrs[c] == 0 {
+            h.bf_chunk_ptrs[c] = aorta.cage.CageSys.raw_slice_ptr_val(h.bf_chunks[c].view_of())
+        }
+    }
     if c < h.bf_chunk_ptrs.len() && h.bf_chunk_ptrs[c] != 0 {
-        h.objects.set_bf_ptr(oidx, h.bf_chunk_ptrs[c] + ((woff + 1) << 3))
+        let new_ptr: u64 = h.bf_chunk_ptrs[c] + ((woff + 1) << 3)
+        if is_old_obj && h.conc_mark_active {
+            aorta.cage.CageSys.atomic_store_u64_rel(h.objects.cell_addr(oidx) + aorta.cage.CELL_OFF_BF_PTR, new_ptr)
+            let cidx: u64 = oidx >> CARD_SHIFT
+            if cidx < h.card_table.len() {
+                h.card_table.set(cidx, CARD_DIRTY)
+            }
+        } else {
+            h.objects.set_bf_ptr(oidx, new_ptr)
+        }
     } else {
         h.objects.set_bf_ptr(oidx, 0)
         h.bf_chunk_ptrs_dirty = true
@@ -2056,15 +2255,37 @@ priv fn bf_ensure_cap(mut h: Heap, oidx: u64, need_slots_cap: u64, need_elems_ca
     }
     if old_bf != NO_BF && (old_bf & BF_LARGE_FLAG) != 0 {
         let lidx: u64 = (old_bf & (~BF_LARGE_FLAG)).to_u64()
+        let defer_old: bool = h.conc_mark_active && lidx < h.conc_large_bf_limit
         if need_slots_cap > cur_scap {
             let grow_s: u64 = if cur_scap == 0 { 4 } else { cur_scap * 2 }
             let target_s: u64 = if need_slots_cap > grow_s { need_slots_cap } else { grow_s }
-            h.large_bfs[lidx].slots.reserve(target_s - cur_slen)
+            if defer_old {
+                let ns: Vec<Val> = Vec.with_capacity<Val>(target_s)
+                for si in 0..cur_slen {
+                    ns.push(h.large_bfs[lidx].slots[si])
+                }
+                let old_s: Vec<Val> = std.mem.replace(mut h.large_bfs[lidx].slots, move ns)
+                h.defer_free_bf_buf(move old_s)
+            } else {
+                h.large_bfs[lidx].slots.reserve(target_s - cur_slen)
+            }
         }
         if need_elems_cap > cur_ecap {
             let grow_e: u64 = if cur_ecap == 0 { 4 } else { cur_ecap * 2 }
             let target_e: u64 = if need_elems_cap > grow_e { need_elems_cap } else { grow_e }
-            h.large_bfs[lidx].elems.reserve(target_e - cur_elen)
+            if defer_old {
+                let ne: Vec<Val> = Vec.with_capacity<Val>(target_e)
+                for ei in 0..cur_elen {
+                    ne.push(h.large_bfs[lidx].elems[ei])
+                }
+                let old_e: Vec<Val> = std.mem.replace(mut h.large_bfs[lidx].elems, move ne)
+                h.defer_free_bf_buf(move old_e)
+            } else {
+                h.large_bfs[lidx].elems.reserve(target_e - cur_elen)
+            }
+        }
+        if defer_old {
+            h.remember_old_obj(oidx.to_u32())
         }
         h.mark_large_bf_dirty(lidx)
         if mark_dirty {
@@ -2135,7 +2356,12 @@ priv fn bf_ensure_cap(mut h: Heap, oidx: u64, need_slots_cap: u64, need_elems_ca
         }
         let new_bf: u32 = bf_alloc_large_raw(mut h, move new_slots, move new_elems)
         h.objects.set_bf_id(oidx, new_bf)
-        h.objects.set_bf_ptr(oidx, 0)
+        if h.conc_mark_active && h.objects.is_old(oidx) {
+            aorta.cage.CageSys.atomic_store_u64_rel(h.objects.cell_addr(oidx) + aorta.cage.CELL_OFF_BF_PTR, 0u64)
+            h.remember_old_obj(oidx.to_u32())
+        } else {
+            h.objects.set_bf_ptr(oidx, 0)
+        }
         h.objects.set_flags(oidx, (h.objects.flags(oidx) | CELL_FLAG_HAS_BF) & (~CELL_FLAG_NURSERY_BF))
         h.mark_block_side_table(oidx.to_u32())
     }
@@ -2170,7 +2396,12 @@ pub fn Heap.osr_promote_large(mut h: Heap, oidx: u64, _spill_inline: bool) -> u6
     }
     let new_bf: u32 = bf_alloc_large_raw(mut h, move new_slots, move new_elems)
     h.objects.set_bf_id(oidx, new_bf)
-    h.objects.set_bf_ptr(oidx, 0)
+    if h.conc_mark_active && h.objects.is_old(oidx) {
+        aorta.cage.CageSys.atomic_store_u64_rel(h.objects.cell_addr(oidx) + aorta.cage.CELL_OFF_BF_PTR, 0u64)
+        h.remember_old_obj(oidx.to_u32())
+    } else {
+        h.objects.set_bf_ptr(oidx, 0)
+    }
     h.objects.set_flags(oidx, (h.objects.flags(oidx) | CELL_FLAG_HAS_BF) & (~CELL_FLAG_NURSERY_BF))
     h.mark_block_side_table(oidx.to_u32())
     h.notify_proto_mutated(oidx.to_u32())
@@ -2531,7 +2762,6 @@ pub fn Heap.get_slot(h: Heap, oidx: u64, sidx: u64) -> Val needs { std.Unsafe, a
 @inline
 @overflow(wrap)
 pub fn Heap.set_slot(mut h: Heap, oidx: u64, sidx: u64, val: Val) needs { std.Unsafe, aorta.cage.CageSys } {
-    h.write_barrier_idx(oidx, val)
     if sidx < INLINE_SLOT_COUNT {
         h.objects.set_inline_slot(oidx, sidx, val)
     } else {
@@ -2545,6 +2775,7 @@ pub fn Heap.set_slot(mut h: Heap, oidx: u64, sidx: u64, val: Val) needs { std.Un
             h.bf_chunks[c][woff + 1 + ov] = val
         }
     }
+    h.write_barrier_idx(oidx, val)
     if h.watchpoints.adaptive_props.len() > 0 && h.objects.proto_watched(oidx) {
         let _ = h.watchpoints.notify_holder_slot_write(oidx.to_u32(), sidx.to_u32(), val)
     }
@@ -2554,20 +2785,16 @@ pub fn Heap.set_slot(mut h: Heap, oidx: u64, sidx: u64, val: Val) needs { std.Un
 @inline
 @overflow(wrap)
 pub fn Heap.push_slot(mut h: Heap, oidx: u64, val: Val) needs { std.Unsafe, aorta.cage.CageSys } {
-    h.write_barrier_idx(oidx, val)
     let il: u8 = h.objects.inline_len(oidx)
     if il < 4 {
         h.objects.set_inline_slot(oidx, il.to_u64(), val)
         h.objects.set_inline_len(oidx, il + 1)
+        h.write_barrier_idx(oidx, val)
         return
     }
     let (cur_slen, cur_scap, _, cur_ecap): (u64, u64, u64, u64) = bf_dims(h, oidx)
     if cur_slen >= cur_scap {
         bf_ensure_cap(mut h, oidx, cur_slen + 1, cur_ecap, true)
-    }
-    if il != INLINE_SLOTS_OVERFLOW {
-        h.objects.set_inline_len(oidx, INLINE_SLOTS_OVERFLOW)
-        h.notify_proto_mutated(oidx.to_u32())
     }
     let bid: u32 = h.objects.bf_id(oidx)
     if (bid & BF_LARGE_FLAG) != 0 {
@@ -2587,6 +2814,11 @@ pub fn Heap.push_slot(mut h: Heap, oidx: u64, val: Val) needs { std.Unsafe, aort
             bf_hdr_elems_cap(hdr).to_u16(),
         )
     }
+    if il != INLINE_SLOTS_OVERFLOW {
+        h.objects.set_inline_len(oidx, INLINE_SLOTS_OVERFLOW)
+        h.notify_proto_mutated(oidx.to_u32())
+    }
+    h.write_barrier_idx(oidx, val)
 }
 
 /// Reserves slot capacity `cap` (zero-cost no-op when `cap <= 4`; pre-reserves `cap - 4` overflow slots without altering `inline_len`).
@@ -2636,10 +2868,11 @@ pub fn Heap.clear_slots(mut h: Heap, oidx: u64) needs { std.Unsafe, aorta.cage.C
 @overflow(wrap)
 pub fn Heap.set_slots_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) needs { std.Unsafe, aorta.cage.CageSys } {
     let n: u64 = vals.len()
-    if h.objects.is_old(oidx) && !h.obj_remembered(oidx) {
+    let need_wb: bool = false
+    if h.objects.is_old(oidx) {
         for i in 0..n {
             if val_is_heap_ref(vals[i]) {
-                h.remember_old_obj(oidx.to_u32())
+                need_wb = true
                 break
             }
         }
@@ -2683,7 +2916,13 @@ pub fn Heap.set_slots_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) needs { s
             for i in 0..ov_n {
                 ov_vec.push(vals[INLINE_SLOT_COUNT + i])
             }
-            h.large_bfs[lidx].slots = move ov_vec
+            if h.conc_mark_active && lidx < h.conc_large_bf_limit {
+                let old_sv: Vec<Val> = std.mem.replace(mut h.large_bfs[lidx].slots, move ov_vec)
+                h.defer_free_bf_buf(move old_sv)
+                h.remember_old_obj(oidx.to_u32())
+            } else {
+                h.large_bfs[lidx].slots = move ov_vec
+            }
             h.mark_large_bf_dirty(lidx)
         } else if ov_n + cur_ecap <= BF_SLAB_MAX_DATA_WORDS {
             bf_ensure_cap(mut h, oidx, ov_n, cur_ecap, false)
@@ -2694,7 +2933,13 @@ pub fn Heap.set_slots_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) needs { s
                 for i in 0..ov_n {
                     ov_vec.push(vals[INLINE_SLOT_COUNT + i])
                 }
-                h.large_bfs[lidx].slots = move ov_vec
+                if h.conc_mark_active && lidx < h.conc_large_bf_limit {
+                    let old_sv: Vec<Val> = std.mem.replace(mut h.large_bfs[lidx].slots, move ov_vec)
+                    h.defer_free_bf_buf(move old_sv)
+                    h.remember_old_obj(oidx.to_u32())
+                } else {
+                    h.large_bfs[lidx].slots = move ov_vec
+                }
                 h.mark_large_bf_dirty(lidx)
             } else {
                 let c: u64 = (bid >> BF_CHUNK_SHIFT).to_u64()
@@ -2734,6 +2979,9 @@ pub fn Heap.set_slots_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) needs { s
             h.mark_block_side_table(oidx.to_u32())
         }
     }
+    if need_wb {
+        h.remember_old_obj(oidx.to_u32())
+    }
     h.notify_proto_mutated(oidx.to_u32())
 }
 
@@ -2764,7 +3012,6 @@ pub fn Heap.mark_elements_holey(mut h: Heap, oidx: u64) needs { std.Unsafe, aort
 @inline
 @overflow(wrap)
 pub fn Heap.push_elem_wb(mut h: Heap, oidx: u64, val: Val) needs { std.Unsafe, aorta.cage.CageSys } {
-    h.write_barrier_idx(oidx, val)
     h.widen_elements_kind(oidx, val)
     let (_, cur_scap, cur_elen, cur_ecap): (u64, u64, u64, u64) = bf_dims(h, oidx)
     if cur_elen >= cur_ecap {
@@ -2789,6 +3036,7 @@ pub fn Heap.push_elem_wb(mut h: Heap, oidx: u64, val: Val) needs { std.Unsafe, a
             bf_hdr_elems_cap(hdr).to_u16(),
         )
     }
+    h.write_barrier_idx(oidx, val)
 }
 
 /// Convenience helper: sets element `idx = val` with generational write barrier.
@@ -3096,7 +3344,6 @@ pub fn Heap.elem_get(h: Heap, oidx: u64, i: u64) -> Val needs { std.Unsafe, aort
 @inline
 @overflow(wrap)
 pub fn Heap.elem_set(mut h: Heap, oidx: u64, i: u64, v: Val) needs { std.Unsafe, aorta.cage.CageSys } {
-    h.write_barrier_idx(oidx, v)
     h.widen_elements_kind(oidx, v)
     let bid: u32 = h.objects.bf_id(oidx)
     if (bid & BF_LARGE_FLAG) != 0 {
@@ -3107,6 +3354,7 @@ pub fn Heap.elem_set(mut h: Heap, oidx: u64, i: u64, v: Val) needs { std.Unsafe,
         let scap: u64 = bf_hdr_slots_cap(h.bf_chunks[c][woff])
         h.bf_chunks[c][woff + 1 + scap + i] = v
     }
+    h.write_barrier_idx(oidx, v)
 }
 
 @inline
@@ -3244,7 +3492,13 @@ pub fn Heap.elem_set_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) needs { st
         }
     } else if old_bf != NO_BF && (old_bf & BF_LARGE_FLAG) != 0 {
         let lidx: u64 = (old_bf & (~BF_LARGE_FLAG)).to_u64()
-        h.large_bfs[lidx].elems = move vals
+        if h.conc_mark_active && lidx < h.conc_large_bf_limit {
+            let old_ev: Vec<Val> = std.mem.replace(mut h.large_bfs[lidx].elems, move vals)
+            h.defer_free_bf_buf(move old_ev)
+            h.remember_old_obj(oidx.to_u32())
+        } else {
+            h.large_bfs[lidx].elems = move vals
+        }
         h.mark_large_bf_dirty(lidx)
     } else {
         let (cur_slen, cur_scap, _, _): (u64, u64, u64, u64) = bf_dims(h, oidx)
@@ -3253,7 +3507,13 @@ pub fn Heap.elem_set_vec(mut h: Heap, oidx: u64, move vals: Vec<Val>) needs { st
             let bid: u32 = h.objects.bf_id(oidx)
             if (bid & BF_LARGE_FLAG) != 0 {
                 let lidx: u64 = (bid & (~BF_LARGE_FLAG)).to_u64()
-                h.large_bfs[lidx].elems = move vals
+                if h.conc_mark_active && lidx < h.conc_large_bf_limit {
+                    let old_ev: Vec<Val> = std.mem.replace(mut h.large_bfs[lidx].elems, move vals)
+                    h.defer_free_bf_buf(move old_ev)
+                    h.remember_old_obj(oidx.to_u32())
+                } else {
+                    h.large_bfs[lidx].elems = move vals
+                }
                 h.mark_large_bf_dirty(lidx)
             } else {
                 let c: u64 = (bid >> BF_CHUNK_SHIFT).to_u64()
@@ -3503,7 +3763,7 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, _attach_b
                 h.remember_old_obj(id)
             }
             if h.gc_phase == GC_PHASE_MARK {
-                if (idx >> 6) >= h.mark_bitmap.len() {
+                if !h.conc_mark_active && (idx >> 6) >= h.mark_bitmap.len() {
                     h.ensure_block_meta_len(idx + 1)
                 }
                 if h.mark_bit_set(idx) {
@@ -3734,7 +3994,7 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, _attach_b
                 h.remember_old_obj(id)
             }
             if h.gc_phase == GC_PHASE_MARK {
-                if (idx >> 6) >= h.mark_bitmap.len() {
+                if !h.conc_mark_active && (idx >> 6) >= h.mark_bitmap.len() {
                     h.ensure_block_meta_len(idx + 1)
                 }
                 if h.mark_bit_set(idx) {
@@ -3776,7 +4036,7 @@ priv fn heap_alloc_obj_raw_gen(mut h: Heap, proto: u32, kind: ObjKind, _attach_b
                 h.remember_old_obj(id)
             }
             if h.gc_phase == GC_PHASE_MARK {
-                if (idx >> 6) >= h.mark_bitmap.len() {
+                if !h.conc_mark_active && (idx >> 6) >= h.mark_bitmap.len() {
                     h.ensure_block_meta_len(idx + 1)
                 }
                 if h.mark_bit_set(idx) {
@@ -4611,7 +4871,6 @@ pub fn Heap.alloc_plain_shaped_from_regs_at_site(
             let hdr: Val = h.bf_chunks[c][woff]
             for i in 0..ov_cnt {
                 let rv: Val = regs[start + INLINE_SLOT_COUNT + i]
-                if pretenure { h.write_barrier_idx(idx, rv) }
                 h.bf_chunks[c][woff + 1 + i] = rv
             }
             h.bf_chunks[c][woff] = bf_hdr_pack(
@@ -4620,6 +4879,11 @@ pub fn Heap.alloc_plain_shaped_from_regs_at_site(
                 0,
                 bf_hdr_elems_cap(hdr).to_u16(),
             )
+            if pretenure {
+                for i in 0..ov_cnt {
+                    h.write_barrier_idx(idx, regs[start + INLINE_SLOT_COUNT + i])
+                }
+            }
         }
     }
     id
@@ -4914,7 +5178,16 @@ pub fn Heap.alloc_upvalue(mut h: Heap, uv: Upvalue) -> u32 needs { std.Unsafe, a
         if cur_uv == h.upvalues.cap() {
             let want_uv: u64 = heap_reserve_arena_cap(cur_uv + 1, 65_536, 1_048_576)
             if want_uv > h.upvalues.cap() {
-                h.upvalues.reserve(want_uv - cur_uv)
+                if h.conc_mark_active {
+                    let new_uvs: Vec<Upvalue> = Vec.with_capacity<Upvalue>(want_uv)
+                    for ui in 0..cur_uv {
+                        new_uvs.push(h.upvalues[ui])
+                    }
+                    let old_uvs: Vec<Upvalue> = std.mem.replace(mut h.upvalues, move new_uvs)
+                    h.defer_free_upvals(move old_uvs)
+                } else {
+                    h.upvalues.reserve(want_uv - cur_uv)
+                }
                 h.ensure_card_table_cap()
             }
         }
@@ -7432,12 +7705,56 @@ priv fn heap_compact_map(mut h: Heap, mid: u64) needs { std.Unsafe, aorta.cage.C
     h.compact_map_with_cursors(mid, mut empty[0..0])
 }
 
+/// Pushes a `MapEntry` onto `h.maps[mid].entries`, deferring the old backing `Vec<MapEntry>`
+/// during concurrent marking so marker workers reading mark-start snapshots never see a freed buffer (H4).
+@inline
+@overflow(wrap)
+priv fn heap_map_entries_push(mut h: Heap, mid: u64, entry: MapEntry) {
+    if h.conc_mark_active && mid < h.conc_map_limit && h.maps[mid].entries.len() == h.maps[mid].entries.cap() {
+        let cur_len: u64 = h.maps[mid].entries.len()
+        let new_cap: u64 = if cur_len < 4 { 4 } else { cur_len * 2 }
+        let ne: Vec<MapEntry> = Vec.with_capacity<MapEntry>(new_cap)
+        for i in 0..cur_len {
+            ne.push(h.maps[mid].entries[i])
+        }
+        ne.push(entry)
+        let old_e: Vec<MapEntry> = std.mem.replace(mut h.maps[mid].entries, move ne)
+        h.defer_free_map_entries(move old_e)
+        return
+    }
+    h.maps[mid].entries.push(entry)
+}
+
+/// Pushes a `Val` onto `h.sets[sid].entries`, deferring the old backing `Vec<Val>` during concurrent marking (H4).
+@inline
+@overflow(wrap)
+priv fn heap_set_entries_push(mut h: Heap, sid: u64, val: Val) {
+    if h.conc_mark_active && sid < h.conc_set_limit && h.sets[sid].entries.len() == h.sets[sid].entries.cap() {
+        let cur_len: u64 = h.sets[sid].entries.len()
+        let new_cap: u64 = if cur_len < 4 { 4 } else { cur_len * 2 }
+        let ne: Vec<Val> = Vec.with_capacity<Val>(new_cap)
+        for i in 0..cur_len {
+            ne.push(h.sets[sid].entries[i])
+        }
+        ne.push(val)
+        let old_e: Vec<Val> = std.mem.replace(mut h.sets[sid].entries, move ne)
+        h.defer_free_set_entries(move old_e)
+        return
+    }
+    h.sets[sid].entries.push(val)
+}
+
 /// Compacts tombstoned `JsMap` entries and remaps any active iterator cursors in place.
 @overflow(wrap)
 pub fn Heap.compact_map_with_cursors(mut h: Heap, mid: u64, mut cursors: [u64]) needs { std.Unsafe, aorta.cage.CageSys } {
     let live_n: u64 = h.maps[mid].size.to_u64()
     if live_n == 0 {
-        h.maps[mid].entries = []
+        if h.conc_mark_active && mid < h.conc_map_limit {
+            let old_e: Vec<MapEntry> = std.mem.replace(mut h.maps[mid].entries, [])
+            if old_e.len() > 0 { h.defer_free_map_entries(move old_e) }
+        } else {
+            h.maps[mid].entries = []
+        }
         h.maps[mid].buckets = []
         h.maps[mid].used_buckets = 0
         for ci in 0..cursors.len() {
@@ -7477,6 +7794,9 @@ pub fn Heap.compact_map_with_cursors(mut h: Heap, mid: u64, mut cursors: [u64]) 
             cursors[ci] = final_len
         }
     }
+    if h.conc_mark_active && mid < h.conc_map_limit {
+        h.defer_free_map_entries(move old_entries)
+    }
     h.maps[mid].entries = move new_entries
     h.maps[mid].buckets = move new_buckets
     h.maps[mid].used_buckets = final_len.to_u32()
@@ -7488,7 +7808,12 @@ pub fn Heap.compact_map_with_cursors(mut h: Heap, mid: u64, mut cursors: [u64]) 
 pub fn Heap.compact_set_with_cursors(mut h: Heap, sid: u64, mut cursors: [u64]) needs { std.Unsafe, aorta.cage.CageSys } {
     let live_n: u64 = h.sets[sid].size.to_u64()
     if live_n == 0 {
-        h.sets[sid].entries = []
+        if h.conc_mark_active && sid < h.conc_set_limit {
+            let old_e: Vec<Val> = std.mem.replace(mut h.sets[sid].entries, [])
+            if old_e.len() > 0 { h.defer_free_set_entries(move old_e) }
+        } else {
+            h.sets[sid].entries = []
+        }
         h.sets[sid].buckets = []
         h.sets[sid].used_buckets = 0
         for ci in 0..cursors.len() {
@@ -7527,6 +7852,9 @@ pub fn Heap.compact_set_with_cursors(mut h: Heap, sid: u64, mut cursors: [u64]) 
         if cursors[ci] >= old_len {
             cursors[ci] = final_len
         }
+    }
+    if h.conc_mark_active && sid < h.conc_set_limit {
+        h.defer_free_set_entries(move old_entries)
     }
     h.sets[sid].entries = move new_entries
     h.sets[sid].buckets = move new_buckets
@@ -7585,11 +7913,16 @@ pub fn Heap.map_set(mut h: Heap, map_obj: u32, key: Val, value: Val) needs { std
     }
     if blen == 0 {
         if h.maps[mid].entries.len() == 0 && h.maps[mid].entries.cap() < 4 {
-            h.maps[mid].entries = Vec.with_capacity<MapEntry>(4)
+            if h.conc_mark_active && mid < h.conc_map_limit {
+                let old_e: Vec<MapEntry> = std.mem.replace(mut h.maps[mid].entries, Vec.with_capacity<MapEntry>(4))
+                if old_e.len() > 0 { h.defer_free_map_entries(move old_e) }
+            } else {
+                h.maps[mid].entries = Vec.with_capacity<MapEntry>(4)
+            }
         }
         let nb: Vec<u32> = Vec.filled<u32>(4, MAP_BUCKET_EMPTY)
         let new_idx: u32 = h.maps[mid].entries.len().to_u32()
-        h.maps[mid].entries.push(MapEntry { key: norm_key, value, deleted: false })
+        heap_map_entries_push(mut h, mid, MapEntry { key: norm_key, value, deleted: false })
         nb[kh.to_u64() & 3] = new_idx
         h.maps[mid].buckets = move nb
         h.maps[mid].size += 1
@@ -7602,7 +7935,7 @@ pub fn Heap.map_set(mut h: Heap, map_obj: u32, key: Val, value: Val) needs { std
         let new_cap: u64 = map_target_bucket_cap(h.maps[mid].size.to_u64() + 1)
         heap_map_rehash(mut h, mid, new_cap)
         let new_idx: u32 = h.maps[mid].entries.len().to_u32()
-        h.maps[mid].entries.push(MapEntry { key: norm_key, value, deleted: false })
+        heap_map_entries_push(mut h, mid, MapEntry { key: norm_key, value, deleted: false })
         let mask: u64 = new_cap - 1
         let slot: u64 = kh.to_u64() & mask
         while h.maps[mid].buckets[slot] != MAP_BUCKET_EMPTY {
@@ -7616,7 +7949,7 @@ pub fn Heap.map_set(mut h: Heap, map_obj: u32, key: Val, value: Val) needs { std
         return
     }
     let new_idx: u32 = h.maps[mid].entries.len().to_u32()
-    h.maps[mid].entries.push(MapEntry { key: norm_key, value, deleted: false })
+    heap_map_entries_push(mut h, mid, MapEntry { key: norm_key, value, deleted: false })
     if first_tomb != 0xFFFF_FFFF_FFFF_FFFFu64 {
         h.maps[mid].buckets[first_tomb] = new_idx
     } else {
@@ -7741,7 +8074,11 @@ pub fn Heap.map_delete(mut h: Heap, map_obj: u32, key: Val) -> bool needs { std.
 pub fn Heap.map_clear(mut h: Heap, map_obj: u32) needs { std.Unsafe, aorta.cage.CageSys } {
     let mid: u64 = h.objects.aux(map_obj.to_u64()).to_u64()
     if h.map_active_iter_count(mid) == 0 {
-        if h.maps[mid].entries.len() > 64 {
+        if h.conc_mark_active && mid < h.conc_map_limit {
+            let old_e: Vec<MapEntry> = std.mem.replace(mut h.maps[mid].entries, [])
+            if old_e.len() > 0 { h.defer_free_map_entries(move old_e) }
+            h.maps[mid].buckets = []
+        } else if h.maps[mid].entries.len() > 64 {
             h.maps[mid].entries = []
             h.maps[mid].buckets = []
         } else {
@@ -7803,11 +8140,16 @@ pub fn Heap.set_add(mut h: Heap, set_obj: u32, val: Val) needs { std.Unsafe, aor
     }
     if blen == 0 {
         if h.sets[sid].entries.len() == 0 && h.sets[sid].entries.cap() < 4 {
-            h.sets[sid].entries = Vec.with_capacity<Val>(4)
+            if h.conc_mark_active && sid < h.conc_set_limit {
+                let old_e: Vec<Val> = std.mem.replace(mut h.sets[sid].entries, Vec.with_capacity<Val>(4))
+                if old_e.len() > 0 { h.defer_free_set_entries(move old_e) }
+            } else {
+                h.sets[sid].entries = Vec.with_capacity<Val>(4)
+            }
         }
         let nb: Vec<u32> = Vec.filled<u32>(4, MAP_BUCKET_EMPTY)
         let new_idx: u32 = h.sets[sid].entries.len().to_u32()
-        h.sets[sid].entries.push(norm_val)
+        heap_set_entries_push(mut h, sid, norm_val)
         nb[kh.to_u64() & 3] = new_idx
         h.sets[sid].buckets = move nb
         h.sets[sid].size += 1
@@ -7820,7 +8162,7 @@ pub fn Heap.set_add(mut h: Heap, set_obj: u32, val: Val) needs { std.Unsafe, aor
         let new_cap: u64 = map_target_bucket_cap(h.sets[sid].size.to_u64() + 1)
         heap_set_rehash(mut h, sid, new_cap)
         let new_idx: u32 = h.sets[sid].entries.len().to_u32()
-        h.sets[sid].entries.push(norm_val)
+        heap_set_entries_push(mut h, sid, norm_val)
         let mask: u64 = new_cap - 1
         let slot: u64 = kh.to_u64() & mask
         while h.sets[sid].buckets[slot] != MAP_BUCKET_EMPTY {
@@ -7834,7 +8176,7 @@ pub fn Heap.set_add(mut h: Heap, set_obj: u32, val: Val) needs { std.Unsafe, aor
         return
     }
     let new_idx: u32 = h.sets[sid].entries.len().to_u32()
-    h.sets[sid].entries.push(norm_val)
+    heap_set_entries_push(mut h, sid, norm_val)
     if first_tomb != 0xFFFF_FFFF_FFFF_FFFFu64 {
         h.sets[sid].buckets[first_tomb] = new_idx
     } else {
@@ -7955,7 +8297,11 @@ pub fn Heap.set_delete(mut h: Heap, set_obj: u32, val: Val) -> bool needs { std.
 pub fn Heap.set_clear(mut h: Heap, set_obj: u32) needs { std.Unsafe, aorta.cage.CageSys } {
     let sid: u64 = h.objects.aux(set_obj.to_u64()).to_u64()
     if h.set_active_iter_count(sid) == 0 {
-        if h.sets[sid].entries.len() > 64 {
+        if h.conc_mark_active && sid < h.conc_set_limit {
+            let old_e: Vec<Val> = std.mem.replace(mut h.sets[sid].entries, [])
+            if old_e.len() > 0 { h.defer_free_set_entries(move old_e) }
+            h.sets[sid].buckets = []
+        } else if h.sets[sid].entries.len() > 64 {
             h.sets[sid].entries = []
             h.sets[sid].buckets = []
         } else {
@@ -8984,11 +9330,15 @@ priv fn gc_collect_internal(mut h: Heap, roots: [Val], extra_live_upvals: [u32],
     //   since the full synchronous mark-sweep below supersedes it!).
     // - If mid-SWEEP: finish partially-swept blocks cleanly before running a fresh full STW pass.
     if h.gc_phase == GC_PHASE_MARK {
+        if h.conc_mark_active {
+            h.conc_abort_active_cycle()
+        }
         h.gc_phase = GC_PHASE_IDLE
         h.strings.inc_mark_active = false
         h.strings.inc_promoted_any = false
         h.gc_inc_weak_oids.clear()
         h.gc_worklist.clear()
+        h.conc_alloc_black_tail.clear()
         h.gc_sweep_block_cursor = 0
         h.gc_sweep_num_blocks = 0
         h.gc_inc_work_since_step = 0
@@ -10237,7 +10587,7 @@ priv fn gc_inc_mark_obj_wl(
         return false
     }
     if (fl & CELL_FLAG_OLD) != 0 {
-        if (idx >> 6) >= h.mark_bitmap.len() {
+        if !h.conc_mark_active && (idx >> 6) >= h.mark_bitmap.len() {
             h.ensure_block_meta_len(idx + 1)
         }
         if h.mark_bit_set(idx) {
@@ -10318,7 +10668,7 @@ pub fn Heap.gc_inc_shade_val(mut h: Heap, v: Val) needs { std.Unsafe, aorta.cage
         if idx < h.objects.len() {
             let fl: u32 = h.objects.flags(idx)
             if (fl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
-                if (idx >> 6) >= h.mark_bitmap.len() {
+                if !h.conc_mark_active && (idx >> 6) >= h.mark_bitmap.len() {
                     h.ensure_block_meta_len(idx + 1)
                 }
                 if h.mark_bit_set(idx) {
@@ -10797,7 +11147,462 @@ priv fn gc_trace_obj_inc(
     live_elems_delta
 }
 
-/// Starts a card-backed incremental old-gen mark cycle (`GC_PHASE_IDLE -> GC_PHASE_MARK`).
+// ============================================================================
+// Concurrent Old-Gen GC Coordinator Bridge (`src/gc_concurrent.blood`)
+// ============================================================================
+
+/// Lazily initializes the persistent concurrent GC worker pool on first major mark cycle
+/// (`0` threads spawned on short scripts that never trigger old-gen marking).
+priv fn Heap.conc_ensure_pool(mut h: Heap) -> u64 needs { aorta.cage.CageSys } {
+    if !h.conc_gc_enabled {
+        return 0
+    }
+    if h.conc_pool_handle != 0 {
+        return h.conc_pool_handle
+    }
+    let req = aorta.gc_conc.EnsurePoolReq {
+        existing_handle: 0
+        requested_threads: h.conc_gc_threads
+    }
+    match std.hot.try_box_new<aorta.gc_conc.EnsurePoolReq>(move req) {
+        .Ok(rh) => {
+            let ph: u64 = aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_ENSURE_POOL, rh)
+            h.conc_pool_handle = ph
+            ph
+        }
+        .Err(_) => 0
+    }
+}
+
+/// Returns `true` if the active concurrent mark cycle has drained all gray work & cards.
+pub fn Heap.conc_is_done(h: Heap) -> bool needs { aorta.cage.CageSys } {
+    if !h.conc_mark_active || h.conc_pool_handle == 0 {
+        return true
+    }
+    let req = aorta.gc_conc.PollOrPushReq {
+        pool_handle: h.conc_pool_handle
+        extra_gray: []
+        wait_until_done: false
+    }
+    match std.hot.try_box_new<aorta.gc_conc.PollOrPushReq>(move req) {
+        .Ok(rh) => aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_POLL_OR_PUSH, rh) != 0
+        .Err(_) => true
+    }
+}
+
+/// Aborts an in-flight concurrent mark cycle cleanly and restores `h.mark_bitmap` before full STW GC.
+priv fn Heap.conc_abort_active_cycle(mut h: Heap) needs { std.Unsafe, aorta.cage.CageSys } {
+    if !h.conc_mark_active || h.conc_pool_handle == 0 {
+        h.conc_mark_active = false
+        return
+    }
+    let req = aorta.gc_conc.FinishCycleReq {
+        pool_handle: h.conc_pool_handle
+        abort_only: true
+    }
+    if std.hot.try_box_new<aorta.gc_conc.FinishCycleReq>(move req) is .Ok(rh) {
+        let resp_h: u64 = aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_FINISH_CYCLE, rh)
+        if resp_h != 0 {
+            let resp: aorta.gc_conc.FinishCycleResp = std.hot.box_into_inner<aorta.gc_conc.FinishCycleResp>(resp_h)
+            h.mark_bitmap = move resp.mark_bitmap
+        }
+    }
+    h.conc_mark_active = false
+    h.conc_alloc_black_tail.clear()
+    h.ensure_block_meta_len(h.objects.len())
+}
+
+/// Scans `[start_card..end_card)` in `h.card_table` using 4×u64 OR-skip + `std.simd.u8x16`
+/// (and `std.tasks.par_for_chunks_mut` when `use_parallel && end_card - start_card >= 2048`).
+@overflow(wrap)
+pub fn Heap.conc_scan_cards_simd(h: Heap, start_card: u64, end_card: u64, use_parallel: bool) -> Vec<u32> needs { std.Unsafe, aorta.cage.CageSys } {
+    if end_card <= start_card || h.card_table.base == 0 {
+        return []
+    }
+    let count: u64 = end_card - start_card
+    if !use_parallel || count < 2048 || !h.conc_gc_enabled {
+        let out: Vec<u32> = []
+        aorta.gc_conc.scan_cards_simd_vec(h.card_table.base, start_card, end_card, mut out)
+        return out
+    }
+    let req = aorta.gc_conc.ParCardScanReq {
+        card_base: h.card_table.base
+        start_card
+        end_card
+        use_parallel: true
+    }
+    if std.hot.try_box_new<aorta.gc_conc.ParCardScanReq>(move req) is .Ok(rh) {
+        let resp_h: u64 = aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_PAR_SCAN_CARDS, rh)
+        if resp_h != 0 {
+            let resp: aorta.gc_conc.ParCardScanResp = std.hot.box_into_inner<aorta.gc_conc.ParCardScanResp>(resp_h)
+            return resp.dirty_cards
+        }
+    }
+    let out: Vec<u32> = []
+    aorta.gc_conc.scan_cards_simd_vec(h.card_table.base, start_card, end_card, mut out)
+    out
+}
+
+/// Runs parallel STW old-gen block classification & fast-poisoning over `[start_b..end_b)`.
+@overflow(wrap)
+priv fn Heap.conc_par_sweep_blocks(
+    h: Heap,
+    start_b: u64,
+    end_b: u64,
+    objs_len: u64,
+    fast_global_ok: bool,
+) -> Vec<u64> needs { std.Unsafe, aorta.cage.CageSys } {
+    let n_blocks: u64 = if end_b > start_b { end_b - start_b } else { 0 }
+    if n_blocks == 0 {
+        return []
+    }
+    let block_states: Vec<u32> = Vec.with_capacity<u32>(n_blocks)
+    let bm_words: Vec<u64> = Vec.with_capacity<u64>(n_blocks * 4)
+    for b in start_b..end_b {
+        let m: CellBlockMeta = h.block_meta[b]
+        let packed: u32 = m.state.to_u32() | (m.flags.to_u32() << 8) | (m.free_line_mask.to_u32() << 16)
+        block_states.push(packed)
+        bm_words.push(std.sync.Atomic.load(h.mark_bitmap[b * 4], std.sync.Ordering.Relaxed))
+        bm_words.push(std.sync.Atomic.load(h.mark_bitmap[b * 4 + 1], std.sync.Ordering.Relaxed))
+        bm_words.push(std.sync.Atomic.load(h.mark_bitmap[b * 4 + 2], std.sync.Ordering.Relaxed))
+        bm_words.push(std.sync.Atomic.load(h.mark_bitmap[b * 4 + 3], std.sync.Ordering.Relaxed))
+    }
+    let committed_words: Vec<u64> = Vec.with_capacity<u64>(h.objects.block_committed.len())
+    for wi in 0..h.objects.block_committed.len() {
+        committed_words.push(h.objects.block_committed[wi])
+    }
+    let req = aorta.gc_conc.ParSweepReq {
+        cage_base: h.objects.base
+        objs_len
+        start_b
+        end_b
+        fast_global_ok
+        block_states: move block_states
+        bm_words: move bm_words
+        committed_words: move committed_words
+        use_parallel: h.conc_gc_enabled
+    }
+    if std.hot.try_box_new<aorta.gc_conc.ParSweepReq>(move req) is .Ok(rh) {
+        let resp_h: u64 = aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_PAR_SWEEP_BLOCKS, rh)
+        if resp_h != 0 {
+            let resp: aorta.gc_conc.ParSweepResp = std.hot.box_into_inner<aorta.gc_conc.ParSweepResp>(resp_h)
+            return resp.block_results
+        }
+    }
+    []
+}
+
+/// Pins all live 256 KiB `bf_chunks` and backfills `bf_ptr` for any unpinned cells so
+/// concurrent marker workers can read old slab butterflies lock-free via `cell.bf_ptr` (H3).
+@overflow(wrap)
+priv fn Heap.conc_pin_bf_chunks(mut h: Heap) needs { std.Unsafe, aorta.cage.CageSys } {
+    let nchunks: u64 = h.bf_chunks.len()
+    while h.bf_chunk_ptrs.len() < nchunks {
+        h.bf_chunk_ptrs.push(0)
+    }
+    for c in 0..nchunks {
+        if h.bf_chunk_ptrs[c] == 0 && h.bf_chunks[c].len() == BF_CHUNK_WORDS {
+            h.bf_chunk_ptrs[c] = aorta.cage.CageSys.raw_slice_ptr_val(h.bf_chunks[c].view_of())
+        }
+    }
+    let unpinned: u64 = h.bf_unpinned_oids.len()
+    for i in 0..unpinned {
+        let oidx: u64 = h.bf_unpinned_oids[i].to_u64()
+        if oidx < h.objects.len() && h.objects.alive(oidx) {
+            let bid: u32 = h.objects.bf_id(oidx)
+            if bid != NO_BF && (bid & BF_LARGE_FLAG) == 0 {
+                let c: u64 = (bid >> BF_CHUNK_SHIFT).to_u64()
+                let woff: u64 = (bid & BF_WORD_OFF_MASK).to_u64()
+                if c < h.bf_chunk_ptrs.len() && h.bf_chunk_ptrs[c] != 0 {
+                    h.objects.set_bf_ptr(oidx, h.bf_chunk_ptrs[c] + ((woff + 1) << 3))
+                }
+            }
+        }
+    }
+    h.bf_unpinned_oids.clear()
+    h.bf_chunk_ptrs_dirty = false
+}
+
+/// Builds the immutable mark-start `CycleSnapshot`, moves `h.mark_bitmap` into it, and launches
+/// the persistent concurrent marker workers. Returns `false` if concurrent GC is disabled/unavailable.
+@overflow(wrap)
+priv fn Heap.conc_launch_cycle(
+    mut h: Heap,
+    mut worklist: Vec<u32>,
+    objs_len: u64,
+    sweep_strings: bool,
+    sweep_upvals: bool,
+) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
+    // Auto mode (`conc_gc_threads == 0`): keep tiny heaps (`< 4096` cells) on the zero-thread
+    // synchronous incremental path to avoid spawning OS threads on short scripts & unit tests;
+    // explicit `--gc-threads=N` (`conc_gc_threads > 0`) always engages the worker pool.
+    if !h.conc_gc_enabled || (h.conc_gc_threads == 0 && objs_len < 4096) {
+        return false
+    }
+    let ph: u64 = h.conc_ensure_pool()
+    if ph == 0 {
+        return false
+    }
+    h.conc_pin_bf_chunks()
+
+    // Ensure `mark_bitmap` covers the full currently-committed cage so allocate-black during mark
+    // almost never overflows into `conc_alloc_black_tail`.
+    let cap_cells: u64 = if h.objects.cap() > objs_len { h.objects.cap() } else { objs_len }
+    h.ensure_block_meta_len(cap_cells)
+    let cap_blocks: u64 = (cap_cells + CELL_BLOCK_MASK) >> CELL_BLOCK_SHIFT
+    let cap_bm_words: u64 = cap_blocks * 4
+    let cur_blocks: u64 = (objs_len + CELL_BLOCK_MASK) >> CELL_BLOCK_SHIFT
+    let cur_bm_words: u64 = cur_blocks * 4
+    for wi in cur_bm_words..cap_bm_words {
+        if wi < h.mark_bitmap.len() {
+            std.sync.Atomic.store(h.mark_bitmap[wi], 0u64, std.sync.Ordering.Relaxed)
+        }
+    }
+
+    // H1: Snapshot committed OLD/MIXED block eligibility mask (prevents Win64 MEM_DECOMMIT faults!).
+    let blk_bm_words: u64 = (cap_blocks + 63) >> 6
+    let old_eligible_block_bm: Vec<std.sync.Atomic<u64>> = std.Vec.zeroed_atomic_u64(blk_bm_words)
+    for b in 0..cur_blocks {
+        if h.objects.is_block_committed(b) {
+            let st: u8 = h.block_meta[b].state
+            if st == BLOCK_OLD || st == BLOCK_MIXED {
+                let bw: u64 = b >> 6
+                let _ = std.sync.Atomic.fetch_or(old_eligible_block_bm[bw], 1u64 << (b & 63), std.sync.Ordering.Relaxed)
+            }
+        }
+    }
+
+    // H4: Snapshot flat `shape_protos` + classify shapes with symbol keys / accessors / dict mode.
+    let n_shapes: u64 = h.shapes.shape_protos.len()
+    let shape_protos: Vec<u32> = Vec.with_capacity<u32>(n_shapes)
+    for si in 0..n_shapes {
+        shape_protos.push(h.shapes.shape_protos[si])
+    }
+    let shape_flag_words: u64 = (n_shapes + 63) >> 6
+    let shape_has_sym_or_acc: Vec<u64> = Vec.filled<u64>(shape_flag_words, 0u64)
+    while h.gc_shape_flags.len() < n_shapes {
+        h.gc_shape_flags.push(0u8)
+    }
+    for si in 1..n_shapes {
+        let cf: u8 = h.gc_shape_flags[si]
+        if cf == 1u8 {
+            continue
+        }
+        if cf != 0u8 {
+            // Cached immutable shape known to have sym keys or accessors.
+            shape_has_sym_or_acc[si >> 6] = shape_has_sym_or_acc[si >> 6] | (1u64 << (si & 63))
+            continue
+        }
+        let is_immut: bool = si < h.shapes.shapes.len() && h.shapes.shapes[si].parent != NO_SHAPE
+        if !is_immut {
+            shape_has_sym_or_acc[si >> 6] = shape_has_sym_or_acc[si >> 6] | (1u64 << (si & 63))
+            continue
+        }
+        let sh_id: u32 = si.to_u32()
+        let ec: u64 = h.shapes.entries_len(sh_id)
+        let saw_sym: bool = false
+        let saw_acc: bool = false
+        for ei in 0..ec {
+            let ent: PropEntry = h.shapes.entry_at(sh_id, ei)
+            if ent.key == NO_PROP_KEY { continue }
+            if prop_key_is_sym(ent.key) { saw_sym = true }
+            if (ent.attrs & ATTR_ACCESSOR) != 0 { saw_acc = true }
+            if saw_sym && saw_acc { break }
+        }
+        h.gc_shape_flags[si] = 1u8 | (if saw_sym { 2u8 } else { 0u8 }) | (if saw_acc { 4u8 } else { 0u8 })
+        if saw_sym || saw_acc {
+            shape_has_sym_or_acc[si >> 6] = shape_has_sym_or_acc[si >> 6] | (1u64 << (si & 63))
+        }
+    }
+
+    // H3/H4: Snapshot `large_bfs`, real JS `maps` (`buckets.len() > 0`), `sets`, `closures`, `upvalues`.
+    let n_lbf: u64 = h.large_bfs.len()
+    let large_bf_snap: Vec<aorta.gc_conc.LargeBfSnap> = Vec.with_capacity<aorta.gc_conc.LargeBfSnap>(n_lbf)
+    for li in 0..n_lbf {
+        let slen: u64 = h.large_bfs[li].slots.len()
+        let elen: u64 = h.large_bfs[li].elems.len()
+        let sp: u64 = if slen > 0 { aorta.cage.CageSys.raw_slice_ptr_val(h.large_bfs[li].slots.view_of()) } else { 0 }
+        let ep: u64 = if elen > 0 { aorta.cage.CageSys.raw_slice_ptr_val(h.large_bfs[li].elems.view_of()) } else { 0 }
+        large_bf_snap.push(aorta.gc_conc.LargeBfSnap {
+            slots_ptr: sp
+            slots_len: slen.to_u32()
+            elems_ptr: ep
+            elems_len: elen.to_u32()
+        })
+    }
+
+    let n_maps: u64 = h.maps.len()
+    let map_snap: Vec<aorta.gc_conc.MapSnap> = Vec.with_capacity<aorta.gc_conc.MapSnap>(n_maps)
+    for mi in 0..n_maps {
+        let elen: u64 = h.maps[mi].entries.len()
+        if h.maps[mi].buckets.len() > 0 && elen > 0 {
+            let ep: u64 = aorta.cage.CageSys.raw_slice_ptr_map_entry(h.maps[mi].entries.view_of())
+            map_snap.push(aorta.gc_conc.MapSnap { entries_ptr: ep, entries_len: elen.to_u32(), defer_remark: 0u32 })
+        } else {
+            // Empty map (0 entries -> fast no-op) or internal tagged map (`buckets.len() == 0` -> defer to remark).
+            map_snap.push(aorta.gc_conc.MapSnap {
+                entries_ptr: 0
+                entries_len: 0
+                defer_remark: if elen > 0 { 1u32 } else { 0u32 }
+            })
+        }
+    }
+
+    let n_sets: u64 = h.sets.len()
+    let set_snap: Vec<aorta.gc_conc.SetSnap> = Vec.with_capacity<aorta.gc_conc.SetSnap>(n_sets)
+    for si in 0..n_sets {
+        let elen: u64 = h.sets[si].entries.len()
+        let ep: u64 = if elen > 0 { aorta.cage.CageSys.raw_slice_ptr_val(h.sets[si].entries.view_of()) } else { 0 }
+        set_snap.push(aorta.gc_conc.SetSnap { entries_ptr: ep, entries_len: elen.to_u32() })
+    }
+
+    let n_cls: u64 = h.closures.len()
+    let closure_snap: Vec<aorta.gc_conc.ClosureSnap> = Vec.with_capacity<aorta.gc_conc.ClosureSnap>(n_cls)
+    let closure_ov_uvs: Vec<u32> = []
+    for ci in 0..n_cls {
+        let cd: ClosureData = h.closures[ci]
+        let ulen: u64 = h.closure_uv_len(ci)
+        let u_in: [u32; 4] = [0u32; 4]
+        let copy_n: u64 = if ulen < 4 { ulen } else { 4 }
+        for ui in 0..copy_n {
+            u_in[ui] = h.closure_uv_get(ci, ui)
+        }
+        let ov_start: u32 = 0u32
+        if ulen > 4 {
+            ov_start = closure_ov_uvs.len().to_u32()
+            for ui in 0..ulen {
+                closure_ov_uvs.push(h.closure_uv_get(ci, ui))
+            }
+        }
+        closure_snap.push(aorta.gc_conc.ClosureSnap {
+            home_obj: cd.home_obj
+            name: cd.name
+            uv_len: ulen.to_u32()
+            ov_start
+            uv_inline: u_in
+        })
+    }
+
+    let str_limit: u64 = h.strings.items.len()
+    let str_bm_words: u64 = if sweep_strings { (str_limit + 63) >> 6 } else { 0 }
+    let str_mark_bm: Vec<std.sync.Atomic<u64>> = std.Vec.zeroed_atomic_u64(str_bm_words)
+    let uv_limit: u64 = h.upvalues.len()
+    let uv_bm_words: u64 = if sweep_upvals { (uv_limit + 63) >> 6 } else { 0 }
+    let uv_mark_bm: Vec<std.sync.Atomic<u64>> = std.Vec.zeroed_atomic_u64(uv_bm_words)
+    let uv_ptr: u64 = if uv_limit > 0 { aorta.cage.CageSys.raw_slice_ptr_upval(h.upvalues.view_of()) } else { 0 }
+
+    let bm_moved: Vec<std.sync.Atomic<u64>> = std.mem.take(mut h.mark_bitmap)
+    let bm_bit_cap: u64 = bm_moved.len() << 6
+    let init_gray: Vec<u32> = std.mem.take(mut worklist)
+
+    let snap = aorta.gc_conc.CycleSnapshot {
+        cage_base: h.objects.base
+        card_base: h.card_table.base
+        mark_oid_limit: objs_len
+        num_cards: (objs_len + 15) >> 4
+        str_pinned_end: h.strings.pinned_prefix_end.to_u32()
+        str_mark_limit: str_limit
+        upval_mark_limit: uv_limit
+        upval_snap_ptr: uv_ptr
+        has_wasm_meta: h.wasm_fn_meta.len() > 0
+        sweep_strings
+        sweep_upvals
+        mark_bitmap: move bm_moved
+        str_mark_bm: move str_mark_bm
+        uv_mark_bm: move uv_mark_bm
+        old_eligible_block_bm: move old_eligible_block_bm
+        shape_protos: move shape_protos
+        shape_has_sym_or_acc: move shape_has_sym_or_acc
+        large_bf_snap: move large_bf_snap
+        map_snap: move map_snap
+        set_snap: move set_snap
+        closure_snap: move closure_snap
+        closure_ov_uvs: move closure_ov_uvs
+    }
+    let req = aorta.gc_conc.StartCycleReq {
+        pool_handle: ph
+        snapshot: move snap
+        initial_gray: move init_gray
+    }
+    match std.hot.try_box_new<aorta.gc_conc.StartCycleReq>(move req) {
+        .Ok(rh) => {
+            let started: u64 = aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_START_CYCLE, rh)
+            if started != 0 {
+                h.conc_mark_active = true
+                h.conc_mark_oid_limit = objs_len
+                h.conc_bm_bit_cap = bm_bit_cap
+                h.conc_str_mark_limit = str_limit
+                h.conc_upval_mark_limit = uv_limit
+                h.conc_large_bf_limit = n_lbf
+                h.conc_map_limit = n_maps
+                h.conc_set_limit = n_sets
+                h.conc_alloc_black_tail.clear()
+                return true
+            }
+            false
+        }
+        .Err(failed_req) => {
+            let aorta.gc_conc.StartCycleReq { snapshot: failed_snap, initial_gray: failed_gray, .. } = move failed_req
+            h.mark_bitmap = move failed_snap.mark_bitmap
+            worklist = move failed_gray
+            false
+        }
+    }
+}
+
+/// Pauses all concurrent marker workers for Minor GC (H7 ~5-15 µs handshake), returning any
+/// cards concurrently cleared by workers so Minor GC verifies them against ARM64 reordering.
+priv fn Heap.conc_pause_for_minor(mut h: Heap) -> Vec<u32> needs { aorta.cage.CageSys } {
+    if !h.conc_mark_active || h.conc_pool_handle == 0 {
+        return []
+    }
+    let resp_h: u64 = aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_PAUSE_FOR_MINOR, h.conc_pool_handle)
+    if resp_h != 0 {
+        let resp: aorta.gc_conc.PauseMinorResp = std.hot.box_into_inner<aorta.gc_conc.PauseMinorResp>(resp_h)
+        return resp.cleared_cards
+    }
+    []
+}
+
+/// Marks promoted OLD cells & strings atomically in the active cycle snapshot, queues promoted
+/// OIDs as gray batches, and wakes all parked marker workers (`GcWorkerCmd.Resume`).
+@overflow(wrap)
+priv fn Heap.conc_minor_promote_and_resume(
+    mut h: Heap,
+    move promoted_oids: Vec<u32>,
+    move extra_gray: Vec<u32>,
+    move promoted_sids: Vec<u32>,
+    move newly_eligible_blocks: Vec<u32>,
+) needs { std.Unsafe, aorta.cage.CageSys } {
+    if !h.conc_mark_active || h.conc_pool_handle == 0 {
+        return
+    }
+    h.conc_pin_bf_chunks()
+    let req = aorta.gc_conc.MinorResumeReq {
+        pool_handle: h.conc_pool_handle
+        promoted_oids: move promoted_oids
+        extra_gray: move extra_gray
+        promoted_sids: move promoted_sids
+        newly_eligible_blocks: move newly_eligible_blocks
+        bm_bit_cap: h.conc_bm_bit_cap
+        str_mark_limit: h.conc_str_mark_limit
+    }
+    if std.hot.try_box_new<aorta.gc_conc.MinorResumeReq>(move req) is .Ok(rh) {
+        let resp_h: u64 = aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_MINOR_PROMOTE_AND_RESUME, rh)
+        if resp_h != 0 {
+            let resp: aorta.gc_conc.MinorResumeResp = std.hot.box_into_inner<aorta.gc_conc.MinorResumeResp>(resp_h)
+            for i in 0..resp.overflow_tail.len() {
+                h.conc_alloc_black_tail.push(resp.overflow_tail[i])
+            }
+            for i in 0..resp.unprocessed_gray.len() {
+                h.gc_worklist.push(resp.unprocessed_gray[i] & (~GC_WL_REGRAY_BIT))
+            }
+        }
+    }
+    h.gc_conc_minor_pauses += 1
+}
+
+/// Starts a card-backed incremental / concurrent old-gen mark cycle (`GC_PHASE_IDLE -> GC_PHASE_MARK`).
 /// If currently in `GC_PHASE_SWEEP`, finishes remaining sweep slices synchronously first.
 @overflow(wrap)
 pub fn Heap.gc_start_incremental_mark(mut h: Heap, roots: [Val], extra_live_upvals: [u32], sweep_upvals: bool) needs { std.Unsafe, aorta.cage.CageSys } {
@@ -10917,6 +11722,7 @@ pub fn Heap.gc_start_incremental_mark(mut h: Heap, roots: [Val], extra_live_upva
         let _ = gc_inc_mark_val_wl(mut h, mut worklist, mut str_marks, h.gc_temp_roots[i], epoch, false, 0, true)
     }
 
+    let conc_started: bool = h.conc_launch_cycle(mut worklist, objs_len, true, sweep_upvals)
     h.gc_worklist = move worklist
     h.gc_str_marks = move str_marks
     h.gc_acc_marks = move acc_marks
@@ -10928,14 +11734,40 @@ pub fn Heap.gc_start_incremental_mark(mut h: Heap, roots: [Val], extra_live_upva
     h.gc_inc_step_pending = false
     h.major_gc_pending = false
     h.gc_pending = h.minor_gc_pending
+    let _ = conc_started
 }
 
 /// Pops and traces up to `budget` gray objects from `gc_worklist` while `gc_phase == GC_PHASE_MARK`.
-/// Returns `true` when `gc_worklist` is now empty and ready for `gc_remark_and_begin_sweep`.
+/// When concurrent marking is active, flushes mutator-shaded gray OIDs to worker threads and
+/// checks lock-free completion (blocking until workers drain only when `budget == 0xFFFF_FFFF`).
+/// Returns `true` when marking is complete and ready for `gc_remark_and_begin_sweep`.
 @overflow(wrap)
 pub fn Heap.gc_mark_slice(mut h: Heap, budget: u64) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
     if h.gc_phase != GC_PHASE_MARK {
         return false
+    }
+    if h.conc_mark_active {
+        let wait_all: bool = budget >= 0xFFFF_FFFFu64
+        let extra: Vec<u32> = std.mem.take(mut h.gc_worklist)
+        let req = aorta.gc_conc.PollOrPushReq {
+            pool_handle: h.conc_pool_handle
+            extra_gray: move extra
+            wait_until_done: wait_all
+        }
+        let done: bool = match std.hot.try_box_new<aorta.gc_conc.PollOrPushReq>(move req) {
+            .Ok(rh) => aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_POLL_OR_PUSH, rh) != 0
+            .Err(failed) => {
+                h.gc_worklist = move failed.extra_gray
+                true
+            }
+        }
+        h.gc_inc_mark_slices += 1
+        h.gc_inc_work_since_step = 0
+        h.gc_inc_promoted_since_step = 0
+        h.gc_inc_alloc_since_step = 0
+        h.gc_inc_step_pending = done
+        h.gc_pending = h.minor_gc_pending || h.major_gc_pending || h.gc_inc_step_pending
+        return done
     }
     let epoch: u16 = h.gc_mark_epoch
     let sweep_strings: bool = h.gc_sweep_strings_active
@@ -10987,6 +11819,45 @@ pub fn Heap.gc_remark_and_begin_sweep(mut h: Heap, roots: [Val], extra_live_upva
     if h.gc_phase != GC_PHASE_MARK {
         return
     }
+    // 0. If concurrent marking was active, stop/join all workers and recover `mark_bitmap` + worker reports!
+    let conc_defer_oids: Vec<u32> = []
+    let conc_defer_sids: Vec<u32> = []
+    let conc_sym_ids: Vec<u32> = []
+    let conc_cleared_cards: Vec<u32> = []
+    let conc_remaining_gray: Vec<u32> = []
+    let conc_str_bm: Vec<std.sync.Atomic<u64>> = []
+    let conc_uv_bm: Vec<std.sync.Atomic<u64>> = []
+    let was_conc_mark: bool = h.conc_mark_active
+    if was_conc_mark {
+        let freq = aorta.gc_conc.FinishCycleReq {
+            pool_handle: h.conc_pool_handle
+            abort_only: false
+        }
+        if std.hot.try_box_new<aorta.gc_conc.FinishCycleReq>(move freq) is .Ok(rh) {
+            let resp_h: u64 = aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_FINISH_CYCLE, rh)
+            if resp_h != 0 {
+                let resp: aorta.gc_conc.FinishCycleResp = std.hot.box_into_inner<aorta.gc_conc.FinishCycleResp>(resp_h)
+                h.mark_bitmap = move resp.mark_bitmap
+                conc_str_bm = move resp.str_mark_bm
+                conc_uv_bm = move resp.uv_mark_bm
+                conc_defer_oids = move resp.defer_oids
+                conc_defer_sids = move resp.defer_sids
+                conc_sym_ids = move resp.sym_ids
+                conc_cleared_cards = move resp.cleared_cards
+                conc_remaining_gray = move resp.remaining_gray
+                for wi in 0..resp.weak_oids.len() {
+                    h.gc_inc_weak_oids.push(resp.weak_oids[wi])
+                }
+                h.gc_sweep_live_elems += resp.live_elems
+                h.gc_conc_objects_marked += resp.objects_marked
+                h.gc_conc_cards_scanned += resp.cards_scanned
+                h.gc_conc_deferred_oids += conc_defer_oids.len()
+                h.gc_conc_cycles += 1
+            }
+        }
+        h.conc_mark_active = false
+    }
+
     let objs_len: u64 = h.objects.len()
     h.ensure_block_meta_len(objs_len)
     let epoch: u16 = h.gc_mark_epoch
@@ -11028,6 +11899,105 @@ pub fn Heap.gc_remark_and_begin_sweep(mut h: Heap, roots: [Val], extra_live_upva
             let su: u64 = reg_syms[si].to_u64()
             if su < sym_len {
                 h.gc_sym_marks[su] = epoch
+            }
+        }
+    }
+
+    // 0b. Merge concurrent worker bitmaps, allocate-black tails, deferred OIDs/SIDs/Symbols, and ARM64-guarded cleared cards!
+    if was_conc_mark {
+        if h.conc_alloc_black_tail.len() > 0 {
+            let tail: Vec<u32> = std.mem.take(mut h.conc_alloc_black_tail)
+            for ti in 0..tail.len() {
+                let toid: u32 = tail[ti]
+                let tidx: u64 = toid.to_u64()
+                if tidx < objs_len && h.objects.alive(tidx) && h.objects.is_old(tidx) {
+                    let _ = h.mark_bit_set(tidx)
+                    worklist.push(toid | GC_WL_REGRAY_BIT)
+                }
+            }
+        }
+        for ri in 0..conc_remaining_gray.len() {
+            let roid: u32 = conc_remaining_gray[ri] & (~GC_WL_REGRAY_BIT)
+            let ridx: u64 = roid.to_u64()
+            if ridx < objs_len && h.objects.alive(ridx) && h.objects.is_old(ridx) {
+                if h.mark_bit_get(ridx) {
+                    worklist.push(roid | GC_WL_REGRAY_BIT)
+                } else {
+                    let _ = gc_inc_mark_obj_wl(mut h, mut worklist, roid, true, remark_young_ep)
+                }
+            }
+        }
+        for di in 0..conc_defer_oids.len() {
+            let doid: u32 = conc_defer_oids[di] & (~GC_WL_REGRAY_BIT)
+            let didx: u64 = doid.to_u64()
+            if didx < objs_len && h.objects.alive(didx) {
+                if h.objects.is_old(didx) && h.mark_bit_get(didx) {
+                    worklist.push(doid | GC_WL_REGRAY_BIT)
+                } else {
+                    let _ = gc_inc_mark_obj_wl(mut h, mut worklist, doid, true, remark_young_ep)
+                }
+            }
+        }
+        for si in 0..conc_sym_ids.len() {
+            let syu: u64 = conc_sym_ids[si].to_u64()
+            if syu < sym_len {
+                h.gc_sym_marks[syu] = epoch
+                if sweep_strings {
+                    if h.symbols[syu].desc is .Some(dsid) {
+                        let _ = gc_mark_str_grow(h, mut str_marks, dsid, epoch)
+                    }
+                }
+            }
+        }
+        if sweep_strings {
+            let n_str: u64 = str_marks.len()
+            for wi in 0..conc_str_bm.len() {
+                let w: u64 = std.sync.Atomic.load(conc_str_bm[wi], std.sync.Ordering.Relaxed)
+                if w == 0 { continue }
+                let base_s: u64 = wi << 6
+                while w != 0 {
+                    let bit: u64 = w.trailing_zeros()
+                    w = w & (w - 1)
+                    let su: u64 = base_s + bit
+                    if su < n_str {
+                        str_marks[su] = epoch
+                    }
+                }
+            }
+            for di in 0..conc_defer_sids.len() {
+                let _ = gc_mark_str_grow(h, mut str_marks, conc_defer_sids[di], epoch)
+            }
+            // H2/H5: Allocate-black for all strings allocated >= str_mark_limit during concurrent mark!
+            let s_start: u64 = if h.conc_str_mark_limit < n_str { h.conc_str_mark_limit } else { n_str }
+            for su in s_start..n_str {
+                str_marks[su] = epoch
+            }
+        }
+        if do_sweep_upvals && uv_len > 0 {
+            for wi in 0..conc_uv_bm.len() {
+                let w: u64 = std.sync.Atomic.load(conc_uv_bm[wi], std.sync.Ordering.Relaxed)
+                if w == 0 { continue }
+                let base_u: u64 = wi << 6
+                while w != 0 {
+                    let bit: u64 = w.trailing_zeros()
+                    w = w & (w - 1)
+                    let ui: u64 = base_u + bit
+                    if ui < uv_marks.len() {
+                        uv_marks[ui] = epoch
+                    }
+                }
+            }
+            let u_start: u64 = if h.conc_upval_mark_limit < uv_marks.len() { h.conc_upval_mark_limit } else { uv_marks.len() }
+            for ui in u_start..uv_marks.len() {
+                uv_marks[ui] = epoch
+            }
+        }
+        // ARM64 store-store reorder guard: re-dirty cards concurrently cleared `2 -> 0` since last Minor GC
+        // so step 3 re-grays their marked OLD cells AND Minor GC/verifier cannot miss any reordered OLD -> YOUNG edge.
+        for cci in 0..conc_cleared_cards.len() {
+            let c: u64 = conc_cleared_cards[cci].to_u64()
+            if c < h.card_table.len() && h.card_table.get(c) == CARD_CLEAN {
+                h.card_table.set(c, CARD_DIRTY)
             }
         }
     }
@@ -11082,102 +12052,50 @@ pub fn Heap.gc_remark_and_begin_sweep(mut h: Heap, roots: [Val], extra_live_upva
         let _ = gc_inc_mark_val_wl(mut h, mut worklist, mut str_marks, h.gc_temp_roots[i], epoch, true, remark_young_ep, sweep_strings)
     }
 
-    // 2. Scan ALL dirty `uv_card_table` cards (8-byte word-skip, DO NOT CLEAR cards so Minor GC
-    //    still observes any `closed_upval -> YOUNG` edges!).
+    // 2. Scan ALL dirty `uv_card_table` cards using SIMD (`u8x16.in_range(1, 255)` + `bitmask`),
+    //    WITHOUT clearing cards so Minor GC still observes any `closed_upval -> YOUNG` edges!
     let uv_cards_end: u64 = (uv_len + 15) >> 4
     if uv_cards_end > h.uv_card_table.len() {
         uv_cards_end = h.uv_card_table.len()
     }
-    let uci: u64 = 0
-    while uci + 8 <= uv_cards_end {
-        if (h.uv_card_table[uci] | h.uv_card_table[uci + 1] | h.uv_card_table[uci + 2] | h.uv_card_table[uci + 3]
-            | h.uv_card_table[uci + 4] | h.uv_card_table[uci + 5] | h.uv_card_table[uci + 6] | h.uv_card_table[uci + 7]) == 0
-        {
-            uci += 8
-            continue
-        }
-        for k in 0..8u64 {
-            let c: u64 = uci + k
-            if h.uv_card_table[c] != CARD_CLEAN {
-                let u_start: u64 = c << 4
-                let u_end: u64 = u_start + 16
-                if u_end > uv_len { u_end = uv_len }
-                for uid in u_start..u_end {
-                    if h.upvalues[uid].is_open == 0 {
-                        let _ = gc_inc_mark_val_wl(mut h, mut worklist, mut str_marks, h.upvalues[uid].val, epoch, true, remark_young_ep, sweep_strings)
-                    }
-                }
+    let dirty_uv_cards: Vec<u32> = []
+    aorta.gc_conc.scan_u8_slice_cards_simd(h.uv_card_table.view_of(), uv_cards_end, mut dirty_uv_cards)
+    for dci in 0..dirty_uv_cards.len() {
+        let c: u64 = dirty_uv_cards[dci].to_u64()
+        let u_start: u64 = c << 4
+        let u_end: u64 = u_start + 16
+        if u_end > uv_len { u_end = uv_len }
+        for uid in u_start..u_end {
+            if h.upvalues[uid].is_open == 0 {
+                let _ = gc_inc_mark_val_wl(mut h, mut worklist, mut str_marks, h.upvalues[uid].val, epoch, true, remark_young_ep, sweep_strings)
             }
         }
-        uci += 8
-    }
-    while uci < uv_cards_end {
-        if h.uv_card_table[uci] != CARD_CLEAN {
-            let u_start: u64 = uci << 4
-            let u_end: u64 = u_start + 16
-            if u_end > uv_len { u_end = uv_len }
-            for uid in u_start..u_end {
-                if h.upvalues[uid].is_open == 0 {
-                    let _ = gc_inc_mark_val_wl(mut h, mut worklist, mut str_marks, h.upvalues[uid].val, epoch, true, remark_young_ep, sweep_strings)
-                }
-            }
-        }
-        uci += 1
     }
 
-    // 3. Scan ALL dirty `card_table` cards (8-byte word-skip, DO NOT CLEAR cards so Minor GC
-    //    still observes any `OLD -> YOUNG` edges!). Re-gray marked OLD cells onto `worklist` so
-    //    their mutated slots/elems/Map/Set/Closure/Proxy edges are re-traced (including through YOUNG).
+    // 3. Parallel SIMD scan of ALL dirty `card_table` cards (`4×u64` OR-skip + `u8x16.in_range(1, 255)` + `bitmask`,
+    //    parallelized via `std.tasks.par_for_chunks_mut`), WITHOUT clearing cards so Minor GC still
+    //    observes any `OLD -> YOUNG` edges! Re-gray marked OLD cells onto `worklist`.
     let cards_end: u64 = (objs_len + 15) >> 4
     if cards_end > h.card_table.len() {
         cards_end = h.card_table.len()
     }
-    let ci: u64 = 0
-    while ci + 8 <= cards_end {
-        if h.card_table.get_u64(ci >> 3) == 0 {
-            ci += 8
+    let dirty_cards: Vec<u32> = h.conc_scan_cards_simd(0, cards_end, true)
+    for dci in 0..dirty_cards.len() {
+        let c: u64 = dirty_cards[dci].to_u64()
+        if !h.objects.is_block_committed(c >> 4) {
             continue
         }
-        for k in 0..8u64 {
-            let c: u64 = ci + k
-            if h.card_table.get(c) != CARD_CLEAN {
-                if !h.objects.is_block_committed(c >> 4) {
-                    continue
-                }
-                let o_start: u64 = c << 4
-                let o_end: u64 = o_start + 16
-                if o_end > objs_len { o_end = objs_len }
-                for ridx in o_start..o_end {
-                    let rfl: u32 = h.objects.flags(ridx)
-                    if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD)
-                        && h.mark_bit_get(ridx)
-                    {
-                        worklist.push(ridx.to_u32() | GC_WL_REGRAY_BIT)
-                    }
-                }
+        let o_start: u64 = c << 4
+        let o_end: u64 = o_start + 16
+        if o_end > objs_len { o_end = objs_len }
+        for ridx in o_start..o_end {
+            let rfl: u32 = h.objects.flags(ridx)
+            if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD)
+                && h.mark_bit_get(ridx)
+            {
+                worklist.push(ridx.to_u32() | GC_WL_REGRAY_BIT)
             }
         }
-        ci += 8
-    }
-    while ci < cards_end {
-        if h.card_table.get(ci) != CARD_CLEAN {
-            if !h.objects.is_block_committed(ci >> 4) {
-                ci += 1
-                continue
-            }
-            let o_start: u64 = ci << 4
-            let o_end: u64 = o_start + 16
-            if o_end > objs_len { o_end = objs_len }
-            for ridx in o_start..o_end {
-                let rfl: u32 = h.objects.flags(ridx)
-                if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD)
-                    && h.mark_bit_get(ridx)
-                {
-                    worklist.push(ridx.to_u32() | GC_WL_REGRAY_BIT)
-                }
-            }
-        }
-        ci += 1
     }
 
     // 4. Drain `worklist` + `err_stack_states` + ephemeron WeakMap fixpoint to completion!
@@ -11625,8 +12543,62 @@ pub fn Heap.gc_sweep_slice(mut h: Heap, max_blocks: u64) -> bool needs { std.Uns
     let prev_proto_watched: bool = h.swept_proto_watched
     h.swept_proto_watched = false
 
-    let b: u64 = h.gc_sweep_block_cursor
+    let start_b_slice: u64 = h.gc_sweep_block_cursor
+    let par_results: Vec<u64> = if h.conc_gc_enabled && end_b > start_b_slice && (end_b - start_b_slice) >= 64 {
+        let fast_global_ok: bool = async_id_key_opt.is_none() && !has_wasm_meta && !has_dict_free
+        h.conc_par_sweep_blocks(start_b_slice, end_b, objs_len, fast_global_ok)
+    } else {
+        []
+    }
+    let has_par: bool = par_results.len() == (end_b - start_b_slice)
+
+    let b: u64 = start_b_slice
     while b < end_b {
+        let par_handled_any: bool = false
+        if has_par {
+            let pres: u64 = par_results[b - start_b_slice]
+            if (pres & aorta.gc_conc.PAR_SWEEP_ALL_SKIP) != 0 {
+                b += 1
+                continue
+            }
+            if (pres & aorta.gc_conc.PAR_SWEEP_FULL_BLOCK) != 0 {
+                h.block_meta[b] = CellBlockMeta { state: BLOCK_FREE, flags: 0, free_line_mask: 0xFFFFu16 }
+                h.free_nursery_blocks.push(b.to_u32())
+                h.free_span_cells += CELL_BLOCK_CELLS
+                h.gc_sweep_reclaimed_cells += CELL_BLOCK_CELLS
+                h.gc_sweep_any_swept = true
+                b += 1
+                continue
+            }
+            let par_rec: u16 = (pres & 0xFFFFu64).to_u16()
+            let par_half: u64 = (pres >> aorta.gc_conc.PAR_SWEEP_HALF_SHIFT) & 0xFFFF_FFFFu64
+            if par_rec != 0 {
+                let added_l: u64 = push_coalesced_free_lines(mut h, b, par_rec)
+                h.block_meta[b].free_line_mask = h.block_meta[b].free_line_mask | par_rec
+                h.block_meta[b].state = BLOCK_MIXED
+                h.gc_sweep_reclaimed_cells += added_l
+                h.gc_sweep_any_swept = true
+                par_handled_any = true
+            }
+            if par_half != 0 {
+                let b_start_h: u64 = b << CELL_BLOCK_SHIFT
+                let hm: u64 = par_half
+                while hm != 0 {
+                    let hbit: u64 = hm.trailing_zeros()
+                    hm = hm & (hm - 1)
+                    let hs: u64 = b_start_h + hbit * 8
+                    h.free_small_sub_spans.push((hs.to_u32(), (hs + 8).to_u32()))
+                    h.free_span_cells += 8
+                    h.gc_sweep_reclaimed_cells += 8
+                }
+                h.gc_sweep_any_swept = true
+                par_handled_any = true
+            }
+            if (pres & aorta.gc_conc.PAR_SWEEP_NEEDS_SLOW) == 0 {
+                b += 1
+                continue
+            }
+        }
         let meta: CellBlockMeta = h.block_meta[b]
         // Skip pure free and pure nursery blocks in 1 branch!
         if meta.state == BLOCK_FREE || meta.state == BLOCK_NURSERY {
@@ -11660,7 +12632,7 @@ pub fn Heap.gc_sweep_slice(mut h: Heap, max_blocks: u64) -> bool needs { std.Uns
         // Fast path #2: full 256-cell block with 0 marked bits where ALL 256 cells are live OLD
         // (guaranteed 0 cells in `free_objects`, `free_line_spans`, active nursery, or YOUNG)
         // -> sweep and return entire block to `free_nursery_blocks` with zero double-push!
-        if is_full_blk && (w0 | w1 | w2 | w3) == 0 && meta.free_line_mask == 0 {
+        if !par_handled_any && is_full_blk && (w0 | w1 | w2 | w3) == 0 && meta.free_line_mask == 0 {
             let all_old_alive: bool = true
             for idx in b_start..b_end {
                 if (h.objects.flags(idx) & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) != (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
@@ -12207,38 +13179,64 @@ priv fn heap_sweep_dead_obj_inner(
                 }
                 .Map | .WeakMap => {
                     if ex < h.maps.len() {
-                        if h.maps[ex].entries.cap() <= 32 {
-                            h.maps[ex].entries.clear()
-                            h.maps[ex].buckets.clear()
-                        } else {
-                            h.maps[ex].entries = []
+                        if h.conc_mark_active && ex < h.conc_map_limit {
+                            let old_e: Vec<MapEntry> = std.mem.replace(mut h.maps[ex].entries, [])
+                            if old_e.len() > 0 { h.defer_free_map_entries(move old_e) }
                             h.maps[ex].buckets = []
+                            h.maps[ex].size = 0
+                            h.maps[ex].used_buckets = 0
+                            if ex < h.map_active_iters.len() { h.map_active_iters[ex] = 0 }
+                            if ex < h.map_hot.len() {
+                                h.map_hot[ex] = aorta.jit_ffi.MapHot.empty()
+                            }
+                            h.gc_deferred_free_map_ids.push(dead_extra)
+                        } else {
+                            if h.maps[ex].entries.cap() <= 32 {
+                                h.maps[ex].entries.clear()
+                                h.maps[ex].buckets.clear()
+                            } else {
+                                h.maps[ex].entries = []
+                                h.maps[ex].buckets = []
+                            }
+                            h.maps[ex].size = 0
+                            h.maps[ex].used_buckets = 0
+                            if ex < h.map_active_iters.len() { h.map_active_iters[ex] = 0 }
+                            if ex < h.map_hot.len() {
+                                h.map_hot[ex] = aorta.jit_ffi.MapHot.empty()
+                            }
+                            h.free_maps.push(dead_extra)
                         }
-                        h.maps[ex].size = 0
-                        h.maps[ex].used_buckets = 0
-                        if ex < h.map_active_iters.len() { h.map_active_iters[ex] = 0 }
-                        if ex < h.map_hot.len() {
-                            h.map_hot[ex] = aorta.jit_ffi.MapHot.empty()
-                        }
-                        h.free_maps.push(dead_extra)
                     }
                 }
                 .Set | .WeakSet => {
                     if ex < h.sets.len() {
-                        if h.sets[ex].entries.cap() <= 32 {
-                            h.sets[ex].entries.clear()
-                            h.sets[ex].buckets.clear()
-                        } else {
-                            h.sets[ex].entries = []
+                        if h.conc_mark_active && ex < h.conc_set_limit {
+                            let old_e: Vec<Val> = std.mem.replace(mut h.sets[ex].entries, [])
+                            if old_e.len() > 0 { h.defer_free_set_entries(move old_e) }
                             h.sets[ex].buckets = []
+                            h.sets[ex].size = 0
+                            h.sets[ex].used_buckets = 0
+                            if ex < h.set_active_iters.len() { h.set_active_iters[ex] = 0 }
+                            if ex < h.set_hot.len() {
+                                h.set_hot[ex] = aorta.jit_ffi.SetHot.empty()
+                            }
+                            h.gc_deferred_free_set_ids.push(dead_extra)
+                        } else {
+                            if h.sets[ex].entries.cap() <= 32 {
+                                h.sets[ex].entries.clear()
+                                h.sets[ex].buckets.clear()
+                            } else {
+                                h.sets[ex].entries = []
+                                h.sets[ex].buckets = []
+                            }
+                            h.sets[ex].size = 0
+                            h.sets[ex].used_buckets = 0
+                            if ex < h.set_active_iters.len() { h.set_active_iters[ex] = 0 }
+                            if ex < h.set_hot.len() {
+                                h.set_hot[ex] = aorta.jit_ffi.SetHot.empty()
+                            }
+                            h.free_sets.push(dead_extra)
                         }
-                        h.sets[ex].size = 0
-                        h.sets[ex].used_buckets = 0
-                        if ex < h.set_active_iters.len() { h.set_active_iters[ex] = 0 }
-                        if ex < h.set_hot.len() {
-                            h.set_hot[ex] = aorta.jit_ffi.SetHot.empty()
-                        }
-                        h.free_sets.push(dead_extra)
                     }
                 }
                 .ArrayBuffer => {
@@ -13090,6 +14088,18 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) needs { std.Unsafe, aort
     }
     h.minor_gc_trigger = MINOR_TRIG_NONE
     h.swept_proto_watched = false
+    // H7: Pause all active concurrent old-gen marker workers (~5-15 µs handshake) before Minor GC
+    // mutates nursery spans, `bf_nursery_evacuate_to_space`, or `StringPool.promote_to_old`!
+    let paused_conc: bool = h.conc_mark_active
+    if paused_conc {
+        let cleared_by_workers: Vec<u32> = h.conc_pause_for_minor()
+        for cci in 0..cleared_by_workers.len() {
+            let cc: u64 = cleared_by_workers[cci].to_u64()
+            if cc < h.card_table.len() {
+                h.card_table.set(cc, CARD_DIRTY)
+            }
+        }
+    }
     // Close Blood's active bump window so all allocated young cells are in `nursery_spans`
     // and any unused partial tail is returned before Minor GC runs.
     h.close_blood_nursery_span(true)
@@ -13119,6 +14129,9 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) needs { std.Unsafe, aort
         }
         if h.gc_verify {
             h.gc_verify_or_trap("minor_empty")
+        }
+        if paused_conc {
+            h.conc_minor_promote_and_resume([], [], [], [])
         }
         return
     }
@@ -13225,168 +14238,104 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) needs { std.Unsafe, aort
         }
     }
 
-    // 3. Scan dirty closed-upvalue cards (`uv_card_table`) with 8-card word-skip.
+    // 3. Scan dirty closed-upvalue cards (`uv_card_table`) using SIMD (`u8x16.in_range(1, 255)` + `bitmask`).
     // Invariant 1: re-dirty card if any closed upvalue still points to a staying-YOUNG object (`age < GC_TENURE_AGE`).
     let uv_len: u64 = h.upvalues.len()
     let uv_cards_end: u64 = (uv_len + 15) >> 4
     if uv_cards_end > h.uv_card_table.len() {
         uv_cards_end = h.uv_card_table.len()
     }
-    let uci: u64 = 0
-    while uci + 8 <= uv_cards_end {
-        if (h.uv_card_table[uci] | h.uv_card_table[uci + 1] | h.uv_card_table[uci + 2] | h.uv_card_table[uci + 3]
-            | h.uv_card_table[uci + 4] | h.uv_card_table[uci + 5] | h.uv_card_table[uci + 6] | h.uv_card_table[uci + 7]) == 0
-        {
-            uci += 8
-            continue
-        }
-        for k in 0..8u64 {
-            let c: u64 = uci + k
-            if h.uv_card_table[c] != CARD_CLEAN {
-                h.uv_card_table[c] = CARD_CLEAN
-                let u_start: u64 = c << 4
-                let u_end: u64 = u_start + 16
-                if u_end > uv_len { u_end = uv_len }
-                let still_has_young_uv: bool = false
-                for uid in u_start..u_end {
-                    if h.upvalues[uid].is_open == 0 {
-                        let uval: Val = h.upvalues[uid].val
-                        if inc_mark {
-                            h.gc_inc_shade_val(uval)
-                        }
-                        if gc_minor_mark_val(mut h, mut worklist, mut str_wl, uval) {
-                            still_has_young_uv = true
-                        }
-                    }
+    let dirty_uv_cards: Vec<u32> = []
+    aorta.gc_conc.scan_u8_slice_cards_simd(h.uv_card_table.view_of(), uv_cards_end, mut dirty_uv_cards)
+    for dci in 0..dirty_uv_cards.len() {
+        let c: u64 = dirty_uv_cards[dci].to_u64()
+        h.uv_card_table[c] = CARD_CLEAN
+        let u_start: u64 = c << 4
+        let u_end: u64 = u_start + 16
+        if u_end > uv_len { u_end = uv_len }
+        let still_has_young_uv: bool = false
+        for uid in u_start..u_end {
+            if h.upvalues[uid].is_open == 0 {
+                let uval: Val = h.upvalues[uid].val
+                if inc_mark {
+                    h.gc_inc_shade_val(uval)
                 }
-                if still_has_young_uv {
-                    h.uv_card_table[c] = CARD_DIRTY
+                if gc_minor_mark_val(mut h, mut worklist, mut str_wl, uval) {
+                    still_has_young_uv = true
                 }
             }
         }
-        uci += 8
-    }
-    while uci < uv_cards_end {
-        if h.uv_card_table[uci] != CARD_CLEAN {
-            h.uv_card_table[uci] = CARD_CLEAN
-            let u_start: u64 = uci << 4
-            let u_end: u64 = u_start + 16
-            if u_end > uv_len { u_end = uv_len }
-            let still_has_young_uv: bool = false
-            for uid in u_start..u_end {
-                if h.upvalues[uid].is_open == 0 {
-                    let uval: Val = h.upvalues[uid].val
-                    if inc_mark {
-                        h.gc_inc_shade_val(uval)
-                    }
-                    if gc_minor_mark_val(mut h, mut worklist, mut str_wl, uval) {
-                        still_has_young_uv = true
-                    }
-                }
-            }
-            if still_has_young_uv {
-                h.uv_card_table[uci] = CARD_DIRTY
-            }
+        if still_has_young_uv {
+            h.uv_card_table[c] = CARD_DIRTY
         }
-        uci += 1
     }
 
-    // 4. Scan dirty object cards (`card_table`) with 8-card word-skip.
+    // 4. Scan dirty object cards (`card_table`) using SIMD (`4×u64` OR-skip + `u8x16.in_range(1, 255)` + `bitmask`).
     // Invariant 1: re-dirty card if any OLD object in card `c` still points to a staying-YOUNG object (`age < GC_TENURE_AGE`).
-    // Incremental Invariant 1 (deferred): each card is shaded at most ONCE per MARK cycle (per-card
-    // `gc_card_shaded` bitmap). Any later re-dirty mutation during MARK keeps the card dirty for remark
-    // (which re-traces every marked OLD cell in dirty cards), eliminating repeated full retraces per minor GC.
-    let inc_wl: Vec<u32> = if inc_mark { std.mem.take(mut h.gc_worklist) } else { [] }
-    let inc_sm: Vec<u16> = if inc_mark { std.mem.take(mut h.gc_str_marks) } else { [] }
-    let inc_am: Vec<u16> = if inc_mark { std.mem.take(mut h.gc_acc_marks) } else { [] }
-    let inc_um: Vec<u16> = if inc_mark { std.mem.take(mut h.gc_uv_marks) } else { [] }
+    // Incremental/Concurrent Invariant 1: during single-threaded `inc_mark`, shade each card at most once per MARK cycle;
+    // during `paused_conc`, queue marked OLD cells from dirty cards into `minor_extra_gray` for resumed workers!
+    let inc_sync_mark: bool = inc_mark && !paused_conc
+    let inc_wl: Vec<u32> = if inc_sync_mark { std.mem.take(mut h.gc_worklist) } else { [] }
+    let inc_sm: Vec<u16> = if inc_sync_mark { std.mem.take(mut h.gc_str_marks) } else { [] }
+    let inc_am: Vec<u16> = if inc_sync_mark { std.mem.take(mut h.gc_acc_marks) } else { [] }
+    let inc_um: Vec<u16> = if inc_sync_mark { std.mem.take(mut h.gc_uv_marks) } else { [] }
     let inc_ep: u16 = h.gc_mark_epoch
     let inc_ss: bool = h.gc_sweep_strings_active
     let inc_su: bool = h.gc_sweep_upvals_active
+    let minor_extra_gray: Vec<u32> = []
 
     let obj_len_c: u64 = h.objects.len()
     let cards_end: u64 = (obj_len_c + 15) >> 4
     if cards_end > h.card_table.len() {
         cards_end = h.card_table.len()
     }
-    let ci: u64 = 0
-    while ci + 8 <= cards_end {
-        if h.card_table.get_u64(ci >> 3) == 0 {
-            ci += 8
+    let dirty_cards_m: Vec<u32> = h.conc_scan_cards_simd(0, cards_end, false)
+    for dci in 0..dirty_cards_m.len() {
+        let c: u64 = dirty_cards_m[dci].to_u64()
+        h.card_table.set(c, CARD_CLEAN)
+        if !h.objects.is_block_committed(c >> 4) {
             continue
         }
-        for k in 0..8u64 {
-            let c: u64 = ci + k
-            if h.card_table.get(c) != CARD_CLEAN {
-                h.card_table.set(c, CARD_CLEAN)
-                if !h.objects.is_block_committed(c >> 4) {
-                    continue
-                }
-                let card_was_shaded: bool = inc_mark && h.card_shaded_get(c)
-                let o_start: u64 = c << 4
-                let o_end: u64 = o_start + 16
-                if o_end > obj_len_c { o_end = obj_len_c }
-                let still_has_young_card: bool = false
-                for ridx in o_start..o_end {
-                    let rfl: u32 = h.objects.flags(ridx)
-                    if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
-                        if inc_mark && !card_was_shaded && h.mark_bit_get(ridx) {
-                            let _ = gc_trace_obj_inc(
-                                mut h, mut inc_wl, mut inc_sm, mut inc_am, mut inc_um,
-                                ridx, inc_ep, false, 0, true, inc_ss, inc_su,
-                            )
-                        }
-                        if gc_minor_trace_obj(mut h, mut worklist, mut str_wl, ridx) {
-                            still_has_young_card = true
-                        }
+        let card_was_shaded: bool = inc_mark && h.card_shaded_get(c)
+        let o_start: u64 = c << 4
+        let o_end: u64 = o_start + 16
+        if o_end > obj_len_c { o_end = obj_len_c }
+        let still_has_young_card: bool = false
+        for ridx in o_start..o_end {
+            let rfl: u32 = h.objects.flags(ridx)
+            if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
+                if inc_sync_mark && !card_was_shaded && h.mark_bit_get(ridx) {
+                    let _ = gc_trace_obj_inc(
+                        mut h, mut inc_wl, mut inc_sm, mut inc_am, mut inc_um,
+                        ridx, inc_ep, false, 0, true, inc_ss, inc_su,
+                    )
+                } else if paused_conc && !card_was_shaded && h.mark_bit_get(ridx) {
+                    let rku: u32 = rfl & CELL_KIND_MASK
+                    let needs_remark: bool = ridx >= h.conc_mark_oid_limit
+                        || (h.objects.bf_id(ridx) & BF_LARGE_FLAG) != 0
+                        || rku == CELL_KIND_MAP
+                        || rku == CELL_KIND_SET
+                        || rku == CELL_KIND_WEAKMAP
+                        || rku == CELL_KIND_WEAKSET
+                    if needs_remark {
+                        h.conc_alloc_black_tail.push(ridx.to_u32())
+                    } else {
+                        minor_extra_gray.push(ridx.to_u32())
                     }
                 }
-                if inc_mark && !card_was_shaded {
-                    h.card_shaded_set(c)
-                }
-                if still_has_young_card || (inc_mark && card_was_shaded) {
-                    h.card_table.set(c, CARD_DIRTY)
+                if gc_minor_trace_obj(mut h, mut worklist, mut str_wl, ridx) {
+                    still_has_young_card = true
                 }
             }
         }
-        ci += 8
-    }
-    while ci < cards_end {
-        if h.card_table.get(ci) != CARD_CLEAN {
-            h.card_table.set(ci, CARD_CLEAN)
-            if !h.objects.is_block_committed(ci >> 4) {
-                ci += 1
-                continue
-            }
-            let card_was_shaded: bool = inc_mark && h.card_shaded_get(ci)
-            let o_start: u64 = ci << 4
-            let o_end: u64 = o_start + 16
-            if o_end > obj_len_c { o_end = obj_len_c }
-            let still_has_young_card: bool = false
-            for ridx in o_start..o_end {
-                let rfl: u32 = h.objects.flags(ridx)
-                if (rfl & (CELL_FLAG_ALIVE | CELL_FLAG_OLD)) == (CELL_FLAG_ALIVE | CELL_FLAG_OLD) {
-                    if inc_mark && !card_was_shaded && h.mark_bit_get(ridx) {
-                        let _ = gc_trace_obj_inc(
-                            mut h, mut inc_wl, mut inc_sm, mut inc_am, mut inc_um,
-                            ridx, inc_ep, false, 0, true, inc_ss, inc_su,
-                        )
-                    }
-                    if gc_minor_trace_obj(mut h, mut worklist, mut str_wl, ridx) {
-                        still_has_young_card = true
-                    }
-                }
-            }
-            if inc_mark && !card_was_shaded {
-                h.card_shaded_set(ci)
-            }
-            if still_has_young_card || (inc_mark && card_was_shaded) {
-                h.card_table.set(ci, CARD_DIRTY)
-            }
+        if inc_mark && !card_was_shaded {
+            h.card_shaded_set(c)
         }
-        ci += 1
+        if still_has_young_card || (inc_mark && card_was_shaded) {
+            h.card_table.set(c, CARD_DIRTY)
+        }
     }
-    if inc_mark {
+    if inc_sync_mark {
         h.gc_worklist = move inc_wl
         h.gc_str_marks = move inc_sm
         h.gc_acc_marks = move inc_am
@@ -13933,11 +14882,20 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) needs { std.Unsafe, aort
         }
     }
     // Incremental Invariant 2 & Sweep-Phase Allocation Invariant:
-    // - During `GC_PHASE_MARK`: immediately shade every promoted-to-OLD cell Gray (`mark_bitmap = 1` + push to `gc_worklist`).
-    // - During `GC_PHASE_SWEEP`: immediately set `mark_bitmap[poid] = 1` so upcoming sweep slices NEVER sweep it
-    //   and `gc_finish_sweep`'s `bf_chunk_live` accounts for its evacuated old butterfly!
+    // - During `paused_conc` (`GC_PHASE_CONC_MARK`): collect promoted blocks & batch-mark promoted OIDs
+    //   atomically inside `conc_minor_promote_and_resume` before waking workers (H7)!
+    // - During single-threaded `GC_PHASE_MARK`: immediately shade every promoted-to-OLD cell Gray.
+    // - During `GC_PHASE_SWEEP`: immediately set `mark_bitmap[poid] = 1`.
+    let conc_promoted_blocks: Vec<u32> = []
     if promoted_oids.len() > 0 {
-        if h.gc_phase == GC_PHASE_MARK {
+        if paused_conc {
+            for pi in 0..promoted_oids.len() {
+                let pidx: u64 = promoted_oids[pi].to_u64()
+                if pidx < h.conc_mark_oid_limit {
+                    conc_promoted_blocks.push((pidx >> CELL_BLOCK_SHIFT).to_u32())
+                }
+            }
+        } else if h.gc_phase == GC_PHASE_MARK {
             for pi in 0..promoted_oids.len() {
                 let poid: u32 = promoted_oids[pi]
                 let pidx: u64 = poid.to_u64()
@@ -14034,15 +14992,22 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) needs { std.Unsafe, aort
 
     // 8. Sweep copying ephemeral `str_nursery` in 2 passes (O(|young_sids|), decoupled from Major GC!).
     //    Incremental Invariant 2: stamp every surviving promoted young string in `gc_str_marks` during `GC_PHASE_MARK`!
+    let conc_promoted_sids: Vec<u32> = []
     if h.strings.young_sids.len() > 0 {
         if inc_mark && h.gc_sweep_strings_active {
             let n_str_m: u64 = h.strings.items.len()
             gc_ensure_u16_len(mut h.gc_str_marks, n_str_m)
             let flen_m: u64 = h.strings.flags.len()
             for yi in 0..h.strings.young_sids.len() {
-                let su: u64 = h.strings.young_sids[yi].to_u64()
-                if su < flen_m && su < h.gc_str_marks.len() && (h.strings.flags[su] & STR_FLAG_MINOR_MARKED) != 0 {
-                    h.gc_str_marks[su] = h.gc_mark_epoch
+                let sid_y: u32 = h.strings.young_sids[yi]
+                let su: u64 = sid_y.to_u64()
+                if su < flen_m && (h.strings.flags[su] & STR_FLAG_MINOR_MARKED) != 0 {
+                    if su < h.gc_str_marks.len() {
+                        h.gc_str_marks[su] = h.gc_mark_epoch
+                    }
+                    if paused_conc && su < h.conc_str_mark_limit {
+                        conc_promoted_sids.push(sid_y)
+                    }
                 }
             }
         }
@@ -14187,6 +15152,21 @@ pub fn Heap.gc_collect_minor(mut h: Heap, roots: [Val]) needs { std.Unsafe, aort
     if h.gc_verify {
         h.gc_verify_or_trap("minor")
     }
+    if paused_conc {
+        // Also flush any mutator-shaded gray OIDs accumulated before Minor GC.
+        if h.gc_worklist.len() > 0 {
+            let wl_m: Vec<u32> = std.mem.take(mut h.gc_worklist)
+            for wi in 0..wl_m.len() {
+                minor_extra_gray.push(wl_m[wi])
+            }
+        }
+        h.conc_minor_promote_and_resume(
+            move promoted_oids,
+            move minor_extra_gray,
+            move conc_promoted_sids,
+            move conc_promoted_blocks,
+        )
+    }
 }
 
 // ============================================================================
@@ -14258,6 +15238,18 @@ priv fn gc_verify_check_val_edge(
                 return .Err("OLD oid=${owner_oid} ${field_desc} holds YOUNG obj tid=${tid} with clean card_table[${cidx}]==0")
             }
         }
+        // H10 post-remark tri-color invariant: 0 black-OLD -> unmarked-OLD edges!
+        if h.gc_phase == GC_PHASE_SWEEP && tc.is_old() && !h.mark_bit_get(tid)
+            && owner_oid < h.objects.len() && h.objects.is_old(owner_oid) && h.mark_bit_get(owner_oid)
+        {
+            let oc: ObjCell = h.objects.read_cell(owner_oid)
+            let oc_card: u64 = owner_oid >> CARD_SHIFT
+            let oc_cval: u8 = if oc_card < h.card_table.len() { h.card_table.get(oc_card) } else { 255u8 }
+            let oc_cshad: bool = h.card_shaded_get(oc_card)
+            let tblk: u64 = tid >> CELL_BLOCK_SHIFT
+            let tst: u8 = if tblk < h.block_meta.len() { h.block_meta[tblk].state } else { 255u8 }
+            return .Err("post-remark black OLD oid=${owner_oid}(fl=${oc.flags},sh=${oc.shape_id},bf=${oc.bf_id},bfp=${oc.bf_ptr},c=${oc_cval},csh=${oc_cshad}) ${field_desc} -> unmarked OLD tid=${tid}(fl=${tc.flags},sh=${tc.shape_id},bst=${tst}) [lim=${h.conc_mark_oid_limit},cyc=${h.gc_conc_cycles},mp=${h.gc_conc_minor_pauses}]")
+        }
     } else if v.is_string() {
         let sid: u32 = v.as_id()
         gc_verify_check_str_alive(h, sid, owner_oid, field_desc, allow_dead_old)?
@@ -14276,6 +15268,33 @@ priv fn gc_verify_check_val_edge(
 @overflow(wrap)
 pub fn Heap.verify_invariants(h: Heap) -> Result<(), str> needs { std.Unsafe, aorta.cage.CageSys } {
     let objs_len: u64 = h.objects.len()
+
+    // 0. Concurrent-GC post-remark & quiescence invariants (H6, H8-H10):
+    //    (a) 0 residual `CARD_SCANNING (2)` cards in `card_table`
+    //    (b) empty `gc_deferred_free_*` lists & `conc_alloc_black_tail` outside `GC_PHASE_MARK`.
+    let v_cards_end: u64 = (objs_len + 15) >> 4
+    if v_cards_end > h.card_table.len() {
+        v_cards_end = h.card_table.len()
+    }
+    for vc in 0..v_cards_end {
+        if h.card_table.get(vc) == CARD_SCANNING {
+            return .Err("residual CARD_SCANNING(2) at card_table[${vc}] (gc_phase=${h.gc_phase})")
+        }
+    }
+    if h.gc_phase != GC_PHASE_MARK {
+        if h.gc_deferred_free_bfs.len() > 0
+            || h.gc_deferred_free_maps.len() > 0
+            || h.gc_deferred_free_sets.len() > 0
+            || h.gc_deferred_free_slab_bfs.len() > 0
+            || h.gc_deferred_free_large_bf_ids.len() > 0
+            || h.gc_deferred_free_map_ids.len() > 0
+            || h.gc_deferred_free_set_ids.len() > 0
+            || h.gc_deferred_free_upvals.len() > 0
+            || h.conc_alloc_black_tail.len() > 0
+        {
+            return .Err("non-empty gc_deferred_free_* outside GC_PHASE_MARK (bfs=${h.gc_deferred_free_bfs.len()} maps=${h.gc_deferred_free_maps.len()} sets=${h.gc_deferred_free_sets.len()} slabs=${h.gc_deferred_free_slab_bfs.len()} lbf_ids=${h.gc_deferred_free_large_bf_ids.len()} map_ids=${h.gc_deferred_free_map_ids.len()} set_ids=${h.gc_deferred_free_set_ids.len()} uvs=${h.gc_deferred_free_upvals.len()} tail=${h.conc_alloc_black_tail.len()})")
+        }
+    }
 
     // 1. Exact `live_object_count()` match & free-cell poisoning invariant (`!ALIVE && shape_id == NO_SHAPE`).
     let alive_cnt: u64 = 0
@@ -14790,13 +15809,21 @@ pub fn Heap.verify_invariants(h: Heap) -> Result<(), str> needs { std.Unsafe, ao
 priv fn Heap.gc_verify_or_trap(mut h: Heap, phase: str) needs { std.Unsafe, aorta.cage.CageSys } {
     if h.verify_invariants() is .Err(msg) {
         h.gc_verify_last_error = "[gc-verify:${phase}] ${msg}"
+        if std.hot.try_box_new<str>(h.gc_verify_last_error.clone()) is .Ok(eh) {
+            let _ = aorta.cage.CageSys.gc_pool_call(aorta.gc_conc.GC_OP_EPRINT_ERR, eh)
+        }
         assert h.gc_verify_last_error.len() == 0
     }
 }
 
 /// Returns `true` when minor GC, major GC, incremental GC step, or ephemeral string GC should run.
 pub fn Heap.should_gc(h: Heap) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
-    h.gc_pending || h.minor_gc_pending || h.major_gc_pending || h.gc_inc_step_pending || h.strings.gc_pending
+    h.gc_pending
+        || h.minor_gc_pending
+        || h.major_gc_pending
+        || h.gc_inc_step_pending
+        || h.strings.young_gc_pending
+        || (h.gc_phase == GC_PHASE_IDLE && h.strings.gc_pending)
 }
 
 /// Returns `true` when a full major GC (rather than a fast minor GC) is needed.

@@ -1,0 +1,680 @@
+namespace aorta
+
+// ============================================================================
+// Concurrent Old-Gen GC, SIMD Card Scan & Parallel Remark/Sweep Tests (PR 3D)
+// ============================================================================
+
+priv fn gc_conc_test_alloc_plain_old(mut h: Heap) -> u32 needs { std.Unsafe, aorta.cage.CageSys } {
+    heap_alloc_obj_raw_gen(mut h, h.object_proto, .Plain, true, true, 0u16)
+}
+
+priv fn gc_conc_test_set_prop(mut h: Heap, oid: u32, key_sid: u32, v: Val) needs { std.Unsafe, aorta.cage.CageSys } {
+    let _ = h.set_prop_data(oid, prop_key_str(key_sid), v, ATTR_DEFAULT)
+}
+
+priv fn gc_conc_test_get_prop(h: Heap, oid: u32, key_sid: u32) -> Option<Val> needs { std.Unsafe, aorta.cage.CageSys } {
+    match h.get_prop_raw(oid, prop_key_str(key_sid)) {
+        .Some((_, _, v)) => .Some(v)
+        .None => .None
+    }
+}
+
+priv fn gc_conc_test_make_old_plain(mut h: Heap, v: Val) -> u32 needs { std.Unsafe, aorta.cage.CageSys } {
+    let o: u32 = gc_conc_test_alloc_plain_old(mut h)
+    let k = h.strings.intern("v")
+    gc_conc_test_set_prop(mut h, o, k, v)
+    o
+}
+
+test "conc gc thread count heuristic and zero-thread lazy startup" {
+    assert aorta.gc_conc.default_gc_thread_count(0) == 1
+    assert aorta.gc_conc.default_gc_thread_count(1) == 1
+    assert aorta.gc_conc.default_gc_thread_count(2) == 1
+    assert aorta.gc_conc.default_gc_thread_count(4) == 1
+    assert aorta.gc_conc.default_gc_thread_count(6) == 2
+    assert aorta.gc_conc.default_gc_thread_count(8) == 3
+    assert aorta.gc_conc.default_gc_thread_count(10) == 3
+    assert aorta.gc_conc.default_gc_thread_count(16) == 3
+
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        let h = Heap.new()
+        defer h.destroy()
+        assert h.conc_gc_enabled
+        assert h.conc_pool_handle == 0
+        assert h.gc_conc_cycles == 0
+
+        // Short allocations & minor GC never spawn background marker threads!
+        let roots: Vec<Val> = []
+        for i in 0..128 {
+            let o = h.alloc_plain()
+            if (i & 7) == 0 {
+                roots.push(Val.object(o))
+            }
+        }
+        h.gc_collect_minor(roots.view_of())
+        assert h.conc_pool_handle == 0
+        assert h.gc_conc_cycles == 0
+    }
+}
+
+test "conc gc portable C11/MSVC atomics and Riptide 3-state card CAS" {
+    provide { std.Unsafe, aorta.cage.CageSys, aorta.gc_conc.ConcGcSys } {
+        let h = Heap.new()
+        defer h.destroy()
+
+        let o: u32 = gc_conc_test_alloc_plain_old(mut h)
+        let oidx: u64 = o.to_u64()
+        let k0 = h.strings.intern("a")
+        let k1 = h.strings.intern("b")
+        gc_conc_test_set_prop(mut h, o, k0, Val.int32(111))
+        gc_conc_test_set_prop(mut h, o, k1, Val.int32(222))
+
+        // Atomic 64-byte ObjCell load matches ObjCage fields exactly.
+        let cell_addr: u64 = h.objects.base + oidx * 64
+        let raw = aorta.gc_conc.RawCell64.zero()
+        aorta.gc_conc.ConcGcSys.atomic_load_cell64(cell_addr, mut raw)
+        assert (raw.w0 & 0xFFFF_FFFFu64).to_u32() == h.objects.shape_id(oidx)
+        assert (raw.w1 & 0xFFFF_FFFFu64).to_u32() == h.objects.flags(oidx)
+        assert (raw.w1 >> 32).to_u32() == h.objects.aux(oidx)
+        assert (raw.w2 >> 32).to_u32() == h.objects.bf_id(oidx)
+        assert raw.w3 == h.objects.bf_ptr(oidx)
+        assert raw.w4 == h.objects.inline_slot(oidx, 0).bits
+        assert raw.w5 == h.objects.inline_slot(oidx, 1).bits
+
+        // Atomic release store + load on bf_ptr word (+24).
+        let saved_bf: u64 = raw.w3
+        aorta.gc_conc.ConcGcSys.atomic_store_u64_rel(cell_addr + 24, 0x1234_5678u64)
+        assert aorta.gc_conc.ConcGcSys.atomic_load_u64(cell_addr + 24) == 0x1234_5678u64
+        aorta.gc_conc.ConcGcSys.atomic_store_u64_rel(cell_addr + 24, saved_bf)
+        assert aorta.gc_conc.ConcGcSys.atomic_load_u64(cell_addr + 24) == saved_bf
+
+        // Riptide 3-state card CAS protocol: returns 1 on success, 0 on failure.
+        // 1 -> 2 -> 0, and failed 2 -> 0 when re-dirtied to 1.
+        h.ensure_card_table_cap()
+        let card_idx: u64 = oidx >> 4
+        let card_addr: u64 = h.card_table.base + card_idx
+        h.card_table.set(card_idx, CARD_DIRTY)
+        assert aorta.gc_conc.ConcGcSys.atomic_cas_card_u8(card_addr, CARD_DIRTY, CARD_SCANNING) == 1u8
+        assert h.card_table.get(card_idx) == CARD_SCANNING
+        // Second claim fails (`0`) while card is CARD_SCANNING (2).
+        assert aorta.gc_conc.ConcGcSys.atomic_cas_card_u8(card_addr, CARD_DIRTY, CARD_SCANNING) == 0u8
+        // Clean completion: 2 -> 0 succeeds (`1`).
+        assert aorta.gc_conc.ConcGcSys.atomic_cas_card_u8(card_addr, CARD_SCANNING, CARD_CLEAN) == 1u8
+        assert h.card_table.get(card_idx) == CARD_CLEAN
+
+        // Re-dirty race: claim 1 -> 2, mutator stores 1, worker CAS(2 -> 0) MUST fail (`0`) leaving 1!
+        h.card_table.set(card_idx, CARD_DIRTY)
+        assert aorta.gc_conc.ConcGcSys.atomic_cas_card_u8(card_addr, CARD_DIRTY, CARD_SCANNING) == 1u8
+        h.card_table.set(card_idx, CARD_DIRTY)
+        assert aorta.gc_conc.ConcGcSys.atomic_cas_card_u8(card_addr, CARD_SCANNING, CARD_CLEAN) == 0u8
+        assert h.card_table.get(card_idx) == CARD_DIRTY
+    }
+}
+
+test "conc gc SIMD 4x64 and u8x16 card scanner scalar and parallel" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        // 1. Direct u8 slice scanner (uv_card_table path): covers <16, 16-aligned, 32-aligned, tail, 1 & 2.
+        let n_cards: u64 = 5137
+        let cards: Vec<u8> = Vec.filled<u8>(n_cards, 0u8)
+        let expected: Vec<u32> = []
+        let marks: [u64; 14] = [0, 1, 15, 16, 17, 31, 32, 63, 64, 511, 512, 2048, 4096, 5136]
+        for mi in 0..marks.len() {
+            let idx: u64 = marks[mi]
+            cards[idx] = if (mi & 1) == 0 { CARD_DIRTY } else { CARD_SCANNING }
+            expected.push(idx.to_u32())
+        }
+        let got_slice: Vec<u32> = []
+        aorta.gc_conc.scan_u8_slice_cards_simd(cards.view_of(), n_cards, mut got_slice)
+        assert got_slice.len() == expected.len()
+        for i in 0..expected.len() {
+            assert got_slice[i] == expected[i]
+        }
+
+        // 2. Parallel SIMD card scan on a real Heap CardTable with > 4096 cards!
+        let h = Heap.new()
+        defer h.destroy()
+        h.card_table.ensure_len(5000)
+        for ci in 0..5000u64 {
+            h.card_table.set(ci, CARD_CLEAN)
+        }
+        let exp2: Vec<u32> = []
+        for ci in 0..5000u64 {
+            if ci == 0 || ci == 15 || ci == 31 || ci == 32 || ci == 512 || ci == 1023 || ci == 2047 || ci == 2048 || ci == 3333 || ci == 4999 {
+                h.card_table.set(ci, if (ci & 1) == 0 { CARD_DIRTY } else { CARD_SCANNING })
+                exp2.push(ci.to_u32())
+            }
+        }
+        let got_par: Vec<u32> = h.conc_scan_cards_simd(0, 5000, true)
+        assert got_par.len() == exp2.len()
+        for i in 0..exp2.len() {
+            assert got_par[i] == exp2[i]
+        }
+        let got_seq: Vec<u32> = h.conc_scan_cards_simd(0, 5000, false)
+        assert got_seq.len() == exp2.len()
+        for i in 0..exp2.len() {
+            assert got_seq[i] == exp2[i]
+        }
+    }
+}
+
+test "conc gc concurrent mark across all object kinds with gc_verify" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        let h = Heap.new()
+        defer h.destroy()
+        h.gc_verify = true
+        h.conc_gc_enabled = true
+        h.conc_gc_threads = 2
+
+        let k_next = h.strings.intern("next")
+        let k_val = h.strings.intern("val")
+        let k_tag = h.strings.intern("tag")
+
+        // Build a rich OLD-gen graph covering Plain, slab BF, LargeButterfly, Array, Map, Set,
+        // Closure+Upvalues, custom prototype, Symbol, ropes/slices, and rare <0.5% kinds.
+        let root_obj: u32 = gc_conc_test_alloc_plain_old(mut h)
+        let cur: u32 = root_obj
+        for i in 0..400 {
+            let node: u32 = gc_conc_test_alloc_plain_old(mut h)
+            let s_ephem = h.strings.alloc_ephemeral_utf8("node_${i}")
+            gc_conc_test_set_prop(mut h, node, k_val, Val.string(s_ephem))
+            gc_conc_test_set_prop(mut h, cur, k_next, Val.object(node))
+            cur = node
+        }
+
+        // Dense Array + LargeButterfly (>32 elements)
+        let big_arr: u32 = h.alloc_array([])
+        for i in 0..80 {
+            let leaf: u32 = gc_conc_test_make_old_plain(mut h, Val.int32(i.to_i32()))
+            h.elem_push(big_arr.to_u64(), Val.object(leaf))
+        }
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("big_arr"), Val.object(big_arr))
+
+        // Map + Set
+        let mp: u32 = h.alloc_map()
+        let st: u32 = h.alloc_set()
+        for i in 0..40 {
+            let mo: u32 = gc_conc_test_make_old_plain(mut h, Val.int32((1000 + i).to_i32()))
+            h.map_set(mp, Val.int32(i.to_i32()), Val.object(mo))
+            h.set_add(st, Val.object(mo))
+        }
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("mp"), Val.object(mp))
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("st"), Val.object(st))
+
+        // Closure + closed Upvalue
+        let uv_obj: u32 = gc_conc_test_make_old_plain(mut h, Val.int32(777))
+        let uv_id: u32 = h.alloc_upvalue(Upvalue.closed(Val.object(uv_obj)))
+        let cls: u32 = h.alloc_closure(0, [uv_id], root_obj, false, h.strings.intern("fn"), 0)
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("cls"), Val.object(cls))
+
+        // Rare kinds: Promise, Proxy, BoundFn, Error, ArrayBuffer+TypedArray, BoxedNum, RegExp
+        let prom: u32 = h.alloc_promise()
+        let prx_target: u32 = gc_conc_test_make_old_plain(mut h, Val.int32(888))
+        let prx_handler: u32 = gc_conc_test_make_old_plain(mut h, Val.int32(889))
+        let prx: u32 = h.alloc_proxy(prx_target, prx_handler)
+        let bnd: u32 = h.alloc_bound_fn(cls, Val.object(root_obj), [Val.object(prx_target)])
+        let err: u32 = h.alloc_error(h.error_proto, h.strings.intern("Error"), h.strings.intern("oops"), STR_EMPTY, Val.object(prx_handler))
+        let ab: u32 = h.alloc_buffer(64)
+        let ta: u32 = h.alloc_typed_array(.Uint8, ab, 0, 64, 64)
+        let bx: u32 = h.alloc_boxed(Val.int32(55))
+        let rx: u32 = h.alloc_regexp(h.strings.intern("abc"), h.strings.intern("g"), 0)
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("prom"), Val.object(prom))
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("prx"), Val.object(prx))
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("bnd"), Val.object(bnd))
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("err"), Val.object(err))
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("ta"), Val.object(ta))
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("bx"), Val.object(bx))
+        gc_conc_test_set_prop(mut h, root_obj, h.strings.intern("rx"), Val.object(rx))
+
+        // Rope string (H5 deferred string marking)
+        let s_left = h.strings.alloc_ephemeral_utf8("aaaaaaaaaaaaaaaa")
+        let s_right = h.strings.alloc_ephemeral_utf8("bbbbbbbbbbbbbbbb")
+        let s_rope = h.strings.concat(s_left, s_right)
+        gc_conc_test_set_prop(mut h, root_obj, k_tag, Val.string(s_rope))
+
+        // Promote everything above into OLD via a Minor GC first, then allocate dead OLD garbage.
+        let roots: Vec<Val> = [Val.object(root_obj)]
+        h.gc_collect_minor(roots.view_of())
+        let dead_oids: Vec<u32> = []
+        for i in 0..300 {
+            let d = gc_conc_test_make_old_plain(mut h, Val.int32(i.to_i32()))
+            dead_oids.push(d)
+        }
+
+        // Run full concurrent mark -> wait -> remark -> sweep!
+        h.gc_start_incremental_mark(roots.view_of(), [], true)
+        assert h.conc_mark_active
+        assert h.conc_pool_handle != 0
+        let done: bool = h.gc_mark_slice(0xFFFF_FFFFu64)
+        assert done
+        h.gc_remark_and_begin_sweep(roots.view_of(), [], true)
+        assert !h.conc_mark_active
+        assert h.gc_conc_cycles == 1
+        assert h.gc_conc_objects_marked > 0
+        h.gc_finish_sweep()
+
+        // Verify all live objects survived & dead OLD objects were reclaimed!
+        assert h.obj_alive(root_obj.to_u64())
+        assert h.obj_alive(uv_obj.to_u64())
+        assert h.obj_alive(prx_target.to_u64())
+        assert h.obj_alive(prx_handler.to_u64())
+        assert h.obj_alive(ab.to_u64())
+        assert h.obj_alive(ta.to_u64())
+        assert h.map_get(mp, Val.int32(39)) is .Some(_)
+        assert h.strings.to_utf8(s_rope) == "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb"
+        for i in 0..dead_oids.len() {
+            assert !h.obj_alive(dead_oids[i].to_u64())
+        }
+        assert h.gc_deferred_free_slab_bfs.len() == 0
+        assert h.gc_deferred_free_large_bf_ids.len() == 0
+        assert h.gc_deferred_free_map_ids.len() == 0
+        assert h.gc_deferred_free_set_ids.len() == 0
+        assert h.verify_invariants() is .Ok(())
+    }
+}
+
+test "conc gc H2 H3 H4 H6 concurrent mutator writes BF/Map/Set growth and deferred frees" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        let h = Heap.new()
+        defer h.destroy()
+        h.gc_verify = true
+        h.conc_gc_enabled = true
+        h.conc_gc_threads = 2
+
+        let k_a = h.strings.intern("a")
+        let k_b = h.strings.intern("b")
+        let k_c = h.strings.intern("c")
+        let k_d = h.strings.intern("d")
+        let k_e = h.strings.intern("e")
+        let k_f = h.strings.intern("f")
+
+        // Create a large OLD graph (~2500 objects) so background workers stay busy while mutator mutates!
+        let root_arr: u32 = h.alloc_array([])
+        let holders: Vec<u32> = []
+        for i in 0..1200 {
+            let o: u32 = gc_conc_test_alloc_plain_old(mut h)
+            let child: u32 = gc_conc_test_alloc_plain_old(mut h)
+            gc_conc_test_set_prop(mut h, o, k_a, Val.object(child))
+            h.elem_push(root_arr.to_u64(), Val.object(o))
+            if i < 64 {
+                holders.push(o)
+            }
+        }
+        let grow_arr: u32 = h.alloc_array([])
+        for i in 0..8 {
+            h.elem_push(grow_arr.to_u64(), Val.int32(i.to_i32()))
+        }
+        let grow_map: u32 = h.alloc_map()
+        let grow_set: u32 = h.alloc_set()
+        for i in 0..12 {
+            h.map_set(grow_map, Val.int32(i.to_i32()), Val.int32(i.to_i32()))
+            h.set_add(grow_set, Val.int32(i.to_i32()))
+        }
+        let roots: Vec<Val> = [Val.object(root_arr), Val.object(grow_arr), Val.object(grow_map), Val.object(grow_set)]
+        h.gc_collect_minor(roots.view_of())
+
+        // Launch concurrent marking!
+        h.gc_start_incremental_mark(roots.view_of(), [], true)
+        assert h.conc_mark_active
+
+        // Mutate concurrently during GC_PHASE_CONC_MARK:
+        // 1. Allocate-black new OLD objects & strings, link into existing OLD holders (triggers WB + Riptide card scan).
+        let newly_linked: Vec<u32> = []
+        for i in 0..holders.len() {
+            let black_o: u32 = gc_conc_test_alloc_plain_old(mut h)
+            let s_new = h.strings.alloc_ephemeral_utf8("mut_${i}")
+            gc_conc_test_set_prop(mut h, black_o, k_a, Val.string(s_new))
+            // Force slab BF growth on existing OLD object (>4 properties -> out-of-line BF!).
+            gc_conc_test_set_prop(mut h, holders[i], k_b, Val.object(black_o))
+            gc_conc_test_set_prop(mut h, holders[i], k_c, Val.int32(1))
+            gc_conc_test_set_prop(mut h, holders[i], k_d, Val.int32(2))
+            gc_conc_test_set_prop(mut h, holders[i], k_e, Val.int32(3))
+            gc_conc_test_set_prop(mut h, holders[i], k_f, Val.object(black_o))
+            newly_linked.push(black_o)
+        }
+        // 2. Grow `grow_arr` from slab BF -> LargeButterfly -> grown LargeButterfly (H3 deferred frees).
+        for i in 0..256 {
+            let elem_o: u32 = gc_conc_test_alloc_plain_old(mut h)
+            h.elem_push(grow_arr.to_u64(), Val.object(elem_o))
+            if i == 255 {
+                newly_linked.push(elem_o)
+            }
+        }
+        // 3. Grow & clear `grow_map` and `grow_set` (H4 deferred frees).
+        let map_survivor: u32 = gc_conc_test_alloc_plain_old(mut h)
+        for i in 0..128 {
+            h.map_set(grow_map, Val.int32((100 + i).to_i32()), Val.object(map_survivor))
+            h.set_add(grow_set, Val.int32((100 + i).to_i32()))
+        }
+        h.map_clear(grow_map)
+        h.map_set(grow_map, Val.int32(999), Val.object(map_survivor))
+        h.set_clear(grow_set)
+        h.set_add(grow_set, Val.object(map_survivor))
+
+        // Poll + finish concurrent marking + remark + sweep.
+        let _ = h.gc_mark_slice(64)
+        let done: bool = h.gc_mark_slice(0xFFFF_FFFFu64)
+        assert done
+        h.gc_remark_and_begin_sweep(roots.view_of(), [], true)
+        h.gc_finish_sweep()
+
+        // Verify ALL concurrently mutated/allocated targets survived and deferred frees drained!
+        for i in 0..newly_linked.len() {
+            assert h.obj_alive(newly_linked[i].to_u64())
+        }
+        assert h.obj_alive(map_survivor.to_u64())
+        assert h.map_get(grow_map, Val.int32(999)) == .Some(Val.object(map_survivor))
+        assert h.set_has(grow_set, Val.object(map_survivor))
+        assert h.elem_len(grow_arr.to_u64()) == 264
+        assert h.gc_deferred_free_slab_bfs.len() == 0
+        assert h.gc_deferred_free_large_bf_ids.len() == 0
+        assert h.gc_deferred_free_map_ids.len() == 0
+        assert h.gc_deferred_free_set_ids.len() == 0
+        assert h.gc_deferred_free_maps.len() == 0
+        assert h.gc_deferred_free_sets.len() == 0
+        assert h.verify_invariants() is .Ok(())
+    }
+}
+
+test "conc gc H7 minor GC pause promote resume handshake mid-mark" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        let h = Heap.new()
+        defer h.destroy()
+        h.gc_verify = true
+        h.conc_gc_enabled = true
+        h.conc_gc_threads = 2
+
+        let k_child = h.strings.intern("child")
+        let k_str = h.strings.intern("str")
+
+        // Build OLD container spine.
+        let spine: u32 = h.alloc_array([])
+        for i in 0..800 {
+            let o: u32 = gc_conc_test_alloc_plain_old(mut h)
+            h.elem_push(spine.to_u64(), Val.object(o))
+        }
+        let roots: Vec<Val> = [Val.object(spine)]
+        h.gc_collect_minor(roots.view_of())
+
+        // Start concurrent mark!
+        h.gc_start_incremental_mark(roots.view_of(), [], true)
+        assert h.conc_mark_active
+
+        // Run 3 Minor GCs RIGHT IN THE MIDDLE of active concurrent marking, promoting fresh
+        // YOUNG objects & YOUNG strings reachable from OLD objects (testing H7 pause/promote/resume!).
+        let promoted_checks: Vec<u32> = []
+        for round in 0..3 {
+            for j in 0..40 {
+                let y_obj: u32 = h.alloc_plain()
+                let y_leaf: u32 = h.alloc_plain()
+                let y_str = h.strings.alloc_ephemeral_utf8("young_r${round}_${j}")
+                gc_conc_test_set_prop(mut h, y_leaf, k_str, Val.string(y_str))
+                gc_conc_test_set_prop(mut h, y_obj, k_child, Val.object(y_leaf))
+                // Attach to an OLD holder on `spine` (dirtying OLD card).
+                let holder_v: Val = h.elem_get(spine.to_u64(), round * 40 + j)
+                gc_conc_test_set_prop(mut h, holder_v.as_id(), k_child, Val.object(y_obj))
+                // Also allocate dead young garbage to force nursery churn.
+                let _ = h.alloc_plain()
+                let _ = h.alloc_plain()
+                if j == 0 {
+                    promoted_checks.push(holder_v.as_id())
+                }
+            }
+            h.gc_collect_minor(roots.view_of())
+        }
+        assert h.gc_conc_minor_pauses >= 3
+
+        let done: bool = h.gc_mark_slice(0xFFFF_FFFFu64)
+        assert done
+        h.gc_remark_and_begin_sweep(roots.view_of(), [], true)
+        h.gc_finish_sweep()
+
+        // Verify all promoted young subgraphs & strings survived the major sweep!
+        for i in 0..promoted_checks.len() {
+            let holder: u32 = promoted_checks[i]
+            assert h.obj_alive(holder.to_u64())
+            let c1 = gc_conc_test_get_prop(h, holder, k_child)
+            assert c1 is .Some(v1) && v1.is_object()
+            let .Some(v1) = c1 else { continue }
+            let o1: u32 = v1.as_id()
+            assert h.obj_alive(o1.to_u64())
+            let c2 = gc_conc_test_get_prop(h, o1, k_child)
+            assert c2 is .Some(v2) && v2.is_object()
+            let .Some(v2) = c2 else { continue }
+            let o2: u32 = v2.as_id()
+            assert h.obj_alive(o2.to_u64())
+            let cs = gc_conc_test_get_prop(h, o2, k_str)
+            assert cs is .Some(vs) && vs.is_string()
+            let .Some(vs) = cs else { continue }
+            assert h.strings.to_utf8(vs.as_id()) == "young_r${i}_0"
+        }
+        assert h.verify_invariants() is .Ok(())
+    }
+}
+
+test "conc gc H8 ephemeron WeakMap and WeakSet under concurrent mark" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        let h = Heap.new()
+        defer h.destroy()
+        h.gc_verify = true
+        h.conc_gc_enabled = true
+        h.conc_gc_threads = 2
+
+        let wm: u32 = h.alloc_map()
+        h.obj_set_kind(wm.to_u64(), .WeakMap)
+        h.register_weak_container(wm)
+        let ws: u32 = h.alloc_set()
+        h.obj_set_kind(ws.to_u64(), .WeakSet)
+        h.register_weak_container(ws)
+
+        let k1: u32 = gc_conc_test_alloc_plain_old(mut h)
+        let k2: u32 = gc_conc_test_alloc_plain_old(mut h)
+        let v2: u32 = gc_conc_test_alloc_plain_old(mut h)
+        let dead_k: u32 = gc_conc_test_alloc_plain_old(mut h)
+        let dead_v: u32 = gc_conc_test_alloc_plain_old(mut h)
+
+        // Chained ephemeron: k1 (rooted) -> k2 -> v2, while dead_k -> dead_v is unreachable.
+        h.map_set(wm, Val.object(k1), Val.object(k2))
+        h.map_set(wm, Val.object(k2), Val.object(v2))
+        h.map_set(wm, Val.object(dead_k), Val.object(dead_v))
+        h.set_add(ws, Val.object(k1))
+        h.set_add(ws, Val.object(dead_k))
+
+        let roots: Vec<Val> = [Val.object(wm), Val.object(ws), Val.object(k1)]
+        h.gc_collect_minor(roots.view_of())
+
+        h.gc_start_incremental_mark(roots.view_of(), [], true)
+        let done: bool = h.gc_mark_slice(0xFFFF_FFFFu64)
+        assert done
+        h.gc_remark_and_begin_sweep(roots.view_of(), [], true)
+        h.gc_finish_sweep()
+
+        assert h.obj_alive(k1.to_u64())
+        assert h.obj_alive(k2.to_u64())
+        assert h.obj_alive(v2.to_u64())
+        assert !h.obj_alive(dead_k.to_u64())
+        assert !h.obj_alive(dead_v.to_u64())
+        assert h.map_get(wm, Val.object(k1)) == .Some(Val.object(k2))
+        assert h.map_get(wm, Val.object(k2)) == .Some(Val.object(v2))
+        assert h.set_has(ws, Val.object(k1))
+        assert h.verify_invariants() is .Ok(())
+    }
+}
+
+test "conc gc H1 uncommitted block guard and parallel STW sweep" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        let h = Heap.new()
+        defer h.destroy()
+        h.gc_verify = true
+        h.conc_gc_enabled = true
+        h.conc_gc_threads = 2
+
+        // Allocate > 72 blocks (> 18,432 cells) of OLD objects so both:
+        // (a) middle blocks get swept + decommitted (`BLOCK_FREE`), creating uncommitted holes (H1), and
+        // (b) parallel STW sweep (`n_blocks >= 64`) exercises `pool_par_sweep_blocks`!
+        let keep_head: u32 = h.alloc_array([])
+        let keep_tail: u32 = h.alloc_array([])
+        for _ in 0..512 {
+            let o: u32 = gc_conc_test_alloc_plain_old(mut h)
+            h.elem_push(keep_head.to_u64(), Val.object(o))
+        }
+        // Middle garbage blocks (~18,000 dead OLD objects = ~70 blocks).
+        for _ in 0..18_000 {
+            let _ = gc_conc_test_alloc_plain_old(mut h)
+        }
+        for _ in 0..512 {
+            let o: u32 = gc_conc_test_alloc_plain_old(mut h)
+            h.elem_push(keep_tail.to_u64(), Val.object(o))
+        }
+        let roots: Vec<Val> = [Val.object(keep_head), Val.object(keep_tail)]
+        h.gc_collect_minor(roots.view_of())
+
+        // Cycle 1: sweeps the ~70 middle blocks in parallel and frees/decommits them!
+        h.gc_start_incremental_mark(roots.view_of(), [], true)
+        assert h.gc_mark_slice(0xFFFF_FFFFu64)
+        h.gc_remark_and_begin_sweep(roots.view_of(), [], true)
+        h.gc_finish_sweep()
+        assert h.verify_invariants() is .Ok(())
+        let live_after_1: u64 = h.live_object_count()
+
+        // Cycle 2: concurrent workers mark across a cage containing freed/decommitted holes (H1 guard)!
+        h.gc_start_incremental_mark(roots.view_of(), [], true)
+        assert h.gc_mark_slice(0xFFFF_FFFFu64)
+        h.gc_remark_and_begin_sweep(roots.view_of(), [], true)
+        h.gc_finish_sweep()
+        assert h.gc_conc_cycles == 2
+        assert h.live_object_count() == live_after_1
+        assert h.elem_len(keep_head.to_u64()) == 512
+        assert h.elem_len(keep_tail.to_u64()) == 512
+        assert h.verify_invariants() is .Ok(())
+    }
+}
+
+test "conc gc black Map Set LargeButterfly grown mid-mark across intervening Minor GCs" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        let h = Heap.new()
+        defer h.destroy()
+        h.gc_verify = true
+        h.conc_gc_enabled = true
+        h.conc_gc_threads = 2
+
+        let b_map: u32 = h.alloc_map()
+        let b_set: u32 = h.alloc_set()
+        let b_arr: u32 = h.alloc_array([])
+        for i in 0..48 {
+            h.elem_push(b_arr.to_u64(), Val.int32(i.to_i32()))
+        }
+        let w_map_tgt: u32 = gc_conc_test_alloc_plain_old(mut h)
+        let w_set_tgt: u32 = gc_conc_test_alloc_plain_old(mut h)
+        let w_arr_tgt: u32 = gc_conc_test_alloc_plain_old(mut h)
+        let w_sym: u32 = h.alloc_symbol(.Some(h.strings.alloc_ephemeral_utf8("conc_mid_mark_sym")))
+
+        // Promote containers & targets into OLD (keeping targets rooted during initial promotion).
+        let init_r: Vec<Val> = [
+            Val.object(b_map), Val.object(b_set), Val.object(b_arr),
+            Val.object(w_map_tgt), Val.object(w_set_tgt), Val.object(w_arr_tgt),
+            Val.symbol(w_sym),
+        ]
+        h.gc_collect(init_r.view_of())
+
+        // Start concurrent mark with ONLY the 3 containers rooted -> targets are WHITE!
+        let roots: Vec<Val> = [Val.object(b_map), Val.object(b_set), Val.object(b_arr)]
+        h.gc_start_incremental_mark(roots.view_of(), [], true)
+        assert h.conc_mark_active
+        // Wait until initial mark finishes so b_map/b_set/b_arr are BLACK while w_* are WHITE.
+        assert h.gc_mark_slice(0xFFFF_FFFFu64)
+        assert !h.mark_bit_get(w_map_tgt.to_u64())
+        assert !h.mark_bit_get(w_set_tgt.to_u64())
+        assert !h.mark_bit_get(w_arr_tgt.to_u64())
+
+        // Grow b_map, b_set, and b_arr (forcing Vec reallocation beyond mark-start snapshot!)
+        // and store WHITE OLD targets + WHITE symbol inside the grown tail, then run 2 Minor GCs!
+        for i in 0..80 {
+            h.map_set(b_map, Val.int32(i.to_i32()), Val.int32(i.to_i32()))
+            h.set_add(b_set, Val.int32(i.to_i32()))
+            h.elem_push(b_arr.to_u64(), Val.int32(i.to_i32()))
+        }
+        h.map_set(b_map, Val.symbol(w_sym), Val.object(w_map_tgt))
+        h.set_add(b_set, Val.object(w_set_tgt))
+        h.elem_push(b_arr.to_u64(), Val.object(w_arr_tgt))
+
+        for _ in 0..32 { let _ = h.alloc_plain() }
+        h.gc_collect_minor(roots.view_of())
+        for _ in 0..32 { let _ = h.alloc_plain() }
+        h.gc_collect_minor(roots.view_of())
+
+        h.gc_remark_and_begin_sweep(roots.view_of(), [], true)
+        h.gc_finish_sweep()
+
+        assert h.obj_alive(w_map_tgt.to_u64())
+        assert h.obj_alive(w_set_tgt.to_u64())
+        assert h.obj_alive(w_arr_tgt.to_u64())
+        assert h.map_get(b_map, Val.symbol(w_sym)) == .Some(Val.object(w_map_tgt))
+        assert h.set_has(b_set, Val.object(w_set_tgt))
+        assert h.verify_invariants() is .Ok(())
+    }
+}
+
+test "conc gc end-to-end VM eval with conc-gc enabled vs disabled" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        provide { std.sys.Host } {
+            let script = "
+                const keep = [];
+                const m = new Map();
+                const wm = new WeakMap();
+                let sum = 0;
+                for (let round = 0; round < 140; round++) {
+                    const batch = [];
+                    for (let i = 0; i < 600; i++) {
+                        const obj = { id: round * 600 + i, tag: 's_' + round + '_' + i, arr: [i, i + 1, i + 2] };
+                        if ((i & 3) === 0) {
+                            batch.push(obj);
+                            m.set(obj.id, obj);
+                            wm.set(obj, { extra: obj.id * 2 });
+                        }
+                    }
+                    keep.push(batch);
+                    if (keep.length > 12) keep.shift();
+                    if (m.size > 1200) m.clear();
+                }
+                for (let i = 0; i < keep.length; i++) {
+                    for (let j = 0; j < keep[i].length; j++) {
+                        const o = keep[i][j];
+                        const w = wm.get(o);
+                        sum += o.id + (w ? w.extra : 0) + o.arr[2];
+                    }
+                }
+                sum;
+            "
+
+            // 1. Concurrent GC enabled (2 worker threads) + --gc-verify!
+            let vm1 = Vm.new()
+            defer vm1.destroy_heap()
+            vm1.jit_enabled = false
+            vm1.heap.gc_verify = true
+            vm1.heap.conc_gc_enabled = true
+            vm1.heap.conc_gc_threads = 2
+            vm1.heap.gc_tenure_age = 0
+            vm1.heap.major_gc_threshold = 4096
+            let r1 = try vm1.eval_script(script)
+            let .Ok(v1) = r1 else { assert false; return }
+            assert vm1.heap.gc_conc_cycles > 0
+            assert vm1.heap.verify_invariants() is .Ok(())
+
+            // 2. Concurrent GC disabled (--no-conc-gc) + --gc-verify!
+            let vm2 = Vm.new()
+            defer vm2.destroy_heap()
+            vm2.jit_enabled = false
+            vm2.heap.gc_verify = true
+            vm2.heap.conc_gc_enabled = false
+            vm2.heap.conc_gc_threads = 0
+            vm2.heap.gc_tenure_age = 0
+            vm2.heap.major_gc_threshold = 4096
+            let r2 = try vm2.eval_script(script)
+            let .Ok(v2) = r2 else { assert false; return }
+            assert vm2.heap.conc_pool_handle == 0
+            assert vm2.heap.gc_conc_cycles == 0
+            assert vm2.heap.verify_invariants() is .Ok(())
+            assert v1.bits == v2.bits
+        }
+    }
+}
