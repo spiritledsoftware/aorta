@@ -1,19 +1,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-uint64_t aorta_jit_raw_slice_ptr(const void *ptr, size_t len) {
-    (void)len;
-    return (uint64_t)(uintptr_t)ptr;
-}
+uint64_t aorta_jit_raw_slice_ptr(const void *ptr, size_t len) { (void)len; return (uint64_t)(uintptr_t)ptr; }
 
 void aorta_jit_clear_cache(uint64_t addr, uint64_t len) {
 #if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
-    if (len > 0) {
-        __builtin___clear_cache((char *)(uintptr_t)addr, (char *)(uintptr_t)(addr + len));
-    }
+    if (len > 0) __builtin___clear_cache((char *)(uintptr_t)addr, (char *)(uintptr_t)(addr + len));
 #else
-    (void)addr;
-    (void)len;
+    (void)addr; (void)len;
 #endif
 }
 
@@ -29,9 +23,14 @@ uint64_t aorta_jit_cur_sp(void) {
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
+#define AORTA_BARRIER() __dmb(_ARM64_BARRIER_ISH)
+#else
+#define AORTA_BARRIER() _ReadWriteBarrier()
+#endif
 #define AORTA_LD64(p) (*(const volatile uint64_t *)(p))
-#define AORTA_ST64_REL(p, v) do { _ReadWriteBarrier(); *(volatile uint64_t *)(p) = (v); } while (0)
-#define AORTA_ACQ_FENCE() _ReadWriteBarrier()
+#define AORTA_ST64_REL(p, v) do { AORTA_BARRIER(); *(volatile uint64_t *)(p) = (v); } while (0)
+#define AORTA_ACQ_FENCE() AORTA_BARRIER()
 #define AORTA_CAS8(p, e, d) (_InterlockedCompareExchange8((volatile char *)(p), (char)(d), (char)(e)) == (char)(e))
 #else
 #define AORTA_LD64(p) __atomic_load_n((const uint64_t *)(p), __ATOMIC_RELAXED)
