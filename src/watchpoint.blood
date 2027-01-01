@@ -1,0 +1,354 @@
+namespace aorta
+
+/// Sentinel indicating a shape/holder has no allocated `WatchpointSet`.
+pub const NO_WP_SET: u32 = 0xFFFF_FFFF
+
+/// WatchpointSet lifecycle states.
+pub const WP_CLEAR: u8 = 0
+pub const WP_WATCHED: u8 = 1
+pub const WP_INVALIDATED: u8 = 2
+
+/// A single invalidation action attached to a `WatchpointSet`.
+@derive(Copy, Eq)
+pub enum WatchpointTarget {
+    /// Invalidates a 16-byte Separate-RW `DataIC` (sets `shape_or_tag = 0xFFFF_FFFF`,
+    /// `handler_ptr = miss_stub` in PR 2B).
+    ResetDataIC { ic_ptr: u64, miss_stub: u64 }
+    /// Retires/deopts a Tier-2 compiled function.
+    DeoptTier2Fn { func_idx: u32, code_gen: u32 }
+    /// Signals a mega-cache version bump on proto/dict/accessor mutation.
+    BumpMegaVersion
+    /// Resets global DataICs for `key_id`.
+    InvalidateGlobal { key_id: u32 }
+}
+
+/// Why a `WatchpointSet` fired (for telemetry and targeted invalidation policy).
+@derive(Copy, Eq)
+pub enum WatchpointFireReason {
+    ShapeTransition
+    PropertyReconfigured
+    PropertyDeleted
+    PropertyValueChanged
+    AccessorInstalled
+    PrototypeChanged
+    ObjectSwept
+    GlobalLexicalChanged
+}
+
+/// Active watchpoint set attached lazily to a `Shape` or property holder.
+pub struct WatchpointSet {
+    pub state: u8
+    pub targets: Vec<WatchpointTarget>
+}
+
+pub fn WatchpointSet.new() -> WatchpointSet {
+    WatchpointSet { state: WP_CLEAR, targets: [] }
+}
+
+/// Returns `true` while the set has not been invalidated.
+@inline
+pub fn WatchpointSet.is_valid(s: WatchpointSet) -> bool {
+    s.state != WP_INVALIDATED
+}
+
+/// Returns `true` when the set is actively watched (armed and not yet fired).
+@inline
+pub fn WatchpointSet.is_watched(s: WatchpointSet) -> bool {
+    s.state == WP_WATCHED
+}
+
+/// Attaches `t` to the set, deduplicating identical targets. Returns `false` if the set
+/// is already invalidated; promotes `WP_CLEAR -> WP_WATCHED` on the first target.
+pub fn WatchpointSet.add_target(mut s: WatchpointSet, t: WatchpointTarget) -> bool {
+    if s.state == WP_INVALIDATED {
+        return false
+    }
+    for i in 0..s.targets.len() {
+        if s.targets[i] == t {
+            if s.state == WP_CLEAR {
+                s.state = WP_WATCHED
+            }
+            return true
+        }
+    }
+    s.targets.push(t)
+    if s.state == WP_CLEAR {
+        s.state = WP_WATCHED
+    }
+    true
+}
+
+/// Lookup key for an `AdaptivePropWp` on a specific `(holder, key)` property slot.
+@derive(Copy, Eq, Hash)
+pub struct PropWpKey {
+    pub holder_oid: u32
+    pub key_id: u32
+}
+
+/// Adaptive inferred-property-value watchpoint: guards a constant slot value inferred
+/// from `(holder_oid, key_id)` (e.g. `Array.prototype.push`, `Math.floor`, globals).
+pub struct AdaptivePropWp {
+    pub holder_oid: u32
+    pub key_id: u32
+    pub slot: u32
+    pub inferred_val: Val
+    pub wp_set_id: u32
+    pub shape_wp_id: u32
+    pub active: bool
+}
+
+/// Arena of active watchpoint sets plus adaptive property-value watchpoints.
+pub struct WatchpointTable {
+    pub sets: Vec<WatchpointSet>
+    pub free_set_ids: Vec<u32>
+    pub prop_wps: Map<PropWpKey, u32>
+    pub adaptive_props: Vec<AdaptivePropWp>
+    pub fired_scratch: Vec<WatchpointTarget>
+    pub fire_count: u64
+}
+
+/// Zero-allocation empty shell for parking `WatchpointTable` across C-ABI bridges.
+pub fn WatchpointTable.empty_shell() -> WatchpointTable {
+    WatchpointTable {
+        sets: []
+        free_set_ids: []
+        prop_wps: Map.new()
+        adaptive_props: []
+        fired_scratch: []
+        fire_count: 0
+    }
+}
+
+pub fn WatchpointTable.new() -> WatchpointTable {
+    WatchpointTable {
+        sets: Vec.with_capacity<WatchpointSet>(16)
+        free_set_ids: []
+        prop_wps: Map.new()
+        adaptive_props: Vec.with_capacity<AdaptivePropWp>(16)
+        fired_scratch: Vec.with_capacity<WatchpointTarget>(16)
+        fire_count: 0
+    }
+}
+
+/// Allocates a fresh watchpoint set (recycling a free set ID when available).
+pub fn WatchpointTable.alloc_set(mut wt: WatchpointTable) -> u32 {
+    let reused: u32 = wt.free_set_ids.pop() catch { NotFound => NO_WP_SET }
+    if reused != NO_WP_SET {
+        let ridx: u64 = reused.to_u64()
+        if ridx < wt.sets.len() {
+            wt.sets[ridx].state = WP_CLEAR
+            wt.sets[ridx].targets.clear()
+            return reused
+        }
+    }
+    let id: u32 = wt.sets.len().to_u32()
+    wt.sets.push(WatchpointSet.new())
+    id
+}
+
+/// Attaches `target` to `set_id`. Returns `false` for an out-of-range or invalidated set.
+pub fn WatchpointTable.watch(mut wt: WatchpointTable, set_id: u32, target: WatchpointTarget) -> bool {
+    let sidx: u64 = set_id.to_u64()
+    if sidx >= wt.sets.len() || wt.sets[sidx].state == WP_INVALIDATED {
+        return false
+    }
+    let n: u64 = wt.sets[sidx].targets.len()
+    for i in 0..n {
+        if wt.sets[sidx].targets[i] == target {
+            if wt.sets[sidx].state == WP_CLEAR {
+                wt.sets[sidx].state = WP_WATCHED
+            }
+            return true
+        }
+    }
+    wt.sets[sidx].targets.push(target)
+    if wt.sets[sidx].state == WP_CLEAR {
+        wt.sets[sidx].state = WP_WATCHED
+    }
+    true
+}
+
+@inline
+pub fn WatchpointTable.is_valid(wt: WatchpointTable, set_id: u32) -> bool {
+    let sidx: u64 = set_id.to_u64()
+    if sidx >= wt.sets.len() {
+        return false
+    }
+    wt.sets[sidx].state != WP_INVALIDATED
+}
+
+/// Fires `set_id`: transitions to `WP_INVALIDATED`, moves its targets into the reusable
+/// `fired_scratch` buffer, and returns the number of targets appended. Idempotent: firing
+/// an already-invalidated set returns `0`.
+pub fn WatchpointTable.fire(mut wt: WatchpointTable, set_id: u32, reason: WatchpointFireReason) -> u64 {
+    let _ = reason
+    let sidx: u64 = set_id.to_u64()
+    if sidx >= wt.sets.len() || wt.sets[sidx].state == WP_INVALIDATED {
+        return 0
+    }
+    wt.sets[sidx].state = WP_INVALIDATED
+    let n: u64 = wt.sets[sidx].targets.len()
+    for i in 0..n {
+        let t: WatchpointTarget = wt.sets[sidx].targets[i]
+        wt.fired_scratch.push(t)
+    }
+    wt.sets[sidx].targets.clear()
+    wt.fire_count += 1
+    n
+}
+
+/// Swaps out the pending fired targets buffer cleanly (no per-fire heap allocation).
+pub fn WatchpointTable.drain_fired(mut wt: WatchpointTable) -> Vec<WatchpointTarget> {
+    std.mem.take(mut wt.fired_scratch)
+}
+
+/// Creates or reuses an `AdaptivePropWp` for `(holder_oid, key_id)`. Returns `.None` when
+/// the inferred value diverged or the underlying watchpoint set is invalidated.
+pub fn WatchpointTable.watch_prop_value(
+    mut wt: WatchpointTable,
+    holder_oid: u32,
+    key_id: u32,
+    slot: u32,
+    val: Val,
+    shape_wp_id: u32,
+    target: WatchpointTarget,
+) -> Option<u32> {
+    let key = PropWpKey { holder_oid, key_id }
+    if wt.prop_wps.lookup(key) is .Some(pidx) {
+        let idx: u64 = pidx.to_u64()
+        if idx < wt.adaptive_props.len() {
+            if !wt.adaptive_props[idx].active {
+                return .None
+            }
+            if wt.adaptive_props[idx].inferred_val.bits != val.bits {
+                return .None
+            }
+            let set_id: u32 = wt.adaptive_props[idx].wp_set_id
+            if !WatchpointTable.is_valid(wt, set_id) {
+                return .None
+            }
+            if !WatchpointTable.watch(mut wt, set_id, target) {
+                return .None
+            }
+            return .Some(set_id)
+        }
+    }
+    let set_id: u32 = WatchpointTable.alloc_set(mut wt)
+    if !WatchpointTable.watch(mut wt, set_id, target) {
+        return .None
+    }
+    let idx: u32 = wt.adaptive_props.len().to_u32()
+    wt.adaptive_props.push(AdaptivePropWp {
+        holder_oid
+        key_id
+        slot
+        inferred_val: val
+        wp_set_id: set_id
+        shape_wp_id
+        active: true
+    })
+    wt.prop_wps.insert(key, idx)
+    .Some(set_id)
+}
+
+/// Notifies a property write on `(holder_oid, key_id)`. Fires `.PropertyValueChanged` only
+/// when the stored value actually differs from the inferred constant; same-value writes are
+/// no-ops and keep the watchpoint active.
+pub fn WatchpointTable.notify_prop_write(
+    mut wt: WatchpointTable,
+    holder_oid: u32,
+    key_id: u32,
+    new_val: Val,
+) -> u64 {
+    let key = PropWpKey { holder_oid, key_id }
+    if wt.prop_wps.lookup(key) is .Some(pidx) {
+        let idx: u64 = pidx.to_u64()
+        if idx < wt.adaptive_props.len() {
+            if !wt.adaptive_props[idx].active {
+                return 0
+            }
+            if wt.adaptive_props[idx].inferred_val.bits == new_val.bits {
+                return 0
+            }
+            wt.adaptive_props[idx].active = false
+            let set_id: u32 = wt.adaptive_props[idx].wp_set_id
+            return WatchpointTable.fire(mut wt, set_id, .PropertyValueChanged)
+        }
+    }
+    0
+}
+
+/// Fires any `AdaptivePropWp` for `(holder_oid, key_id)` after a structural mutation
+/// (accessor install, delete, reconfigure, prototype change, etc.).
+pub fn WatchpointTable.notify_holder_mutated(
+    mut wt: WatchpointTable,
+    holder_oid: u32,
+    key_id: u32,
+    reason: WatchpointFireReason,
+) -> u64 {
+    let key = PropWpKey { holder_oid, key_id }
+    if wt.prop_wps.lookup(key) is .Some(pidx) {
+        let idx: u64 = pidx.to_u64()
+        if idx < wt.adaptive_props.len() {
+            if !wt.adaptive_props[idx].active {
+                return 0
+            }
+            wt.adaptive_props[idx].active = false
+            let set_id: u32 = wt.adaptive_props[idx].wp_set_id
+            return WatchpointTable.fire(mut wt, set_id, reason)
+        }
+    }
+    0
+}
+
+/// Fires and removes every `AdaptivePropWp` owned by a swept/dead `holder_oid`.
+/// Prevents `oid` ABA aliasing: a reused `oid` never inherits stale watchpoints.
+pub fn WatchpointTable.retire_holder(mut wt: WatchpointTable, holder_oid: u32) -> u64 {
+    let fired: u64 = 0
+    let i: u64 = 0
+    while i < wt.adaptive_props.len() {
+        let p_holder: u32 = wt.adaptive_props[i].holder_oid
+        if p_holder != holder_oid {
+            i += 1
+            continue
+        }
+        let p_key: u32 = wt.adaptive_props[i].key_id
+        let p_set: u32 = wt.adaptive_props[i].wp_set_id
+        let p_active: bool = wt.adaptive_props[i].active
+        let key = PropWpKey { holder_oid: p_holder, key_id: p_key }
+        let _ = wt.prop_wps.remove(key)
+        if p_active {
+            wt.adaptive_props[i].active = false
+            fired += WatchpointTable.fire(mut wt, p_set, .ObjectSwept)
+        }
+        let last: u64 = wt.adaptive_props.len() - 1
+        if i != last {
+            wt.adaptive_props[i].holder_oid = wt.adaptive_props[last].holder_oid
+            wt.adaptive_props[i].key_id = wt.adaptive_props[last].key_id
+            wt.adaptive_props[i].slot = wt.adaptive_props[last].slot
+            wt.adaptive_props[i].inferred_val = wt.adaptive_props[last].inferred_val
+            wt.adaptive_props[i].wp_set_id = wt.adaptive_props[last].wp_set_id
+            wt.adaptive_props[i].shape_wp_id = wt.adaptive_props[last].shape_wp_id
+            wt.adaptive_props[i].active = wt.adaptive_props[last].active
+            let mkey = PropWpKey {
+                holder_oid: wt.adaptive_props[i].holder_oid
+                key_id: wt.adaptive_props[i].key_id
+            }
+            if wt.prop_wps.contains(mkey) {
+                wt.prop_wps.insert(mkey, i.to_u32())
+            }
+        }
+        wt.adaptive_props.truncate(last)
+    }
+    fired
+}
+
+/// Resets all watchpoint tables cleanly.
+pub fn WatchpointTable.reset(mut wt: WatchpointTable) {
+    wt.sets.clear()
+    wt.free_set_ids.clear()
+    wt.prop_wps.clear()
+    wt.adaptive_props.clear()
+    wt.fired_scratch.clear()
+    wt.fire_count = 0
+}
