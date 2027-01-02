@@ -11,7 +11,7 @@ Reproducible, apples-to-apples benchmark suite comparing **Aorta** head-to-head 
    - *(Optional)* Cold-starting unmodified **Express 5.3.0** to first `200 OK` (`bench/release/servers/express_cold_start.mjs`)
 2. **Web Standards, Node.js APIs & Concurrency (`bench/release/runtime/`)**
    - Async `fs/promises`, sync `fs`, streaming `fs -> gzip -> gunzip -> sha256` pipeline, `zlib` gzip & brotli, `crypto` SHA-256 + HMAC, `TextEncoder`/`TextDecoder` (Unicode + emoji), WHATWG `URL`/`URLSearchParams`, `Buffer`, `path`, `EventEmitter`, `JSON`, `structuredClone`, 4 real OS `worker_threads`, `child_process.spawnSync`, `WebAssembly.instantiate`, RFC 6455 WebSocket chat room broadcast (16 closed-loop clients, 6,400 delivered messages), and HTTP/1.1 loopback
-3. **Core JavaScript Engine Compute (`bench/01..10`)**
+3. **Core JavaScript Engine Compute (`bench/release/compute/`)**
    - `fib(35)`, Sieve of Eratosthenes, Mandelbrot 600×600, 50M integer loop, 5M property IC, dense array ops, JSON engine, GC churn, and Leibniz Pi
 4. **Sustained HTTP/1.1 Servers (`bench/release/servers/`)**
    - `node:http` Hello World (`http_hello.mjs`), `node:http` JSON API (`http_json.mjs`), and *(optional)* unmodified **Express 5.3.0** (`express_hello.mjs`), driven by the self-contained zero-dependency C HTTP/1.1 keep-alive load generator ([tools/http_load.c](../../tools/http_load.c))

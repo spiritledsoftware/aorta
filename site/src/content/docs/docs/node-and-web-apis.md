@@ -14,7 +14,7 @@ Total: **2,504 / 2,504** official tests passing, with zero failures, crashes, or
 | `http` | 422 / 422 | HTTP/1.1 keep-alive, chunked trailers, pipelining, timeouts |
 | `fs` | 373 / 373 | Sync, callback, `fs/promises`, streams, watch, `SIGXFSZ`/`EFBIG` |
 | `stream` | 278 / 278 | `Readable`, `Writable`, `Transform`, `Duplex`, `pipeline`, `stream/iter` |
-| `tls` | 253 / 253 | Pure-Blood TLS 1.3 and 1.2, X.509 verification, SNI, cluster tickets |
+| `tls` | 253 / 253 | Pure-Blood TLS 1.3, X.509 verification, SNI, cluster tickets |
 | `esm` | 219 / 219 | ES Modules, CJS interop, `require(esm)`, `vm`, `defer`, `.ts`, `.wasm` |
 | `crypto` | 171 / 171 | Hashes, HMAC, AES-GCM/CBC-CTS, RSA/ECDSA/Ed25519/KEM, X.509, WebCrypto |
 | `net` | 170 / 170 | TCP, Unix domain sockets, Happy Eyeballs `autoSelectFamily` |
@@ -51,6 +51,6 @@ Aorta does not link OpenSSL or BoringSSL. `src/tls13.blood` implements RFC 8446 
 
 - **`fetch` and HTTP/1.1.** Standard `fetch`, `Request`, `Response`, `Headers`, and `AbortSignal`.
 - **Global `WebSocket`.** RFC 6455 client supporting `ws://` and `wss://`, alongside `http.Server` `'upgrade'` handlers.
-- **`WebAssembly`.** Full `globalThis.WebAssembly` 1.0 MVP, SIMD, and JS-String Builtins with bidirectional JS host imports and `SharedArrayBuffer`-backed shared linear memories.
+- **`WebAssembly`.** Full `globalThis.WebAssembly` 1.0 MVP (plus `v128.const`, bulk memory, sign-extension, and saturating truncation) and JS-String Builtins with bidirectional JS host imports and `SharedArrayBuffer`-backed shared linear memories.
 - **ECMA-402 `Intl`.** Lazy pure-Blood `Intl.NumberFormat`, `Intl.PluralRules`, `Intl.ListFormat`, `Intl.Segmenter`, and related locale formatters with no external ICU data bundle.
 - **Web Streams and encoding.** `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, and `WebCrypto`.

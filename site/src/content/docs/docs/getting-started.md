@@ -18,7 +18,7 @@ The script fetches the latest GitHub Release, checks the archive's SHA-256 check
 Override the release version or install prefix with `AORTA_VERSION` and `AORTA_PREFIX` (or `--version` and `--prefix`):
 
 ```sh
-curl -fsSL https://aorta.spiritledsoftware.com/install.sh | AORTA_VERSION=v0.4.0 AORTA_PREFIX="$HOME/.local" sh
+curl -fsSL https://aorta.spiritledsoftware.com/install.sh | AORTA_VERSION=v0.5.0 AORTA_PREFIX="$HOME/.local" sh
 ```
 
 Prebuilt macOS binaries require Apple Silicon (`arm64`). Linux binaries ship for both `x86_64` and `arm64`.
@@ -34,7 +34,7 @@ The PowerShell script fetches the latest GitHub Release, verifies the `.zip` arc
 Override the release version or target directory with `AORTA_VERSION` and `AORTA_INSTALL_DIR` (or `AORTA_PREFIX` to install under `<prefix>\bin\aorta.exe`):
 
 ```powershell
-$env:AORTA_VERSION = "v0.4.0"
+$env:AORTA_VERSION = "v0.5.0"
 $env:AORTA_INSTALL_DIR = "$env:LOCALAPPDATA\Programs\aorta"
 irm https://aorta.spiritledsoftware.com/install.ps1 | iex
 ```
@@ -105,7 +105,7 @@ aorta --aorta run build
 Building locally requires:
 
 - [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.28) `v0.0.28` on your `PATH`
-- `clang` and `lld` (for linking and compiling `csrc/jit_mem.c`)
+- `clang` and `lld` (for linking and compiling `csrc/jit_mem.c` and `csrc/proc_exit.c`)
 - macOS on Apple Silicon (`arm64`) or Linux (`x86_64` or `arm64`)
 
 Clone the repository and compile a release binary with thin LTO:
@@ -137,7 +137,7 @@ Run one pure-Blood unit test file while iterating:
 blood test src/parser_tests.blood
 ```
 
-Run the full pure-Blood unit test suite (`283 / 283`):
+Run the full pure-Blood unit test suite (`769` tests):
 
 ```sh
 blood test

@@ -8,10 +8,10 @@ Aorta (`aorta`) runs JavaScript, TypeScript, WebAssembly, Node.js applications, 
 ## What ships in the binary
 
 - **64-bit NaN-boxed VM and GC.** Register-based bytecode VM (`src/vm.blood`), hidden classes (`Shape`), global, prototype-holder, missing-property, and native-getter inline caches, suspendable `async`/`await`, `for await`, generators, Top-Level `await`, and an adaptive mark-sweep GC with ephemeral string and `ArrayBuffer` byte-budget reclamation.
-- **Pure-Blood ARM64 and x86_64 JS JIT + OSR.** Function-entry and hot-loop compilers (`src/jit_arm64.blood`, `src/jit_x86_64.blood`) covering JS compute, native OSR loops (`path`, `URL`, `Buffer`, `structuredClone`), NEON vectorization on ARM64, SSE2 kernels on x86_64 (System V AMD64 and Windows x64 ABIs), tail-recursion unrolling, and guarded `EventEmitter.emit` inlining.
+- **Pure-Blood ARM64 and x86_64 JS JIT + OSR.** Baseline and optimizing compilers (`src/jit_baseline_arm64.blood`, `src/jit_baseline_x86_64.blood`, `src/jit_opt_arm64.blood`, `src/jit_opt_x86_64.blood`, with shared `src/jit_opt.blood`) covering JS compute, pure-i32 self-recursion fast entry, loop-header and loop-slice OSR, SSE2 kernels on x86_64 (System V AMD64 and Windows x64 ABIs), and clean deoptimization back to the VM.
 - **Built-in package manager.** Native dependency management (`aorta install`, `add`, `remove`, `run`, `exec`, `dlx`, `verify`, `migrate`) reading `pnpm`, `bun`, and `npm` lockfiles directly, writing plain-text `aorta.lock` files, migrating repos with `aorta migrate`, and forcing child `node` scripts onto Aorta with `--aorta` (like `bun --bun`).
 - **Native TypeScript execution.** Line-preserving pure-Blood type-stripper (`src/ts_strip.blood`) for `.ts`, `.mts`, `.cts`, and `.tsx`.
-- **WebAssembly 1.0 MVP, SIMD, and ARM64 Wasm JIT.** Pure-Blood engine (`src/wasm_engine.blood`, `src/wasm_js.blood`) with ARM64 JIT compilation, bidirectional JS host imports, `SharedArrayBuffer` shared memories, JS-String Builtins, and direct `.wasm` ESM entrypoints.
+- **WebAssembly 1.0 MVP and ARM64 Wasm JIT.** Pure-Blood engine (`src/wasm_engine.blood`, `src/wasm_js.blood`) with ARM64 JIT compilation, bidirectional JS host imports, `SharedArrayBuffer` shared memories, JS-String Builtins, and direct `.wasm` ESM entrypoints.
 - **Pure-Blood TLS 1.3 and Node.js runtime.** RFC 8446 TLS 1.3 client and server plus X.509 verification (`src/tls13.blood`), persistent-poller HTTP/1.1 keep-alive server (`124,669 req/s` at `11.5 MB` RSS), OS-threaded `worker_threads.Worker`, global RFC 6455 `WebSocket`, `fetch`, ECMA-402 `Intl`, and modular `node:*` built-ins.
 
 ## Verified test status
@@ -20,7 +20,7 @@ Aorta (`aorta`) runs JavaScript, TypeScript, WebAssembly, Node.js applications, 
 | :--- | ---: | :--- |
 | Upstream V8 `mjsunit` (`standard`, `es`, `core`) | **3,856 / 3,856** | 3 / 3 suites at 100.0%, zero crashes or timeouts |
 | Official Node.js suites (`test/parallel`, `test/es-module`) | **2,504 / 2,504** | 25 / 25 suites at 100.0% via `tools/node_runner.py` |
-| Pure-Blood unit and integration tests (`blood test`) | **283 / 283** | Zero failures across VM, JIT, Wasm JIT, TLS, and Node modules |
+| Pure-Blood unit and integration tests (`blood test`) | **769** tests | Zero failures across VM, JIT, Wasm JIT, TLS, and Node modules |
 | Production drop-in smoke suite (`tools/prod_smoke.ts`) | **8 / 8** | `.ts`, `Intl`, `WebAssembly`, `fs`/`zlib`/`crypto`, `worker_threads`, `http`, `WebSocket`, live TLS 1.3 |
 
 ## Footprint and benchmarks
