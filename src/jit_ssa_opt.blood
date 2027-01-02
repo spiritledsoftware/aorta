@@ -82,6 +82,7 @@ pub struct SsaCompileOutput {
     pub epoch: WatchpointEpoch
     pub l1: SsaGraph
     pub l2: L2Graph
+    pub l1_to_l2: Vec<u32>
     pub stats: SsaOptStats
 }
 
@@ -446,6 +447,12 @@ pub fn ssa_run_ai(
                     for ei in 0..g.edge_param_args.len() {
                         let ep: EdgeParamArg = g.edge_param_args[ei]
                         if ep.param_node == nid && ep.val_node != nid && ep.val_node.to_u64() < n {
+                            // Ignore cold `L1_OP_OSR_VALUE` edge during phi type inference:
+                            // `osr_blk` carries `blk_exit_snaps[osr_blk]` so Pass 6C inserts checked
+                            // unboxing guards on the cold OSR entry edge without degrading hot loops!
+                            if g.nodes.op[ep.val_node.to_u64()] == L1_OP_OSR_VALUE {
+                                continue
+                            }
                             let vf: AiFact = facts[ep.val_node.to_u64()]
                             if vf.tag != SSA_TY_BOTTOM {
                                 joined = ai_join(joined, vf)
@@ -543,12 +550,21 @@ pub fn ssa_run_ai(
                                 nf = ai_tag(SSA_TY_F64)
                             }
                         }
+                    } else if (fb_byte & (aorta.FB_STRING | aorta.FB_OTHER)) != 0 {
+                        nf = if op == L1_OP_ADD && (fb_byte & aorta.FB_TYPE_MASK) == aorta.FB_STRING {
+                            ai_tag(SSA_TY_STR)
+                        } else {
+                            ai_any()
+                        }
                     } else if fa.tag == SSA_TY_F64 || fb_f.tag == SSA_TY_F64 || op == L1_OP_DIV
                         || (fb_byte & aorta.FB_FLOAT64) != 0 || (fb_byte & aorta.FB_OVERFLOW) != 0
                     {
                         nf = ai_tag(SSA_TY_F64)
                     } else if (fa.tag == SSA_TY_I32 && fb_f.tag == SSA_TY_I32)
                         || ((fb_byte & aorta.FB_INT32) != 0 && (fb_byte & aorta.FB_TYPE_MASK) == aorta.FB_INT32)
+                        || (fb_byte == 0
+                            && (fa.tag == SSA_TY_ANY || fa.tag == SSA_TY_I32 || fa.tag == SSA_TY_BOTTOM)
+                            && (fb_f.tag == SSA_TY_ANY || fb_f.tag == SSA_TY_I32 || fb_f.tag == SSA_TY_BOTTOM))
                     {
                         nf = ai_tag(SSA_TY_I32)
                     } else {
@@ -1031,20 +1047,32 @@ priv fn ssa_find_ic_script(
 }
 
 /// Checks if a callee bytecode function is eligible for multi-block forward-DAG inline expansion.
-/// Rejects loops/backedges, `try`/`with`/`switch`, generators/async, and invalid/backward jumps.
+/// Rejects loops/backedges, `try`/`with`/`switch`, generators/async, invalid/backward jumps,
+/// non-local upvalues (would read caller's closure!), sloppy `OP_LOAD_THIS`, and unsafe ctor returns.
 @overflow(wrap)
-priv fn ssa_callee_inlineable(callee: PortableFuncSlice, max_bc: u64) -> bool {
+priv fn ssa_callee_inlineable(callee: PortableFuncSlice, max_bc: u64, allow_upvals: bool, is_ctor: bool) -> bool {
     let n: u64 = callee.code.len()
     if n == 0 || n > max_bc { return false }
     if callee.is_generator || callee.is_async { return false }
+    if callee.is_class_ctor && !is_ctor { return false }
     if callee.handlers.len() > 0 { return false }
     for pc in 0..n {
         let ins: aorta.Instr = callee.code[pc]
         let op: u8 = ins.op()
         if op == aorta.OP_LOOP_BACKEDGE || op == aorta.OP_PUSH_TRY || op == aorta.OP_PUSH_WITH
             || op == aorta.OP_SWITCH_IMM || op == aorta.OP_YIELD || op == aorta.OP_AWAIT
-            || op == aorta.OP_THROW
+            || op == aorta.OP_THROW || op == aorta.OP_SET_UPVAL || op == aorta.OP_CLOSE_UPVALS
+            || op == aorta.OP_LOAD_ARGUMENTS || op == aorta.OP_LOAD_NEW_TARGET || op == aorta.OP_LOAD_SUPER
         {
+            return false
+        }
+        if op == aorta.OP_GET_UPVAL && !allow_upvals {
+            return false
+        }
+        if op == aorta.OP_LOAD_THIS && !callee.is_strict && !callee.is_arrow && !is_ctor {
+            return false
+        }
+        if op == aorta.OP_RETURN && is_ctor {
             return false
         }
         if op == aorta.OP_JMP || op == aorta.OP_JMP_FALSE || op == aorta.OP_JMP_TRUE
@@ -1234,7 +1262,7 @@ priv fn ssa_inline_callee_cfg(
     let inherit_lhdr: u32 = if ebi < g.blocks.len() { g.blocks.loop_hdr[ebi] } else { SSA_NO_BLOCK }
     let inherit_ldep: u16 = if ebi < g.blocks.len() { g.blocks.loop_depth[ebi] } else { 0 }
     let inherit_hidx: u16 = if ebi < g.blocks.len() { g.blocks.handler_idx[ebi] } else { SSA_NO_HANDLER }
-    let inherit_poly: u16 = if ebi < g.blocks.len() { g.blocks.flags[ebi] & BLK_FLAG_POLY_ARM } else { 0 }
+    let inherit_poly: u16 = if ebi < g.blocks.len() { g.blocks.flags[ebi] & (BLK_FLAG_POLY_ARM | BLK_FLAG_IN_TRY) } else { 0 }
     for cb in 1..k_blks {
         let nbid: u32 = g.blocks.len().to_u32()
         g.blocks.push(BlockInfo {
@@ -1326,12 +1354,17 @@ priv fn ssa_inline_callee_cfg(
                 for r in 0..rc { ldefs[r] = cb_exit_defs[p_cb][r] }
                 cur_this_shape = cb_exit_shape[p_cb]
             } else if pl > 1 {
-                let sh0: u32 = cb_exit_shape[cb_preds[cb][0]]
-                let all_sh: bool = true
-                for pk in 1..pl {
-                    if cb_exit_shape[cb_preds[cb][pk]] != sh0 { all_sh = false; break }
+                if is_ctor {
+                    // P1-6: Never carry an unconditional ctor shape across a CFG merge!
+                    cur_this_shape = aorta.NO_SHAPE
+                } else {
+                    let sh0: u32 = cb_exit_shape[cb_preds[cb][0]]
+                    let all_sh: bool = true
+                    for pk in 1..pl {
+                        if cb_exit_shape[cb_preds[cb][pk]] != sh0 { all_sh = false; break }
+                    }
+                    cur_this_shape = if all_sh { sh0 } else { aorta.NO_SHAPE }
                 }
-                cur_this_shape = if all_sh { sh0 } else { aorta.NO_SHAPE }
                 for r in 0..rc {
                     let v0: u32 = cb_exit_defs[cb_preds[cb][0]][r]
                     let same: bool = true
@@ -1438,13 +1471,8 @@ priv fn ssa_inline_callee_cfg(
                     let cap_n: u32 = g.alloc_init_nodes[closure_uv_off.to_u64() + b_r]
                     if a_r < rc { ldefs[a_r] = cap_n }
                 } else {
-                    let id: u32 = match ssa_add_node(mut g, L1Node {
-                        op: L1_OP_GET_UPVAL, ty: SSA_TY_ANY, flags: SSA_FLAG_INLINED, effect: EFFECT_HEAP_READ,
-                        alias: ALIAS_UPVAL, inline_frame: root_fi_u16, block: cur_blk,
-                        a: b_r.to_u32(), b: 0, aux: 0, bc_pc: pc32, snap_id: SSA_NO_SNAP
-                    }) { .Ok(x) => x, .Err(e) => return .Err(e) }
-                    cur_ops.push(id)
-                    if a_r < rc { ldefs[a_r] = id }
+                    // P1-4: Never read caller's closure upvalues on an inlined callee!
+                    return .Err(.CostGateRejected)
                 }
             } else if op == aorta.OP_GET_BOX {
                 let box_n: u32 = ssa_get_cur(ldefs.view_of(), b_r, undef_n)
@@ -1533,11 +1561,17 @@ priv fn ssa_inline_callee_cfg(
                     40 => L1_OP_EQ, 41 => L1_OP_NE, 42 => L1_OP_STRICT_EQ, 43 => L1_OP_STRICT_NE,
                     44 => L1_OP_LT, 45 => L1_OP_LE, 46 => L1_OP_GT, _ => L1_OP_GE
                 }
+                let (sid, site_fi) = ssa_inline_make_snap(
+                    mut g, caller_snap_id, callee.func_idx, call_pc, dst_vreg, parent_frame_idx,
+                    inlined_depth, is_method, is_ctor, this_node, callee_node, args_off,
+                    arg_nodes.len().to_u16(), ldefs.view_of(), undef_n, pc32, SSA_DEOPT_TAG_GUARD, false
+                )
+                let site_fi_u16: u16 = if site_fi < 0xFFFF { site_fi.to_u16() } else { 0xFFFE }
                 let id: u32 = match ssa_add_node(mut g, L1Node {
                     op: l1op, ty: SSA_TY_BOOL, flags: SSA_FLAG_INLINED, effect: EFFECT_PURE,
-                    alias: ALIAS_NONE, inline_frame: root_fi_u16, block: cur_blk,
+                    alias: ALIAS_NONE, inline_frame: site_fi_u16, block: cur_blk,
                     a: ssa_get_cur(ldefs.view_of(), b_r, undef_n), b: ssa_get_cur(ldefs.view_of(), c_r, undef_n),
-                    aux: ins.feedback().to_u32(), bc_pc: pc32, snap_id: SSA_NO_SNAP
+                    aux: ins.feedback().to_u32(), bc_pc: pc32, snap_id: sid
                 }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 cur_ops.push(id)
                 if a_r < rc { ldefs[a_r] = id }
@@ -1545,10 +1579,20 @@ priv fn ssa_inline_callee_cfg(
                 let (l1op, rty) = if op == aorta.OP_NEG { (L1_OP_NEG, SSA_TY_ANY) }
                     else if op == aorta.OP_NOT { (L1_OP_NOT, SSA_TY_BOOL) }
                     else { (L1_OP_TO_BOOL, SSA_TY_BOOL) }
+                let (sid, site_fi_u16) = if op == aorta.OP_NEG {
+                    let (s_id, s_fi) = ssa_inline_make_snap(
+                        mut g, caller_snap_id, callee.func_idx, call_pc, dst_vreg, parent_frame_idx,
+                        inlined_depth, is_method, is_ctor, this_node, callee_node, args_off,
+                        arg_nodes.len().to_u16(), ldefs.view_of(), undef_n, pc32, SSA_DEOPT_OVERFLOW, false
+                    )
+                    (s_id, if s_fi < 0xFFFF { s_fi.to_u16() } else { 0xFFFE })
+                } else {
+                    (SSA_NO_SNAP, root_fi_u16)
+                }
                 let id: u32 = match ssa_add_node(mut g, L1Node {
                     op: l1op, ty: rty, flags: SSA_FLAG_INLINED, effect: EFFECT_PURE,
-                    alias: ALIAS_NONE, inline_frame: root_fi_u16, block: cur_blk,
-                    a: ssa_get_cur(ldefs.view_of(), b_r, undef_n), b: 0, aux: 0, bc_pc: pc32, snap_id: SSA_NO_SNAP
+                    alias: ALIAS_NONE, inline_frame: site_fi_u16, block: cur_blk,
+                    a: ssa_get_cur(ldefs.view_of(), b_r, undef_n), b: 0, aux: 0, bc_pc: pc32, snap_id: sid
                 }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 cur_ops.push(id)
                 if a_r < rc { ldefs[a_r] = id }
@@ -1562,10 +1606,16 @@ priv fn ssa_inline_callee_cfg(
                     .None
                 }
                 if spec_slot is .Some(sl) {
+                    let (sid, site_fi) = ssa_inline_make_snap(
+                        mut g, caller_snap_id, callee.func_idx, call_pc, dst_vreg, parent_frame_idx,
+                        inlined_depth, is_method, is_ctor, this_node, callee_node, args_off,
+                        arg_nodes.len().to_u16(), ldefs.view_of(), undef_n, pc32, SSA_DEOPT_SHAPE_GUARD, false
+                    )
+                    let site_fi_u16: u16 = if site_fi < 0xFFFF { site_fi.to_u16() } else { 0xFFFE }
                     let id: u32 = match ssa_add_node(mut g, L1Node {
                         op: L1_OP_LOAD_SLOT, ty: SSA_TY_ANY, flags: SSA_FLAG_INLINED, effect: EFFECT_HEAP_READ,
-                        alias: ALIAS_SLOT, inline_frame: root_fi_u16, block: cur_blk,
-                        a: obj_n, b: sl, aux: cur_this_shape, bc_pc: pc32, snap_id: SSA_NO_SNAP
+                        alias: ALIAS_SLOT, inline_frame: site_fi_u16, block: cur_blk,
+                        a: obj_n, b: sl, aux: cur_this_shape, bc_pc: pc32, snap_id: sid
                     }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                     cur_ops.push(id)
                     if a_r < rc { ldefs[a_r] = id }
@@ -1588,7 +1638,7 @@ priv fn ssa_inline_callee_cfg(
                         }
                     }
                     g.prop_metas.push(SsaPropMeta {
-                        ic_idx, key_id, dst_vreg: a_r.to_u16(), is_set: false, is_strict: callee.is_strict,
+                        ic_idx: 0xFFFF_FFFFu32, key_id, dst_vreg: a_r.to_u16(), is_set: false, is_strict: callee.is_strict,
                         mono_shape: ms, mono_slot: msl, ways_off: woff, ways_len: wlen
                     })
                     let (sid, site_fi) = ssa_inline_make_snap(
@@ -1600,10 +1650,11 @@ priv fn ssa_inline_callee_cfg(
                     let id: u32 = match ssa_add_node(mut g, L1Node {
                         op: L1_OP_GET_PROP, ty: SSA_TY_ANY, flags: SSA_FLAG_INLINED | SSA_FLAG_GUARD,
                         effect: EFFECT_HEAP_READ, alias: ALIAS_SHAPE | ALIAS_SLOT, inline_frame: site_fi_u16,
-                        block: cur_blk, a: obj_n, b: ic_idx, aux: pmid, bc_pc: pc32, snap_id: sid
+                        block: cur_blk, a: obj_n, b: 0xFFFF_FFFFu32, aux: pmid, bc_pc: pc32, snap_id: sid
                     }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                     cur_ops.push(id)
                     if a_r < rc { ldefs[a_r] = id }
+                    cur_this_shape = aorta.NO_SHAPE
                 }
             } else if op == aorta.OP_SET_PROP || op == aorta.OP_INIT_PROP {
                 let obj_n: u32 = ssa_get_cur(ldefs.view_of(), a_r, undef_n)
@@ -1612,12 +1663,14 @@ priv fn ssa_inline_callee_cfg(
                 let key_id: u32 = if ic_idx.to_u64() < callee.ic_keys.len() { callee.ic_keys[ic_idx.to_u64()] } else { 0 }
                 let resolved_slot: Option<u32> = .None
                 if obj_n == this_node && cur_this_shape != aorta.NO_SHAPE {
-                    if input.lookup_shape_slot(cur_this_shape, aorta.prop_key_str(key_id)) is .Some(sl) {
+                    if input.lookup_shape_slot_writable(cur_this_shape, aorta.prop_key_str(key_id)) is .Some(sl) {
                         resolved_slot = .Some(sl)
-                    } else if input.lookup_shape_transition(cur_this_shape, aorta.prop_key_str(key_id)) is .Some((to_sh, sl)) {
-                        cur_this_shape = to_sh
-                        resolved_slot = .Some(sl)
-                        if is_ctor && this_node.to_u64() < g.nodes.len() && g.nodes.op[this_node.to_u64()] == L1_OP_NEW_OBJECT {
+                    } else if is_ctor && cb == 0 && this_node.to_u64() < g.nodes.len() && g.nodes.op[this_node.to_u64()] == L1_OP_NEW_OBJECT {
+                        // P1-6: ONLY fold shape transitions onto `L1_OP_NEW_OBJECT` in `cb == 0`
+                        // (unconditional entry block); on `cb > 0`, fall through to `L1_OP_SET_PROP`!
+                        if input.lookup_shape_transition(cur_this_shape, aorta.prop_key_str(key_id)) is .Some((to_sh, sl)) {
+                            cur_this_shape = to_sh
+                            resolved_slot = .Some(sl)
                             let aid: u64 = g.nodes.aux[this_node.to_u64()].to_u64()
                             if aid < g.alloc_metas.len() {
                                 g.alloc_metas[aid].shape_id = to_sh
@@ -1627,17 +1680,26 @@ priv fn ssa_inline_callee_cfg(
                     }
                 }
                 if resolved_slot is .Some(sl) {
+                    let (sid, site_fi) = ssa_inline_make_snap(
+                        mut g, caller_snap_id, callee.func_idx, call_pc, dst_vreg, parent_frame_idx,
+                        inlined_depth, is_method, is_ctor, this_node, callee_node, args_off,
+                        arg_nodes.len().to_u16(), ldefs.view_of(), undef_n, pc32, SSA_DEOPT_SHAPE_GUARD, false
+                    )
+                    let site_fi_u16: u16 = if site_fi < 0xFFFF { site_fi.to_u16() } else { 0xFFFE }
                     let id: u32 = match ssa_add_node(mut g, L1Node {
                         op: L1_OP_STORE_SLOT, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_INLINED | SSA_FLAG_PINNED,
-                        effect: EFFECT_HEAP_WRITE, alias: ALIAS_SLOT, inline_frame: root_fi_u16,
-                        block: cur_blk, a: obj_n, b: val_n, aux: sl, bc_pc: pc32, snap_id: SSA_NO_SNAP
+                        effect: EFFECT_HEAP_WRITE, alias: ALIAS_SLOT, inline_frame: site_fi_u16,
+                        block: cur_blk, a: obj_n, b: val_n, aux: sl, bc_pc: pc32, snap_id: sid
                     }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                     cur_ops.push(id)
                 } else {
+                    if obj_n == this_node {
+                        cur_this_shape = aorta.NO_SHAPE
+                    }
                     let pmid: u32 = g.prop_metas.len().to_u32()
                     g.prop_metas.push(SsaPropMeta {
-                        ic_idx, key_id, dst_vreg: a_r.to_u16(), is_set: true, is_strict: callee.is_strict,
-                        mono_shape: cur_this_shape, mono_slot: 0, ways_off: 0, ways_len: 0
+                        ic_idx: 0xFFFF_FFFFu32, key_id, dst_vreg: a_r.to_u16(), is_set: true, is_strict: callee.is_strict,
+                        mono_shape: aorta.NO_SHAPE, mono_slot: 0, ways_off: 0, ways_len: 0
                     })
                     let (sid, site_fi) = ssa_inline_make_snap(
                         mut g, caller_snap_id, callee.func_idx, call_pc, dst_vreg, parent_frame_idx,
@@ -1651,6 +1713,7 @@ priv fn ssa_inline_callee_cfg(
                         block: cur_blk, a: obj_n, b: val_n, aux: pmid, bc_pc: pc32, snap_id: sid
                     }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                     cur_ops.push(id)
+                    cur_this_shape = aorta.NO_SHAPE
                 }
             } else if op == aorta.OP_CALL || op == aorta.OP_CALL_METHOD || op == aorta.OP_NEW {
                 // Nested calls inside inlined callee get proper `site_fi` so subsequent rounds inline up to depth <= 4!
@@ -1666,7 +1729,7 @@ priv fn ssa_inline_callee_cfg(
                 let cmid: u32 = g.call_metas.len().to_u32()
                 g.call_metas.push(SsaCallMeta {
                     is_method: is_m, is_new: is_n, is_spread: false, dst_vreg: a_r.to_u16(),
-                    argc: argc_n, call_pc: pc32, call_ic_idx: 0, callee_node: sub_callee, this_node: sub_this,
+                    argc: argc_n, call_pc: pc32, call_ic_idx: 0xFFFF_FFFFu32, callee_node: sub_callee, this_node: sub_this,
                     args_off: sub_aoff, intrinsic_id: SSA_INTR_NONE
                 })
                 let (sid, site_fi) = ssa_inline_make_snap(
@@ -1683,6 +1746,7 @@ priv fn ssa_inline_callee_cfg(
                 }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 cur_ops.push(id)
                 if a_r < rc { ldefs[a_r] = id }
+                cur_this_shape = aorta.NO_SHAPE
             } else if op == aorta.OP_JMP {
                 let t_cb: u64 = pc_to_cb[ins.imm_u32().to_u64()]
                 let t_blk: u32 = cb_to_blk[t_cb]
@@ -1736,11 +1800,17 @@ priv fn ssa_inline_callee_cfg(
                 terminated = true
                 break
             } else if op == aorta.OP_LT_JMP_FALSE {
+                let (sid, site_fi) = ssa_inline_make_snap(
+                    mut g, caller_snap_id, callee.func_idx, call_pc, dst_vreg, parent_frame_idx,
+                    inlined_depth, is_method, is_ctor, this_node, callee_node, args_off,
+                    arg_nodes.len().to_u16(), ldefs.view_of(), undef_n, pc32, SSA_DEOPT_TAG_GUARD, false
+                )
+                let site_fi_u16: u16 = if site_fi < 0xFFFF { site_fi.to_u16() } else { 0xFFFE }
                 let cmp: u32 = match ssa_add_node(mut g, L1Node {
                     op: L1_OP_LT, ty: SSA_TY_BOOL, flags: SSA_FLAG_INLINED, effect: EFFECT_PURE,
-                    alias: ALIAS_NONE, inline_frame: root_fi_u16, block: cur_blk,
+                    alias: ALIAS_NONE, inline_frame: site_fi_u16, block: cur_blk,
                     a: ssa_get_cur(ldefs.view_of(), a_r, undef_n), b: ssa_get_cur(ldefs.view_of(), b_r, undef_n),
-                    aux: ins.feedback().to_u32(), bc_pc: pc32, snap_id: SSA_NO_SNAP
+                    aux: ins.feedback().to_u32(), bc_pc: pc32, snap_id: sid
                 }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 cur_ops.push(cmp)
                 let false_cb: u64 = pc_to_cb[c_r]
@@ -1790,6 +1860,7 @@ priv fn ssa_inline_callee_cfg(
                 }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 cur_ops.push(id)
                 if a_r < rc { ldefs[a_r] = id }
+                cur_this_shape = aorta.NO_SHAPE
             }
         }
 
@@ -1858,6 +1929,9 @@ priv fn ssa_rebuild_block_layout(
     let bcnt: u64 = g.blocks.len()
     while g.loop_pre_snaps.len() < bcnt {
         g.loop_pre_snaps.push(SSA_NO_SNAP)
+    }
+    while g.blk_exit_snaps.len() < bcnt {
+        g.blk_exit_snaps.push(SSA_NO_SNAP)
     }
     g.edge_list.clear()
     for bi in 0..bcnt {
@@ -2153,6 +2227,14 @@ pub fn ssa_run_inlining(
                 }
 
                 // Verify depth <= max_depth, recursion <= SSA_MAX_RECURSION_DEPTH, and all arms inlineable
+                let is_local_cl: bool = cm.callee_node.to_u64() < g.nodes.len()
+                    && g.nodes.op[cm.callee_node.to_u64()] == L1_OP_MAKE_CLOSURE
+                    && g.nodes.aux[cm.callee_node.to_u64()].to_u64() < g.alloc_metas.len()
+                let local_cl_fcnt: u64 = if is_local_cl {
+                    g.alloc_metas[g.nodes.aux[cm.callee_node.to_u64()].to_u64()].field_count.to_u64()
+                } else {
+                    0u64
+                }
                 let all_ok: bool = true
                 let next_depth: u16 = 1
                 for ai in 0..arms.len() {
@@ -2162,8 +2244,16 @@ pub fn ssa_run_inlining(
                         break
                     }
                     next_depth = cur_d + 1
+                    let arm_is_ctor: bool = op == L1_OP_NEW || arms[ai].is_ctor
+                    if arm_is_ctor && arms[ai].ctor_inst_shape_id == aorta.NO_SHAPE {
+                        all_ok = false
+                        break
+                    }
                     if input.find_func_pos(arms[ai].callee_func_idx) is .Some(fp) {
-                        if !ssa_callee_inlineable(input.funcs[fp], max_bc) {
+                        // P1-4: Gate `allow_upvals` per-arm on `upval_descs.len() <= field_count`!
+                        let arm_has_local_cl: bool = is_local_cl
+                            && input.funcs[fp].upval_descs.len() <= local_cl_fcnt
+                        if !ssa_callee_inlineable(input.funcs[fp], max_bc, arm_has_local_cl, arm_is_ctor) {
                             all_ok = false
                             break
                         }
@@ -2188,9 +2278,18 @@ pub fn ssa_run_inlining(
                     let callee = input.funcs[fp]
                     let is_ctor: bool = op == L1_OP_NEW || arm.is_ctor
                     let in_this: u32 = cm.this_node
-                    let rshape: u32 = arm.receiver_shape_id
+                    let rshape: u32 = if cm.is_method && in_this != SSA_NO_NODE { arm.receiver_shape_id } else { aorta.NO_SHAPE }
+                    if cm.callee_node.to_u64() < g.nodes.len() && g.nodes.op[cm.callee_node.to_u64()] != L1_OP_MAKE_CLOSURE {
+                        let chk: u32 = match ssa_add_node(mut g, L1Node {
+                            op: L1_OP_CHECK_CALLEE, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_GUARD,
+                            effect: EFFECT_PURE, alias: ALIAS_NONE, inline_frame: g.nodes.inline_frame[ni],
+                            block: bi.to_u32(), a: cm.callee_node, b: 0, aux: arm.callee_func_idx,
+                            bc_pc: cm.call_pc, snap_id: call_snap
+                        }) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                        new_ops.push(chk)
+                    }
                     if is_ctor {
-                        let cshape: u32 = if arm.ctor_inst_shape_id != aorta.NO_SHAPE { arm.ctor_inst_shape_id } else { input.shape_root_object }
+                        let cshape: u32 = arm.ctor_inst_shape_id
                         let aid: u32 = g.alloc_metas.len().to_u32()
                         let new_obj: u32 = match ssa_add_node(mut g, L1Node {
                             op: L1_OP_NEW_OBJECT, ty: SSA_TY_OBJ, flags: SSA_FLAG_INLINED | SSA_FLAG_SAFEPOINT,
@@ -2206,14 +2305,14 @@ pub fn ssa_run_inlining(
                         new_ops.push(new_obj)
                         in_this = new_obj
                         rshape = cshape
-                    } else if cm.callee_node.to_u64() < g.nodes.len() && g.nodes.op[cm.callee_node.to_u64()] != L1_OP_MAKE_CLOSURE {
-                        let chk: u32 = match ssa_add_node(mut g, L1Node {
-                            op: L1_OP_CHECK_CALLEE, ty: SSA_TY_BOTTOM, flags: SSA_FLAG_GUARD,
-                            effect: EFFECT_PURE, alias: ALIAS_NONE, inline_frame: g.nodes.inline_frame[ni],
-                            block: bi.to_u32(), a: cm.callee_node, b: 0, aux: arm.callee_func_idx,
+                    } else if rshape != aorta.NO_SHAPE {
+                        let chk_s: u32 = match ssa_add_node(mut g, L1Node {
+                            op: L1_OP_CHECK_SHAPE, ty: SSA_TY_OBJ, flags: SSA_FLAG_GUARD,
+                            effect: EFFECT_HEAP_READ, alias: ALIAS_SHAPE, inline_frame: g.nodes.inline_frame[ni],
+                            block: bi.to_u32(), a: in_this, b: 0, aux: rshape,
                             bc_pc: cm.call_pc, snap_id: call_snap
                         }) { .Ok(x) => x, .Err(e) => return .Err(e) }
-                        new_ops.push(chk)
+                        new_ops.push(chk_s)
                     }
 
                     // Snapshot old successors & edge_param_args count BEFORE multi-block expansion!
@@ -2241,14 +2340,17 @@ pub fn ssa_run_inlining(
                     } else {
                         // Multi-block callee: split `bi` -> create `merge_blk` receiving all `ires.ret_edges`!
                         let merge_blk: u32 = g.blocks.len().to_u32()
+                        let m_try_fl: u16 = g.blocks.flags[bi] & BLK_FLAG_IN_TRY
                         g.blocks.push(BlockInfo {
                             start_pc: cm.call_pc, end_pc: g.blocks.end_pc[bi],
                             preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0,
-                            params_off: 0, params_len: 0, flags: 0,
+                            params_off: 0, params_len: 0, flags: m_try_fl,
                             idom: bi.to_u32(), rpo_idx: SSA_NO_BLOCK,
                             loop_hdr: g.blocks.loop_hdr[bi], loop_depth: g.blocks.loop_depth[bi],
                             handler_idx: g.blocks.handler_idx[bi], ops_off: 0, ops_len: 0
                         })
+                        while g.blk_exit_snaps.len() <= merge_blk.to_u64() { g.blk_exit_snaps.push(SSA_NO_SNAP) }
+                        if bi < g.blk_exit_snaps.len() { g.blk_exit_snaps[merge_blk.to_u64()] = g.blk_exit_snaps[bi] }
                         blk_ops_lists.push([])
                         succ_lists.push(move old_succs)
                         pred_lists.push([])
@@ -2321,14 +2423,17 @@ pub fn ssa_run_inlining(
                     let merge_blk: u32 = g.blocks.len().to_u32()
                     let cur_l_hdr: u32 = g.blocks.loop_hdr[bi]
                     let cur_l_dep: u16 = g.blocks.loop_depth[bi]
+                    let p_try_fl: u16 = g.blocks.flags[bi] & BLK_FLAG_IN_TRY
                     g.blocks.push(BlockInfo {
                         start_pc: cm.call_pc, end_pc: g.blocks.end_pc[bi],
                         preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0,
-                        params_off: 0, params_len: 0, flags: 0,
+                        params_off: 0, params_len: 0, flags: p_try_fl,
                         idom: bi.to_u32(), rpo_idx: SSA_NO_BLOCK,
                         loop_hdr: cur_l_hdr, loop_depth: cur_l_dep,
                         handler_idx: g.blocks.handler_idx[bi], ops_off: 0, ops_len: 0
                     })
+                    while g.blk_exit_snaps.len() <= merge_blk.to_u64() { g.blk_exit_snaps.push(SSA_NO_SNAP) }
+                    if bi < g.blk_exit_snaps.len() { g.blk_exit_snaps[merge_blk.to_u64()] = g.blk_exit_snaps[bi] }
                     blk_ops_lists.push([])
                     succ_lists.push(succ_lists[bi].clone())
                     pred_lists.push([])
@@ -2366,7 +2471,7 @@ pub fn ssa_run_inlining(
                         g.blocks.push(BlockInfo {
                             start_pc: cm.call_pc, end_pc: cm.call_pc,
                             preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0,
-                            params_off: 0, params_len: 0, flags: BLK_FLAG_POLY_ARM,
+                            params_off: 0, params_len: 0, flags: BLK_FLAG_POLY_ARM | p_try_fl,
                             idom: bi.to_u32(), rpo_idx: SSA_NO_BLOCK,
                             loop_hdr: cur_l_hdr, loop_depth: cur_l_dep,
                             handler_idx: g.blocks.handler_idx[bi], ops_off: 0, ops_len: 0
@@ -2517,7 +2622,10 @@ pub fn ssa_run_box_and_alloc_sinking(
     // Step 4A: Coupled fixpoint escape classification for every individual alloc/box
     //   - Scans ALL live ops, `edge_param_args` (phis & loop backedges!), and `str_concat_parts`
     //   - Propagates escape to children of BOTH `SSA_ESC_CONDITIONAL` AND `SSA_ESC_GLOBAL` parents!
-    let esc: Vec<u8> = Vec.filled<u8>(acnt, SSA_ESC_NONE)
+    let esc: Vec<u8> = Vec.with_capacity<u8>(acnt)
+    for ai in 0..acnt {
+        esc.push(g.alloc_metas[ai].esc_state)
+    }
 
     let esc_changed: bool = true
     let esc_iters: u32 = 0
@@ -3237,11 +3345,58 @@ pub fn ssa_run_box_and_alloc_sinking(
             let idx: u64 = sn.pairs_off.to_u64() + pi
             if idx >= g.state_pairs.len() { break }
             if ssa_node_to_alloc_id(g, g.state_pairs[idx].node) is .Some(aid) {
-                if aid.to_u64() < acnt && g.alloc_metas[aid.to_u64()].is_sunk {
+                if aid.to_u64() < acnt && g.alloc_metas[aid.to_u64()].is_sunk && !queued[aid.to_u64()] {
                     wl_aid.push(aid)
                     wl_vreg.push(g.state_pairs[idx].vreg)
                     queued[aid.to_u64()] = true
                 }
+            }
+        }
+        // P1-2: Also seed `SsaSunkSnap` emission from inlined frame `this_node`, `callee_node`,
+        // `inline_arg_nodes`, and inline `locals` so sunk objects used only in inline frames materialize!
+        if sn.inlined_depth > 0u16 && sn.inline_frame_idx != SSA_NO_FRAME {
+            let cur_fi: u32 = sn.inline_frame_idx
+            let fsteps: u32 = 0u32
+            while cur_fi != SSA_NO_FRAME && cur_fi.to_u64() < g.inline_frame_snaps.len() && fsteps < 16u32 {
+                fsteps += 1u32
+                let ifsn: SsaInlineFrameSnap = g.inline_frame_snaps[cur_fi.to_u64()]
+                if ssa_node_to_alloc_id(g, ifsn.this_node) is .Some(aid) {
+                    if aid.to_u64() < acnt && g.alloc_metas[aid.to_u64()].is_sunk && !queued[aid.to_u64()] {
+                        queued[aid.to_u64()] = true
+                        wl_aid.push(aid)
+                        wl_vreg.push(0xFFFFu16)
+                    }
+                }
+                if ssa_node_to_alloc_id(g, ifsn.callee_node) is .Some(aid) {
+                    if aid.to_u64() < acnt && g.alloc_metas[aid.to_u64()].is_sunk && !queued[aid.to_u64()] {
+                        queued[aid.to_u64()] = true
+                        wl_aid.push(aid)
+                        wl_vreg.push(0xFFFFu16)
+                    }
+                }
+                for ai in 0..ifsn.argc.to_u64() {
+                    let pa: u64 = ifsn.args_off.to_u64() + ai
+                    if pa >= g.inline_arg_nodes.len() { break }
+                    if ssa_node_to_alloc_id(g, g.inline_arg_nodes[pa]) is .Some(aid) {
+                        if aid.to_u64() < acnt && g.alloc_metas[aid.to_u64()].is_sunk && !queued[aid.to_u64()] {
+                            queued[aid.to_u64()] = true
+                            wl_aid.push(aid)
+                            wl_vreg.push(0xFFFFu16)
+                        }
+                    }
+                }
+                for li in 0..ifsn.locals_len.to_u64() {
+                    let lp: u64 = ifsn.locals_off.to_u64() + li
+                    if lp >= g.state_pairs.len() { break }
+                    if ssa_node_to_alloc_id(g, g.state_pairs[lp].node) is .Some(aid) {
+                        if aid.to_u64() < acnt && g.alloc_metas[aid.to_u64()].is_sunk && !queued[aid.to_u64()] {
+                            queued[aid.to_u64()] = true
+                            wl_aid.push(aid)
+                            wl_vreg.push(0xFFFFu16)
+                        }
+                    }
+                }
+                cur_fi = ifsn.parent_frame_idx
             }
         }
 
@@ -3747,14 +3902,21 @@ priv fn l2_ensure_rep(
             else if want_rep == L2_REP_BOOL { L2_OP_TO_BOOL }
             else if want_rep == L2_REP_CAGE32 { L2_OP_GUARD_CAGE32 }
             else { return .Ok(node_id) }
+        let uflags: u8 = if want_rep == L2_REP_BOOL { 0u8 } else { L2_FLAG_GUARD }
         let ub: u32 = match l2_add_node(mut l2, L2Node {
-            op: unbox_op, rep: want_rep, flags: L2_FLAG_GUARD, effect: EFFECT_PURE, alias: ALIAS_NONE,
+            op: unbox_op, rep: want_rep, flags: uflags, effect: EFFECT_PURE, alias: ALIAS_NONE,
             block: blk, a: node_id, b: 0, aux: 0, snap_id, l1_origin: SSA_NO_NODE
         }) { .Ok(x) => x, .Err(e) => return .Err(e) }
         if bi < blk_ops.len() { blk_ops[bi].push(ub) }
         return .Ok(ub)
     }
-    .Ok(node_id)
+    // Cross-unboxed mismatch (e.g. I32 -> CAGE32 or BOOL -> F64): round-trip via VAL so
+    // the resulting L2 node is guaranteed to have `want_rep`.
+    let boxed: u32 = match l2_ensure_rep(mut l2, mut blk_ops, blk, node_id, L2_REP_VAL, SSA_NO_SNAP) {
+        .Ok(x) => x
+        .Err(e) => return .Err(e)
+    }
+    l2_ensure_rep(mut l2, mut blk_ops, blk, boxed, want_rep, snap_id)
 }
 
 /// Lowers optimized L1 `SsaGraph` into unboxed typed `L2Graph`, returning `(l2, l1_to_l2_map)`.
@@ -3823,6 +3985,40 @@ pub fn ssa_lower_l1_to_l2(
             if ni >= l1_n || (g.nodes.flags[ni] & SSA_FLAG_DEAD) != 0 { continue }
             if g.nodes.op[ni] != L1_OP_BLOCK_PARAM { continue }
             let rep: u8 = ssa_ty_to_l2_rep(g.nodes.ty[ni])
+            // Ensure every incoming edge to an unboxed block param either converts losslessly
+            // or has a valid snapshot for any boundary unboxing guard (never emit `SSA_NO_SNAP` guards).
+            if rep != L2_REP_VAL && rep != L2_REP_VOID && rep != L2_REP_BOOL {
+                let can_unbox: bool = true
+                for ei in 0..g.edge_param_args.len() {
+                    let ep: EdgeParamArg = g.edge_param_args[ei]
+                    if ep.param_node != nid { continue }
+                    let pb: u64 = ep.pred_blk.to_u64()
+                    let sb: u64 = ep.succ_blk.to_u64()
+                    let edge_snap: u32 = SSA_NO_SNAP
+                    if sb < g.loop_pre_snaps.len() && sb < bcnt
+                        && (g.blocks.flags[sb] & BLK_FLAG_LOOP_HDR) != 0
+                        && g.blocks.idom[sb] == ep.pred_blk
+                        && g.loop_pre_snaps[sb] != SSA_NO_SNAP
+                    {
+                        edge_snap = g.loop_pre_snaps[sb]
+                    } else if pb < g.blk_exit_snaps.len() {
+                        edge_snap = g.blk_exit_snaps[pb]
+                    }
+                    let pb_single_succ: bool = pb < bcnt && g.blocks.succs_len[pb] == 1u16
+                    if edge_snap == SSA_NO_SNAP || !pb_single_succ {
+                        let vn: u64 = ep.val_node.to_u64()
+                        let vrep: u8 = if vn < l1_n { ssa_ty_to_l2_rep(g.nodes.ty[vn]) } else { L2_REP_VAL }
+                        let lossless: bool = vrep == rep || (vrep == L2_REP_I32 && rep == L2_REP_F64)
+                        if !lossless {
+                            can_unbox = false
+                            break
+                        }
+                    }
+                }
+                if !can_unbox {
+                    rep = L2_REP_VAL
+                }
+            }
             let l2_bp: u32 = match l2_add_node(mut l2, L2Node {
                 op: L2_OP_BLOCK_PARAM, rep, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE,
                 block: bi.to_u32(), a: g.nodes.a[ni], b: g.nodes.b[ni], aux: g.nodes.aux[ni],
@@ -3874,7 +4070,7 @@ pub fn ssa_lower_l1_to_l2(
                     block: bid, a: a_l1, b: 0, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: nid
                 }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 blk_ops[bi].push(p0)
-                if p_rep == L2_REP_CAGE32 {
+                if p_rep == L2_REP_CAGE32 && sn != SSA_NO_SNAP {
                     out_id = match l2_ensure_rep(mut l2, mut blk_ops, bid, p0, L2_REP_CAGE32, sn) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 } else {
                     out_id = p0
@@ -3898,9 +4094,10 @@ pub fn ssa_lower_l1_to_l2(
                 }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 blk_ops[bi].push(out_id)
             } else if op == L1_OP_LOAD_THIS {
+                let gfl: u8 = if sn != SSA_NO_SNAP { L2_FLAG_GUARD } else { 0u8 }
                 out_id = match l2_add_node(mut l2, L2Node {
-                    op: L2_OP_LOAD_THIS, rep: L2_REP_VAL, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE,
-                    block: bid, a: 0, b: 0, aux: 0, snap_id: SSA_NO_SNAP, l1_origin: nid
+                    op: L2_OP_LOAD_THIS, rep: L2_REP_VAL, flags: gfl, effect: EFFECT_PURE, alias: ALIAS_NONE,
+                    block: bid, a: 0, b: 0, aux, snap_id: sn, l1_origin: nid
                 }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 blk_ops[bi].push(out_id)
             } else if op == L1_OP_ADD || op == L1_OP_SUB || op == L1_OP_MUL || op == L1_OP_DIV || op == L1_OP_MOD {
@@ -4081,9 +4278,10 @@ pub fn ssa_lower_l1_to_l2(
                 let la: u32 = match l2_ensure_rep(mut l2, mut blk_ops, bid, a_l2, L2_REP_VAL, sn) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 let lb: u32 = match l2_ensure_rep(mut l2, mut blk_ops, bid, b_l2, L2_REP_VAL, sn) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 let is_ne: u32 = if op == L1_OP_STRICT_NE { 1 } else { 0 }
+                let seq_fl: u8 = if sn != SSA_NO_SNAP { L2_FLAG_GUARD } else { 0u8 }
                 out_id = match l2_add_node(mut l2, L2Node {
-                    op: L2_OP_STRICT_EQ_VAL, rep: L2_REP_BOOL, flags: 0, effect: EFFECT_PURE, alias: ALIAS_NONE,
-                    block: bid, a: la, b: lb, aux: is_ne, snap_id: SSA_NO_SNAP, l1_origin: nid
+                    op: L2_OP_STRICT_EQ_VAL, rep: L2_REP_BOOL, flags: seq_fl, effect: EFFECT_PURE, alias: ALIAS_NONE,
+                    block: bid, a: la, b: lb, aux: is_ne, snap_id: sn, l1_origin: nid
                 }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 blk_ops[bi].push(out_id)
             } else if op == L1_OP_GET_ELEM_TYPED || op == L1_OP_SET_ELEM_TYPED {
@@ -4635,6 +4833,13 @@ pub fn ssa_lower_l1_to_l2(
                     aux, snap_id: sn, l1_origin: nid
                 }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 blk_ops[bi].push(out_id)
+            } else if op == L1_OP_OSR_VALUE {
+                out_id = match l2_add_node(mut l2, L2Node {
+                    op: L2_OP_OSR_VALUE, rep: L2_REP_VAL, flags: 0,
+                    effect: EFFECT_PURE, alias: ALIAS_NONE, block: bid, a: a_l1, b: 0,
+                    aux: 0, snap_id: SSA_NO_SNAP, l1_origin: nid
+                }) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                blk_ops[bi].push(out_id)
             } else if op == L1_OP_LOAD_NEW_TARGET || op == L1_OP_LOAD_ARGUMENTS || op == L1_OP_LOAD_SUPER {
                 let l2op: u16 = if op == L1_OP_LOAD_NEW_TARGET { L2_OP_LOAD_NEW_TARGET }
                     else if op == L1_OP_LOAD_ARGUMENTS { L2_OP_LOAD_ARGUMENTS }
@@ -4690,7 +4895,20 @@ pub fn ssa_lower_l1_to_l2(
             } else {
                 .None
             }
-            converted = match l2_ensure_rep(mut l2, mut blk_ops, ep.pred_blk, v_l2, want_rep, SSA_NO_SNAP) {
+            let edge_snap: u32 = SSA_NO_SNAP
+            let sb: u64 = ep.succ_blk.to_u64()
+            if g.blocks.succs_len[pb] == 1u16 {
+                if sb < g.loop_pre_snaps.len() && sb < bcnt
+                    && (g.blocks.flags[sb] & BLK_FLAG_LOOP_HDR) != 0
+                    && g.blocks.idom[sb] == ep.pred_blk
+                    && g.loop_pre_snaps[sb] != SSA_NO_SNAP
+                {
+                    edge_snap = g.loop_pre_snaps[sb]
+                } else if pb < g.blk_exit_snaps.len() {
+                    edge_snap = g.blk_exit_snaps[pb]
+                }
+            }
+            converted = match l2_ensure_rep(mut l2, mut blk_ops, ep.pred_blk, v_l2, want_rep, edge_snap) {
                 .Ok(x) => x
                 .Err(e) => return .Err(e)
             }
@@ -6274,6 +6492,7 @@ pub fn ssa_compile_pipeline(input: SsaCompileInput) -> Result<SsaCompileOutput, 
         epoch: input.epoch
         l1: move g
         l2: move l2
+        l1_to_l2: move l1_to_l2
         stats
     })
 }
