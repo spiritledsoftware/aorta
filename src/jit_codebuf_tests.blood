@@ -1,0 +1,512 @@
+namespace aorta.jit
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn jcb_read_u32(bytes: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, off)
+}
+
+@overflow(wrap)
+priv fn jcb_sign_extend(imm: u32, bits: u32) -> i64 {
+    let sign_bit: u32 = 1u32 << (bits - 1u32)
+    if (imm & sign_bit) != 0u32 {
+        let mask: u32 = (1u32 << bits) - 1u32
+        let neg: u32 = (~imm & mask) + 1u32
+        -(neg.to_i64())
+    } else {
+        imm.to_i64()
+    }
+}
+
+priv fn jcb_arm64_b26_delta(word: u32) -> i64 {
+    jcb_sign_extend(word & 0x03FF_FFFFu32, 26u32)
+}
+
+priv fn jcb_arm64_b19_delta(word: u32) -> i64 {
+    jcb_sign_extend((word >> 5) & 0x7_FFFFu32, 19u32)
+}
+
+priv fn jcb_arm64_b14_delta(word: u32) -> i64 {
+    jcb_sign_extend((word >> 5) & 0x3FFFu32, 14u32)
+}
+
+@overflow(wrap)
+priv fn jcb_addr_add_words(base: u64, offset_bytes: u64, delta_words: i64) -> u64 {
+    if delta_words >= 0i64 {
+        base + offset_bytes + delta_words.to_u64() * 4u64
+    } else {
+        let mag: u64 = (-delta_words).to_u64()
+        base + offset_bytes - mag * 4u64
+    }
+}
+
+@overflow(wrap)
+priv fn jcb_x64_target(base: u64, next_rip_off: u64, disp_u32: u32) -> u64 {
+    let disp_i: i32 = disp_u32.to_i32()
+    if disp_i >= 0i32 {
+        base + next_rip_off + disp_i.to_i64().to_u64()
+    } else {
+        base + next_rip_off - (-disp_i.to_i64()).to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. SplitRxPool — contiguous split reservation, slabs, free lists, destroy
+// ---------------------------------------------------------------------------
+
+test "jit_codebuf: SplitRxPool default 64 MiB contiguous split arena" {
+    provide { aorta.jit_os.JitOsSys } {
+        let p_opt: Option<SplitRxPool> = SplitRxPool.new()
+        let .Some(pool) = p_opt else {
+            assert false
+            return
+        }
+        assert pool.total_bytes == 64u64 * 1024u64 * 1024u64
+        assert pool.half_bytes == 32u64 * 1024u64 * 1024u64
+        assert pool.base != 0u64
+        assert pool.hot_base() == pool.base
+        assert pool.cold_base() == pool.base + 32u64 * 1024u64 * 1024u64
+        assert pool.hot_slabs_total == 512u32
+        assert pool.cold_slabs_total == 512u32
+        pool.destroy()
+        pool.destroy()
+        assert pool.destroyed
+        assert pool.hot_base() == 0u64
+        assert pool.cold_base() == 0u64
+    }
+}
+
+test "jit_codebuf: SplitRxPool 4 MiB split arena, slab free & reuse, write_rx & idempotent destroy" {
+    provide { aorta.jit_os.JitOsSys } {
+        let p_opt: Option<SplitRxPool> = SplitRxPool.with_size(4u64 * 1024u64 * 1024u64)
+        let .Some(pool) = p_opt else {
+            assert false
+            return
+        }
+        assert pool.total_bytes == 4u64 * 1024u64 * 1024u64
+        assert pool.half_bytes == 2u64 * 1024u64 * 1024u64
+        assert pool.hot_slabs_total == 32u32
+        assert pool.cold_slabs_total == 32u32
+        assert pool.hot_base() == pool.base
+        assert pool.cold_base() == pool.base + 2u64 * 1024u64 * 1024u64
+        assert pool.hot_used_bytes == 0u64
+        assert pool.cold_used_bytes == 0u64
+        assert pool.free_hot_slabs.len() == 0u64
+        assert pool.free_cold_slabs.len() == 0u64
+
+        let h0_opt: Option<RxSlice> = pool.alloc_hot(64u64, 16u64)
+        let .Some(h0) = h0_opt else {
+            assert false
+            return
+        }
+        assert !h0.is_cold
+        assert h0.base == pool.base
+        assert h0.offset == 0u64
+        assert h0.len == 64u64
+        assert h0.slab_id == 0u32
+        assert pool.hot_used_bytes == 64u64
+
+        let c0_opt: Option<RxSlice> = pool.alloc_cold(32u64, 16u64)
+        let .Some(c0) = c0_opt else {
+            assert false
+            return
+        }
+        assert c0.is_cold
+        assert c0.base == pool.cold_base()
+        assert c0.offset == 0u64
+        assert c0.slab_id == 32u32
+        assert pool.cold_used_bytes == 32u64
+        assert pool.cold_base() - pool.hot_base() == 2u64 * 1024u64 * 1024u64
+
+        // A full 64 KiB slab allocation advances to slab 1 in the hot half.
+        let hbig_opt: Option<RxSlice> = pool.alloc_hot(65_536u64, 16u64)
+        let .Some(hbig) = hbig_opt else {
+            assert false
+            return
+        }
+        assert hbig.slab_id == 1u32
+        assert hbig.offset == 65_536u64
+        assert hbig.len == 65_536u64
+        assert pool.hot_used_bytes == 64u64 + 65_536u64
+
+        // O(1) slab free + reuse from offset 0.
+        assert pool.free_slab(hbig.slab_id)
+        assert !pool.free_slab(hbig.slab_id)
+        assert pool.free_hot_slabs.len() == 1u64
+        assert pool.hot_used_bytes == 64u64
+        let reuse_opt: Option<RxSlice> = pool.alloc_hot(128u64, 16u64)
+        let .Some(hreuse) = reuse_opt else {
+            assert false
+            return
+        }
+        assert hreuse.slab_id == 1u32
+        assert hreuse.offset == 65_536u64
+        assert pool.free_hot_slabs.len() == 0u64
+        assert pool.hot_used_bytes == 64u64 + 128u64
+
+        // Alignment honored within the open slab.
+        let hal_opt: Option<RxSlice> = pool.alloc_hot(16u64, 64u64)
+        let .Some(hal) = hal_opt else {
+            assert false
+            return
+        }
+        assert (hal.base & 63u64) == 0u64
+
+        // Invalid allocation requests return None cleanly.
+        let r_zero: Option<RxSlice> = pool.alloc_hot(0u64, 16u64)
+        assert r_zero is .None
+        let r_big: Option<RxSlice> = pool.alloc_hot(65_537u64, 16u64)
+        assert r_big is .None
+        let r_align: Option<RxSlice> = pool.alloc_hot(16u64, 3u64)
+        assert r_align is .None
+
+        // write_rx validates bounds/capacity and succeeds for a real slice.
+        let sample: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        assert pool.write_rx(h0, sample.view_of()) == 0i32
+        let too_long: Vec<u8> = []
+        for _ in 0..65u64 {
+            too_long.push(0u8)
+        }
+        assert pool.write_rx(h0, too_long.view_of()) == -1i32
+
+        pool.destroy()
+        pool.destroy()
+        assert pool.destroyed
+        assert pool.hot_base() == 0u64
+        assert pool.cold_base() == 0u64
+        assert pool.hot_used_bytes == 0u64
+        let after_opt: Option<RxSlice> = pool.alloc_hot(1u64, 1u64)
+        assert after_opt is .None
+        assert pool.write_rx(h0, sample.view_of()) == -1i32
+    }
+}
+
+test "jit_codebuf: SplitRxPool tiny 128 KiB arena exercises commit/slab boundary exhaustion" {
+    provide { aorta.jit_os.JitOsSys } {
+        let p_opt: Option<SplitRxPool> = SplitRxPool.with_size(131_072u64)
+        let .Some(pool) = p_opt else {
+            assert false
+            return
+        }
+        assert pool.half_bytes == 65_536u64
+        assert pool.commit_bytes == 65_536u64
+        assert pool.hot_slabs_total == 1u32
+        let .Some(s_hot) = pool.alloc_hot(65_536u64, 16u64) else {
+            assert false
+            return
+        }
+        assert s_hot.slab_id == 0u32
+        assert pool.hot_committed_chunks == 1u32
+        let h_full: Option<RxSlice> = pool.alloc_hot(1u64, 1u64)
+        assert h_full is .None
+
+        let .Some(s_cold) = pool.alloc_cold(65_536u64, 16u64) else {
+            assert false
+            return
+        }
+        assert s_cold.slab_id == 1u32
+        assert pool.cold_committed_chunks == 1u32
+        let c_full: Option<RxSlice> = pool.alloc_cold(1u64, 1u64)
+        assert c_full is .None
+        pool.destroy()
+
+        let too_small: Option<SplitRxPool> = SplitRxPool.with_size(4096u64)
+        assert too_small is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Arm64CodeBuf — exact encodings & branch target addresses
+// ---------------------------------------------------------------------------
+
+test "jit_codebuf: Arm64CodeBuf direct hot<->cold branches encode exact deltas" {
+    let b: Arm64CodeBuf = Arm64CodeBuf.new()
+    let hot_lbl: aorta.arm64.Label = b.new_hot_label()
+    let cold_lbl: aorta.arm64.Label = b.new_cold_label()
+    b.bind_hot(hot_lbl)
+    b.bl_to_cold(cold_lbl)
+    b.b_to_cold(cold_lbl)
+    b.b_cond_to_cold(aorta.arm64.Cond.Eq, cold_lbl)
+    b.cbz_x_to_cold(aorta.arm64.X0, cold_lbl)
+    b.tbz_to_cold(aorta.arm64.X1, 40u32, cold_lbl)
+    b.hot.ret()
+    b.cold.nop()
+    b.cold.nop()
+    b.bind_cold(cold_lbl)
+    b.b_to_hot(hot_lbl)
+    b.cold.ret()
+
+    let hb: u64 = 0x1_0000_0000u64
+    let cb: u64 = 0x1_0000_1000u64
+    let st: StagedCode = b.finalize_to_staging(hb, cb)?
+    assert st.hot_len == 24u64
+    assert st.cold_len == 16u64
+    assert st.veneer_count == 0u64
+    assert st.hot_relocs == 5u64
+    assert st.cold_relocs == 1u64
+
+    assert jcb_read_u32(st.hot.view_of(), 0u64) == 0x9400_0402u32
+    assert jcb_read_u32(st.hot.view_of(), 4u64) == 0x1400_0401u32
+    assert jcb_read_u32(st.hot.view_of(), 8u64) == 0x5400_8000u32
+    assert jcb_read_u32(st.hot.view_of(), 12u64) == 0xB400_7FE0u32
+    assert jcb_read_u32(st.hot.view_of(), 16u64) == 0xB640_7FC1u32
+    assert jcb_read_u32(st.hot.view_of(), 20u64) == 0xD65F_03C0u32
+    assert jcb_read_u32(st.cold.view_of(), 0u64) == 0xD503_201Fu32
+    assert jcb_read_u32(st.cold.view_of(), 4u64) == 0xD503_201Fu32
+    assert jcb_read_u32(st.cold.view_of(), 8u64) == 0x17FF_FBFEu32
+    assert jcb_read_u32(st.cold.view_of(), 12u64) == 0xD65F_03C0u32
+
+    // Decoded branch target addresses all equal cold_label (cold_base + 8).
+    let cold_target: u64 = cb + 8u64
+    assert jcb_addr_add_words(hb, 0u64, jcb_arm64_b26_delta(jcb_read_u32(st.hot.view_of(), 0u64))) == cold_target
+    assert jcb_addr_add_words(hb, 4u64, jcb_arm64_b26_delta(jcb_read_u32(st.hot.view_of(), 4u64))) == cold_target
+    assert jcb_addr_add_words(hb, 8u64, jcb_arm64_b19_delta(jcb_read_u32(st.hot.view_of(), 8u64))) == cold_target
+    assert jcb_addr_add_words(hb, 12u64, jcb_arm64_b19_delta(jcb_read_u32(st.hot.view_of(), 12u64))) == cold_target
+    assert jcb_addr_add_words(hb, 16u64, jcb_arm64_b14_delta(jcb_read_u32(st.hot.view_of(), 16u64))) == cold_target
+    // Reverse cold -> hot branch returns to hot_base + 0.
+    assert jcb_addr_add_words(cb, 8u64, jcb_arm64_b26_delta(jcb_read_u32(st.cold.view_of(), 8u64))) == hb
+}
+
+test "jit_codebuf: Arm64CodeBuf emits 1-insn tail veneers for >1 MiB b.cond/cbz/tbz" {
+    let b: Arm64CodeBuf = Arm64CodeBuf.new()
+    let cold_lbl: aorta.arm64.Label = b.new_cold_label()
+    b.b_cond_to_cold(aorta.arm64.Cond.Eq, cold_lbl) // hot idx 0
+    b.cbz_x_to_cold(aorta.arm64.X4, cold_lbl) // hot idx 1
+    b.tbz_to_cold(aorta.arm64.X5, 40u32, cold_lbl) // hot idx 2
+    b.b_to_cold(cold_lbl) // hot idx 3
+    b.bl_to_cold(cold_lbl) // hot idx 4
+    b.hot.ret() // hot idx 5
+    b.cold.nop()
+    b.cold.nop()
+    b.bind_cold(cold_lbl)
+    b.cold.ret()
+
+    let hb: u64 = 0x1000_0000u64
+    let cb: u64 = 0x1200_0000u64 // +32 MiB -> conditional branches out of ±1 MiB
+    let st: StagedCode = b.finalize_to_staging(hb, cb)?
+    assert st.veneer_count == 3u64
+    assert st.hot_len == 36u64
+    assert st.cold_len == 12u64
+    assert st.hot_relocs == 5u64
+
+    // Original 1-insn conditional branches now point to their tail veneers (idx 6/7/8).
+    assert jcb_read_u32(st.hot.view_of(), 0u64) == 0x5400_00C0u32
+    assert jcb_read_u32(st.hot.view_of(), 4u64) == 0xB400_00C4u32
+    assert jcb_read_u32(st.hot.view_of(), 8u64) == 0xB640_00C5u32
+    // Direct B/BL stay 1 instruction with exact ±128 MiB deltas.
+    assert jcb_read_u32(st.hot.view_of(), 12u64) == 0x147F_FFFFu32
+    assert jcb_read_u32(st.hot.view_of(), 16u64) == 0x947F_FFFEu32
+    assert jcb_read_u32(st.hot.view_of(), 20u64) == 0xD65F_03C0u32
+    // Tail veneers at idx 6/7/8.
+    assert jcb_read_u32(st.hot.view_of(), 24u64) == 0x147F_FFFCu32
+    assert jcb_read_u32(st.hot.view_of(), 28u64) == 0x147F_FFFBu32
+    assert jcb_read_u32(st.hot.view_of(), 32u64) == 0x147F_FFFAu32
+
+    // Decode targets: cond -> veneer -> cold_label (+8).
+    let cold_target: u64 = cb + 8u64
+    let w_cond: u32 = jcb_read_u32(st.hot.view_of(), 0u64)
+    let t_cond: u64 = jcb_addr_add_words(hb, 0u64, jcb_arm64_b19_delta(w_cond))
+    assert t_cond == hb + 24u64
+    let t_veneer0: u64 = jcb_addr_add_words(t_cond, 0u64, jcb_arm64_b26_delta(jcb_read_u32(st.hot.view_of(), 24u64)))
+    assert t_veneer0 == cold_target
+    let t_cbz: u64 = jcb_addr_add_words(hb, 4u64, jcb_arm64_b19_delta(jcb_read_u32(st.hot.view_of(), 4u64)))
+    assert t_cbz == hb + 28u64
+    assert jcb_addr_add_words(t_cbz, 0u64, jcb_arm64_b26_delta(jcb_read_u32(st.hot.view_of(), 28u64))) == cold_target
+    let t_tbz: u64 = jcb_addr_add_words(hb, 8u64, jcb_arm64_b14_delta(jcb_read_u32(st.hot.view_of(), 8u64)))
+    assert t_tbz == hb + 32u64
+    assert jcb_addr_add_words(t_tbz, 0u64, jcb_arm64_b26_delta(jcb_read_u32(st.hot.view_of(), 32u64))) == cold_target
+    assert jcb_addr_add_words(hb, 12u64, jcb_arm64_b26_delta(jcb_read_u32(st.hot.view_of(), 12u64))) == cold_target
+    assert jcb_addr_add_words(hb, 16u64, jcb_arm64_b26_delta(jcb_read_u32(st.hot.view_of(), 16u64))) == cold_target
+}
+
+test "jit_codebuf: Arm64CodeBuf inverted-branch fallback when even veneer is unreachable" {
+    let b: Arm64CodeBuf = Arm64CodeBuf.new()
+    let cold_lbl: aorta.arm64.Label = b.new_cold_label()
+    b.tbz_to_cold(aorta.arm64.X2, 5u32, cold_lbl) // idx 0
+    for _ in 0..9000u64 {
+        b.hot.nop()
+    }
+    b.cold.nop()
+    b.cold.nop()
+    b.bind_cold(cold_lbl)
+    b.cold.ret()
+
+    let hb: u64 = 0x1000_0000u64
+    let cb: u64 = 0x1200_0000u64
+    let st: StagedCode = b.finalize_to_staging(hb, cb)?
+    assert st.veneer_count == 0u64
+    assert st.hot_relocs == 1u64
+    assert st.hot_len == 9002u64 * 4u64 // 1 TBZ + 9000 NOPs + 1 inserted B
+
+    // In-place TBZ -> inverted TBNZ X2, #5, .+2 (skips inserted B at idx 1).
+    assert jcb_read_u32(st.hot.view_of(), 0u64) == 0x3728_0042u32
+    assert jcb_arm64_b14_delta(jcb_read_u32(st.hot.view_of(), 0u64)) == 2i64
+    assert jcb_addr_add_words(hb, 0u64, 2i64) == hb + 8u64
+    // Inserted B target check.
+    assert jcb_read_u32(st.hot.view_of(), 4u64) == 0x1480_0001u32
+    assert jcb_addr_add_words(hb, 4u64, jcb_arm64_b26_delta(jcb_read_u32(st.hot.view_of(), 4u64))) == cb + 8u64
+    // Original NOP stream shifted by +1 word after insertion.
+    assert jcb_read_u32(st.hot.view_of(), 8u64) == 0xD503_201Fu32
+}
+
+// ---------------------------------------------------------------------------
+// 3. X64CodeBuf — exact rel32 encodings across +32 MiB
+// ---------------------------------------------------------------------------
+
+test "jit_codebuf: X64CodeBuf patches hot<->cold jmp/jcc/call/lea rel32 across +32 MiB" {
+    let b: X64CodeBuf = X64CodeBuf.new()
+    let hot_lbl: aorta.x86_64.Label = b.new_hot_label()
+    let cold_lbl: aorta.x86_64.Label = b.new_cold_label()
+    b.bind_hot(hot_lbl)
+    let p0: u32 = b.jmp_to_cold(cold_lbl)
+    let p1: u32 = b.jcc_to_cold(aorta.x86_64.Cond.E, cold_lbl)
+    let p2: u32 = b.call_to_cold(cold_lbl)
+    let p3: u32 = b.lea_rip_to_cold(aorta.x86_64.RAX, cold_lbl)
+    b.hot.ret()
+    b.cold.nop()
+    b.cold.nop()
+    b.bind_cold(cold_lbl)
+    let p4: u32 = b.jmp_to_hot(hot_lbl)
+    b.cold.ret()
+    assert p0 == 1u32
+    assert p1 == 7u32
+    assert p2 == 12u32
+    assert p3 == 19u32
+    assert p4 == 3u32
+
+    let hb: u64 = 0x1000_0000u64
+    let cb: u64 = 0x1200_0000u64 // +32 MiB
+    let st: StagedCode = b.finalize_to_staging(hb, cb)?
+    assert st.hot_len == 24u64
+    assert st.cold_len == 8u64
+    assert st.hot_relocs == 4u64
+    assert st.cold_relocs == 1u64
+    assert st.veneer_count == 0u64
+
+    // Exact opcodes and rel32 bytes.
+    assert st.hot[0] == 0xE9u8
+    assert jcb_read_u32(st.hot.view_of(), 1u64) == 0x01FF_FFFDu32
+    assert st.hot[5] == 0x0Fu8 && st.hot[6] == 0x84u8
+    assert jcb_read_u32(st.hot.view_of(), 7u64) == 0x01FF_FFF7u32
+    assert st.hot[11] == 0xE8u8
+    assert jcb_read_u32(st.hot.view_of(), 12u64) == 0x01FF_FFF2u32
+    assert st.hot[16] == 0x48u8 && st.hot[17] == 0x8Du8 && st.hot[18] == 0x05u8
+    assert jcb_read_u32(st.hot.view_of(), 19u64) == 0x01FF_FFEBu32
+    assert st.hot[23] == 0xC3u8
+    assert st.cold[0] == 0x90u8 && st.cold[1] == 0x90u8 && st.cold[2] == 0xE9u8
+    assert jcb_read_u32(st.cold.view_of(), 3u64) == 0xFDFF_FFF9u32
+    assert st.cold[7] == 0xC3u8
+
+    // Decode targets: all hot fixups resolve to cold_base + 2, reverse to hot_base.
+    let cold_target: u64 = cb + 2u64
+    assert jcb_x64_target(hb, 5u64, jcb_read_u32(st.hot.view_of(), 1u64)) == cold_target
+    assert jcb_x64_target(hb, 11u64, jcb_read_u32(st.hot.view_of(), 7u64)) == cold_target
+    assert jcb_x64_target(hb, 16u64, jcb_read_u32(st.hot.view_of(), 12u64)) == cold_target
+    assert jcb_x64_target(hb, 23u64, jcb_read_u32(st.hot.view_of(), 19u64)) == cold_target
+    assert jcb_x64_target(cb, 7u64, jcb_read_u32(st.cold.view_of(), 3u64)) == hb
+}
+
+test "jit_codebuf: X64CodeBuf rejects >±2 GiB rel32 deltas cleanly" {
+    let b: X64CodeBuf = X64CodeBuf.new()
+    let cold_lbl: aorta.x86_64.Label = b.new_cold_label()
+    b.jmp_to_cold(cold_lbl)
+    b.bind_cold(cold_lbl)
+    b.cold.ret()
+    let hb: u64 = 0x1000_0000_0000u64
+    let cb: u64 = hb + 0x1_0000_0000u64 // +4 GiB
+    let failed: bool = false
+    match b.finalize_to_staging(hb, cb) {
+        .Ok(_) => {}
+        .Err(_) => {
+            failed = true
+        }
+    }
+    assert failed
+}
+
+// ---------------------------------------------------------------------------
+// 4. Native execution from SplitRxPool (host arch)
+// ---------------------------------------------------------------------------
+
+test "jit_codebuf native: hot conditionally branches to cold, returns back to hot via SplitRxPool" {
+    provide { std.Unsafe, aorta.jit_os.JitOsSys, aorta.jit_os.JitCall } {
+        let arch: u32 = aorta.jit_os.jit_os_arch()
+        if arch == aorta.jit_os.JIT_ARCH_NONE {
+            return
+        }
+        let p_opt: Option<SplitRxPool> = SplitRxPool.with_size(4u64 * 1024u64 * 1024u64)
+        let .Some(pool) = p_opt else {
+            assert false
+            return
+        }
+        defer pool.destroy()
+        let .Some(hot_slice) = pool.alloc_hot(4096u64, 16u64) else {
+            assert false
+            return
+        }
+        let .Some(cold_slice) = pool.alloc_cold(4096u64, 16u64) else {
+            assert false
+            return
+        }
+        assert hot_slice.base == pool.hot_base()
+        assert cold_slice.base == pool.cold_base()
+
+        if arch == aorta.jit_os.JIT_ARCH_ARM64 {
+            let b: Arm64CodeBuf = Arm64CodeBuf.new()
+            let cold_lbl: aorta.arm64.Label = b.new_cold_label()
+            let hot_back: aorta.arm64.Label = b.new_hot_label()
+            b.hot.cmp_x_imm(aorta.arm64.X0, 0u32)
+            b.b_cond_to_cold(aorta.arm64.Cond.Ne, cold_lbl)
+            b.hot.mov_imm64(aorta.arm64.X0, 100u64)
+            b.hot.ret()
+            b.bind_hot(hot_back)
+            b.hot.ret()
+            b.bind_cold(cold_lbl)
+            b.cold.add_x_imm(aorta.arm64.X0, aorta.arm64.X0, 7u32)
+            b.b_to_hot(hot_back)
+
+            let st: StagedCode = b.finalize_to_staging(hot_slice.base, cold_slice.base)?
+            // 2 MiB pool half forces the ±1 MiB b.cond through a hot-tail veneer.
+            assert st.veneer_count == 1u64 // b.cond->cold via veneer; cold b->hot direct
+            assert pool.write_rx(hot_slice, st.hot.view_of()) == 0i32
+            assert pool.write_rx(cold_slice, st.cold.view_of()) == 0i32
+            assert aorta.jit_os.JitCall.call1(hot_slice.base, 0u64) == 100u64
+            assert aorta.jit_os.JitCall.call1(hot_slice.base, 35u64) == 42u64
+            assert aorta.jit_os.JitCall.call1(hot_slice.base, 1234u64) == 1241u64
+        } else {
+            let abi: aorta.x86_64.Abi = if arch == aorta.jit_os.JIT_ARCH_X86_64_WIN64 {
+                aorta.x86_64.Abi.Win64
+            } else {
+                aorta.x86_64.Abi.SysV
+            }
+            let arg_reg: u32 = if abi == aorta.x86_64.Abi.Win64 {
+                aorta.x86_64.RCX
+            } else {
+                aorta.x86_64.RDI
+            }
+            let b: X64CodeBuf = X64CodeBuf.new()
+            let cold_lbl: aorta.x86_64.Label = b.new_cold_label()
+            let hot_back: aorta.x86_64.Label = b.new_hot_label()
+            b.hot.cmp_r64_imm32(arg_reg, 0i32)
+            b.jcc_to_cold(aorta.x86_64.Cond.Ne, cold_lbl)
+            b.hot.mov_r32_imm32(aorta.x86_64.RAX, 100u32)
+            b.hot.ret()
+            b.bind_hot(hot_back)
+            b.hot.ret()
+            b.bind_cold(cold_lbl)
+            b.cold.mov_r64_r64(aorta.x86_64.RAX, arg_reg)
+            b.cold.add_r64_imm32(aorta.x86_64.RAX, 7i32)
+            b.jmp_to_hot(hot_back)
+
+            let st: StagedCode = b.finalize_to_staging(hot_slice.base, cold_slice.base)?
+            assert st.veneer_count == 0u64
+            assert pool.write_rx(hot_slice, st.hot.view_of()) == 0i32
+            assert pool.write_rx(cold_slice, st.cold.view_of()) == 0i32
+            assert aorta.jit_os.JitCall.call1(hot_slice.base, 0u64) == 100u64
+            assert aorta.jit_os.JitCall.call1(hot_slice.base, 35u64) == 42u64
+            assert aorta.jit_os.JitCall.call1(hot_slice.base, 1234u64) == 1241u64
+        }
+    }
+}

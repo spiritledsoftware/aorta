@@ -1,0 +1,1300 @@
+namespace aorta.jit
+
+// ============================================================================
+// PR 3B-Pre: Contiguous 64 MiB Split RX CodeBuf + Cross-Buffer Relocations
+// ============================================================================
+//
+// A `SplitRxPool` reserves ONE contiguous RX arena partitioned into:
+//   [0 .. half_bytes)      hot_rx   (default 32 MiB)
+//   [half_bytes .. 2*half) cold_rx  (default 32 MiB)
+// Physical backing is demand-committed in 256 KiB chunks (Win64) / lazily by
+// the OS page cache (macOS MAP_JIT / Linux mmap), while allocations are carved
+// from 64 KiB page slabs with O(1) free-list reclamation for per-fn Code GC.
+// Because hot_rx and cold_rx are at most 64 MiB apart, every cross-buffer
+// ARM64 `b`/`bl` (±128 MiB) and x86_64 `rel32` (±2 GiB) is directly in range.
+
+pub const SPLIT_RX_SLAB_BYTES: u64 = 65_536
+pub const SPLIT_RX_COMMIT_BYTES: u64 = 262_144
+pub const SPLIT_RX_DEFAULT_BYTES: u64 = 64 * 1024 * 1024
+
+priv const CODEBUF_INVALID_SLAB: u32 = 0xFFFF_FFFF
+
+priv const CB_WIN_MEM_COMMIT: u32 = 0x0000_1000
+priv const CB_WIN_MEM_RESERVE: u32 = 0x0000_2000
+priv const CB_WIN_PAGE_NOACCESS: u32 = 0x01
+priv const CB_WIN_PAGE_EXECUTE_READWRITE: u32 = 0x40
+
+pub struct CodeBufErr {
+    pub message: str
+}
+
+/// Finalized machine-code bytes plus metadata, safe to transfer across threads
+/// (no RX pool or `JitOsSys` access is needed during finalization).
+pub struct StagedCode {
+    pub hot: Vec<u8>
+    pub cold: Vec<u8>
+    pub hot_base_addr: u64
+    pub cold_base_addr: u64
+    pub hot_len: u64
+    pub cold_len: u64
+    pub hot_relocs: u64
+    pub cold_relocs: u64
+    pub veneer_count: u64
+}
+
+// ============================================================================
+// SplitRxPool — Contiguous Dual-Half RX Arena with 64 KiB Slab Free Lists
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct RxSlice {
+    pub base: u64       // absolute RX virtual address
+    pub offset: u64     // offset within its half (hot_rx or cold_rx)
+    pub len: u64        // requested byte length
+    pub slab_id: u32    // global slab id (hot slabs first, then cold slabs)
+    pub is_cold: bool
+}
+
+pub struct SplitRxPool {
+    pub base: u64
+    pub total_bytes: u64
+    pub half_bytes: u64
+    pub slab_bytes: u64
+    pub commit_bytes: u64
+    pub hot_slabs_total: u32
+    pub cold_slabs_total: u32
+    pub hot_used_bytes: u64
+    pub cold_used_bytes: u64
+    pub hot_committed_chunks: u32
+    pub cold_committed_chunks: u32
+    pub hot_next_slab: u32
+    pub cold_next_slab: u32
+    pub hot_open_slab: u32
+    pub cold_open_slab: u32
+    pub hot_open_off: u64
+    pub cold_open_off: u64
+    pub free_hot_slabs: Vec<u32>
+    pub free_cold_slabs: Vec<u32>
+    pub hot_slab_live: Vec<bool>
+    pub cold_slab_live: Vec<bool>
+    pub hot_slab_used: Vec<u64>
+    pub cold_slab_used: Vec<u64>
+    pub destroyed: bool
+}
+
+@overflow(wrap)
+priv fn cb_align_up(value: u64, align: u64) -> u64 {
+    let mask: u64 = align - 1u64
+    (value + mask) & (~mask)
+}
+
+/// OS-level commit for one 256 KiB chunk. POSIX mappings are lazily demand-paged
+/// by the kernel; Win64 explicitly `VirtualAlloc(MEM_COMMIT)`s each chunk.
+priv fn cb_os_commit_chunk(base: u64, chunk_off: u64, size: u64) -> bool needs { aorta.jit_os.JitOsSys } {
+    if std.os.target() is .Windows {
+        let p: u64 = aorta.jit_os.JitOsSys.virtual_alloc(
+            base + chunk_off,
+            size,
+            CB_WIN_MEM_COMMIT,
+            CB_WIN_PAGE_EXECUTE_READWRITE,
+        )
+        p != 0u64
+    } else {
+        true
+    }
+}
+
+/// Reserve a contiguous split RX arena of `total_bytes` (aligned down to whole
+/// slabs per half); returns `.None` if the OS reservation fails.
+@overflow(wrap)
+pub fn SplitRxPool.with_size(total_bytes: u64) -> Option<SplitRxPool> needs { aorta.jit_os.JitOsSys } {
+    let slab: u64 = SPLIT_RX_SLAB_BYTES
+    let half_req: u64 = total_bytes / 2u64
+    let half: u64 = (half_req / slab) * slab
+    if half < slab {
+        return .None
+    }
+    let total: u64 = half * 2u64
+    let base: u64 = if std.os.target() is .Windows {
+        aorta.jit_os.JitOsSys.virtual_alloc(0u64, total, CB_WIN_MEM_RESERVE, CB_WIN_PAGE_NOACCESS)
+    } else {
+        aorta.jit_os.jit_os_alloc_rx(total)
+    }
+    if base == 0u64 {
+        return .None
+    }
+    let slabs_u64: u64 = half / slab
+    if slabs_u64 == 0u64 || slabs_u64 > 0x7FFF_FFFEu64 {
+        aorta.jit_os.jit_os_free_rx(base, total)
+        return .None
+    }
+    let slabs: u32 = slabs_u64.to_u32()
+    let commit: u64 = if half < SPLIT_RX_COMMIT_BYTES { half } else { SPLIT_RX_COMMIT_BYTES }
+    let lib_h: Vec<bool> = []
+    let lib_c: Vec<bool> = []
+    let used_h: Vec<u64> = []
+    let used_c: Vec<u64> = []
+    for _ in 0..slabs_u64 {
+        lib_h.push(false)
+        lib_c.push(false)
+        used_h.push(0u64)
+        used_c.push(0u64)
+    }
+    .Some(SplitRxPool {
+        base
+        total_bytes: total
+        half_bytes: half
+        slab_bytes: slab
+        commit_bytes: commit
+        hot_slabs_total: slabs
+        cold_slabs_total: slabs
+        hot_used_bytes: 0u64
+        cold_used_bytes: 0u64
+        hot_committed_chunks: 0u32
+        cold_committed_chunks: 0u32
+        hot_next_slab: 0u32
+        cold_next_slab: 0u32
+        hot_open_slab: CODEBUF_INVALID_SLAB
+        cold_open_slab: CODEBUF_INVALID_SLAB
+        hot_open_off: 0u64
+        cold_open_off: 0u64
+        free_hot_slabs: []
+        free_cold_slabs: []
+        hot_slab_live: lib_h
+        cold_slab_live: lib_c
+        hot_slab_used: used_h
+        cold_slab_used: used_c
+        destroyed: false
+    })
+}
+
+/// Reserve the default contiguous 64 MiB split RX arena (32 MiB hot + 32 MiB cold).
+pub fn SplitRxPool.new() -> Option<SplitRxPool> needs { aorta.jit_os.JitOsSys } {
+    SplitRxPool.with_size(SPLIT_RX_DEFAULT_BYTES)
+}
+
+pub fn SplitRxPool.hot_base(pool: SplitRxPool) -> u64 {
+    if pool.destroyed { 0u64 } else { pool.base }
+}
+
+pub fn SplitRxPool.cold_base(pool: SplitRxPool) -> u64 {
+    if pool.destroyed || pool.base == 0u64 { 0u64 } else { pool.base + pool.half_bytes }
+}
+
+@overflow(wrap)
+pub fn SplitRxPool.alloc_hot(mut pool: SplitRxPool, bytes: u64, align: u64) -> Option<RxSlice> needs { aorta.jit_os.JitOsSys } {
+    if pool.destroyed || pool.base == 0u64 || bytes == 0u64 || bytes > pool.slab_bytes {
+        return .None
+    }
+    let al: u64 = if align == 0u64 { 1u64 } else { align }
+    if al > pool.slab_bytes || (al & (al - 1u64)) != 0u64 {
+        return .None
+    }
+    let chosen: u32 = CODEBUF_INVALID_SLAB
+    let chosen_off: u64 = 0u64
+    if pool.hot_open_slab != CODEBUF_INVALID_SLAB {
+        let open_id: u32 = pool.hot_open_slab
+        let cur: u64 = pool.hot_open_off
+        let padded: u64 = cb_align_up(cur, al)
+        if padded <= pool.slab_bytes && bytes <= pool.slab_bytes - padded {
+            chosen = open_id
+            chosen_off = padded
+        }
+    }
+    if chosen == CODEBUF_INVALID_SLAB && pool.free_hot_slabs.len() > 0u64 {
+        let popped: u32 = pool.free_hot_slabs.pop() catch { std.NotFound => CODEBUF_INVALID_SLAB }
+        if popped != CODEBUF_INVALID_SLAB && popped.to_u64() < pool.hot_slabs_total.to_u64() {
+            chosen = popped
+            chosen_off = 0u64
+        }
+    }
+    if chosen == CODEBUF_INVALID_SLAB && pool.hot_next_slab < pool.hot_slabs_total {
+        let sid: u32 = pool.hot_next_slab
+        let slabs_per_chunk: u64 = pool.commit_bytes / pool.slab_bytes
+        let need_chunk: u64 = sid.to_u64() / slabs_per_chunk
+        while pool.hot_committed_chunks.to_u64() <= need_chunk {
+            let ci: u64 = pool.hot_committed_chunks.to_u64()
+            let off: u64 = ci * pool.commit_bytes
+            if off >= pool.half_bytes {
+                return .None
+            }
+            let avail: u64 = pool.half_bytes - off
+            let sz: u64 = if avail < pool.commit_bytes { avail } else { pool.commit_bytes }
+            if !cb_os_commit_chunk(pool.base, off, sz) {
+                return .None
+            }
+            pool.hot_committed_chunks += 1u32
+        }
+        pool.hot_next_slab += 1u32
+        chosen = sid
+        chosen_off = 0u64
+    }
+    if chosen == CODEBUF_INVALID_SLAB {
+        return .None
+    }
+    let padded: u64 = cb_align_up(chosen_off, al)
+    let end_off: u64 = padded + bytes
+    if end_off > pool.slab_bytes {
+        return .None
+    }
+    let sidx: u64 = chosen.to_u64()
+    pool.hot_slab_live[sidx] = true
+    pool.hot_slab_used[sidx] = end_off
+    pool.hot_open_slab = chosen
+    pool.hot_open_off = end_off
+    pool.hot_used_bytes += end_off - chosen_off
+    let side_off: u64 = sidx * pool.slab_bytes + padded
+    .Some(RxSlice {
+        base: pool.base + side_off
+        offset: side_off
+        len: bytes
+        slab_id: chosen
+        is_cold: false
+    })
+}
+
+@overflow(wrap)
+pub fn SplitRxPool.alloc_cold(mut pool: SplitRxPool, bytes: u64, align: u64) -> Option<RxSlice> needs { aorta.jit_os.JitOsSys } {
+    if pool.destroyed || pool.base == 0u64 || bytes == 0u64 || bytes > pool.slab_bytes {
+        return .None
+    }
+    let al: u64 = if align == 0u64 { 1u64 } else { align }
+    if al > pool.slab_bytes || (al & (al - 1u64)) != 0u64 {
+        return .None
+    }
+    let chosen: u32 = CODEBUF_INVALID_SLAB
+    let chosen_off: u64 = 0u64
+    if pool.cold_open_slab != CODEBUF_INVALID_SLAB {
+        let open_id: u32 = pool.cold_open_slab
+        let cur: u64 = pool.cold_open_off
+        let padded: u64 = cb_align_up(cur, al)
+        if padded <= pool.slab_bytes && bytes <= pool.slab_bytes - padded {
+            chosen = open_id
+            chosen_off = padded
+        }
+    }
+    if chosen == CODEBUF_INVALID_SLAB && pool.free_cold_slabs.len() > 0u64 {
+        let popped: u32 = pool.free_cold_slabs.pop() catch { std.NotFound => CODEBUF_INVALID_SLAB }
+        if popped != CODEBUF_INVALID_SLAB && popped.to_u64() < pool.cold_slabs_total.to_u64() {
+            chosen = popped
+            chosen_off = 0u64
+        }
+    }
+    if chosen == CODEBUF_INVALID_SLAB && pool.cold_next_slab < pool.cold_slabs_total {
+        let sid: u32 = pool.cold_next_slab
+        let slabs_per_chunk: u64 = pool.commit_bytes / pool.slab_bytes
+        let need_chunk: u64 = sid.to_u64() / slabs_per_chunk
+        while pool.cold_committed_chunks.to_u64() <= need_chunk {
+            let ci: u64 = pool.cold_committed_chunks.to_u64()
+            let off: u64 = ci * pool.commit_bytes
+            if off >= pool.half_bytes {
+                return .None
+            }
+            let avail: u64 = pool.half_bytes - off
+            let sz: u64 = if avail < pool.commit_bytes { avail } else { pool.commit_bytes }
+            if !cb_os_commit_chunk(pool.base, pool.half_bytes + off, sz) {
+                return .None
+            }
+            pool.cold_committed_chunks += 1u32
+        }
+        pool.cold_next_slab += 1u32
+        chosen = sid
+        chosen_off = 0u64
+    }
+    if chosen == CODEBUF_INVALID_SLAB {
+        return .None
+    }
+    let padded: u64 = cb_align_up(chosen_off, al)
+    let end_off: u64 = padded + bytes
+    if end_off > pool.slab_bytes {
+        return .None
+    }
+    let sidx: u64 = chosen.to_u64()
+    pool.cold_slab_live[sidx] = true
+    pool.cold_slab_used[sidx] = end_off
+    pool.cold_open_slab = chosen
+    pool.cold_open_off = end_off
+    pool.cold_used_bytes += end_off - chosen_off
+    let side_off: u64 = sidx * pool.slab_bytes + padded
+    .Some(RxSlice {
+        base: pool.base + pool.half_bytes + side_off
+        offset: side_off
+        len: bytes
+        slab_id: pool.hot_slabs_total + chosen
+        is_cold: true
+    })
+}
+
+/// Reclaim a whole 64 KiB slab (O(1)); subsequent allocations reuse it from offset 0.
+pub fn SplitRxPool.free_slab(mut pool: SplitRxPool, slab_id: u32) -> bool {
+    if pool.destroyed || pool.base == 0u64 {
+        return false
+    }
+    if slab_id < pool.hot_slabs_total {
+        let sid: u64 = slab_id.to_u64()
+        if sid >= pool.hot_slab_live.len() || !pool.hot_slab_live[sid] {
+            return false
+        }
+        let used: u64 = pool.hot_slab_used[sid]
+        pool.hot_slab_live[sid] = false
+        pool.hot_slab_used[sid] = 0u64
+        if pool.hot_used_bytes >= used {
+            pool.hot_used_bytes -= used
+        } else {
+            pool.hot_used_bytes = 0u64
+        }
+        if pool.hot_open_slab == slab_id {
+            pool.hot_open_slab = CODEBUF_INVALID_SLAB
+            pool.hot_open_off = 0u64
+        }
+        pool.free_hot_slabs.push(slab_id)
+        return true
+    }
+    if slab_id >= pool.hot_slabs_total + pool.cold_slabs_total {
+        return false
+    }
+    let local_id: u32 = slab_id - pool.hot_slabs_total
+    let sid: u64 = local_id.to_u64()
+    if sid >= pool.cold_slab_live.len() || !pool.cold_slab_live[sid] {
+        return false
+    }
+    let used: u64 = pool.cold_slab_used[sid]
+    pool.cold_slab_live[sid] = false
+    pool.cold_slab_used[sid] = 0u64
+    if pool.cold_used_bytes >= used {
+        pool.cold_used_bytes -= used
+    } else {
+        pool.cold_used_bytes = 0u64
+    }
+    if pool.cold_open_slab == local_id {
+        pool.cold_open_slab = CODEBUF_INVALID_SLAB
+        pool.cold_open_off = 0u64
+    }
+    pool.free_cold_slabs.push(local_id)
+    true
+}
+
+/// Copy finalized machine-code bytes into an allocated RX slice (W^X + icache flush via `JitOsSys`).
+pub fn SplitRxPool.write_rx(pool: SplitRxPool, slice: RxSlice, bytes: [u8]) -> i32 needs { aorta.jit_os.JitOsSys } {
+    if pool.destroyed || pool.base == 0u64 || slice.base < pool.base {
+        return -1i32
+    }
+    let rel: u64 = slice.base - pool.base
+    if rel > pool.total_bytes || slice.len > pool.total_bytes - rel {
+        return -1i32
+    }
+    if bytes.len() > slice.len {
+        return -1i32
+    }
+    aorta.jit_os.jit_os_write_rx_host(slice.base, 0u64, bytes)
+}
+
+/// Unmap the entire RX arena; idempotent (safe to call more than once).
+pub fn SplitRxPool.destroy(mut pool: SplitRxPool) needs { aorta.jit_os.JitOsSys } {
+    if pool.destroyed {
+        return
+    }
+    if pool.base != 0u64 && pool.total_bytes != 0u64 {
+        aorta.jit_os.jit_os_free_rx(pool.base, pool.total_bytes)
+    }
+    pool.base = 0u64
+    pool.total_bytes = 0u64
+    pool.half_bytes = 0u64
+    pool.hot_used_bytes = 0u64
+    pool.cold_used_bytes = 0u64
+    pool.hot_committed_chunks = 0u32
+    pool.cold_committed_chunks = 0u32
+    pool.hot_next_slab = 0u32
+    pool.cold_next_slab = 0u32
+    pool.hot_open_slab = CODEBUF_INVALID_SLAB
+    pool.cold_open_slab = CODEBUF_INVALID_SLAB
+    pool.hot_open_off = 0u64
+    pool.cold_open_off = 0u64
+    pool.free_hot_slabs.clear()
+    pool.free_cold_slabs.clear()
+    pool.hot_slab_live.clear()
+    pool.cold_slab_live.clear()
+    pool.hot_slab_used.clear()
+    pool.cold_slab_used.clear()
+    pool.destroyed = true
+}
+
+// ============================================================================
+// Shared ARM64 Cross-Buffer Finalization Helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn cb_signed_index_delta(src_idx: u64, dst_idx: u64) -> i64 {
+    if dst_idx >= src_idx {
+        (dst_idx - src_idx).to_i64()
+    } else {
+        -((src_idx - dst_idx).to_i64())
+    }
+}
+
+@overflow(wrap)
+priv fn cb_arm64_addr_word_delta(src_addr: u64, dst_addr: u64) -> Option<i64> {
+    if (src_addr & 3u64) != 0u64 || (dst_addr & 3u64) != 0u64 {
+        return .None
+    }
+    if dst_addr >= src_addr {
+        let words: u64 = (dst_addr - src_addr) >> 2
+        if words > 33_554_431u64 {
+            return .None
+        }
+        .Some(words.to_i64())
+    } else {
+        let words: u64 = (src_addr - dst_addr) >> 2
+        if words > 33_554_432u64 {
+            return .None
+        }
+        .Some(-((words).to_i64()))
+    }
+}
+
+priv fn cb_arm64_is_conditional(kind: aorta.arm64.CrossRelocKind) -> bool {
+    match kind {
+        .B => false
+        .Bl => false
+        .BCond { .. } => true
+        .Cbz { .. } => true
+        .Cbnz { .. } => true
+        .Tbz { .. } => true
+        .Tbnz { .. } => true
+    }
+}
+
+priv fn cb_arm64_delta_fits(kind: aorta.arm64.CrossRelocKind, delta: i64) -> bool {
+    match kind {
+        .B | .Bl => delta >= -33_554_432 && delta <= 33_554_431
+        .BCond { .. } | .Cbz { .. } | .Cbnz { .. } => delta >= -262_144 && delta <= 262_143
+        .Tbz { .. } | .Tbnz { .. } => delta >= -8_192 && delta <= 8_191
+    }
+}
+
+priv fn cb_arm64_invert_kind(kind: aorta.arm64.CrossRelocKind) -> aorta.arm64.CrossRelocKind {
+    match kind {
+        .Cbz { rt, is64 } => .Cbnz { rt, is64 }
+        .Cbnz { rt, is64 } => .Cbz { rt, is64 }
+        .Tbz { rt, bit } => .Tbnz { rt, bit }
+        .Tbnz { rt, bit } => .Tbz { rt, bit }
+        .BCond { cond } => .BCond { cond: cond.invert() }
+        .B | .Bl => kind
+    }
+}
+
+priv fn cb_arm64_patch_word(orig_word: u32, kind: aorta.arm64.CrossRelocKind, delta: i64) -> Option<u32> {
+    match kind {
+        .B | .Bl => aorta.arm64.arm64_patch_b26(orig_word, delta)
+        .BCond { .. } | .Cbz { .. } | .Cbnz { .. } => aorta.arm64.arm64_patch_b19(orig_word, delta)
+        .Tbz { .. } | .Tbnz { .. } => aorta.arm64.arm64_patch_b14(orig_word, delta)
+    }
+}
+
+priv fn cb_same_labels(a: Vec<Option<u32>>, b: Vec<Option<u32>>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        match a[i] {
+            .Some(x) => {
+                match b[i] {
+                    .Some(y) => {
+                        if x != y {
+                            return false
+                        }
+                    }
+                    .None => {
+                        return false
+                    }
+                }
+            }
+            .None => {
+                match b[i] {
+                    .Some(_) => {
+                        return false
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+priv struct Arm64DirPlan {
+    pub fallback: Vec<bool>
+    pub veneer_slots: Vec<u32>
+    pub final_labels: Vec<Option<u32>>
+    pub mapped_local_fixups: Vec<aorta.arm64.BranchFixup>
+    pub num_fallbacks: u32
+    pub num_veneers: u32
+    pub base_end: u64
+}
+
+/// Purely functional layout planner for one cross-buffer direction (trap-free).
+/// `fallback[i]` selects an in-place inverted-branch + inserted `b` pair when even
+/// the earliest hot/cold tail veneer is outside the conditional branch's reach.
+@overflow(wrap)
+priv fn cb_arm64_plan_dir(
+    src_len: u64,
+    src_labels: Vec<Option<u32>>,
+    local_fixups: Vec<aorta.arm64.BranchFixup>,
+    dst_labels: Vec<Option<u32>>,
+    fixups: Vec<aorta.arm64.CrossFixup>,
+    src_base: u64,
+    dst_base: u64,
+) -> Result<Arm64DirPlan, CodeBufErr> {
+    if src_len > 0xFFFF_FFFFu64 {
+        return .Err(CodeBufErr { message: "arm64 codebuf source length exceeds 32-bit word offsets" })
+    }
+    let n: u64 = fixups.len()
+    let fallback: Vec<bool> = []
+    for _ in 0..n {
+        fallback.push(false)
+    }
+    for i in 0..n {
+        let f: aorta.arm64.CrossFixup = fixups[i]
+        if f.src_off.to_u64() >= src_len {
+            return .Err(CodeBufErr { message: "arm64 cross fixup source offset out of bounds" })
+        }
+        let lid: u64 = f.dst_label.to_u64()
+        if lid >= dst_labels.len() {
+            return .Err(CodeBufErr { message: "arm64 cross fixup target label id out of bounds" })
+        }
+        let .Some(_) = dst_labels[lid] else {
+            return .Err(CodeBufErr { message: "arm64 cross fixup target label is unbound" })
+        }
+    }
+    let changed: bool = true
+    let iter: u64 = 0u64
+    let max_iter: u64 = n + 8u64
+    while changed && iter < max_iter {
+        changed = false
+        let total_fb: u64 = 0u64
+        for i in 0..n {
+            if fallback[i] {
+                total_fb += 1u64
+            }
+        }
+        let base_end: u64 = src_len + total_fb
+        let veneer_used: u64 = 0u64
+        for i in 0..n {
+            let f: aorta.arm64.CrossFixup = fixups[i]
+            let src_u: u64 = f.src_off.to_u64()
+            let fb_before: u64 = 0u64
+            for j in 0..n {
+                if fallback[j] && fixups[j].src_off.to_u64() < src_u {
+                    fb_before += 1u64
+                }
+            }
+            let final_src: u64 = src_u + fb_before
+            let .Some(dst_off) = dst_labels[f.dst_label.to_u64()] else {
+                return .Err(CodeBufErr { message: "arm64 cross fixup target label is unbound" })
+            }
+            let src_addr: u64 = src_base + final_src * 4u64
+            let dst_addr: u64 = dst_base + dst_off.to_u64() * 4u64
+            let direct_ok: bool = false
+            if cb_arm64_addr_word_delta(src_addr, dst_addr) is .Some(dd) {
+                if cb_arm64_delta_fits(f.kind, dd) {
+                    direct_ok = true
+                }
+            }
+            if !direct_ok {
+                if !cb_arm64_is_conditional(f.kind) {
+                    return .Err(CodeBufErr { message: "arm64 cross-buffer B/BL out of ±128 MiB range" })
+                }
+                if !fallback[i] {
+                    let v_idx: u64 = base_end + veneer_used
+                    let v_delta: i64 = cb_signed_index_delta(final_src, v_idx)
+                    if cb_arm64_delta_fits(f.kind, v_delta) {
+                        veneer_used += 1u64
+                    } else {
+                        fallback[i] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+        iter += 1u64
+    }
+    if changed {
+        return .Err(CodeBufErr { message: "arm64 cross-buffer layout did not converge" })
+    }
+    let total_fb: u64 = 0u64
+    for i in 0..n {
+        if fallback[i] {
+            total_fb += 1u64
+        }
+    }
+    let base_end: u64 = src_len + total_fb
+    let veneer_slots: Vec<u32> = []
+    for _ in 0..n {
+        veneer_slots.push(CODEBUF_INVALID_SLAB)
+    }
+    let num_veneers: u64 = 0u64
+    for i in 0..n {
+        let f: aorta.arm64.CrossFixup = fixups[i]
+        let src_u: u64 = f.src_off.to_u64()
+        let fb_before: u64 = 0u64
+        for j in 0..n {
+            if fallback[j] && fixups[j].src_off.to_u64() < src_u {
+                fb_before += 1u64
+            }
+        }
+        let final_src: u64 = src_u + fb_before
+        let .Some(dst_off) = dst_labels[f.dst_label.to_u64()] else {
+            return .Err(CodeBufErr { message: "arm64 cross fixup target label is unbound" })
+        }
+        let src_addr: u64 = src_base + final_src * 4u64
+        let dst_addr: u64 = dst_base + dst_off.to_u64() * 4u64
+        let direct_ok: bool = false
+        if cb_arm64_addr_word_delta(src_addr, dst_addr) is .Some(dd) {
+            if cb_arm64_delta_fits(f.kind, dd) {
+                direct_ok = true
+            }
+        }
+        if !direct_ok {
+            if fallback[i] {
+                // Inserted B is checked during apply.
+            } else {
+                if !cb_arm64_is_conditional(f.kind) {
+                    return .Err(CodeBufErr { message: "arm64 cross-buffer B/BL out of ±128 MiB range" })
+                }
+                let v_idx: u64 = base_end + num_veneers
+                let v_delta: i64 = cb_signed_index_delta(final_src, v_idx)
+                if !cb_arm64_delta_fits(f.kind, v_delta) {
+                    return .Err(CodeBufErr { message: "arm64 cross-buffer veneer unreachable after layout" })
+                }
+                if num_veneers > 0xFFFF_FFFEu64 {
+                    return .Err(CodeBufErr { message: "arm64 veneer count overflow" })
+                }
+                veneer_slots[i] = num_veneers.to_u32()
+                num_veneers += 1u64
+            }
+        }
+    }
+    let final_labels: Vec<Option<u32>> = []
+    for li in 0..src_labels.len() {
+        match src_labels[li] {
+            .Some(off) => {
+                let off_u: u64 = off.to_u64()
+                let shift: u64 = 0u64
+                for j in 0..n {
+                    if fallback[j] && fixups[j].src_off.to_u64() < off_u {
+                        shift += 1u64
+                    }
+                }
+                let shifted: u64 = off_u + shift
+                if shifted > 0xFFFF_FFFFu64 {
+                    return .Err(CodeBufErr { message: "arm64 mapped label offset overflow" })
+                }
+                final_labels.push(.Some(shifted.to_u32()))
+            }
+            .None => final_labels.push(.None)
+        }
+    }
+    let mapped_fixups: Vec<aorta.arm64.BranchFixup> = []
+    for li in 0..local_fixups.len() {
+        let bf: aorta.arm64.BranchFixup = local_fixups[li]
+        let idx_u: u64 = bf.insn_idx.to_u64()
+        let shift: u64 = 0u64
+        for j in 0..n {
+            if fallback[j] && fixups[j].src_off.to_u64() < idx_u {
+                shift += 1u64
+            }
+        }
+        let shifted: u64 = idx_u + shift
+        if shifted > 0xFFFF_FFFFu64 {
+            return .Err(CodeBufErr { message: "arm64 mapped local fixup index overflow" })
+        }
+        mapped_fixups.push(aorta.arm64.BranchFixup {
+            insn_idx: shifted.to_u32()
+            label_id: bf.label_id
+            kind: bf.kind
+        })
+    }
+    if total_fb > 0xFFFF_FFFEu64 || num_veneers > 0xFFFF_FFFEu64 {
+        return .Err(CodeBufErr { message: "arm64 cross-buffer layout count overflow" })
+    }
+    .Ok(Arm64DirPlan {
+        fallback
+        veneer_slots
+        final_labels
+        mapped_local_fixups: mapped_fixups
+        num_fallbacks: total_fb.to_u32()
+        num_veneers: num_veneers.to_u32()
+        base_end
+    })
+}
+
+/// Apply a planned layout to one stream: emit fallback insertions + tail veneers,
+/// patch all cross-buffer branches, and rewrite labels/local fixups.
+@overflow(wrap)
+priv fn cb_arm64_apply_dir(
+    mut src: aorta.arm64.Arm64Asm,
+    fixups: Vec<aorta.arm64.CrossFixup>,
+    plan: Arm64DirPlan,
+    dst_labels: Vec<Option<u32>>,
+    src_base: u64,
+    dst_base: u64,
+) -> Result<u64, CodeBufErr> {
+    let n: u64 = fixups.len()
+    let orig_len: u64 = src.code.len()
+    let new_len: u64 = orig_len + plan.num_fallbacks.to_u64() + plan.num_veneers.to_u64()
+    let new_code: Vec<u32> = Vec.with_capacity(new_len)
+    let k: u64 = 0u64
+    while k < orig_len {
+        new_code.push(src.code[k])
+        for j in 0..n {
+            if plan.fallback[j] && fixups[j].src_off.to_u64() == k {
+                new_code.push(0x1400_0000u32)
+            }
+        }
+        k += 1u64
+    }
+    for _ in 0..plan.num_veneers.to_u64() {
+        new_code.push(0x1400_0000u32)
+    }
+    if new_code.len() != new_len {
+        return .Err(CodeBufErr { message: "arm64 codebuf layout size mismatch" })
+    }
+    let relocs: u64 = 0u64
+    let veneers_emitted: u64 = 0u64
+    for i in 0..n {
+        let f: aorta.arm64.CrossFixup = fixups[i]
+        let src_u: u64 = f.src_off.to_u64()
+        let fb_before: u64 = 0u64
+        for j in 0..n {
+            if plan.fallback[j] && fixups[j].src_off.to_u64() < src_u {
+                fb_before += 1u64
+            }
+        }
+        let final_src: u64 = src_u + fb_before
+        let .Some(dst_off) = dst_labels[f.dst_label.to_u64()] else {
+            return .Err(CodeBufErr { message: "arm64 cross fixup target label is unbound" })
+        }
+        let dst_addr: u64 = dst_base + dst_off.to_u64() * 4u64
+        let src_addr: u64 = src_base + final_src * 4u64
+        if plan.fallback[i] {
+            // In-place inverted conditional branch skips the inserted B (+2 words).
+            let ordinal: u64 = 0u64
+            for j in 0..i {
+                if plan.fallback[j] && fixups[j].src_off.to_u64() == src_u {
+                    ordinal += 1u64
+                }
+            }
+            let b_pos: u64 = final_src + 1u64 + ordinal
+            if b_pos >= new_code.len() {
+                return .Err(CodeBufErr { message: "arm64 fallback slot out of bounds" })
+            }
+            let inv_kind: aorta.arm64.CrossRelocKind = cb_arm64_invert_kind(f.kind)
+            let inv_word: u32 = aorta.arm64.arm64_cross_encode(inv_kind)
+            let .Some(patched_inv) = cb_arm64_patch_word(inv_word, inv_kind, 2i64) else {
+                return .Err(CodeBufErr { message: "arm64 fallback inverted branch encoding failed" })
+            }
+            new_code[final_src] = patched_inv
+            let b_src_addr: u64 = src_base + b_pos * 4u64
+            let .Some(b_delta) = cb_arm64_addr_word_delta(b_src_addr, dst_addr) else {
+                return .Err(CodeBufErr { message: "arm64 fallback B out of ±128 MiB range" })
+            }
+            let .Some(b_word) = aorta.arm64.arm64_patch_b26(0x1400_0000u32, b_delta) else {
+                return .Err(CodeBufErr { message: "arm64 fallback B encoding failed" })
+            }
+            new_code[b_pos] = b_word
+            relocs += 1u64
+        } else if plan.veneer_slots[i] != CODEBUF_INVALID_SLAB {
+            let v_pos: u64 = plan.base_end + plan.veneer_slots[i].to_u64()
+            if v_pos >= new_code.len() {
+                return .Err(CodeBufErr { message: "arm64 veneer slot out of bounds" })
+            }
+            let v_delta: i64 = cb_signed_index_delta(final_src, v_pos)
+            let cond_word: u32 = aorta.arm64.arm64_cross_encode(f.kind)
+            let .Some(patched_cond) = cb_arm64_patch_word(cond_word, f.kind, v_delta) else {
+                return .Err(CodeBufErr { message: "arm64 branch to veneer out of range" })
+            }
+            new_code[final_src] = patched_cond
+            let v_src_addr: u64 = src_base + v_pos * 4u64
+            let .Some(v_delta_target) = cb_arm64_addr_word_delta(v_src_addr, dst_addr) else {
+                return .Err(CodeBufErr { message: "arm64 veneer B out of ±128 MiB range" })
+            }
+            let .Some(veneer_word) = aorta.arm64.arm64_patch_b26(0x1400_0000u32, v_delta_target) else {
+                return .Err(CodeBufErr { message: "arm64 veneer B encoding failed" })
+            }
+            new_code[v_pos] = veneer_word
+            relocs += 1u64
+            veneers_emitted += 1u64
+        } else {
+            let .Some(delta) = cb_arm64_addr_word_delta(src_addr, dst_addr) else {
+                return .Err(CodeBufErr { message: "arm64 direct cross-buffer branch out of range" })
+            }
+            let orig_word: u32 = new_code[final_src]
+            let .Some(patched) = cb_arm64_patch_word(orig_word, f.kind, delta) else {
+                return .Err(CodeBufErr { message: "arm64 direct cross-buffer branch patch failed" })
+            }
+            new_code[final_src] = patched
+            relocs += 1u64
+        }
+    }
+    if veneers_emitted != plan.num_veneers.to_u64() {
+        return .Err(CodeBufErr { message: "arm64 veneer accounting mismatch" })
+    }
+    src.code = new_code
+    src.labels = plan.final_labels.clone()
+    src.fixups = plan.mapped_local_fixups.clone()
+    .Ok(relocs)
+}
+
+/// Trap-free local fixup resolution + little-endian serialization for one `Arm64Asm`.
+@overflow(wrap)
+priv fn cb_arm64_local_bytes(mut a: aorta.arm64.Arm64Asm) -> Result<Vec<u8>, CodeBufErr> {
+    for i in 0..a.fixups.len() {
+        let fix: aorta.arm64.BranchFixup = a.fixups[i]
+        let lid: u64 = fix.label_id.to_u64()
+        if lid >= a.labels.len() {
+            return .Err(CodeBufErr { message: "arm64 local label id out of bounds" })
+        }
+        let .Some(target) = a.labels[lid] else {
+            return .Err(CodeBufErr { message: "arm64 local label is unbound" })
+        }
+        let idx: u64 = fix.insn_idx.to_u64()
+        if idx >= a.code.len() {
+            return .Err(CodeBufErr { message: "arm64 local fixup index out of bounds" })
+        }
+        let delta: i64 = cb_signed_index_delta(idx, target.to_u64())
+        let orig: u32 = a.code[idx]
+        let patched_opt: Option<u32> = match fix.kind {
+            .B | .Bl => aorta.arm64.arm64_patch_b26(orig, delta)
+            .BCond | .Cbz | .Cbnz => aorta.arm64.arm64_patch_b19(orig, delta)
+            .Tbz | .Tbnz => aorta.arm64.arm64_patch_b14(orig, delta)
+            .Adr => aorta.arm64.arm64_patch_adr(orig, delta)
+        }
+        let .Some(patched) = patched_opt else {
+            return .Err(CodeBufErr { message: "arm64 local branch offset out of range" })
+        }
+        a.code[idx] = patched
+    }
+    let out: Vec<u8> = Vec.with_capacity(a.code.len() * 4u64)
+    for i in 0..a.code.len() {
+        out.push_u32_le(a.code[i])
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Arm64CodeBuf — Dual-Stream Hot/Cold ARM64 Buffer + Cross Relocations
+// ============================================================================
+
+pub struct Arm64CodeBuf {
+    pub hot: aorta.arm64.Arm64Asm
+    pub cold: aorta.arm64.Arm64Asm
+    pub hot_to_cold: Vec<aorta.arm64.CrossFixup>
+    pub cold_to_hot: Vec<aorta.arm64.CrossFixup>
+}
+
+pub fn Arm64CodeBuf.new() -> Arm64CodeBuf {
+    Arm64CodeBuf {
+        hot: aorta.arm64.Arm64Asm.new()
+        cold: aorta.arm64.Arm64Asm.new()
+        hot_to_cold: []
+        cold_to_hot: []
+    }
+}
+
+pub fn Arm64CodeBuf.new_hot_label(mut b: Arm64CodeBuf) -> aorta.arm64.Label {
+    let id: u32 = b.hot.labels.len().to_u32()
+    b.hot.labels.push(.None)
+    aorta.arm64.Label { id }
+}
+
+pub fn Arm64CodeBuf.new_cold_label(mut b: Arm64CodeBuf) -> aorta.arm64.Label {
+    let id: u32 = b.cold.labels.len().to_u32()
+    b.cold.labels.push(.None)
+    aorta.arm64.Label { id }
+}
+
+pub fn Arm64CodeBuf.bind_hot(mut b: Arm64CodeBuf, label: aorta.arm64.Label) {
+    let idx: u64 = label.id.to_u64()
+    if idx < b.hot.labels.len() && b.hot.labels[idx] is .None {
+        b.hot.labels[idx] = .Some(b.hot.code.len().to_u32())
+    }
+}
+
+pub fn Arm64CodeBuf.bind_cold(mut b: Arm64CodeBuf, label: aorta.arm64.Label) {
+    let idx: u64 = label.id.to_u64()
+    if idx < b.cold.labels.len() && b.cold.labels[idx] is .None {
+        b.cold.labels[idx] = .Some(b.cold.code.len().to_u32())
+    }
+}
+
+/// Emit a cross-buffer branch from `hot` to a label in `cold`; returns the hot word offset.
+pub fn Arm64CodeBuf.cross_to_cold(mut b: Arm64CodeBuf, kind: aorta.arm64.CrossRelocKind, label: aorta.arm64.Label) -> u32 {
+    let src_off: u32 = b.hot.code.len().to_u32()
+    b.hot.code.push(aorta.arm64.arm64_cross_encode(kind))
+    b.hot_to_cold.push(aorta.arm64.CrossFixup { src_off, dst_label: label.id, kind })
+    src_off
+}
+
+/// Emit a cross-buffer branch from `cold` to a label in `hot`; returns the cold word offset.
+pub fn Arm64CodeBuf.cross_to_hot(mut b: Arm64CodeBuf, kind: aorta.arm64.CrossRelocKind, label: aorta.arm64.Label) -> u32 {
+    let src_off: u32 = b.cold.code.len().to_u32()
+    b.cold.code.push(aorta.arm64.arm64_cross_encode(kind))
+    b.cold_to_hot.push(aorta.arm64.CrossFixup { src_off, dst_label: label.id, kind })
+    src_off
+}
+
+pub fn Arm64CodeBuf.b_to_cold(mut b: Arm64CodeBuf, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_cold(aorta.arm64.CrossRelocKind.B, label)
+}
+
+pub fn Arm64CodeBuf.bl_to_cold(mut b: Arm64CodeBuf, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_cold(aorta.arm64.CrossRelocKind.Bl, label)
+}
+
+pub fn Arm64CodeBuf.b_cond_to_cold(mut b: Arm64CodeBuf, cond: aorta.arm64.Cond, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_cold(aorta.arm64.CrossRelocKind.BCond { cond }, label)
+}
+
+pub fn Arm64CodeBuf.cbz_x_to_cold(mut b: Arm64CodeBuf, rt: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_cold(aorta.arm64.CrossRelocKind.Cbz { rt, is64: true }, label)
+}
+
+pub fn Arm64CodeBuf.cbz_w_to_cold(mut b: Arm64CodeBuf, rt: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_cold(aorta.arm64.CrossRelocKind.Cbz { rt, is64: false }, label)
+}
+
+pub fn Arm64CodeBuf.cbnz_x_to_cold(mut b: Arm64CodeBuf, rt: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_cold(aorta.arm64.CrossRelocKind.Cbnz { rt, is64: true }, label)
+}
+
+pub fn Arm64CodeBuf.cbnz_w_to_cold(mut b: Arm64CodeBuf, rt: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_cold(aorta.arm64.CrossRelocKind.Cbnz { rt, is64: false }, label)
+}
+
+pub fn Arm64CodeBuf.tbz_to_cold(mut b: Arm64CodeBuf, rt: u32, bit: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_cold(aorta.arm64.CrossRelocKind.Tbz { rt, bit }, label)
+}
+
+pub fn Arm64CodeBuf.tbnz_to_cold(mut b: Arm64CodeBuf, rt: u32, bit: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_cold(aorta.arm64.CrossRelocKind.Tbnz { rt, bit }, label)
+}
+
+pub fn Arm64CodeBuf.b_to_hot(mut b: Arm64CodeBuf, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_hot(aorta.arm64.CrossRelocKind.B, label)
+}
+
+pub fn Arm64CodeBuf.bl_to_hot(mut b: Arm64CodeBuf, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_hot(aorta.arm64.CrossRelocKind.Bl, label)
+}
+
+pub fn Arm64CodeBuf.b_cond_to_hot(mut b: Arm64CodeBuf, cond: aorta.arm64.Cond, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_hot(aorta.arm64.CrossRelocKind.BCond { cond }, label)
+}
+
+pub fn Arm64CodeBuf.cbz_x_to_hot(mut b: Arm64CodeBuf, rt: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_hot(aorta.arm64.CrossRelocKind.Cbz { rt, is64: true }, label)
+}
+
+pub fn Arm64CodeBuf.cbz_w_to_hot(mut b: Arm64CodeBuf, rt: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_hot(aorta.arm64.CrossRelocKind.Cbz { rt, is64: false }, label)
+}
+
+pub fn Arm64CodeBuf.cbnz_x_to_hot(mut b: Arm64CodeBuf, rt: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_hot(aorta.arm64.CrossRelocKind.Cbnz { rt, is64: true }, label)
+}
+
+pub fn Arm64CodeBuf.cbnz_w_to_hot(mut b: Arm64CodeBuf, rt: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_hot(aorta.arm64.CrossRelocKind.Cbnz { rt, is64: false }, label)
+}
+
+pub fn Arm64CodeBuf.tbz_to_hot(mut b: Arm64CodeBuf, rt: u32, bit: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_hot(aorta.arm64.CrossRelocKind.Tbz { rt, bit }, label)
+}
+
+pub fn Arm64CodeBuf.tbnz_to_hot(mut b: Arm64CodeBuf, rt: u32, bit: u32, label: aorta.arm64.Label) -> u32 {
+    b.cross_to_hot(aorta.arm64.CrossRelocKind.Tbnz { rt, bit }, label)
+}
+
+/// Resolve every hot<->cold branch (direct, tail veneer, or inverted-branch fallback)
+/// and return staged bytes with no OS/JIT-pool interaction (panic/trap-free).
+@overflow(wrap)
+pub fn Arm64CodeBuf.finalize_to_staging(b: Arm64CodeBuf, hot_base_addr: u64, cold_base_addr: u64) -> Result<StagedCode, CodeBufErr> {
+    if (hot_base_addr & 3u64) != 0u64 || (cold_base_addr & 3u64) != 0u64 {
+        return .Err(CodeBufErr { message: "arm64 codebuf base addresses must be 4-byte aligned" })
+    }
+    let hot: aorta.arm64.Arm64Asm = b.hot.clone()
+    let cold: aorta.arm64.Arm64Asm = b.cold.clone()
+    let hot_to_cold: Vec<aorta.arm64.CrossFixup> = b.hot_to_cold.clone()
+    let cold_to_hot: Vec<aorta.arm64.CrossFixup> = b.cold_to_hot.clone()
+    let hot_len: u64 = hot.code.len()
+    let cold_len: u64 = cold.code.len()
+    let orig_hot_labels: Vec<Option<u32>> = hot.labels.clone()
+    let orig_cold_labels: Vec<Option<u32>> = cold.labels.clone()
+    let hot_local_fixups: Vec<aorta.arm64.BranchFixup> = hot.fixups.clone()
+    let cold_local_fixups: Vec<aorta.arm64.BranchFixup> = cold.fixups.clone()
+    let hot_fixups: Vec<aorta.arm64.CrossFixup> = hot_to_cold.clone()
+    let cold_fixups: Vec<aorta.arm64.CrossFixup> = cold_to_hot.clone()
+    let cur_hot_labels: Vec<Option<u32>> = orig_hot_labels.clone()
+    let cur_cold_labels: Vec<Option<u32>> = orig_cold_labels.clone()
+    let hot_plan_opt: Option<Arm64DirPlan> = .None
+    let cold_plan_opt: Option<Arm64DirPlan> = .None
+    let stable: bool = false
+    let iter: u64 = 0u64
+    while !stable && iter < 16u64 {
+        let hp: Arm64DirPlan = match cb_arm64_plan_dir(
+            hot_len,
+            orig_hot_labels.clone(),
+            hot_local_fixups.clone(),
+            cur_cold_labels.clone(),
+            hot_fixups.clone(),
+            hot_base_addr,
+            cold_base_addr,
+        ) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let cp: Arm64DirPlan = match cb_arm64_plan_dir(
+            cold_len,
+            orig_cold_labels.clone(),
+            cold_local_fixups.clone(),
+            cur_hot_labels.clone(),
+            cold_fixups.clone(),
+            cold_base_addr,
+            hot_base_addr,
+        ) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let hp_labels: Vec<Option<u32>> = hp.final_labels.clone()
+        let cp_labels: Vec<Option<u32>> = cp.final_labels.clone()
+        let same: bool = cb_same_labels(hp_labels.clone(), cur_hot_labels.clone())
+            && cb_same_labels(cp_labels.clone(), cur_cold_labels.clone())
+        if same {
+            hot_plan_opt = .Some(hp)
+            cold_plan_opt = .Some(cp)
+            stable = true
+        } else {
+            cur_hot_labels = hp_labels
+            cur_cold_labels = cp_labels
+            iter += 1u64
+        }
+    }
+    if !stable {
+        return .Err(CodeBufErr { message: "arm64 dual-stream cross layout did not converge" })
+    }
+    let .Some(hot_plan) = hot_plan_opt else {
+        return .Err(CodeBufErr { message: "arm64 hot plan missing" })
+    }
+    let .Some(cold_plan) = cold_plan_opt else {
+        return .Err(CodeBufErr { message: "arm64 cold plan missing" })
+    }
+    let hot_final_labels: Vec<Option<u32>> = hot_plan.final_labels.clone()
+    let cold_final_labels: Vec<Option<u32>> = cold_plan.final_labels.clone()
+    let veneer_count: u64 = hot_plan.num_veneers.to_u64() + cold_plan.num_veneers.to_u64()
+    let hot_relocs: u64 = cb_arm64_apply_dir(
+        mut hot,
+        hot_fixups,
+        hot_plan,
+        cold_final_labels,
+        hot_base_addr,
+        cold_base_addr,
+    )?
+    let cold_relocs: u64 = cb_arm64_apply_dir(
+        mut cold,
+        cold_fixups,
+        cold_plan,
+        hot_final_labels,
+        cold_base_addr,
+        hot_base_addr,
+    )?
+    let hot_bytes: Vec<u8> = cb_arm64_local_bytes(mut hot)?
+    let cold_bytes: Vec<u8> = cb_arm64_local_bytes(mut cold)?
+    let hot_blen: u64 = hot_bytes.len()
+    let cold_blen: u64 = cold_bytes.len()
+    .Ok(StagedCode {
+        hot: hot_bytes
+        cold: cold_bytes
+        hot_base_addr
+        cold_base_addr
+        hot_len: hot_blen
+        cold_len: cold_blen
+        hot_relocs
+        cold_relocs
+        veneer_count
+    })
+}
+
+// ============================================================================
+// X64CodeBuf — Dual-Stream Hot/Cold x86_64 Buffer + rel32 Cross Relocations
+// ============================================================================
+
+pub struct X64CodeBuf {
+    pub hot: aorta.x86_64.X64Asm
+    pub cold: aorta.x86_64.X64Asm
+    pub hot_to_cold: Vec<aorta.x86_64.CrossFixup>
+    pub cold_to_hot: Vec<aorta.x86_64.CrossFixup>
+}
+
+pub fn X64CodeBuf.new() -> X64CodeBuf {
+    X64CodeBuf {
+        hot: aorta.x86_64.X64Asm.new()
+        cold: aorta.x86_64.X64Asm.new()
+        hot_to_cold: []
+        cold_to_hot: []
+    }
+}
+
+pub fn X64CodeBuf.new_hot_label(mut b: X64CodeBuf) -> aorta.x86_64.Label {
+    let id: u32 = b.hot.labels.len().to_u32()
+    b.hot.labels.push(.None)
+    aorta.x86_64.Label { id }
+}
+
+pub fn X64CodeBuf.new_cold_label(mut b: X64CodeBuf) -> aorta.x86_64.Label {
+    let id: u32 = b.cold.labels.len().to_u32()
+    b.cold.labels.push(.None)
+    aorta.x86_64.Label { id }
+}
+
+pub fn X64CodeBuf.bind_hot(mut b: X64CodeBuf, label: aorta.x86_64.Label) {
+    let idx: u64 = label.id.to_u64()
+    if idx < b.hot.labels.len() && b.hot.labels[idx] is .None {
+        b.hot.labels[idx] = .Some(b.hot.code.len().to_u32())
+    }
+}
+
+pub fn X64CodeBuf.bind_cold(mut b: X64CodeBuf, label: aorta.x86_64.Label) {
+    let idx: u64 = label.id.to_u64()
+    if idx < b.cold.labels.len() && b.cold.labels[idx] is .None {
+        b.cold.labels[idx] = .Some(b.cold.code.len().to_u32())
+    }
+}
+
+pub fn X64CodeBuf.cross_to_cold(mut b: X64CodeBuf, kind: aorta.x86_64.CrossRelocKind, label: aorta.x86_64.Label) -> u32 {
+    let patch_off: u32 = b.hot.emit_cross(kind)
+    b.hot_to_cold.push(aorta.x86_64.CrossFixup { patch_off, dst_label: label.id, kind })
+    patch_off
+}
+
+pub fn X64CodeBuf.cross_to_hot(mut b: X64CodeBuf, kind: aorta.x86_64.CrossRelocKind, label: aorta.x86_64.Label) -> u32 {
+    let patch_off: u32 = b.cold.emit_cross(kind)
+    b.cold_to_hot.push(aorta.x86_64.CrossFixup { patch_off, dst_label: label.id, kind })
+    patch_off
+}
+
+pub fn X64CodeBuf.jmp_to_cold(mut b: X64CodeBuf, label: aorta.x86_64.Label) -> u32 {
+    b.cross_to_cold(aorta.x86_64.CrossRelocKind.Jmp, label)
+}
+
+pub fn X64CodeBuf.jcc_to_cold(mut b: X64CodeBuf, cond: aorta.x86_64.Cond, label: aorta.x86_64.Label) -> u32 {
+    b.cross_to_cold(aorta.x86_64.CrossRelocKind.Jcc { cond }, label)
+}
+
+pub fn X64CodeBuf.call_to_cold(mut b: X64CodeBuf, label: aorta.x86_64.Label) -> u32 {
+    b.cross_to_cold(aorta.x86_64.CrossRelocKind.Call, label)
+}
+
+pub fn X64CodeBuf.lea_rip_to_cold(mut b: X64CodeBuf, dst: u32, label: aorta.x86_64.Label) -> u32 {
+    b.cross_to_cold(aorta.x86_64.CrossRelocKind.LeaRip { dst }, label)
+}
+
+pub fn X64CodeBuf.jmp_to_hot(mut b: X64CodeBuf, label: aorta.x86_64.Label) -> u32 {
+    b.cross_to_hot(aorta.x86_64.CrossRelocKind.Jmp, label)
+}
+
+pub fn X64CodeBuf.jcc_to_hot(mut b: X64CodeBuf, cond: aorta.x86_64.Cond, label: aorta.x86_64.Label) -> u32 {
+    b.cross_to_hot(aorta.x86_64.CrossRelocKind.Jcc { cond }, label)
+}
+
+pub fn X64CodeBuf.call_to_hot(mut b: X64CodeBuf, label: aorta.x86_64.Label) -> u32 {
+    b.cross_to_hot(aorta.x86_64.CrossRelocKind.Call, label)
+}
+
+pub fn X64CodeBuf.lea_rip_to_hot(mut b: X64CodeBuf, dst: u32, label: aorta.x86_64.Label) -> u32 {
+    b.cross_to_hot(aorta.x86_64.CrossRelocKind.LeaRip { dst }, label)
+}
+
+@overflow(wrap)
+priv fn cb_x64_patch_cross(
+    mut src: aorta.x86_64.X64Asm,
+    fixups: Vec<aorta.x86_64.CrossFixup>,
+    dst_labels: Vec<Option<u32>>,
+    src_base: u64,
+    dst_base: u64,
+) -> Result<u64, CodeBufErr> {
+    let relocs: u64 = 0u64
+    for i in 0..fixups.len() {
+        let f: aorta.x86_64.CrossFixup = fixups[i]
+        let po: u64 = f.patch_off.to_u64()
+        if po + 4u64 > src.code.len() {
+            return .Err(CodeBufErr { message: "x86_64 cross fixup patch offset out of bounds" })
+        }
+        let lid: u64 = f.dst_label.to_u64()
+        if lid >= dst_labels.len() {
+            return .Err(CodeBufErr { message: "x86_64 cross fixup target label id out of bounds" })
+        }
+        let .Some(dst_off) = dst_labels[lid] else {
+            return .Err(CodeBufErr { message: "x86_64 cross fixup target label is unbound" })
+        }
+        let dst_addr: u64 = dst_base + dst_off.to_u64()
+        let .Some(disp) = aorta.x86_64.x86_64_rel32_disp(src_base, po + 4u64, dst_addr) else {
+            return .Err(CodeBufErr { message: "x86_64 cross-buffer rel32 out of ±2 GiB range" })
+        }
+        src.patch_u32_data(po, disp)
+        relocs += 1u64
+    }
+    .Ok(relocs)
+}
+
+@overflow(wrap)
+priv fn cb_x64_local_bytes(mut a: aorta.x86_64.X64Asm) -> Result<Vec<u8>, CodeBufErr> {
+    for i in 0..a.fixups.len() {
+        let fix: aorta.x86_64.Rel32Fixup = a.fixups[i]
+        let lid: u64 = fix.label_id.to_u64()
+        if lid >= a.labels.len() {
+            return .Err(CodeBufErr { message: "x86_64 local label id out of bounds" })
+        }
+        let .Some(target) = a.labels[lid] else {
+            return .Err(CodeBufErr { message: "x86_64 local label is unbound" })
+        }
+        let off: u64 = fix.patch_off.to_u64()
+        if off + 4u64 > a.code.len() {
+            return .Err(CodeBufErr { message: "x86_64 local fixup offset out of bounds" })
+        }
+        let delta: i64 = cb_signed_index_delta(off + 4u64, target.to_u64())
+        let .Some(disp) = aorta.x86_64.x86_64_rel32_from_delta(delta) else {
+            return .Err(CodeBufErr { message: "x86_64 local rel32 offset out of range" })
+        }
+        a.patch_u32_data(off, disp)
+    }
+    .Ok(a.code.clone())
+}
+
+/// Resolve every hot<->cold `jmp`/`jcc`/`call`/`lea rip` rel32 across the two bases
+/// and return staged bytes without touching `JitOsSys` (panic/trap-free).
+@overflow(wrap)
+pub fn X64CodeBuf.finalize_to_staging(b: X64CodeBuf, hot_base_addr: u64, cold_base_addr: u64) -> Result<StagedCode, CodeBufErr> {
+    let hot: aorta.x86_64.X64Asm = b.hot.clone()
+    let cold: aorta.x86_64.X64Asm = b.cold.clone()
+    let hot_to_cold: Vec<aorta.x86_64.CrossFixup> = b.hot_to_cold.clone()
+    let cold_to_hot: Vec<aorta.x86_64.CrossFixup> = b.cold_to_hot.clone()
+    let hot_labels: Vec<Option<u32>> = hot.labels.clone()
+    let cold_labels: Vec<Option<u32>> = cold.labels.clone()
+    let hot_relocs: u64 = cb_x64_patch_cross(mut hot, hot_to_cold, cold_labels, hot_base_addr, cold_base_addr)?
+    let cold_relocs: u64 = cb_x64_patch_cross(mut cold, cold_to_hot, hot_labels, cold_base_addr, hot_base_addr)?
+    let hot_bytes: Vec<u8> = cb_x64_local_bytes(mut hot)?
+    let cold_bytes: Vec<u8> = cb_x64_local_bytes(mut cold)?
+    let hot_blen: u64 = hot_bytes.len()
+    let cold_blen: u64 = cold_bytes.len()
+    .Ok(StagedCode {
+        hot: hot_bytes
+        cold: cold_bytes
+        hot_base_addr
+        cold_base_addr
+        hot_len: hot_blen
+        cold_len: cold_blen
+        hot_relocs
+        cold_relocs
+        veneer_count: 0u64
+    })
+}
