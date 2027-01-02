@@ -1789,6 +1789,15 @@ test "emit_arm64 live: OSR entry trampoline preserves all Baseline locals when g
         prog.verified = true
         let .Some((out, hslice, _)) = e64t_install_program(mut pool, prog) else { assert false; return }
         assert out.osr_entries.len() == 1u64
+        // P0-C: `mov sp, fp` (`0x9100_03BF`) MUST appear ONLY once (in hot epilogue),
+        // NEVER in the OSR block post-import restore or OSR trampoline!
+        let mov_sp_fp_cnt: u32 = 0
+        for wi in 0..(out.staged.hot.len() / 4u64) {
+            if e64t_read_u32_le(out.staged.hot.view_of(), wi * 4u64) == 0x9100_03BFu32 {
+                mov_sp_fp_cnt += 1
+            }
+        }
+        assert mov_sp_fp_cnt == 1u32
         let osr_target: u64 = hslice.base + out.osr_entries[0].hot_off.to_u64()
 
         // Emit a real Baseline->OSR jump harness: constructs a live Baseline CallFrame with
@@ -1932,5 +1941,328 @@ test "emit_arm64 validation: rejects SSA_NO_SNAP on deopting ops & rejects inval
             .Ok(_) => assert false
             .Err(e) => assert e.kind == .InvalidMetadata
         }
+    }
+}
+
+// ============================================================================
+// 14. Cycle 2 Regression Suite (Live Apple Silicon + Encoding Audit):
+//     - P0-A: >256-B frame (`fp_off < -256`) `E64_IP1` safety on `RT_TAG_STR_ADD`,
+//             `stub_load_ic`, and `LIR_WB_UPVAL`
+//     - P0-B: `SET_PROP_IC` (`ways_len == 0` / `PIC_FLAG_READONLY` vs clean own writable)
+//             & `GET_PROP_IC` (`PIC_FLAG_MISS`) mono guards
+//     - P0-C: OSR atomic `SP` restore (`kcnt > 0` & `kcnt == 0`, zero `mov sp, fp` before `sub`)
+//     - P1-D: `e64_add_x_u32` / `e64_sub_x_u32` with `rn == E64_SP` & `off > 4095`
+//     - P1-E / P2-F: `TYPED_ARRAY_STORE` intervening `LIR_OP_SPILL` clobber + `CALL_IC` `is_spread`
+// ============================================================================
+
+@overflow(wrap)
+priv fn e64t_call_cb(
+    tramp: u64,
+    mut ctx_buf: Vec<u64>,
+    target: u64,
+    cb_ptr: u64,
+    args: [aorta.Val],
+    pad_count: u32,
+    argc: u32,
+    n_args_hi: u32,
+) -> (aorta.Val, u32) needs { std.Unsafe, aorta.jit_os.JitCall, aorta.jit_ffi.JitMem } {
+    let ctx_ptr: u64 = aorta.jit_ffi.JitMem.u64_slice_ptr(ctx_buf.view_of())
+    let args_ptr: u64 = if args.len() > 0 { aorta.jit_ffi.JitMem.val_slice_ptr(args) } else { 0u64 }
+    let argc_flags: u64 = argc.to_u64() | (n_args_hi.to_u64() << 48)
+    aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_ENTRY_TARGET.to_u64(), target)
+    aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_ENTRY_CODE_BLOCK.to_u64(), cb_ptr)
+    aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_ENTRY_ARGS_PTR.to_u64(), args_ptr)
+    aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_ENTRY_ARGC_FLAGS.to_u64(), argc_flags)
+    aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_ENTRY_CALLEE.to_u64(), aorta.VAL_UNDEFINED)
+    aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_THIS_VAL.to_u64(), aorta.VAL_UNDEFINED)
+    aorta.jit_ffi.raw_write_u32(ctx_ptr, CTX_OFF_ENTRY_ARGS_PAD_COUNT.to_u64(), pad_count)
+    aorta.jit_ffi.raw_write_u32(ctx_ptr, CTX_OFF_STATUS.to_u64(), 0u32)
+
+    let ret_bits: u64 = aorta.jit_os.JitCall.call1(tramp, ctx_ptr)
+    let status: u32 = aorta.jit_ffi.raw_read_u32(ctx_ptr, CTX_OFF_STATUS.to_u64())
+    (aorta.Val { bits: ret_bits }, status)
+}
+
+test "emit_arm64 live: >256-B spills (P0-A), SET/GET_PROP_IC guards (P0-B), OSR atomic SP (P0-C), SP+4112 (P1-D), spill clobber & spread" {
+    provide { std.Unsafe, aorta.jit_os.JitOsSys, aorta.jit_os.JitCall, aorta.jit_ffi.JitMem } {
+        if !aorta.jit_ffi.jit_is_arm64() { return }
+        let .Some(pool) = SplitRxPool.with_size(4u64 * 1024u64 * 1024u64) else { assert false; return }
+        defer pool.destroy()
+        let .Some(tramp) = e64t_compile_entry_trampoline(mut pool) else { assert false; return }
+        let ctx_buf: Vec<u64> = e64t_new_ctx_buf()
+        let ctx_ptr: u64 = aorta.jit_ffi.JitMem.u64_slice_ptr(ctx_buf.view_of())
+
+        // --- 14A-1 (P0-A): `RT_TAG_STR_ADD` 2-arg with spilled operands at `fp_off = -320` & `-328` (< -256)! ---
+        // Live RX stub: `aorta_rt_str_add(X0=CTX, X1=a, X2=b, X3=0) -> Val.int32(a_i32 + b_i32)`
+        let sa: aorta.arm64.Arm64Asm = aorta.arm64.Arm64Asm.with_capacity(16)
+        sa.add_w(aorta.arm64.X0, aorta.arm64.X1, aorta.arm64.X2)
+        sa.uxtw(aorta.arm64.X0, aorta.arm64.X0)
+        sa.orr_x(aorta.arm64.X0, aorta.arm64.X0, aorta.arm64.X28)
+        sa.ret()
+        let sa_bytes: Vec<u8> = sa.finalize() catch { aorta.arm64.AsmErr { .. } => { assert false; return } }
+        let .Some(sa_sl) = pool.alloc_hot(sa_bytes.len(), 16u64) else { assert false; return }
+        assert pool.write_rx(sa_sl, sa_bytes.view_of()) == 0i32
+        aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_FN_STR_ADD.to_u64(), sa_sl.base)
+
+        let p_str: LirProgram = LirProgram.new(0, .T3Deep, .Arm64, 4, 2, true)
+        p_str.deopt_descs.push(DeoptSiteDesc {
+            yield_pc: 0, entry_count: 0, vlq_offset: 0, reason: SSA_DEOPT_GENERIC,
+            is_safepoint: 1, inlined_depth: 0, inline_frame_idx: 0, pad: 0
+        })
+        // v0 spilled at R1 slot 39 (`fp_off = -320`), v1 at R1 slot 40 (`fp_off = -328`), v2 in X4!
+        p_str.vregs.push(LirVregInfo { rep: L2_REP_VAL, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_GC_R1, phys_reg: -1i16, spill_slot: 39, orig_l2_node: 0, phi_web_id: 0, split_parent: LIR_NO_VREG, weight: 1 })
+        p_str.vregs.push(LirVregInfo { rep: L2_REP_VAL, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_GC_R1, phys_reg: -1i16, spill_slot: 40, orig_l2_node: 1, phi_web_id: 1, split_parent: LIR_NO_VREG, weight: 1 })
+        p_str.vregs.push(LirVregInfo { rep: L2_REP_VAL, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_NONE, phys_reg: 4, spill_slot: LIR_NO_SPILL, orig_l2_node: 2, phi_web_id: 2, split_parent: LIR_NO_VREG, weight: 1 })
+        p_str.frame = LirFrameLayout {
+            target: .Arm64, frame_bytes: 352, gc_spill_slots: 42, non_gc_spill_slots: 0,
+            callee_save_gp_mask: 0, callee_save_fp_mask: 0, callee_save_gp_count: 0, callee_save_fp_count: 0,
+            region1_bytes: 336, region2_callee_bytes: 0, region2_spill_bytes: 0,
+            win64_shadow_bytes: 0, scratch_bytes: 16, needs_stack_probe: false
+        }
+        p_str.insts.push(LirInst { op: LIR_OP_LOAD_FRAME, flags: LIR_FLAG_DST_IS_VREG, dst: 0, a: LIR_NO_VREG, b: LIR_NO_VREG, aux: LIR_FRAME_PARAM << 28, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_str.insts.push(LirInst { op: LIR_OP_LOAD_FRAME, flags: LIR_FLAG_DST_IS_VREG, dst: 1, a: LIR_NO_VREG, b: LIR_NO_VREG, aux: (LIR_FRAME_PARAM << 28) | 1, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_str.insts.push(LirInst { op: LIR_OP_CALL_RT, flags: LIR_FLAG_DST_IS_VREG | LIR_FLAG_A_IS_VREG | LIR_FLAG_B_IS_VREG | LIR_FLAG_CALL | LIR_FLAG_SAFEPOINT, dst: 2, a: 0, b: 1, aux: RT_TAG_STR_ADD.to_u32(), meta_id: LIR_NO_META, snap_id: 0 })
+        p_str.insts.push(LirInst { op: LIR_OP_RET, flags: LIR_FLAG_A_IS_VREG, dst: LIR_NO_VREG, a: 2, b: LIR_NO_VREG, aux: 0, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_str.blocks = [LirBlock { block_id: 0, start_pc: 0, end_pc: 4, preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0, params_off: 0, params_len: 0, insts_off: 0, insts_len: 4, flags: 0, idom: 0, rpo_idx: 0, loop_hdr: LIR_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, start_pos: 0, end_pos: 4 }]
+        p_str.rpo_order = [0u32]
+        p_str.regalloc_done = true
+        p_str.verified = true
+        let .Some((o_str, h_str, _)) = e64t_install_program(mut pool, p_str) else { assert false; return }
+        let a_str: Vec<aorta.Val> = [aorta.Val.int32(42), aorta.Val.int32(58)]
+        let (r_str, s_str) = e64t_call(tramp, mut ctx_buf, h_str.base + o_str.exact_arity_entry_off.to_u64(), a_str.view_of(), 2u32, 2u32, 2u32)
+        assert s_str == 0u32 && r_str == aorta.Val.int32(100)
+
+        // --- 14A-2 (P0-A): `GET_PROP_IC -> stub_load_ic` with spilled `obj` at `fp_off = -320` (< -256)! ---
+        // Live RX stub: `stub_load_ic(X0=obj, W1=ic_idx, W2=key_id) -> Val.int32(obj_i32 + ic_idx + key_id)`
+        let sl: aorta.arm64.Arm64Asm = aorta.arm64.Arm64Asm.with_capacity(16)
+        sl.add_w(aorta.arm64.X0, aorta.arm64.X0, aorta.arm64.X1)
+        sl.add_w(aorta.arm64.X0, aorta.arm64.X0, aorta.arm64.X2)
+        sl.uxtw(aorta.arm64.X0, aorta.arm64.X0)
+        sl.orr_x(aorta.arm64.X0, aorta.arm64.X0, aorta.arm64.X28)
+        sl.ret()
+        let sl_bytes: Vec<u8> = sl.finalize() catch { aorta.arm64.AsmErr { .. } => { assert false; return } }
+        let .Some(sl_sl) = pool.alloc_hot(sl_bytes.len(), 16u64) else { assert false; return }
+        assert pool.write_rx(sl_sl, sl_bytes.view_of()) == 0i32
+        aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_STUB_LOAD_IC.to_u64(), sl_sl.base)
+
+        let p_gp: LirProgram = LirProgram.new(1, .T3Deep, .Arm64, 4, 1, true)
+        p_gp.deopt_descs.push(DeoptSiteDesc {
+            yield_pc: 0, entry_count: 0, vlq_offset: 0, reason: SSA_DEOPT_GENERIC,
+            is_safepoint: 1, inlined_depth: 0, inline_frame_idx: 0, pad: 0
+        })
+        // Also tests P0-B `GET_PROP_IC` rejecting `PIC_FLAG_MISS` (forces `stub_load_ic` even with valid `mono_shape/mono_slot`!)
+        let miss_way: DataIcWaySnap = DataIcWaySnap.own(10, 0)
+        miss_way.flags = aorta.jit_ffi.PIC_FLAG_MISS
+        p_gp.prop_ways.push(miss_way)
+        p_gp.prop_metas.push(SsaPropMeta {
+            ic_idx: 7, key_id: 33, dst_vreg: 1, is_set: false, is_strict: true,
+            mono_shape: 10, mono_slot: 0, ways_off: 0, ways_len: 1
+        })
+        p_gp.vregs.push(LirVregInfo { rep: L2_REP_VAL, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_GC_R1, phys_reg: -1i16, spill_slot: 39, orig_l2_node: 0, phi_web_id: 0, split_parent: LIR_NO_VREG, weight: 1 })
+        p_gp.vregs.push(LirVregInfo { rep: L2_REP_VAL, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_NONE, phys_reg: 4, spill_slot: LIR_NO_SPILL, orig_l2_node: 1, phi_web_id: 1, split_parent: LIR_NO_VREG, weight: 1 })
+        p_gp.frame = LirFrameLayout {
+            target: .Arm64, frame_bytes: 352, gc_spill_slots: 42, non_gc_spill_slots: 0,
+            callee_save_gp_mask: 0, callee_save_fp_mask: 0, callee_save_gp_count: 0, callee_save_fp_count: 0,
+            region1_bytes: 336, region2_callee_bytes: 0, region2_spill_bytes: 0,
+            win64_shadow_bytes: 0, scratch_bytes: 16, needs_stack_probe: false
+        }
+        p_gp.insts.push(LirInst { op: LIR_OP_LOAD_FRAME, flags: LIR_FLAG_DST_IS_VREG, dst: 0, a: LIR_NO_VREG, b: LIR_NO_VREG, aux: LIR_FRAME_PARAM << 28, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_gp.insts.push(LirInst { op: LIR_OP_GET_PROP_IC, flags: LIR_FLAG_DST_IS_VREG | LIR_FLAG_A_IS_VREG | LIR_FLAG_CALL | LIR_FLAG_SAFEPOINT, dst: 1, a: 0, b: LIR_NO_VREG, aux: 7, meta_id: 0, snap_id: 0 })
+        p_gp.insts.push(LirInst { op: LIR_OP_RET, flags: LIR_FLAG_A_IS_VREG, dst: LIR_NO_VREG, a: 1, b: LIR_NO_VREG, aux: 0, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_gp.blocks = [LirBlock { block_id: 0, start_pc: 0, end_pc: 3, preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0, params_off: 0, params_len: 0, insts_off: 0, insts_len: 3, flags: 0, idom: 0, rpo_idx: 0, loop_hdr: LIR_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, start_pos: 0, end_pos: 3 }]
+        p_gp.rpo_order = [0u32]
+        p_gp.regalloc_done = true
+        p_gp.verified = true
+        let .Some((o_gp, h_gp, _)) = e64t_install_program(mut pool, p_gp) else { assert false; return }
+        let a_gp: Vec<aorta.Val> = [aorta.Val.int32(10)]
+        let (r_gp, s_gp) = e64t_call_cb(tramp, mut ctx_buf, h_gp.base + o_gp.exact_arity_entry_off.to_u64(), 0x1000u64, a_gp.view_of(), 1u32, 1u32, 1u32)
+        assert s_gp == 0u32 && r_gp == aorta.Val.int32(50) // 10 + 7 + 33!
+
+        // --- 14A-3 (P0-A): `LIR_WB_UPVAL` (`LIR_FLAG_A_IS_VREG`) with spilled `uid` (`-320`) & `val` (`-328`)! ---
+        let uv_cards: Vec<u8> = Vec.filled<u8>(64, 0u8)
+        let uv_cards_ptr: u64 = aorta.jit_ffi.JitMem.u8_slice_ptr(uv_cards.view_of())
+        aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_UV_CARD_TABLE_PTR.to_u64(), uv_cards_ptr)
+        let p_wb: LirProgram = LirProgram.new(2, .T3Deep, .Arm64, 4, 2, true)
+        p_wb.vregs.push(LirVregInfo { rep: L2_REP_I32, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_NON_GC_R2, phys_reg: -1i16, spill_slot: 0, orig_l2_node: 0, phi_web_id: 0, split_parent: LIR_NO_VREG, weight: 1 }) // fp_off = -328
+        p_wb.vregs.push(LirVregInfo { rep: L2_REP_VAL, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_GC_R1, phys_reg: -1i16, spill_slot: 39, orig_l2_node: 1, phi_web_id: 1, split_parent: LIR_NO_VREG, weight: 1 }) // fp_off = -320
+        p_wb.frame = LirFrameLayout {
+            target: .Arm64, frame_bytes: 352, gc_spill_slots: 40, non_gc_spill_slots: 2,
+            callee_save_gp_mask: 0, callee_save_fp_mask: 0, callee_save_gp_count: 0, callee_save_fp_count: 0,
+            region1_bytes: 320, region2_callee_bytes: 0, region2_spill_bytes: 16,
+            win64_shadow_bytes: 0, scratch_bytes: 16, needs_stack_probe: false
+        }
+        p_wb.insts.push(LirInst { op: LIR_OP_CONST_I32, flags: LIR_FLAG_DST_IS_VREG, dst: 0, a: LIR_NO_VREG, b: LIR_NO_VREG, aux: 48u32, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP }) // uid = 48 -> card 3
+        p_wb.insts.push(LirInst { op: LIR_OP_LOAD_FRAME, flags: LIR_FLAG_DST_IS_VREG, dst: 1, a: LIR_NO_VREG, b: LIR_NO_VREG, aux: (LIR_FRAME_PARAM << 28) | 1, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_wb.insts.push(LirInst { op: LIR_OP_CARD_WB, flags: LIR_FLAG_A_IS_VREG | LIR_FLAG_B_IS_VREG, dst: LIR_NO_VREG, a: 0, b: 1, aux: LIR_WB_UPVAL, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_wb.insts.push(LirInst { op: LIR_OP_RET, flags: LIR_FLAG_A_IS_VREG, dst: LIR_NO_VREG, a: 1, b: LIR_NO_VREG, aux: 0, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_wb.blocks = [LirBlock { block_id: 0, start_pc: 0, end_pc: 4, preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0, params_off: 0, params_len: 0, insts_off: 0, insts_len: 4, flags: 0, idom: 0, rpo_idx: 0, loop_hdr: LIR_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, start_pos: 0, end_pos: 4 }]
+        p_wb.rpo_order = [0u32]
+        p_wb.regalloc_done = true
+        p_wb.verified = true
+        let .Some((o_wb, h_wb, _)) = e64t_install_program(mut pool, p_wb) else { assert false; return }
+        let a_wb: Vec<aorta.Val> = [aorta.Val.int32(0), aorta.Val.object(9)]
+        let (r_wb, s_wb) = e64t_call(tramp, mut ctx_buf, h_wb.base + o_wb.exact_arity_entry_off.to_u64(), a_wb.view_of(), 2u32, 2u32, 2u32)
+        assert s_wb == 0u32 && r_wb == aorta.Val.object(9)
+        assert uv_cards[3] == aorta.cage.CARD_DIRTY
+        assert uv_cards[0] == 0u8 && uv_cards[2] == 0u8 && uv_cards[4] == 0u8
+
+        // --- 14B (P0-B): `SET_PROP_IC` guards (`ways_len == 0` & `PIC_FLAG_READONLY` MUST call `stub_store_ic`,
+        //     clean own writable `DataIcWaySnap.own` inlines directly!) ---
+        // Live `stub_store_ic(X0=obj, X1=val, W2=ic_idx, W3=key_id)`: records `ic_idx` in `[CTX + CTX_OFF_RESUME_OFF]`, returns `1`!
+        let st_stub: aorta.arm64.Arm64Asm = aorta.arm64.Arm64Asm.with_capacity(8)
+        st_stub.str_w(aorta.arm64.X2, aorta.arm64.X19, CTX_OFF_RESUME_OFF)
+        st_stub.movz_x(aorta.arm64.X0, 1, 0)
+        st_stub.ret()
+        let st_bytes: Vec<u8> = st_stub.finalize() catch { aorta.arm64.AsmErr { .. } => { assert false; return } }
+        let .Some(st_sl) = pool.alloc_hot(st_bytes.len(), 16u64) else { assert false; return }
+        assert pool.write_rx(st_sl, st_bytes.view_of()) == 0i32
+        aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_STUB_STORE_IC.to_u64(), st_sl.base)
+
+        let cells: Vec<aorta.ObjCell> = [
+            aorta.ObjCell.free_cell(), aorta.ObjCell.free_cell(), aorta.ObjCell.free_cell(),
+        ]
+        cells[2].shape_id = 10u32
+        cells[2].flags = aorta.CELL_KIND_PLAIN | aorta.CELL_FLAG_ALIVE
+        cells[2].s0 = aorta.Val.int32(111)
+        aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_CELLS_PTR.to_u64(), aorta.jit_ffi.JitMem.obj_cell_slice_ptr(cells.view_of()))
+
+        // Case 14B-1 (`ways_len == 0`) & Case 14B-2 (`PIC_FLAG_READONLY`): MUST call `stub_store_ic`, leaving `cells[2].s0 == 111`!
+        for mode in 0..3u32 {
+            let p_sp: LirProgram = LirProgram.new(3 + mode, .T3Deep, .Arm64, 4, 2, true)
+            p_sp.deopt_descs.push(DeoptSiteDesc {
+                yield_pc: 0, entry_count: 0, vlq_offset: 0, reason: SSA_DEOPT_GENERIC,
+                is_safepoint: 1, inlined_depth: 0, inline_frame_idx: 0, pad: 0
+            })
+            if mode == 1 {
+                let ro_w: DataIcWaySnap = DataIcWaySnap.own(10, 0)
+                ro_w.flags = aorta.jit_ffi.PIC_FLAG_READONLY
+                p_sp.prop_ways.push(ro_w)
+            } else if mode == 2 {
+                p_sp.prop_ways.push(DataIcWaySnap.own(10, 0))
+            }
+            p_sp.prop_metas.push(SsaPropMeta {
+                ic_idx: 11 + mode, key_id: 77, dst_vreg: 0, is_set: true, is_strict: true,
+                mono_shape: 10, mono_slot: 0, ways_off: 0, ways_len: if mode == 0 { 0u8 } else { 1u8 }
+            })
+            p_sp.vregs.push(LirVregInfo { rep: L2_REP_VAL, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_NONE, phys_reg: 4, spill_slot: LIR_NO_SPILL, orig_l2_node: 0, phi_web_id: 0, split_parent: LIR_NO_VREG, weight: 1 })
+            p_sp.vregs.push(LirVregInfo { rep: L2_REP_VAL, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_NONE, phys_reg: 5, spill_slot: LIR_NO_SPILL, orig_l2_node: 1, phi_web_id: 1, split_parent: LIR_NO_VREG, weight: 1 })
+            p_sp.frame = LirFrameLayout {
+                target: .Arm64, frame_bytes: 16, gc_spill_slots: 0, non_gc_spill_slots: 0,
+                callee_save_gp_mask: 0, callee_save_fp_mask: 0, callee_save_gp_count: 0, callee_save_fp_count: 0,
+                region1_bytes: 0, region2_callee_bytes: 0, region2_spill_bytes: 0,
+                win64_shadow_bytes: 0, scratch_bytes: 16, needs_stack_probe: false
+            }
+            p_sp.insts.push(LirInst { op: LIR_OP_LOAD_FRAME, flags: LIR_FLAG_DST_IS_VREG, dst: 0, a: LIR_NO_VREG, b: LIR_NO_VREG, aux: LIR_FRAME_PARAM << 28, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+            p_sp.insts.push(LirInst { op: LIR_OP_LOAD_FRAME, flags: LIR_FLAG_DST_IS_VREG, dst: 1, a: LIR_NO_VREG, b: LIR_NO_VREG, aux: (LIR_FRAME_PARAM << 28) | 1, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+            p_sp.insts.push(LirInst { op: LIR_OP_SET_PROP_IC, flags: LIR_FLAG_A_IS_VREG | LIR_FLAG_B_IS_VREG | LIR_FLAG_CALL | LIR_FLAG_SAFEPOINT, dst: LIR_NO_VREG, a: 0, b: 1, aux: 11 + mode, meta_id: 0, snap_id: 0 })
+            p_sp.insts.push(LirInst { op: LIR_OP_RET, flags: LIR_FLAG_A_IS_VREG, dst: LIR_NO_VREG, a: 1, b: LIR_NO_VREG, aux: 0, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+            p_sp.blocks = [LirBlock { block_id: 0, start_pc: 0, end_pc: 4, preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0, params_off: 0, params_len: 0, insts_off: 0, insts_len: 4, flags: 0, idom: 0, rpo_idx: 0, loop_hdr: LIR_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, start_pos: 0, end_pos: 4 }]
+            p_sp.rpo_order = [0u32]
+            p_sp.regalloc_done = true
+            p_sp.verified = true
+            let .Some((o_sp, h_sp, _)) = e64t_install_program(mut pool, p_sp) else { assert false; return }
+            let hot_has_blr: bool = false
+            for wi in 0..(o_sp.staged.hot.len() / 4u64) {
+                let w: u32 = e64t_read_u32_le(o_sp.staged.hot.view_of(), wi * 4u64)
+                if (w & 0xFFFF_FC1Fu32) == 0xD63F_0000u32 { hot_has_blr = true }
+            }
+            aorta.jit_ffi.raw_write_u32(ctx_ptr, CTX_OFF_RESUME_OFF.to_u64(), 0u32)
+            let a_sp: Vec<aorta.Val> = [aorta.Val.object(2), aorta.Val.int32(999)]
+            let (_, st_sp) = e64t_call_cb(tramp, mut ctx_buf, h_sp.base + o_sp.exact_arity_entry_off.to_u64(), 0x1000u64, a_sp.view_of(), 2u32, 2u32, 2u32)
+            assert st_sp == 0u32
+            if mode < 2 {
+                // `ways_len == 0` & `PIC_FLAG_READONLY` MUST call `stub_store_ic` (NEVER inline-mutate `cells[2].s0`)!
+                assert hot_has_blr
+                assert aorta.jit_ffi.raw_read_u32(ctx_ptr, CTX_OFF_RESUME_OFF.to_u64()) == 11u32 + mode
+                assert cells[2].s0 == aorta.Val.int32(111)
+            } else {
+                // Clean own writable mono way inlines with ZERO `BLR` in hot code and updates `cells[2].s0`!
+                assert !hot_has_blr
+                assert aorta.jit_ffi.raw_read_u32(ctx_ptr, CTX_OFF_RESUME_OFF.to_u64()) == 0u32
+                assert cells[2].s0 == aorta.Val.int32(999)
+            }
+        }
+
+        // --- 14C (P0-C): OSR atomic `SP` restore — ZERO `mov sp, fp` (`0x9100_03BF`) inside OSR code! ---
+        // Test `kcnt == 0` OSR entry with `frame_bytes = 80`: `mov_x_to_sp(FP)` must appear ONLY in epilogue (`hot_ret_epilogue`),
+        // NEVER in the OSR trampoline (`osr_entries[0].hot_off .. staged.hot.len()`)!
+        let p_osr0: LirProgram = LirProgram.new(10, .T3Deep, .Arm64, 4, 0, true)
+        p_osr0.osr_entries.push(OsrEntryDesc {
+            func_idx: 10, header_pc: 4, backedge_pc: 8, hdr_block: 0, osr_block: 0,
+            live_vregs_off: 0, live_vregs_len: 0, loop_depth: 1
+        })
+        p_osr0.vregs.push(LirVregInfo { rep: L2_REP_I32, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_NONE, phys_reg: 4, spill_slot: LIR_NO_SPILL, orig_l2_node: 0, phi_web_id: 0, split_parent: LIR_NO_VREG, weight: 1 })
+        p_osr0.frame = LirFrameLayout {
+            target: .Arm64, frame_bytes: 80, gc_spill_slots: 1, non_gc_spill_slots: 0,
+            callee_save_gp_mask: 1u32 << 21, callee_save_fp_mask: 0, callee_save_gp_count: 1, callee_save_fp_count: 0,
+            region1_bytes: 8, region2_callee_bytes: 8, region2_spill_bytes: 0,
+            win64_shadow_bytes: 0, scratch_bytes: 64, needs_stack_probe: false
+        }
+        p_osr0.insts.push(LirInst { op: LIR_OP_OSR_ENTRY, flags: 0, dst: LIR_NO_VREG, a: LIR_NO_VREG, b: LIR_NO_VREG, aux: 0, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_osr0.insts.push(LirInst { op: LIR_OP_CONST_I32, flags: LIR_FLAG_DST_IS_VREG, dst: 0, a: LIR_NO_VREG, b: LIR_NO_VREG, aux: 777u32, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_osr0.insts.push(LirInst { op: LIR_OP_RET, flags: LIR_FLAG_A_IS_VREG, dst: LIR_NO_VREG, a: 0, b: LIR_NO_VREG, aux: 0, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_osr0.blocks = [LirBlock { block_id: 0, start_pc: 0, end_pc: 3, preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0, params_off: 0, params_len: 0, insts_off: 0, insts_len: 3, flags: BLK_FLAG_OSR_ENTRY, idom: 0, rpo_idx: 0, loop_hdr: LIR_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, start_pos: 0, end_pos: 3 }]
+        p_osr0.rpo_order = [0u32]
+        p_osr0.regalloc_done = true
+        p_osr0.verified = true
+        let .Some((o_osr0, _, _)) = e64t_install_program(mut pool, p_osr0) else { assert false; return }
+        assert o_osr0.osr_entries.len() == 1u64
+        let osr_start_w: u64 = o_osr0.osr_entries[0].hot_off.to_u64() / 4u64
+        let osr_mov_sp_fp: u32 = 0
+        for wi in osr_start_w..(o_osr0.staged.hot.len() / 4u64) {
+            let w: u32 = e64t_read_u32_le(o_osr0.staged.hot.view_of(), wi * 4u64)
+            if w == 0x9100_03BFu32 { osr_mov_sp_fp += 1 } // `add sp, x29, #0` (`mov sp, fp`)
+        }
+        assert osr_mov_sp_fp == 0u32 // MUST update SP atomically via `sub x16, fp, #80; mov sp, x16`!
+
+        // --- 14D (P1-D): Live Apple Silicon verification of `e64_add_x_u32` / `e64_sub_x_u32` on `rn == E64_SP`, `off = 4112 > 4095`! ---
+        let sp_asm: aorta.arm64.Arm64Asm = aorta.arm64.Arm64Asm.with_capacity(16)
+        // Compute `(SP + 4112) - SP` using `rd == tmp == E64_IP0` (exact `e64_ldr_off` pattern!) -> MUST return `4112`!
+        sp_asm.mov_sp_to_x(aorta.arm64.X1)
+        e64_add_x_u32(mut sp_asm, E64_IP0, E64_SP, 4112u32, E64_IP0)
+        sp_asm.sub_x(aorta.arm64.X2, E64_IP0, aorta.arm64.X1)
+        // Also compute `SP - (SP - 4112)` -> MUST return `4112`, total `8224`!
+        e64_sub_x_u32(mut sp_asm, E64_IP0, E64_SP, 4112u32, E64_IP0)
+        sp_asm.sub_x(aorta.arm64.X3, aorta.arm64.X1, E64_IP0)
+        sp_asm.add_x(aorta.arm64.X0, aorta.arm64.X2, aorta.arm64.X3)
+        sp_asm.ret()
+        let sp_bytes: Vec<u8> = sp_asm.finalize() catch { aorta.arm64.AsmErr { .. } => { assert false; return } }
+        let .Some(sp_sl) = pool.alloc_hot(sp_bytes.len(), 16u64) else { assert false; return }
+        assert pool.write_rx(sp_sl, sp_bytes.view_of()) == 0i32
+        assert aorta.jit_os.JitCall.call1(sp_sl.base, 0u64) == 8224u64
+
+        // --- 14E (P2-F): `LIR_OP_CALL_IC` with `cm.is_spread == true` MUST deopt cleanly! ---
+        let p_spr: LirProgram = LirProgram.new(11, .T3Deep, .Arm64, 4, 0, true)
+        p_spr.deopt_descs.push(DeoptSiteDesc {
+            yield_pc: 0, entry_count: 0, vlq_offset: 0, reason: SSA_DEOPT_GENERIC,
+            is_safepoint: 1, inlined_depth: 0, inline_frame_idx: 0, pad: 0
+        })
+        p_spr.call_metas.push(SsaCallMeta {
+            is_method: false, is_new: false, is_spread: true, dst_vreg: 0, argc: 1,
+            call_pc: 0, call_ic_idx: 0, callee_node: 0, this_node: LIR_NO_VREG, args_off: 0, intrinsic_id: 0
+        })
+        p_spr.call_arg_vregs = [0u32]
+        p_spr.vregs.push(LirVregInfo { rep: L2_REP_VAL, flags: 0, reg_class: LIR_RC_GP, spill_region: LIR_SPILL_NONE, phys_reg: 4, spill_slot: LIR_NO_SPILL, orig_l2_node: 0, phi_web_id: 0, split_parent: LIR_NO_VREG, weight: 1 })
+        p_spr.frame = LirFrameLayout {
+            target: .Arm64, frame_bytes: 16, gc_spill_slots: 0, non_gc_spill_slots: 0,
+            callee_save_gp_mask: 0, callee_save_fp_mask: 0, callee_save_gp_count: 0, callee_save_fp_count: 0,
+            region1_bytes: 0, region2_callee_bytes: 0, region2_spill_bytes: 0,
+            win64_shadow_bytes: 0, scratch_bytes: 16, needs_stack_probe: false
+        }
+        p_spr.insts.push(LirInst { op: LIR_OP_CONST_VAL, flags: LIR_FLAG_DST_IS_VREG, dst: 0, a: LIR_NO_VREG, b: LIR_NO_VREG, aux: 0, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_spr.insts.push(LirInst { op: LIR_OP_CALL_IC, flags: LIR_FLAG_DST_IS_VREG | LIR_FLAG_A_IS_VREG | LIR_FLAG_CALL_META | LIR_FLAG_CALL | LIR_FLAG_SAFEPOINT, dst: 0, a: 0, b: LIR_NO_VREG, aux: LIR_CALL_NORMAL, meta_id: 0, snap_id: 0 })
+        p_spr.insts.push(LirInst { op: LIR_OP_RET, flags: LIR_FLAG_A_IS_VREG, dst: LIR_NO_VREG, a: 0, b: LIR_NO_VREG, aux: 0, meta_id: LIR_NO_META, snap_id: SSA_NO_SNAP })
+        p_spr.val_pool = [aorta.VAL_UNDEFINED]
+        p_spr.blocks = [LirBlock { block_id: 0, start_pc: 0, end_pc: 3, preds_off: 0, preds_len: 0, succs_off: 0, succs_len: 0, params_off: 0, params_len: 0, insts_off: 0, insts_len: 3, flags: 0, idom: 0, rpo_idx: 0, loop_hdr: LIR_NO_BLOCK, loop_depth: 0, handler_idx: SSA_NO_HANDLER, start_pos: 0, end_pos: 3 }]
+        p_spr.rpo_order = [0u32]
+        p_spr.regalloc_done = true
+        p_spr.verified = true
+        let .Some((o_spr, h_spr, _)) = e64t_install_program(mut pool, p_spr) else { assert false; return }
+        let .Some(deopt_spr) = e64t_compile_deopt_probe(mut pool, o_spr.callee_save_gp_mask, o_spr.gc_spill_slots) else { assert false; return }
+        aorta.jit_ffi.raw_write_u64(ctx_ptr, CTX_OFF_STUB_DEOPT_COMMON.to_u64(), deopt_spr)
+        let empty_spr: Vec<aorta.Val> = []
+        let (r_spr, s_spr) = e64t_call(tramp, mut ctx_buf, h_spr.base + o_spr.exact_arity_entry_off.to_u64(), empty_spr.view_of(), 0u32, 0u32, 0u32)
+        assert s_spr == 3u32 && (r_spr.bits >> 48) == 0xDE07u64
+        assert uv_cards[3] == aorta.cage.CARD_DIRTY && cells[2].s0 == aorta.Val.int32(999)
     }
 }
