@@ -323,8 +323,54 @@ priv fn ssa_splice_nodes_before(mut g: SsaGraph, insertions: [(u32, u32)]) {
     g.block_ops = move new_ops
 }
 
+/// Computes the effective receiver `AiFact` at `(bid, oi)` in `g`, incorporating
+/// block-local `L1_OP_CHECK_SHAPE` narrowing and shape-clobber widening without ever
+/// mutating `facts[obj]` globally.
+@overflow(wrap)
+priv fn ssa_ai_recv_fact_at(
+    g: SsaGraph,
+    facts: [AiFact],
+    bid: u64,
+    oi: u64,
+    obj_node: u32,
+) -> AiFact {
+    let base: AiFact = if obj_node.to_u64() < facts.len() { facts[obj_node.to_u64()] } else { ai_any() }
+    if bid >= g.blocks.len() { return base }
+    let ooff: u64 = g.blocks.ops_off[bid].to_u64()
+    let k: u64 = oi
+    while k > 0 {
+        k -= 1
+        if ooff + k >= g.block_ops.len() { continue }
+        let prev_id: u32 = g.block_ops[ooff + k]
+        let pni: u64 = prev_id.to_u64()
+        if pni >= g.nodes.len() || (g.nodes.flags[pni] & SSA_FLAG_DEAD) != 0 { continue }
+        if prev_id == obj_node {
+            return base
+        }
+        let pop: u16 = g.nodes.op[pni]
+        if pop == L1_OP_CHECK_SHAPE && g.nodes.a[pni] == obj_node && g.nodes.aux[pni] != aorta.NO_SHAPE {
+            return ai_obj_shape(g.nodes.aux[pni])
+        }
+        let peff: u8 = g.nodes.effect[pni]
+        let pali: u8 = g.nodes.alias[pni]
+        if peff == EFFECT_CALL
+            || (peff != EFFECT_HEAP_READ && (pali & ALIAS_SHAPE) != 0)
+            || pop == L1_OP_GET_PROP || pop == L1_OP_GET_ELEM_KEYED
+        {
+            if base.tag == SSA_TY_OBJ {
+                return ai_obj_shape(aorta.NO_SHAPE)
+            }
+            return base
+        }
+    }
+    base
+}
+
 /// Runs Abstract Interpretation (single-pass in `T2Fast`, fixpoint in `T3Deep`) +
 /// Watchpoint-guarded constant/proto/global folding + TypedArray elem specialization.
+/// Strictly split into TWO phases:
+///   Phase 1 — Pure monotone lattice fixpoint (ZERO IR, stats, or watchpoint mutation).
+///   Phase 2 — Single post-fixpoint rewrite pass using the converged `facts`.
 @overflow(wrap)
 pub fn ssa_run_ai(
     mut g: SsaGraph,
@@ -335,9 +381,9 @@ pub fn ssa_run_ai(
     let facts: Vec<AiFact> = Vec.filled<AiFact>(n, ai_bottom())
     let pending_inserts: Vec<(u32, u32)> = []
     let is_deep: bool = g.mode is .T3Deep
-    let max_iters: u32 = if is_deep { 16 } else { 1 }
+    let max_iters: u32 = if is_deep { 32 } else { 1 }
 
-    // Seed param TypedArray hints & block-specific narrowed shape facts
+    // Seed param TypedArray hints
     for i in 0..n {
         let op: u16 = g.nodes.op[i]
         if op == L1_OP_PARAM {
@@ -354,12 +400,12 @@ pub fn ssa_run_ai(
         }
     }
 
+    // --- Phase 1: Pure Monotone Lattice Fixpoint (ZERO IR / stats / WP mutation!) ---
     let iter: u32 = 0
     let changed: bool = true
     while changed && iter < max_iters {
         changed = false
         iter += 1
-        stats.ai_iterations += 1
 
         for ri in 0..g.rpo_order.len() {
             let bid: u64 = g.rpo_order[ri].to_u64()
@@ -420,12 +466,8 @@ pub fn ssa_run_ai(
                 {
                     nf = ai_tag(SSA_TY_STR)
                 } else if op == L1_OP_CHECK_SHAPE {
-                    // Narrow operand shape inside this block!
+                    // Narrow via CHECK_SHAPE's own result ONLY (never mutate `facts[a]` globally!)
                     nf = ai_obj_shape(aux)
-                    if a.to_u64() < n && (g.blocks.flags[bid] & BLK_FLAG_POLY_ARM) != 0 {
-                        // Poly-8 independent arm narrows receiver to exact single shape!
-                        facts[a.to_u64()] = ai_obj_shape(aux)
-                    }
                 } else if op == L1_OP_CHECK_TYPED_ARR {
                     nf = ai_typed_arr(aux.to_u8())
                 } else if op == L1_OP_CHECK_DENSE_ARR || op == L1_OP_NEW_ARRAY {
@@ -443,27 +485,28 @@ pub fn ssa_run_ai(
                 } else if op >= L1_OP_EQ && op <= L1_OP_TO_BOOL || op == L1_OP_IS_NULLISH {
                     nf = ai_tag(SSA_TY_BOOL)
                 } else if op >= L1_OP_BIT_AND && op <= L1_OP_USHR {
-                    let fa: AiFact = if a.to_u64() < n { facts[a.to_u64()] } else { ai_any() }
-                    let fb_f: AiFact = if b.to_u64() < n { facts[b.to_u64()] } else { ai_any() }
-                    if fa.has_const && fa.tag == SSA_TY_I32 && fb_f.has_const && fb_f.tag == SSA_TY_I32 {
-                        let la: i32 = (aorta.Val { bits: fa.const_bits }).as_int32()
-                        let lb: i32 = (aorta.Val { bits: fb_f.const_bits }).as_int32()
-                        let r_opt: Option<i32> = if op == L1_OP_BIT_AND { .Some(la & lb) }
-                            else if op == L1_OP_BIT_OR { .Some(la | lb) }
-                            else if op == L1_OP_BIT_XOR { .Some(la ^ lb) }
-                            else if op == L1_OP_SHL { .Some(la << (lb & 31)) }
-                            else if op == L1_OP_SHR { .Some(la >> (lb & 31)) }
-                            else { .None }
-                        if r_opt is .Some(rv) {
-                            nf = ai_i32_const(rv)
-                            if is_deep {
-                                ssa_ai_rewrite_const_node(mut g, ni, aorta.Val.int32(rv))
+                    if op == L1_OP_BIT_NOT {
+                        nf = ai_tag(SSA_TY_I32)
+                    } else {
+                        let fa: AiFact = if a.to_u64() < n { facts[a.to_u64()] } else { ai_any() }
+                        let fb_f: AiFact = if b.to_u64() < n { facts[b.to_u64()] } else { ai_any() }
+                        if fa.has_const && fa.tag == SSA_TY_I32 && fb_f.has_const && fb_f.tag == SSA_TY_I32 {
+                            let la: i32 = (aorta.Val { bits: fa.const_bits }).as_int32()
+                            let lb: i32 = (aorta.Val { bits: fb_f.const_bits }).as_int32()
+                            let r_opt: Option<i32> = if op == L1_OP_BIT_AND { .Some(la & lb) }
+                                else if op == L1_OP_BIT_OR { .Some(la | lb) }
+                                else if op == L1_OP_BIT_XOR { .Some(la ^ lb) }
+                                else if op == L1_OP_SHL { .Some(la << (lb & 31)) }
+                                else if op == L1_OP_SHR { .Some(la >> (lb & 31)) }
+                                else { .None }
+                            if r_opt is .Some(rv) {
+                                nf = ai_i32_const(rv)
+                            } else {
+                                nf = ai_tag(SSA_TY_I32)
                             }
                         } else {
                             nf = ai_tag(SSA_TY_I32)
                         }
-                    } else {
-                        nf = ai_tag(SSA_TY_I32)
                     }
                 } else if op == L1_OP_ADD || op == L1_OP_SUB || op == L1_OP_MUL || op == L1_OP_DIV || op == L1_OP_MOD {
                     let fa: AiFact = if a.to_u64() < n { facts[a.to_u64()] } else { ai_any() }
@@ -478,16 +521,13 @@ pub fn ssa_run_ai(
                             let res64: i64 = if op == L1_OP_ADD { la + lb } else if op == L1_OP_SUB { la - lb } else { la * lb }
                             if res64 >= -2_147_483_648i64 && res64 <= 2_147_483_647i64 && !(op == L1_OP_MUL && res64 == 0 && (la < 0 || lb < 0)) {
                                 nf = ai_i32_const(res64.to_i32())
-                                if is_deep { ssa_ai_rewrite_const_node(mut g, ni, aorta.Val.int32(res64.to_i32())) }
                             } else {
                                 nf = ai_f64_const(res64.to_f64())
-                                if is_deep { ssa_ai_rewrite_const_node(mut g, ni, aorta.Val.f64(res64.to_f64())) }
                             }
                         } else if op == L1_OP_MOD {
                             if ssa_safe_mod_i32(la.to_i32(), lb.to_i32()) is .Some(rm) {
                                 if !(rm == 0 && la < 0) {
                                     nf = ai_i32_const(rm)
-                                    if is_deep { ssa_ai_rewrite_const_node(mut g, ni, aorta.Val.int32(rm)) }
                                 } else {
                                     nf = ai_tag(SSA_TY_F64)
                                 }
@@ -499,7 +539,6 @@ pub fn ssa_run_ai(
                             if lb != 0i64 {
                                 let dv: f64 = la.to_f64() / lb.to_f64()
                                 nf = ai_f64_const(dv)
-                                if is_deep { ssa_ai_rewrite_const_node(mut g, ni, aorta.Val.f64(dv)) }
                             } else {
                                 nf = ai_tag(SSA_TY_F64)
                             }
@@ -516,7 +555,6 @@ pub fn ssa_run_ai(
                         nf = ai_any()
                     }
                 } else if op == L1_OP_GET_GLOBAL {
-                    // WatchpointSet / AdaptivePropWp constant global & builtin folding!
                     // NEVER propagate `has_const = true` unless `gc.is_const` is strictly true!
                     let key_id: u32 = a
                     let matched: bool = false
@@ -525,33 +563,11 @@ pub fn ssa_run_ai(
                         if gc.key_id == key_id {
                             if gc.is_const {
                                 nf = ai_fact_from_val(gc.val, if gc.is_builtin_fn { gc.native_bi_id } else { 0 }, gc.wp_set_id)
-                                ssa_record_wp(mut g, WpSubscription {
-                                    kind: if gc.wp_set_id != SSA_NO_WP { .PropValueWp } else { .GlobalKeyWp }
-                                    wp_set_id: gc.wp_set_id
-                                    holder_oid: gc.holder_oid
-                                    key_id: gc.key_id
-                                    slot: gc.slot
-                                    expected_val: gc.val
-                                })
-                                if is_deep {
-                                    ssa_ai_rewrite_const_node(mut g, ni, gc.val)
-                                    stats.wp_folded_consts += 1
-                                }
                             } else {
                                 nf = ai_any()
                                 if gc.is_builtin_fn {
                                     nf.native_bi_id = gc.native_bi_id
                                     nf.wp_set_id = gc.wp_set_id
-                                    if gc.wp_set_id != SSA_NO_WP {
-                                        ssa_record_wp(mut g, WpSubscription {
-                                            kind: .PropValueWp
-                                            wp_set_id: gc.wp_set_id
-                                            holder_oid: gc.holder_oid
-                                            key_id: gc.key_id
-                                            slot: gc.slot
-                                            expected_val: gc.val
-                                        })
-                                    }
                                 }
                             }
                             matched = true
@@ -561,71 +577,37 @@ pub fn ssa_run_ai(
                     if !matched && old_f.tag == SSA_TY_BOTTOM { nf = ai_any() }
                 } else if op == L1_OP_GET_PROP {
                     let midx: u64 = aux.to_u64()
-                    let recv_f: AiFact = if a.to_u64() < n { facts[a.to_u64()] } else { ai_any() }
+                    let recv_f: AiFact = ssa_ai_recv_fact_at(g, facts.view_of(), bid, oi, a)
                     if midx < g.prop_metas.len() {
                         let pm: SsaPropMeta = g.prop_metas[midx]
-                        // Check if receiver narrowed to a single concrete shape -> specialize straight to LOAD_SLOT!
-                        if recv_f.tag == SSA_TY_OBJ && recv_f.shape_count == 1 {
-                            let cshape: u32 = recv_f.shapes[0]
-                            if input.lookup_shape_slot(cshape, aorta.prop_key_str(pm.key_id)) is .Some(sl) {
-                                g.nodes.op[ni] = L1_OP_LOAD_SLOT
-                                g.nodes.b[ni] = sl
-                                g.nodes.aux[ni] = cshape
-                                g.nodes.alias[ni] = ALIAS_SLOT
-                                nf = ai_any()
-                            }
-                        }
-                        // Check Watchpoint-inferred constant property / prototype method folding!
-                        // MUST retain/emit `L1_OP_CHECK_SHAPE(obj, w.shape_id)` before folding to constant!
-                        if g.nodes.op[ni] == L1_OP_GET_PROP && pm.ways_len == 1 && pm.ways_off.to_u64() < g.prop_ways.len() {
+                        let will_load_slot: bool = recv_f.tag == SSA_TY_OBJ && recv_f.shape_count == 1
+                            && input.lookup_shape_slot(recv_f.shapes[0], aorta.prop_key_str(pm.key_id)) is .Some(_)
+                        if will_load_slot {
+                            nf = ai_any()
+                        } else if pm.ways_len == 1 && pm.ways_off.to_u64() < g.prop_ways.len() {
                             let w: DataIcWaySnap = g.prop_ways[pm.ways_off.to_u64()]
                             if w.has_inferred_val && w.shape_id != aorta.NO_SHAPE {
-                                nf = ai_fact_from_val(w.inferred_val, w.native_bi_id, w.wp_set_id)
-                                ssa_record_wp(mut g, WpSubscription {
-                                    kind: .PropValueWp
-                                    wp_set_id: w.wp_set_id
-                                    holder_oid: w.holder_oid
-                                    key_id: pm.key_id
-                                    slot: w.slot
-                                    expected_val: w.inferred_val
-                                })
-                                if is_deep {
-                                    let shape_proven: bool = recv_f.tag == SSA_TY_OBJ && recv_f.shape_count == 1 && recv_f.shapes[0] == w.shape_id
-                                    let guard_ok: bool = true
-                                    if !shape_proven {
-                                        let orig_snap: u32 = g.nodes.snap_id[ni]
-                                        let orig_pc: u32 = g.nodes.bc_pc[ni]
-                                        let orig_if: u16 = g.nodes.inline_frame[ni]
-                                        match ssa_add_node(mut g, L1Node {
-                                            op: L1_OP_CHECK_SHAPE, ty: SSA_TY_OBJ, flags: SSA_FLAG_GUARD,
-                                            effect: EFFECT_HEAP_READ, alias: ALIAS_SHAPE, inline_frame: orig_if,
-                                            block: bid.to_u32(), a, b: 0, aux: w.shape_id,
-                                            bc_pc: orig_pc, snap_id: orig_snap
-                                        }) {
-                                            .Ok(chk_n) => pending_inserts.push((nid, chk_n))
-                                            .Err(_) => { guard_ok = false }
-                                        }
-                                    }
-                                    if guard_ok {
-                                        ssa_ai_rewrite_const_node(mut g, ni, w.inferred_val)
-                                        stats.wp_folded_consts += 1
-                                    }
+                                let shape_proven: bool = recv_f.tag == SSA_TY_OBJ && recv_f.shape_count == 1 && recv_f.shapes[0] == w.shape_id
+                                if is_deep || shape_proven {
+                                    nf = ai_fact_from_val(w.inferred_val, w.native_bi_id, w.wp_set_id)
+                                } else {
+                                    let af: AiFact = ai_any()
+                                    af.native_bi_id = w.native_bi_id
+                                    af.wp_set_id = w.wp_set_id
+                                    nf = af
                                 }
-                            } else if old_f.tag == SSA_TY_BOTTOM {
+                            } else {
                                 nf = ai_any()
                             }
-                        } else if old_f.tag == SSA_TY_BOTTOM {
+                        } else {
                             nf = ai_any()
                         }
-                    } else if old_f.tag == SSA_TY_BOTTOM {
+                    } else {
                         nf = ai_any()
                     }
                 } else if op == L1_OP_GET_ELEM_DENSE || op == L1_OP_GET_ELEM_KEYED || op == L1_OP_GET_ELEM_TYPED {
                     let rf: AiFact = if a.to_u64() < n { facts[a.to_u64()] } else { ai_any() }
                     if rf.tag == SSA_TY_TYPED_ARR && rf.ta_kind != SSA_TA_UNKNOWN {
-                        g.nodes.op[ni] = L1_OP_GET_ELEM_TYPED
-                        g.nodes.aux[ni] = rf.ta_kind.to_u32()
-                        g.nodes.alias[ni] = ALIAS_TYPED_ARRAY
                         let rty: u8 = if rf.ta_kind == SSA_TA_FLOAT64 || rf.ta_kind == SSA_TA_FLOAT32 || rf.ta_kind == SSA_TA_UINT32 {
                             SSA_TY_F64
                         } else {
@@ -636,7 +618,7 @@ pub fn ssa_run_ai(
                         let tk: u8 = aux.to_u8()
                         let rty: u8 = if tk == SSA_TA_FLOAT64 || tk == SSA_TA_FLOAT32 || tk == SSA_TA_UINT32 { SSA_TY_F64 } else { SSA_TY_I32 }
                         nf = ai_tag(rty)
-                    } else if old_f.tag == SSA_TY_BOTTOM {
+                    } else {
                         let fb_byte: u8 = (aux & 0xFF).to_u8()
                         if op == L1_OP_GET_ELEM_DENSE && (fb_byte & aorta.FB_TYPE_MASK) == aorta.FB_INT32 {
                             nf = ai_tag(SSA_TY_I32)
@@ -646,16 +628,9 @@ pub fn ssa_run_ai(
                             nf = ai_any()
                         }
                     }
-                } else if op == L1_OP_SET_ELEM_DENSE || op == L1_OP_SET_ELEM_KEYED {
-                    let rf: AiFact = if a.to_u64() < n { facts[a.to_u64()] } else { ai_any() }
-                    if rf.tag == SSA_TY_TYPED_ARR && rf.ta_kind != SSA_TA_UNKNOWN {
-                        g.nodes.op[ni] = L1_OP_SET_ELEM_TYPED
-                        g.nodes.alias[ni] = ALIAS_TYPED_ARRAY
-                    }
+                } else if op == L1_OP_SET_ELEM_DENSE || op == L1_OP_SET_ELEM_KEYED || op == L1_OP_SET_ELEM_TYPED {
                     nf = ai_bottom()
-                } else if op == L1_OP_GET_BOX {
-                    if old_f.tag == SSA_TY_BOTTOM { nf = ai_any() }
-                } else if op == L1_OP_LOAD_THIS {
+                } else if op == L1_OP_GET_BOX || op == L1_OP_LOAD_THIS {
                     if old_f.tag == SSA_TY_BOTTOM { nf = ai_any() }
                 } else {
                     if old_f.tag == SSA_TY_BOTTOM { nf = ai_tag(g.nodes.ty[ni]) }
@@ -665,12 +640,184 @@ pub fn ssa_run_ai(
                     facts[ni] = nf
                     changed = true
                 }
-                if nf.tag != SSA_TY_BOTTOM {
-                    g.nodes.ty[ni] = nf.tag
+            }
+        }
+    }
+
+    stats.ai_iterations += iter
+    let converged: bool = !changed
+    if is_deep && !converged {
+        // Non-converged T3Deep fallback: conservatively widen non-literal facts and skip rewrites / ty updates!
+        for i in 0..n {
+            let op: u16 = g.nodes.op[i]
+            if op != L1_OP_PARAM && op != L1_OP_CONST_I32 && op != L1_OP_CONST_F64 && op != L1_OP_CONST_VAL
+                && op != L1_OP_CHECK_I32 && op != L1_OP_CHECK_F64 && op != L1_OP_CHECK_NUMBER
+                && op != L1_OP_CHECK_STR && op != L1_OP_CHECK_SHAPE
+                && op != L1_OP_CHECK_TYPED_ARR && op != L1_OP_CHECK_DENSE_ARR
+            {
+                facts[i] = ai_any()
+            }
+        }
+        return move facts
+    }
+
+    let can_fold_const: bool = is_deep && converged
+    let wp_guard_failed: bool = false
+
+    // --- Phase 2A: Specializations & Watchpoint Folding + `CHECK_SHAPE` Guard Insertion ---
+    // Runs strictly BEFORE Phase 2B arithmetic constant folding so any failed `CHECK_SHAPE`
+    // insertion aborts dependent constant folds cleanly.
+    for ri in 0..g.rpo_order.len() {
+        let bid: u64 = g.rpo_order[ri].to_u64()
+        if bid >= g.blocks.len() || (g.blocks.flags[bid] & BLK_FLAG_DEAD) != 0 { continue }
+        let ooff: u64 = g.blocks.ops_off[bid].to_u64()
+        let olen: u64 = g.blocks.ops_len[bid].to_u64()
+
+        for oi in 0..olen {
+            if ooff + oi >= g.block_ops.len() { break }
+            let nid: u32 = g.block_ops[ooff + oi]
+            let ni: u64 = nid.to_u64()
+            if ni >= n || (g.nodes.flags[ni] & SSA_FLAG_DEAD) != 0 { continue }
+            let op: u16 = g.nodes.op[ni]
+            let a: u32 = g.nodes.a[ni]
+            let aux: u32 = g.nodes.aux[ni]
+
+            if op == L1_OP_GET_GLOBAL {
+                let key_id: u32 = a
+                for gi in 0..input.global_consts.len() {
+                    let gc: PortableGlobalConstSnap = input.global_consts[gi]
+                    if gc.key_id == key_id {
+                        if gc.is_const {
+                            ssa_record_wp(mut g, WpSubscription {
+                                kind: if gc.wp_set_id != SSA_NO_WP { .PropValueWp } else { .GlobalKeyWp }
+                                wp_set_id: gc.wp_set_id
+                                holder_oid: gc.holder_oid
+                                key_id: gc.key_id
+                                slot: gc.slot
+                                expected_val: gc.val
+                            })
+                            if can_fold_const {
+                                ssa_ai_rewrite_const_node(mut g, ni, gc.val)
+                                stats.wp_folded_consts += 1
+                            }
+                        } else if gc.is_builtin_fn && gc.wp_set_id != SSA_NO_WP {
+                            ssa_record_wp(mut g, WpSubscription {
+                                kind: .PropValueWp
+                                wp_set_id: gc.wp_set_id
+                                holder_oid: gc.holder_oid
+                                key_id: gc.key_id
+                                slot: gc.slot
+                                expected_val: gc.val
+                            })
+                        }
+                        break
+                    }
+                }
+            } else if op == L1_OP_GET_PROP {
+                let midx: u64 = aux.to_u64()
+                let recv_f: AiFact = ssa_ai_recv_fact_at(g, facts.view_of(), bid, oi, a)
+                if midx < g.prop_metas.len() {
+                    let pm: SsaPropMeta = g.prop_metas[midx]
+                    let specialized_slot: bool = false
+                    if recv_f.tag == SSA_TY_OBJ && recv_f.shape_count == 1 {
+                        let cshape: u32 = recv_f.shapes[0]
+                        if input.lookup_shape_slot(cshape, aorta.prop_key_str(pm.key_id)) is .Some(sl) {
+                            g.nodes.op[ni] = L1_OP_LOAD_SLOT
+                            g.nodes.b[ni] = sl
+                            g.nodes.aux[ni] = cshape
+                            g.nodes.alias[ni] = ALIAS_SLOT
+                            specialized_slot = true
+                        }
+                    }
+                    if !specialized_slot && pm.ways_len == 1 && pm.ways_off.to_u64() < g.prop_ways.len() {
+                        let w: DataIcWaySnap = g.prop_ways[pm.ways_off.to_u64()]
+                        if w.has_inferred_val && w.shape_id != aorta.NO_SHAPE {
+                            ssa_record_wp(mut g, WpSubscription {
+                                kind: .PropValueWp
+                                wp_set_id: w.wp_set_id
+                                holder_oid: w.holder_oid
+                                key_id: pm.key_id
+                                slot: w.slot
+                                expected_val: w.inferred_val
+                            })
+                            if can_fold_const {
+                                let shape_proven: bool = recv_f.tag == SSA_TY_OBJ && recv_f.shape_count == 1 && recv_f.shapes[0] == w.shape_id
+                                let guard_ok: bool = true
+                                if !shape_proven {
+                                    let orig_snap: u32 = g.nodes.snap_id[ni]
+                                    let orig_pc: u32 = g.nodes.bc_pc[ni]
+                                    let orig_if: u16 = g.nodes.inline_frame[ni]
+                                    match ssa_add_node(mut g, L1Node {
+                                        op: L1_OP_CHECK_SHAPE, ty: SSA_TY_OBJ, flags: SSA_FLAG_GUARD,
+                                        effect: EFFECT_HEAP_READ, alias: ALIAS_SHAPE, inline_frame: orig_if,
+                                        block: bid.to_u32(), a, b: 0, aux: w.shape_id,
+                                        bc_pc: orig_pc, snap_id: orig_snap
+                                    }) {
+                                        .Ok(chk_n) => pending_inserts.push((nid, chk_n))
+                                        .Err(_) => { guard_ok = false }
+                                    }
+                                }
+                                if guard_ok {
+                                    ssa_ai_rewrite_const_node(mut g, ni, w.inferred_val)
+                                    stats.wp_folded_consts += 1
+                                } else {
+                                    facts[ni] = ai_any()
+                                    wp_guard_failed = true
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if op == L1_OP_GET_ELEM_DENSE || op == L1_OP_GET_ELEM_KEYED {
+                let rf: AiFact = if a.to_u64() < n { facts[a.to_u64()] } else { ai_any() }
+                if rf.tag == SSA_TY_TYPED_ARR && rf.ta_kind != SSA_TA_UNKNOWN {
+                    g.nodes.op[ni] = L1_OP_GET_ELEM_TYPED
+                    g.nodes.aux[ni] = rf.ta_kind.to_u32()
+                    g.nodes.alias[ni] = ALIAS_TYPED_ARRAY
+                }
+            } else if op == L1_OP_SET_ELEM_DENSE || op == L1_OP_SET_ELEM_KEYED {
+                let rf: AiFact = if a.to_u64() < n { facts[a.to_u64()] } else { ai_any() }
+                if rf.tag == SSA_TY_TYPED_ARR && rf.ta_kind != SSA_TA_UNKNOWN {
+                    g.nodes.op[ni] = L1_OP_SET_ELEM_TYPED
+                    g.nodes.alias[ni] = ALIAS_TYPED_ARRAY
                 }
             }
         }
     }
+
+    // --- Phase 2B: Update Converged `g.nodes.ty` & Fold Pure Arithmetic/Bitwise Constants ---
+    for ri in 0..g.rpo_order.len() {
+        let bid: u64 = g.rpo_order[ri].to_u64()
+        if bid >= g.blocks.len() || (g.blocks.flags[bid] & BLK_FLAG_DEAD) != 0 { continue }
+        let ooff: u64 = g.blocks.ops_off[bid].to_u64()
+        let olen: u64 = g.blocks.ops_len[bid].to_u64()
+
+        for oi in 0..olen {
+            if ooff + oi >= g.block_ops.len() { break }
+            let nid: u32 = g.block_ops[ooff + oi]
+            let ni: u64 = nid.to_u64()
+            if ni >= n || (g.nodes.flags[ni] & SSA_FLAG_DEAD) != 0 { continue }
+            let op: u16 = g.nodes.op[ni]
+            let cf: AiFact = facts[ni]
+
+            if cf.tag != SSA_TY_BOTTOM {
+                g.nodes.ty[ni] = cf.tag
+            }
+
+            if can_fold_const && !wp_guard_failed {
+                if op >= L1_OP_BIT_AND && op <= L1_OP_USHR && op != L1_OP_BIT_NOT && op != L1_OP_USHR {
+                    if cf.has_const && cf.tag == SSA_TY_I32 {
+                        ssa_ai_rewrite_const_node(mut g, ni, aorta.Val { bits: cf.const_bits })
+                    }
+                } else if op == L1_OP_ADD || op == L1_OP_SUB || op == L1_OP_MUL || op == L1_OP_DIV || op == L1_OP_MOD {
+                    if cf.has_const && (cf.tag == SSA_TY_I32 || cf.tag == SSA_TY_F64) {
+                        ssa_ai_rewrite_const_node(mut g, ni, aorta.Val { bits: cf.const_bits })
+                    }
+                }
+            }
+        }
+    }
+
     if pending_inserts.len() > 0 {
         ssa_splice_nodes_before(mut g, pending_inserts.view_of())
         while facts.len() < g.nodes.len() {
@@ -678,6 +825,74 @@ pub fn ssa_run_ai(
         }
     }
     move facts
+}
+
+/// Returns true iff an intrinsic classified as `EFFECT_PURE` in `ssa_intrinsic_effect_alias`
+/// has statically-proven input types guaranteeing zero `ToNumber`/`ToString`/`valueOf`/Proxy side effects or throws.
+@overflow(wrap)
+priv fn ssa_intrinsic_args_pure_typed(
+    g: SsaGraph,
+    cm: SsaCallMeta,
+    intr_id: u16,
+    facts: [AiFact],
+) -> bool {
+    if intr_id == SSA_INTR_NUM_IS_NAN || intr_id == SSA_INTR_NUM_IS_FINITE
+        || intr_id == SSA_INTR_NUM_IS_INTEGER
+    {
+        return true
+    }
+    if intr_id == SSA_INTR_ARR_IS_ARRAY {
+        // `Array.isArray(revokedProxy)` throws TypeError: pure ONLY when arg0 cannot be a Proxy!
+        if cm.argc < 1 { return false }
+        let p0: u64 = cm.args_off.to_u64()
+        if p0 >= g.call_arg_nodes.len() { return false }
+        let a0: u64 = g.call_arg_nodes[p0].to_u64()
+        if a0 >= facts.len() { return false }
+        let tag: u8 = facts[a0].tag
+        return tag == SSA_TY_I32 || tag == SSA_TY_F64 || tag == SSA_TY_BOOL
+            || tag == SSA_TY_NULL || tag == SSA_TY_UNDEF || tag == SSA_TY_STR
+            || tag == SSA_TY_DENSE_ARR || tag == SSA_TY_TYPED_ARR
+    }
+    if (intr_id >= SSA_INTR_MATH_SQRT && intr_id <= SSA_INTR_MATH_FROUND)
+        || intr_id == SSA_INTR_GLOBAL_IS_NAN || intr_id == SSA_INTR_GLOBAL_IS_FINITE
+    {
+        for ak in 0..cm.argc.to_u64() {
+            let ap: u64 = cm.args_off.to_u64() + ak
+            if ap >= g.call_arg_nodes.len() { return false }
+            let an: u64 = g.call_arg_nodes[ap].to_u64()
+            if an >= facts.len() { return false }
+            let tag: u8 = facts[an].tag
+            if tag != SSA_TY_I32 && tag != SSA_TY_F64 { return false }
+        }
+        return true
+    }
+    if intr_id == SSA_INTR_STR_CHAR_CODE_AT {
+        let tn: u64 = cm.this_node.to_u64()
+        if tn >= facts.len() || facts[tn].tag != SSA_TY_STR { return false }
+        if cm.argc < 1 { return false }
+        let p0: u64 = cm.args_off.to_u64()
+        if p0 >= g.call_arg_nodes.len() { return false }
+        let a0: u64 = g.call_arg_nodes[p0].to_u64()
+        if a0 >= facts.len() || (facts[a0].tag != SSA_TY_I32 && facts[a0].tag != SSA_TY_F64) { return false }
+        return true
+    }
+    if intr_id == SSA_INTR_STR_INDEX_OF || intr_id == SSA_INTR_STR_STARTS_WITH || intr_id == SSA_INTR_STR_ENDS_WITH {
+        let tn: u64 = cm.this_node.to_u64()
+        if tn >= facts.len() || facts[tn].tag != SSA_TY_STR { return false }
+        if cm.argc < 1 { return false }
+        let p0: u64 = cm.args_off.to_u64()
+        if p0 >= g.call_arg_nodes.len() { return false }
+        let a0: u64 = g.call_arg_nodes[p0].to_u64()
+        if a0 >= facts.len() || facts[a0].tag != SSA_TY_STR { return false }
+        if cm.argc >= 2 {
+            let p1: u64 = cm.args_off.to_u64() + 1
+            if p1 >= g.call_arg_nodes.len() { return false }
+            let a1: u64 = g.call_arg_nodes[p1].to_u64()
+            if a1 >= facts.len() || (facts[a1].tag != SSA_TY_I32 && facts[a1].tag != SSA_TY_F64) { return false }
+        }
+        return true
+    }
+    false
 }
 
 // ============================================================================
@@ -752,7 +967,14 @@ pub fn ssa_recognize_intrinsics(
             }
         }
 
-        let (eff, ali) = ssa_intrinsic_effect_alias(intr_id)
+        let (raw_eff, raw_ali) = ssa_intrinsic_effect_alias(intr_id)
+        let eff: u8 = raw_eff
+        let ali: u8 = raw_ali
+        if eff == EFFECT_PURE && !ssa_intrinsic_args_pure_typed(g, cm, intr_id, facts) {
+            // Untyped/unguarded inputs may invoke ToNumber/ToString/valueOf (side effects or throw)!
+            eff = EFFECT_CALL
+            ali = ALIAS_ALL
+        }
         let rty: u8 = ssa_intrinsic_result_ty(intr_id)
         g.nodes.op[i] = L1_OP_INTRINSIC
         g.nodes.b[i] = cmid.to_u32()
@@ -3155,15 +3377,87 @@ priv struct GvnKey {
 }
 
 @inline
+priv fn l1_op_has_indirect_operands(op: u16) -> bool {
+    op == L1_OP_INTRINSIC || op == L1_OP_CALL || op == L1_OP_CALL_METHOD || op == L1_OP_CALL_SPREAD
+        || op == L1_OP_NEW || op == L1_OP_NEW_SPREAD || op == L1_OP_STR_CONCAT
+        || op == L1_OP_NEW_OBJECT || op == L1_OP_NEW_OBJECT_LIT || op == L1_OP_NEW_ARRAY
+        || op == L1_OP_MAKE_CLOSURE || op == L1_OP_MAT_ALLOC
+        || op == L1_OP_NEW_BOX || op == L1_OP_REBOX_BOX
+}
+
+@inline
 priv fn l1_op_gvn_eligible(op: u16) -> bool {
-    (op >= L1_OP_ADD && op <= L1_OP_USHR)
-        || (op >= L1_OP_EQ && op <= L1_OP_GE)
-        || op == L1_OP_NOT || op == L1_OP_TO_BOOL || op == L1_OP_IS_NULLISH
-        || op == L1_OP_CHECK_I32 || op == L1_OP_CHECK_F64 || op == L1_OP_CHECK_NUMBER
-        || op == L1_OP_CHECK_OBJ || op == L1_OP_CHECK_STR || op == L1_OP_CHECK_SHAPE
-        || op == L1_OP_CHECK_DENSE_ARR || op == L1_OP_CHECK_TYPED_ARR || op == L1_OP_CHECK_TA_DETACHED
-        || op == L1_OP_LOAD_ARR_LEN || op == L1_OP_LOAD_STR_LEN || op == L1_OP_LOAD_TA_LEN
-        || op == L1_OP_LOAD_SLOT
+    !l1_op_has_indirect_operands(op)
+        && ((op >= L1_OP_ADD && op <= L1_OP_USHR)
+            || (op >= L1_OP_EQ && op <= L1_OP_GE)
+            || op == L1_OP_NOT || op == L1_OP_TO_BOOL || op == L1_OP_IS_NULLISH
+            || op == L1_OP_CHECK_I32 || op == L1_OP_CHECK_F64 || op == L1_OP_CHECK_NUMBER
+            || op == L1_OP_CHECK_OBJ || op == L1_OP_CHECK_STR || op == L1_OP_CHECK_SHAPE
+            || op == L1_OP_CHECK_DENSE_ARR || op == L1_OP_CHECK_TYPED_ARR || op == L1_OP_CHECK_TA_DETACHED
+            || op == L1_OP_LOAD_ARR_LEN || op == L1_OP_LOAD_STR_LEN || op == L1_OP_LOAD_TA_LEN
+            || op == L1_OP_LOAD_SLOT)
+}
+
+@inline
+@overflow(wrap)
+priv fn l1_node_is_loop_inv(g: SsaGraph, nid: u32, in_loop: [bool]) -> bool {
+    if nid == SSA_NO_NODE { return true }
+    let ni: u64 = nid.to_u64()
+    if ni >= g.nodes.len() { return false }
+    let blk: u64 = g.nodes.block[ni].to_u64()
+    blk < in_loop.len() && !in_loop[blk]
+}
+
+/// Returns true iff EVERY direct (`a`/`b`/`aux`) AND indirect (`call_metas`/`call_arg_nodes`,
+/// `str_concat_metas`/`str_concat_parts`, `alloc_metas`/`alloc_init_nodes`) operand of L1 node `ni`
+/// is defined strictly outside `in_loop`.
+@overflow(wrap)
+priv fn l1_node_all_operands_inv(g: SsaGraph, ni: u64, in_loop: [bool]) -> bool {
+    if ni >= g.nodes.len() { return false }
+    let op: u16 = g.nodes.op[ni]
+    if l1_op_uses_a_as_node(op) && !l1_node_is_loop_inv(g, g.nodes.a[ni], in_loop) { return false }
+    if l1_op_uses_b_as_node(op) && !l1_node_is_loop_inv(g, g.nodes.b[ni], in_loop) { return false }
+    if l1_op_uses_aux_as_node(op) && !l1_node_is_loop_inv(g, g.nodes.aux[ni], in_loop) { return false }
+
+    if op == L1_OP_INTRINSIC || op == L1_OP_CALL || op == L1_OP_CALL_METHOD || op == L1_OP_CALL_SPREAD
+        || op == L1_OP_NEW || op == L1_OP_NEW_SPREAD
+    {
+        let cmid: u64 = if op == L1_OP_INTRINSIC { g.nodes.b[ni].to_u64() } else { g.nodes.aux[ni].to_u64() }
+        if cmid >= g.call_metas.len() { return false }
+        let cm: SsaCallMeta = g.call_metas[cmid]
+        if !l1_node_is_loop_inv(g, cm.callee_node, in_loop) { return false }
+        if !l1_node_is_loop_inv(g, cm.this_node, in_loop) { return false }
+        for ak in 0..cm.argc.to_u64() {
+            let ap: u64 = cm.args_off.to_u64() + ak
+            if ap >= g.call_arg_nodes.len() || !l1_node_is_loop_inv(g, g.call_arg_nodes[ap], in_loop) {
+                return false
+            }
+        }
+    } else if op == L1_OP_STR_CONCAT {
+        let smid: u64 = g.nodes.aux[ni].to_u64()
+        if smid >= g.str_concat_metas.len() { return false }
+        let sm: SsaStrConcatMeta = g.str_concat_metas[smid]
+        for pi in 0..sm.parts_len.to_u64() {
+            let pp: u64 = sm.parts_off.to_u64() + pi
+            if pp >= g.str_concat_parts.len() || !l1_node_is_loop_inv(g, g.str_concat_parts[pp], in_loop) {
+                return false
+            }
+        }
+    } else if op == L1_OP_NEW_OBJECT || op == L1_OP_NEW_OBJECT_LIT || op == L1_OP_NEW_ARRAY
+        || op == L1_OP_MAKE_CLOSURE || op == L1_OP_MAT_ALLOC
+        || op == L1_OP_NEW_BOX || op == L1_OP_REBOX_BOX
+    {
+        let aid: u64 = g.nodes.aux[ni].to_u64()
+        if aid >= g.alloc_metas.len() { return false }
+        let am: SsaAllocMeta = g.alloc_metas[aid]
+        for fi in 0..am.field_count.to_u64() {
+            let fp: u64 = am.init_off.to_u64() + fi
+            if fp >= g.alloc_init_nodes.len() || !l1_node_is_loop_inv(g, g.alloc_init_nodes[fp], in_loop) {
+                return false
+            }
+        }
+    }
+    true
 }
 
 @inline
@@ -3219,6 +3513,7 @@ pub fn ssa_run_l1_gvn_and_licm(mut g: SsaGraph, mut stats: SsaOptStats) {
             let ali: u8 = g.nodes.alias[ni]
 
             if eff == EFFECT_HEAP_WRITE || eff == EFFECT_CALL
+                || (eff == EFFECT_ALLOC && ali != ALIAS_NONE)
                 || op == L1_OP_GET_PROP || op == L1_OP_GET_ELEM_KEYED
             {
                 let clob: u8 = if eff == EFFECT_CALL || op == L1_OP_GET_PROP || op == L1_OP_GET_ELEM_KEYED {
@@ -3291,6 +3586,9 @@ pub fn ssa_run_l1_gvn_and_licm(mut g: SsaGraph, mut stats: SsaOptStats) {
 
         // Exact natural-loop membership (captures ALL nested inner loops!) & loop latches
         let in_loop: Vec<bool> = ssa_compute_natural_loop(g.blocks, g.edge_list.view_of(), hdr_i.to_u32())
+        if pre.to_u64() >= in_loop.len() || in_loop[pre.to_u64()] {
+            continue
+        }
         let latches: Vec<u32> = ssa_compute_loop_latches(g.blocks, g.edge_list.view_of(), hdr_i.to_u32())
         let clobber: u8 = ALIAS_NONE
         for bi in 0..bcnt {
@@ -3314,6 +3612,8 @@ pub fn ssa_run_l1_gvn_and_licm(mut g: SsaGraph, mut stats: SsaOptStats) {
         // Hoist invariant ops into `pre`:
         // - Guards ONLY hoisted when block `bi` dominates ALL loop latches AND `pre_snap != SSA_NO_SNAP`
         //   (NEVER hoisting conditional guards or guards carrying loop-body `snap_id`s!)
+        // - Intrinsics ONLY hoisted under the same condition so they never move above `CHECK_CALLEE`,
+        //   AND only when ALL direct + indirect (`call_metas`/`call_arg_nodes`) operands are invariant!
         for bi in 0..bcnt {
             if !in_loop[bi] { continue }
             let must_exec_for_latch: bool = bi == hdr_i || ssa_block_dominates_all(g.blocks, bi.to_u32(), latches.view_of())
@@ -3329,37 +3629,37 @@ pub fn ssa_run_l1_gvn_and_licm(mut g: SsaGraph, mut stats: SsaOptStats) {
                     || op == L1_OP_CHECK_SHAPE || op == L1_OP_CHECK_TYPED_ARR
                     || op == L1_OP_CHECK_TA_DETACHED || op == L1_OP_CHECK_DENSE_ARR
                     || op == L1_OP_CHECK_CALLEE
-                let guard_safe: bool = !is_guard || (must_exec_for_latch && pre_snap != SSA_NO_SNAP)
-                let candidate: bool = guard_safe && ((op == L1_OP_CHECK_SHAPE || op == L1_OP_CHECK_TYPED_ARR
+                let is_ctrl_or_special: bool = op == L1_OP_BLOCK_PARAM || op == L1_OP_PARAM
+                    || op == L1_OP_OSR_VALUE || op == L1_OP_CATCH_VAL
+                    || op == L1_OP_JMP || op == L1_OP_BR || op == L1_OP_SWITCH
+                    || op == L1_OP_RET || op == L1_OP_THROW || op == L1_OP_DEOPT
+                    || op == L1_OP_POLY_DISPATCH || op == L1_OP_SAFEPOINT || op == L1_OP_LOOP_BACKEDGE
+                    || op == L1_OP_INLINE_ENTER || op == L1_OP_INLINE_EXIT
+                    || op == L1_OP_PUSH_TRY || op == L1_OP_POP_TRY
+                    || op == L1_OP_PUSH_WITH || op == L1_OP_POP_WITH
+                let guard_safe: bool = (!is_guard && op != L1_OP_INTRINSIC) || (must_exec_for_latch && pre_snap != SSA_NO_SNAP)
+                let candidate: bool = guard_safe && !is_ctrl_or_special && ((op == L1_OP_CHECK_SHAPE || op == L1_OP_CHECK_TYPED_ARR
                     || op == L1_OP_CHECK_TA_DETACHED || op == L1_OP_CHECK_DENSE_ARR || op == L1_OP_CHECK_CALLEE
                     || op == L1_OP_LOAD_TA_LEN || op == L1_OP_LOAD_ARR_LEN || op == L1_OP_LOAD_STR_LEN
-                    || (eff == EFFECT_PURE && !is_guard && op != L1_OP_BLOCK_PARAM && (g.nodes.flags[ni] & SSA_FLAG_PINNED) == 0))
+                    || (eff == EFFECT_PURE && !is_guard && (g.nodes.flags[ni] & SSA_FLAG_PINNED) == 0))
                     && (ali & clobber) == 0)
-                if candidate {
-                    let a_n: u32 = g.nodes.a[ni]
-                    let b_n: u32 = g.nodes.b[ni]
-                    let a_inv: bool = !l1_op_uses_a_as_node(op) || a_n.to_u64() >= g.nodes.len()
-                        || (g.nodes.block[a_n.to_u64()].to_u64() < bcnt && !in_loop[g.nodes.block[a_n.to_u64()].to_u64()])
-                    let b_inv: bool = !l1_op_uses_b_as_node(op) || b_n.to_u64() >= g.nodes.len()
-                        || (g.nodes.block[b_n.to_u64()].to_u64() < bcnt && !in_loop[g.nodes.block[b_n.to_u64()].to_u64()])
-                    if a_inv && b_inv {
-                        let plen: u64 = blk_ops[pre.to_u64()].len()
-                        if plen > 0 {
-                            let term: u32 = blk_ops[pre.to_u64()][plen - 1]
-                            blk_ops[pre.to_u64()][plen - 1] = nid
-                            blk_ops[pre.to_u64()].push(term)
-                        } else {
-                            blk_ops[pre.to_u64()].push(nid)
-                        }
-                        g.nodes.block[ni] = pre
-                        g.nodes.flags[ni] = g.nodes.flags[ni] | SSA_FLAG_LOOP_INV
-                        if is_guard { g.nodes.snap_id[ni] = pre_snap }
-                        stats.licm_hoisted += 1
-                        if op == L1_OP_CHECK_TA_DETACHED { stats.ta_detach_hoisted += 1 }
-                        if op == L1_OP_LOAD_TA_LEN { stats.ta_len_hoisted += 1 }
-                        hoisted_any = true
-                        continue
+                if candidate && l1_node_all_operands_inv(g, ni, in_loop.view_of()) {
+                    let plen: u64 = blk_ops[pre.to_u64()].len()
+                    if plen > 0 {
+                        let term: u32 = blk_ops[pre.to_u64()][plen - 1]
+                        blk_ops[pre.to_u64()][plen - 1] = nid
+                        blk_ops[pre.to_u64()].push(term)
+                    } else {
+                        blk_ops[pre.to_u64()].push(nid)
                     }
+                    g.nodes.block[ni] = pre
+                    g.nodes.flags[ni] = g.nodes.flags[ni] | SSA_FLAG_LOOP_INV
+                    if is_guard { g.nodes.snap_id[ni] = pre_snap }
+                    stats.licm_hoisted += 1
+                    if op == L1_OP_CHECK_TA_DETACHED { stats.ta_detach_hoisted += 1 }
+                    if op == L1_OP_LOAD_TA_LEN { stats.ta_len_hoisted += 1 }
+                    hoisted_any = true
+                    continue
                 }
                 kept.push(nid)
             }
@@ -3956,7 +4256,8 @@ pub fn ssa_lower_l1_to_l2(
                         block: bid, a: x0, b: x1, aux: intr_id.to_u32(), snap_id: SSA_NO_SNAP, l1_origin: nid
                     }) { .Ok(x) => x, .Err(e) => return .Err(e) }
                 } else {
-                    let (eff, ali) = ssa_intrinsic_effect_alias(intr_id)
+                    let eff: u8 = g.nodes.effect[ni]
+                    let ali: u8 = g.nodes.alias[ni]
                     let fl: u8 = if eff == EFFECT_ALLOC || eff == EFFECT_CALL { L2_FLAG_SAFEPOINT | L2_FLAG_ALLOC } else { 0 }
                     // Preserve `this_node` in `a` (for method intrinsics like Map.get/Array.push/String.slice)
                     // AND `cmid` in `b` (indexing `l2.call_metas[cmid]` for receiver + full `call_arg_nodes`)!
@@ -4609,6 +4910,73 @@ priv fn l2_op_uses_aux_as_node(op: u16) -> bool {
         || op == L2_OP_SET_ELEM_KEYED
 }
 
+@inline
+priv fn l2_op_has_indirect_operands(op: u16) -> bool {
+    op == L2_OP_INTRINSIC_CALL || op == L2_OP_CALL_IC || op == L2_OP_CALL_METHOD_IC || op == L2_OP_NEW_IC
+        || op == L2_OP_STR_CONCAT
+        || op == L2_OP_ALLOC_OBJ || op == L2_OP_ALLOC_ARR || op == L2_OP_ALLOC_CLOSURE
+        || op == L2_OP_ALLOC_BOX || op == L2_OP_MAT_ALLOC
+}
+
+@inline
+@overflow(wrap)
+priv fn l2_node_is_loop_inv(l2: L2Graph, nid: u32, in_loop: [bool]) -> bool {
+    if nid == SSA_NO_NODE { return true }
+    let ni: u64 = nid.to_u64()
+    if ni >= l2.nodes.len() { return false }
+    let blk: u64 = l2.nodes.block[ni].to_u64()
+    blk < in_loop.len() && !in_loop[blk]
+}
+
+/// Returns true iff EVERY direct (`a`/`b`/`aux`) AND indirect (`call_metas`/`call_arg_nodes`,
+/// `str_concat_metas`/`str_concat_parts`, `alloc_metas`/`alloc_init_nodes`) operand of L2 node `ni`
+/// is defined strictly outside `in_loop`.
+@overflow(wrap)
+priv fn l2_node_all_operands_inv(l2: L2Graph, ni: u64, in_loop: [bool]) -> bool {
+    if ni >= l2.nodes.len() { return false }
+    let op: u16 = l2.nodes.op[ni]
+    if l2_op_uses_a_as_node(op) && !l2_node_is_loop_inv(l2, l2.nodes.a[ni], in_loop) { return false }
+    if l2_op_uses_b_as_node(op) && !l2_node_is_loop_inv(l2, l2.nodes.b[ni], in_loop) { return false }
+    if l2_op_uses_aux_as_node(op) && !l2_node_is_loop_inv(l2, l2.nodes.aux[ni], in_loop) { return false }
+
+    if op == L2_OP_INTRINSIC_CALL || op == L2_OP_CALL_IC || op == L2_OP_CALL_METHOD_IC || op == L2_OP_NEW_IC {
+        let cmid: u64 = if op == L2_OP_INTRINSIC_CALL { l2.nodes.b[ni].to_u64() } else { l2.nodes.aux[ni].to_u64() }
+        if cmid >= l2.call_metas.len() { return false }
+        let cm: SsaCallMeta = l2.call_metas[cmid]
+        if !l2_node_is_loop_inv(l2, cm.callee_node, in_loop) { return false }
+        if !l2_node_is_loop_inv(l2, cm.this_node, in_loop) { return false }
+        for ak in 0..cm.argc.to_u64() {
+            let ap: u64 = cm.args_off.to_u64() + ak
+            if ap >= l2.call_arg_nodes.len() || !l2_node_is_loop_inv(l2, l2.call_arg_nodes[ap], in_loop) {
+                return false
+            }
+        }
+    } else if op == L2_OP_STR_CONCAT {
+        let smid: u64 = l2.nodes.aux[ni].to_u64()
+        if smid >= l2.str_concat_metas.len() { return false }
+        let sm: SsaStrConcatMeta = l2.str_concat_metas[smid]
+        for pi in 0..sm.parts_len.to_u64() {
+            let pp: u64 = sm.parts_off.to_u64() + pi
+            if pp >= l2.str_concat_parts.len() || !l2_node_is_loop_inv(l2, l2.str_concat_parts[pp], in_loop) {
+                return false
+            }
+        }
+    } else if op == L2_OP_ALLOC_OBJ || op == L2_OP_ALLOC_ARR || op == L2_OP_ALLOC_CLOSURE
+        || op == L2_OP_ALLOC_BOX || op == L2_OP_MAT_ALLOC
+    {
+        let aid: u64 = l2.nodes.aux[ni].to_u64()
+        if aid >= l2.alloc_metas.len() { return false }
+        let am: SsaAllocMeta = l2.alloc_metas[aid]
+        for fi in 0..am.field_count.to_u64() {
+            let fp: u64 = am.init_off.to_u64() + fi
+            if fp >= l2.alloc_init_nodes.len() || !l2_node_is_loop_inv(l2, l2.alloc_init_nodes[fp], in_loop) {
+                return false
+            }
+        }
+    }
+    true
+}
+
 @overflow(wrap)
 priv fn l2_replace_all_uses(mut l2: L2Graph, old_n: u32, new_n: u32) {
     if old_n == new_n || old_n == SSA_NO_NODE { return }
@@ -4722,6 +5090,7 @@ pub fn ssa_run_l2_range_bce_licm(
                 alloc_sp_epoch += 1
             }
             if eff == EFFECT_HEAP_WRITE || eff == EFFECT_CALL
+                || (eff == EFFECT_ALLOC && ali != ALIAS_NONE)
                 || op == L2_OP_GET_PROP_IC || op == L2_OP_GET_ELEM_KEYED
             {
                 let clob: u8 = if eff == EFFECT_CALL || op == L2_OP_GET_PROP_IC || op == L2_OP_GET_ELEM_KEYED {
@@ -4732,11 +5101,12 @@ pub fn ssa_run_l2_range_bce_licm(
                 ssa_bump_alias_epochs(mut epochs, clob)
                 continue
             }
-            let is_gvn: bool = op == L2_OP_CHECK_TA_DETACHED || op == L2_OP_LOAD_TA_LEN
-                || op == L2_OP_LOAD_TA_DATA_PTR || op == L2_OP_LOAD_ARR_LEN
-                || op == L2_OP_CHECK_SHAPE || op == L2_OP_CHECK_DENSE_ARR
-                || op == L2_OP_CHECK_TYPED_ARR || op == L2_OP_I32_TO_F64
-                || op == L2_OP_UNBOX_I32 || op == L2_OP_UNBOX_F64
+            let is_gvn: bool = !l2_op_has_indirect_operands(op)
+                && (op == L2_OP_CHECK_TA_DETACHED || op == L2_OP_LOAD_TA_LEN
+                    || op == L2_OP_LOAD_TA_DATA_PTR || op == L2_OP_LOAD_ARR_LEN
+                    || op == L2_OP_CHECK_SHAPE || op == L2_OP_CHECK_DENSE_ARR
+                    || op == L2_OP_CHECK_TYPED_ARR || op == L2_OP_I32_TO_F64
+                    || op == L2_OP_UNBOX_I32 || op == L2_OP_UNBOX_F64)
             if !is_gvn { continue }
             // Never GVN a `L2Rep.Ptr` (`LOAD_TA_DATA_PTR`) across an allocating safepoint!
             let me: u32 = if l2.nodes.rep[ni] == L2_REP_PTR {
@@ -4797,6 +5167,9 @@ pub fn ssa_run_l2_range_bce_licm(
 
         // Exact natural-loop membership (captures ALL nested inner loops!) & loop latches
         let in_loop: Vec<bool> = ssa_compute_natural_loop(l2.blocks, l2.edge_list.view_of(), hdr_i.to_u32())
+        if pre.to_u64() >= in_loop.len() || in_loop[pre.to_u64()] {
+            continue
+        }
         let latches: Vec<u32> = ssa_compute_loop_latches(l2.blocks, l2.edge_list.view_of(), hdr_i.to_u32())
         let clobber: u8 = ALIAS_NONE
         let has_alloc_sp: bool = false
@@ -4848,29 +5221,26 @@ pub fn ssa_run_l2_range_bce_licm(
                 // 2) NEVER hoist conditional guards or guards without a preheader-valid `pre_snap`!
                 let ptr_safe: bool = rep != L2_REP_PTR || !has_alloc_sp
                 let guard_safe: bool = !is_guard || (must_exec_for_latch && pre_snap != SSA_NO_SNAP)
-                if is_hoist_op && ptr_safe && guard_safe && (ali & clobber) == 0 {
-                    let a_n: u32 = l2.nodes.a[ni]
-                    let a_inv: bool = !l2_op_uses_a_as_node(op) || a_n.to_u64() >= n
-                        || (l2.nodes.block[a_n.to_u64()].to_u64() < bcnt && !in_loop[l2.nodes.block[a_n.to_u64()].to_u64()])
-                    if a_inv {
-                        let plen: u64 = blk_ops[pre.to_u64()].len()
-                        if plen > 0 {
-                            let term: u32 = blk_ops[pre.to_u64()][plen - 1]
-                            blk_ops[pre.to_u64()][plen - 1] = nid
-                            blk_ops[pre.to_u64()].push(term)
-                        } else {
-                            blk_ops[pre.to_u64()].push(nid)
-                        }
-                        l2.nodes.block[ni] = pre
-                        l2.nodes.flags[ni] = l2.nodes.flags[ni] | L2_FLAG_LOOP_INV
-                        if is_guard { l2.nodes.snap_id[ni] = pre_snap }
-                        stats.licm_hoisted += 1
-                        if op == L2_OP_LOAD_TA_DATA_PTR { stats.ta_data_ptr_hoisted += 1 }
-                        else if op == L2_OP_CHECK_TA_DETACHED { stats.ta_detach_hoisted += 1 }
-                        else if op == L2_OP_LOAD_TA_LEN { stats.ta_len_hoisted += 1 }
-                        hoisted_l2 = true
-                        continue
+                if is_hoist_op && ptr_safe && guard_safe && (ali & clobber) == 0
+                    && l2_node_all_operands_inv(l2, ni, in_loop.view_of())
+                {
+                    let plen: u64 = blk_ops[pre.to_u64()].len()
+                    if plen > 0 {
+                        let term: u32 = blk_ops[pre.to_u64()][plen - 1]
+                        blk_ops[pre.to_u64()][plen - 1] = nid
+                        blk_ops[pre.to_u64()].push(term)
+                    } else {
+                        blk_ops[pre.to_u64()].push(nid)
                     }
+                    l2.nodes.block[ni] = pre
+                    l2.nodes.flags[ni] = l2.nodes.flags[ni] | L2_FLAG_LOOP_INV
+                    if is_guard { l2.nodes.snap_id[ni] = pre_snap }
+                    stats.licm_hoisted += 1
+                    if op == L2_OP_LOAD_TA_DATA_PTR { stats.ta_data_ptr_hoisted += 1 }
+                    else if op == L2_OP_CHECK_TA_DETACHED { stats.ta_detach_hoisted += 1 }
+                    else if op == L2_OP_LOAD_TA_LEN { stats.ta_len_hoisted += 1 }
+                    hoisted_l2 = true
+                    continue
                 }
                 kept.push(nid)
             }
