@@ -1,0 +1,909 @@
+namespace aorta.jit
+
+// ============================================================================
+// PR 3C: Persistent Background Tier-3 `.T3Deep` Compiler Thread (`src/jit_bg.blood`)
+//
+// Architecture:
+//   - Zero viral `needs` on `Vm.new()`: `BgT3State.new()` is pure; worker threads
+//     are managed behind a `std.hot` linear `BgT3Pool` handle driven through
+//     `aorta.cage.CageSys.bg_t3_call` -> pure-Blood `@c_fn("aorta_bg_t3_call")`
+//     opening `provide { std.sys.Threads.Live }`.
+//   - 0 OS threads on short scripts: lazily spawns 1 persistent worker thread
+//     (configurable via `--t3-threads=N` / `--no-bg-t3`) ONLY on the first
+//     Tier-2 -> Tier-3 promotion enqueue.
+//   - 100% trap-free worker thread: every function carries `@overflow(wrap)`,
+//     zero `assert`/`requires`/`panic`, guarded indexing, zero `Vm`/`Heap`/`JitOsSys`.
+//   - O(1) lock-free main-thread safepoint polling: `pool_handle == 0 ||
+//     in_flight_fidxs.len() == 0` skips immediately; otherwise checks
+//     `CachePadded<Atomic<u64>>` `ready_count.load(.Acquire) == 0` without locking!
+//   - Bounded queue (`BG_T3_MAX_QUEUE = 64`), deduplicated by `func_idx`,
+//     `vm.jit_bg_plan_roots` pinning for in-flight jobs + callees, and clean
+//     idempotent deterministic shutdown in `Vm.destroy()` / `Vm.destroy_heap()`.
+// ============================================================================
+
+pub const BG_T3_MAX_QUEUE: u64 = 64
+pub const BG_T3_MAX_THREADS: u32 = 4
+pub const BG_T3_BACKEDGE_THRESHOLD: u32 = 65536
+pub const BG_T3_CALL_THRESHOLD: u32 = 512
+
+// Dispatch opcodes for `aorta_bg_t3_call(op, arg_handle)`.
+pub const BG_T3_OP_ENSURE_POOL: u32 = 1
+pub const BG_T3_OP_ENQUEUE: u32 = 2
+pub const BG_T3_OP_READY_COUNT: u32 = 3
+pub const BG_T3_OP_TRY_TAKE_READY: u32 = 4
+pub const BG_T3_OP_SHUTDOWN: u32 = 5
+
+// ============================================================================
+// Owned `std.Portable` Job, Message, and Result Payloads
+// ============================================================================
+
+/// Complete, 100% owned `std.Portable` Tier-3 background compile request.
+pub struct BgT3Job {
+    pub plan_id: u64
+    pub func_idx: u32
+    pub enqueued_wp_seq: u64
+    pub enqueued_shape_epoch: u64
+    pub enqueued_global_wp_epoch: u32
+    pub enqueued_dict_epoch: u32
+    pub enqueued_proto_shape_epoch: u32
+    pub enqueued_pool_epoch: u32
+    pub enqueued_obj_proto_mut_epoch: u32
+    pub enqueued_arr_elem_clean: bool
+    pub enqueued_promise_proto_shape: u32
+    pub enqueued_t2_code_gen: u32
+    pub enqueued_deopt_count: u8
+    pub enqueued_soft_count: u8
+    pub target: LirTarget
+    pub math_addrs: JitMathAddrs
+    pub fmod_ptr: u64
+    pub pow_ptr: u64
+    pub use_jscvt: bool
+    pub input: SsaCompileInput
+}
+
+/// Messages sent from the main thread to persistent BG T3 worker thread(s).
+pub enum BgT3Msg {
+    Compile { job: BgT3Job }
+    Shutdown
+}
+
+/// Pre-finalized target machine code built completely off-thread (zero `JitOsSys`).
+pub enum BgT3BuiltCode {
+    Arm64 { buf: Arm64EmitBuf }
+    X86_64 { buf: BuiltX64Code }
+}
+
+/// Compiled payload or clean bailout returned from a BG T3 worker thread.
+pub enum BgT3ResultPayload {
+    Ok {
+        code: BgT3BuiltCode
+        meta: CompiledSsaMeta
+    }
+    Failed
+}
+
+/// Complete, 100% owned `std.Portable` compilation result sent back to the main thread.
+pub struct BgT3Result {
+    pub plan_id: u64
+    pub func_idx: u32
+    pub enqueued_wp_seq: u64
+    pub enqueued_shape_epoch: u64
+    pub enqueued_global_wp_epoch: u32
+    pub enqueued_dict_epoch: u32
+    pub enqueued_proto_shape_epoch: u32
+    pub enqueued_pool_epoch: u32
+    pub enqueued_obj_proto_mut_epoch: u32
+    pub enqueued_arr_elem_clean: bool
+    pub enqueued_promise_proto_shape: u32
+    pub enqueued_t2_code_gen: u32
+    pub enqueued_deopt_count: u8
+    pub enqueued_soft_count: u8
+    pub payload: BgT3ResultPayload
+}
+
+// ============================================================================
+// Cache-Line-Padded Control Atomics & Linear Worker/Pool Handles
+// ============================================================================
+
+/// Cache-line-padded atomics shared between the main thread and BG T3 worker(s).
+pub struct BgT3Ctrl {
+    /// Exact count of completed `BgT3Result`s waiting in `res_ch`.
+    /// Main thread polls `load(.Acquire) == 0` in O(1) with zero lock/syscall!
+    pub ready_count: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// Non-zero once shutdown has begun so workers skip remaining queued jobs immediately.
+    pub shutdown_req: std.sync.CachePadded<std.sync.Atomic<u64>>
+}
+
+/// Linear argument moved into each persistent `std.sys.Thread.spawn` BG T3 worker.
+priv linear struct BgT3WorkerArg {
+    pub job_rx: std.sync.Receiver<BgT3Msg>
+    pub res_tx: std.sync.Sink<BgT3Result>
+    pub ctrl: std.sync.Shared<BgT3Ctrl>
+}
+
+/// Persistent BG T3 compiler pool boxed inside `std.hot` behind `BgT3State.pool_handle`.
+priv linear struct BgT3Pool {
+    pub n_workers: u64
+    pub threads: Vec<std.sys.Thread<()>>
+    pub job_ch: std.sync.Channel<BgT3Msg>
+    pub job_tx: std.sync.Sink<BgT3Msg>
+    pub res_ch: std.sync.Channel<BgT3Result>
+    pub res_tx: std.sync.Sink<BgT3Result>
+    pub ctrl: std.sync.Shared<BgT3Ctrl>
+}
+
+priv struct BgT3EnsureReq {
+    pub existing_handle: u64
+    pub requested_threads: u32
+}
+
+priv struct BgT3EnqueueReq {
+    pub pool_handle: u64
+    pub job: BgT3Job
+}
+
+// ============================================================================
+// 100% Pure, Trap-Free Off-Thread `.T3Deep` Compilation Pipeline
+// ============================================================================
+
+/// Compiles one owned `BgT3Job` completely off-thread:
+///   `ssa_compile_pipeline(.T3Deep) -> lir_compile_from_l2 ->
+///    ssa_build_post_regalloc_deopt_table -> jit_emit_{arm64,x86_64}_build_*`
+/// 100% panic/trap-free (`@overflow(wrap)`, zero `assert`/`requires`/`panic`, zero `JitOsSys`).
+@overflow(wrap)
+pub fn bg_t3_compile_job(move job: BgT3Job) -> BgT3Result {
+    let BgT3Job {
+        plan_id,
+        func_idx,
+        enqueued_wp_seq,
+        enqueued_shape_epoch,
+        enqueued_global_wp_epoch,
+        enqueued_dict_epoch,
+        enqueued_proto_shape_epoch,
+        enqueued_pool_epoch,
+        enqueued_obj_proto_mut_epoch,
+        enqueued_arr_elem_clean,
+        enqueued_promise_proto_shape,
+        enqueued_t2_code_gen,
+        enqueued_deopt_count,
+        enqueued_soft_count,
+        target,
+        math_addrs,
+        fmod_ptr,
+        pow_ptr,
+        use_jscvt,
+        input,
+    } = move job
+
+    let ssa_out: SsaCompileOutput = match ssa_compile_pipeline(input) {
+        .Ok(o) => o
+        .Err(_) => {
+            return BgT3Result {
+                plan_id
+                func_idx
+                enqueued_wp_seq
+                enqueued_shape_epoch
+                enqueued_global_wp_epoch
+                enqueued_dict_epoch
+                enqueued_proto_shape_epoch
+                enqueued_pool_epoch
+                enqueued_obj_proto_mut_epoch
+                enqueued_arr_elem_clean
+                enqueued_promise_proto_shape
+                enqueued_t2_code_gen
+                enqueued_deopt_count
+                enqueued_soft_count
+                payload: .Failed
+            }
+        }
+    }
+
+    let prog: LirProgram = match lir_compile_from_l2(ssa_out.l2, target) {
+        .Ok(p) => p
+        .Err(_) => {
+            return BgT3Result {
+                plan_id
+                func_idx
+                enqueued_wp_seq
+                enqueued_shape_epoch
+                enqueued_global_wp_epoch
+                enqueued_dict_epoch
+                enqueued_proto_shape_epoch
+                enqueued_pool_epoch
+                enqueued_obj_proto_mut_epoch
+                enqueued_arr_elem_clean
+                enqueued_promise_proto_shape
+                enqueued_t2_code_gen
+                enqueued_deopt_count
+                enqueued_soft_count
+                payload: .Failed
+            }
+        }
+    }
+
+    let is_leaf: bool = prog.stackmaps.len() == 0u64
+    let deopt_table: SsaDeoptTable = ssa_build_post_regalloc_deopt_table(ssa_out, mut prog)
+
+    let built_opt: Option<BgT3BuiltCode> = if target == .Arm64 {
+        let cfg: Arm64EmitConfig = Arm64EmitConfig {
+            math: math_addrs
+            fmod: fmod_ptr
+            pow: pow_ptr
+            use_jscvt
+        }
+        match jit_emit_arm64_build_with_config(prog, cfg) {
+            .Ok(eb) => .Some(BgT3BuiltCode.Arm64 { buf: move eb })
+            .Err(_) => .None
+        }
+    } else {
+        let xmath: EmitX64MathPtrs = EmitX64MathPtrs.from_jit_math(math_addrs, fmod_ptr)
+        match jit_emit_x86_64_build_with_math(prog, xmath) {
+            .Ok(bx) => .Some(BgT3BuiltCode.X86_64 { buf: move bx })
+            .Err(_) => .None
+        }
+    }
+
+    let .Some(built_code) = built_opt else {
+        return BgT3Result {
+            plan_id
+            func_idx
+            enqueued_wp_seq
+            enqueued_shape_epoch
+            enqueued_global_wp_epoch
+            enqueued_dict_epoch
+            enqueued_proto_shape_epoch
+            enqueued_pool_epoch
+            enqueued_obj_proto_mut_epoch
+            enqueued_arr_elem_clean
+            enqueued_promise_proto_shape
+            enqueued_t2_code_gen
+            enqueued_deopt_count
+            enqueued_soft_count
+            payload: .Failed
+        }
+    }
+
+    let cage32_union: Vec<u64> = codegc_build_cage32_slot_union(prog)
+    let meta: CompiledSsaMeta = CompiledSsaMeta {
+        target
+        stackmaps: prog.stackmaps.clone()
+        cage32_slot_union_bitmap: move cage32_union
+        deopt_table: move deopt_table
+        deopt_locs: prog.deopt_locs.clone()
+        frame: prog.frame
+        wp_subscriptions: ssa_out.l2.wp_subscriptions.clone()
+        is_leaf
+        reg_count: ssa_out.l2.reg_count
+        param_count: ssa_out.l2.param_count
+        inlined_calls: ssa_out.stats.inlined_calls
+    }
+
+    BgT3Result {
+        plan_id
+        func_idx
+        enqueued_wp_seq
+        enqueued_shape_epoch
+        enqueued_global_wp_epoch
+        enqueued_dict_epoch
+        enqueued_proto_shape_epoch
+        enqueued_pool_epoch
+        enqueued_obj_proto_mut_epoch
+        enqueued_arr_elem_clean
+        enqueued_promise_proto_shape
+        enqueued_t2_code_gen
+        enqueued_deopt_count
+        enqueued_soft_count
+        payload: .Ok {
+            code: move built_code
+            meta: move meta
+        }
+    }
+}
+
+/// Persistent BG T3 worker thread main loop. Pure Blood, zero `needs`, 100% trap-free.
+@overflow(wrap)
+priv fn bg_t3_worker_entry(move arg: BgT3WorkerArg) {
+    let BgT3WorkerArg { job_rx, res_tx, ctrl } = move arg
+    while true {
+        let stop_now: bool = std.sync.Shared.with(ctrl) { c =>
+            std.sync.Atomic.load(c.shutdown_req.value, std.sync.Ordering.Acquire) != 0u64
+        }
+        if stop_now {
+            break
+        }
+        match try job_rx.recv() {
+            .Ok(.Compile { job }) => {
+                let stop_mid: bool = std.sync.Shared.with(ctrl) { c =>
+                    std.sync.Atomic.load(c.shutdown_req.value, std.sync.Ordering.Acquire) != 0u64
+                }
+                if stop_mid {
+                    break
+                }
+                let res: BgT3Result = bg_t3_compile_job(move job)
+                match res_tx.send(move res) {
+                    .Ok(()) => {
+                        std.sync.Shared.with(ctrl) { c =>
+                            let _ = std.sync.Atomic.fetch_add(c.ready_count.value, 1u64, std.sync.Ordering.Release)
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+            .Ok(.Shutdown) => break
+            .Err(_) => break
+        }
+    }
+    std.sync.Receiver.release(move job_rx)
+    std.sync.Sink.release(move res_tx)
+    std.sync.Shared.release(move ctrl)
+}
+
+// ============================================================================
+// Coordinator Operations & Pure-Blood `@c_fn("aorta_bg_t3_call")` Trampoline
+// ============================================================================
+
+@overflow(wrap)
+priv fn bg_t3_box_or_zero<T: std.Storable>(move v: T) -> u64 {
+    match std.hot.try_box_new<T>(move v) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+}
+
+@overflow(wrap)
+priv fn bg_t3_pool_destroy_inner(move pool: BgT3Pool) {
+    let BgT3Pool { n_workers, threads, job_ch, job_tx, res_ch, res_tx, ctrl } = move pool
+    std.sync.Shared.with(ctrl) { c =>
+        std.sync.Atomic.store(c.shutdown_req.value, 1u64, std.sync.Ordering.Release)
+    }
+    // Drain unstarted compile jobs so shutdown joins promptly without compiling backlog.
+    while true {
+        match job_ch.try_recv() {
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+    for _ in 0..n_workers {
+        let _ = job_tx.send(BgT3Msg.Shutdown)
+    }
+    std.sync.Sink.close(job_tx)
+    std.sync.Channel.close(job_ch)
+    for thr in move threads {
+        std.sys.Thread.join(move thr)
+    }
+    while true {
+        match res_ch.try_recv() {
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+    std.sync.Sink.release(move job_tx)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Sink.release(move res_tx)
+    std.sync.Channel.release(move res_ch)
+    std.sync.Shared.release(move ctrl)
+}
+
+@overflow(wrap)
+priv fn bg_t3_pool_ensure(req: BgT3EnsureReq) -> u64 needs { std.sys.Threads } {
+    if req.existing_handle != 0u64 {
+        return req.existing_handle
+    }
+    if req.requested_threads == 0u32 {
+        return 0u64
+    }
+    let target_n: u64 = if req.requested_threads > BG_T3_MAX_THREADS {
+        BG_T3_MAX_THREADS.to_u64()
+    } else {
+        req.requested_threads.to_u64()
+    }
+
+    let job_ch: std.sync.Channel<BgT3Msg> = std.sync.Channel.unbounded<BgT3Msg>()
+    let job_tx: std.sync.Sink<BgT3Msg> = job_ch.sink()
+    let res_ch: std.sync.Channel<BgT3Result> = std.sync.Channel.unbounded<BgT3Result>()
+    let res_tx: std.sync.Sink<BgT3Result> = res_ch.sink()
+    let ctrl: std.sync.Shared<BgT3Ctrl> = std.sync.Shared.new(BgT3Ctrl {
+        ready_count: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        shutdown_req: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    })
+
+    let threads: Vec<std.sys.Thread<()>> = []
+    for _ in 0..target_n {
+        let wrx: std.sync.Receiver<BgT3Msg> = std.sync.Channel.with_receiver(job_ch, |r| { std.sync.Receiver.share(r) })
+        let wid: u64 = threads.len()
+        let w_arg: BgT3WorkerArg = BgT3WorkerArg {
+            job_rx: move wrx
+            res_tx: std.sync.Sink.share(res_tx)
+            ctrl: std.sync.Shared.share(ctrl)
+        }
+        let opts = std.sys.Thread.Options {
+            name: .Some("aorta-t3-${wid}")
+            stack_bytes: .Some(8_388_608u64)
+        }
+        match std.sys.Thread.spawn(move w_arg, opts, bg_t3_worker_entry) {
+            .Ok(thr) => {
+                threads.push(move thr)
+            }
+            .Err(serr) => {
+                let std.sys.Thread.SpawnError { arg: failed_arg, .. } = move serr
+                let BgT3WorkerArg { job_rx: fjrx, res_tx: frtx, ctrl: fctrl } = move failed_arg
+                std.sync.Receiver.release(move fjrx)
+                std.sync.Sink.release(move frtx)
+                std.sync.Shared.release(move fctrl)
+            }
+        }
+    }
+
+    let spawned_n: u64 = threads.len()
+    if spawned_n == 0u64 {
+        for thr in move threads { std.sys.Thread.join(move thr) }
+        std.sync.Sink.release(move job_tx)
+        std.sync.Channel.release(move job_ch)
+        std.sync.Sink.release(move res_tx)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Shared.release(move ctrl)
+        return 0u64
+    }
+
+    let pool: BgT3Pool = BgT3Pool {
+        n_workers: spawned_n
+        threads: move threads
+        job_ch: move job_ch
+        job_tx: move job_tx
+        res_ch: move res_ch
+        res_tx: move res_tx
+        ctrl: move ctrl
+    }
+    match std.hot.try_box_new<BgT3Pool>(move pool) {
+        .Ok(h) => h
+        .Err(p) => {
+            bg_t3_pool_destroy_inner(move p)
+            0u64
+        }
+    }
+}
+
+/// Precomputed `std.hot.BoxKey` for zero-BLAKE3 `BgT3Pool` leasing at safepoint polls.
+priv const BG_T3_POOL_KEY: std.hot.BoxKey<BgT3Pool> = std.hot.box_key<BgT3Pool>()
+
+@overflow(wrap)
+priv fn bg_t3_pool_enqueue(move req: BgT3EnqueueReq) -> u64 {
+    let BgT3EnqueueReq { pool_handle, job } = move req
+    if pool_handle == 0u64 {
+        return 0u64
+    }
+    match std.hot.try_box_lease<BgT3Pool>(pool_handle, BG_T3_POOL_KEY) {
+        .Claimed { value: pair } => {
+            let (lease, pool) = move pair
+            let out: u64 = match pool.job_tx.send(BgT3Msg.Compile { job: move job }) {
+                .Ok(()) => 1u64
+                .Err(_) => 0u64
+            }
+            std.hot.box_restore<BgT3Pool>(move lease, move pool)
+            out
+        }
+        .Invalid => 0u64
+        .Busy => 0u64
+    }
+}
+
+@overflow(wrap)
+priv fn bg_t3_pool_ready_count(pool_handle: u64) -> u64 {
+    if pool_handle == 0u64 {
+        return 0u64
+    }
+    match std.hot.try_box_lease<BgT3Pool>(pool_handle, BG_T3_POOL_KEY) {
+        .Claimed { value: pair } => {
+            let (lease, pool) = move pair
+            let rdy: u64 = std.sync.Shared.with(pool.ctrl) { c =>
+                std.sync.Atomic.load(c.ready_count.value, std.sync.Ordering.Acquire)
+            }
+            std.hot.box_restore<BgT3Pool>(move lease, move pool)
+            rdy
+        }
+        .Invalid => 0u64
+        .Busy => 0u64
+    }
+}
+
+/// Lock-free O(1) check on `ready_count.load(.Acquire) == 0`; only touches `res_ch` when > 0!
+/// Boxes the popped `BgT3Result` INSIDE the pool lease BEFORE decrementing `ready_count`,
+/// pushing it back onto `pool.res_tx` on `try_box_new` failure so `in_flight_fidxs` and
+/// `jit_bg_plan_roots` can never be permanently stranded.
+@overflow(wrap)
+priv fn bg_t3_pool_try_take_ready(pool_handle: u64) -> u64 {
+    if pool_handle == 0u64 {
+        return 0u64
+    }
+    match std.hot.try_box_lease<BgT3Pool>(pool_handle, BG_T3_POOL_KEY) {
+        .Claimed { value: pair } => {
+            let (lease, pool) = move pair
+            let rdy: u64 = std.sync.Shared.with(pool.ctrl) { c =>
+                std.sync.Atomic.load(c.ready_count.value, std.sync.Ordering.Acquire)
+            }
+            let out_h: u64 = 0u64
+            if rdy > 0u64 {
+                match pool.res_ch.try_recv() {
+                    .Ok(res) => {
+                        match std.hot.try_box_new<BgT3Result>(move res) {
+                            .Ok(h) => {
+                                std.sync.Shared.with(pool.ctrl) { c =>
+                                    let _ = std.sync.Atomic.fetch_sub(c.ready_count.value, 1u64, std.sync.Ordering.AcqRel)
+                                }
+                                out_h = h
+                            }
+                            .Err(unboxed) => {
+                                let _ = pool.res_tx.send(move unboxed)
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            std.hot.box_restore<BgT3Pool>(move lease, move pool)
+            out_h
+        }
+        .Invalid => 0u64
+        .Busy => 0u64
+    }
+}
+
+/// Pure-Blood `@c_fn` coordinator root trampoline called via `aorta.cage.CageSys.bg_t3_call`.
+/// Opens `provide { std.sys.Threads.Live }` without propagating ANY extra `needs` onto `Vm.new()`!
+@c_fn("aorta_bg_t3_call")
+@overflow(wrap)
+pub fn aorta_bg_t3_call(op: u32, arg_handle: u64) -> u64 {
+    provide { std.sys.Threads.Live } {
+        if op == BG_T3_OP_ENSURE_POOL {
+            if arg_handle == 0u64 { return 0u64 }
+            let req: BgT3EnsureReq = std.hot.box_into_inner<BgT3EnsureReq>(arg_handle)
+            bg_t3_pool_ensure(req)
+        } else if op == BG_T3_OP_ENQUEUE {
+            if arg_handle == 0u64 { return 0u64 }
+            let req: BgT3EnqueueReq = std.hot.box_into_inner<BgT3EnqueueReq>(arg_handle)
+            bg_t3_pool_enqueue(move req)
+        } else if op == BG_T3_OP_READY_COUNT {
+            bg_t3_pool_ready_count(arg_handle)
+        } else if op == BG_T3_OP_TRY_TAKE_READY {
+            bg_t3_pool_try_take_ready(arg_handle)
+        } else if op == BG_T3_OP_SHUTDOWN {
+            if arg_handle != 0u64 {
+                let pool: BgT3Pool = std.hot.box_into_inner<BgT3Pool>(arg_handle)
+                bg_t3_pool_destroy_inner(move pool)
+            }
+            0u64
+        } else {
+            0u64
+        }
+    }
+}
+
+// ============================================================================
+// Main-Thread `BgT3State` — Lazy Spawn, Queue Dedup/Bound, Root Pinning, Stats
+// ============================================================================
+
+/// Non-linear main-thread state owned directly by `Vm.jit_bg_t3`.
+/// Spawns 0 OS threads at `Vm.new()` (`pool_handle == 0`, `worker_spawned == false`).
+pub struct BgT3State {
+    pub enabled: bool
+    pub requested_threads: u32
+    pub pool_handle: u64
+    pub worker_spawned: bool
+    pub next_plan_id: u64
+    pub in_flight_fidxs: Vec<u32>
+    pub in_flight_plans: Vec<u64>
+    pub in_flight_pins: Vec<Vec<u64>>
+    pub t3_tried: Vec<bool>
+    pub t3_enqueued: u64
+    pub t3_published: u64
+    pub t3_discarded: u64
+    pub t3_failed: u64
+    pub t3_dropped_full: u64
+}
+
+/// Pure, zero-effect constructor (0 threads spawned!).
+@overflow(wrap)
+pub fn BgT3State.new() -> BgT3State {
+    BgT3State {
+        enabled: true
+        requested_threads: 1u32
+        pool_handle: 0u64
+        worker_spawned: false
+        next_plan_id: 1u64
+        in_flight_fidxs: []
+        in_flight_plans: []
+        in_flight_pins: []
+        t3_tried: []
+        t3_enqueued: 0u64
+        t3_published: 0u64
+        t3_discarded: 0u64
+        t3_failed: 0u64
+        t3_dropped_full: 0u64
+    }
+}
+
+@overflow(wrap)
+pub fn BgT3State.is_in_flight(st: BgT3State, func_idx: u32) -> bool {
+    for i in 0..st.in_flight_fidxs.len() {
+        if st.in_flight_fidxs[i] == func_idx {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn BgT3State.in_flight_count(st: BgT3State) -> u64 {
+    st.in_flight_fidxs.len()
+}
+
+@overflow(wrap)
+pub fn BgT3State.is_tried(st: BgT3State, func_idx: u64) -> bool {
+    func_idx < st.t3_tried.len() && st.t3_tried[func_idx]
+}
+
+@overflow(wrap)
+pub fn BgT3State.set_tried(mut st: BgT3State, func_idx: u64, val: bool) {
+    while st.t3_tried.len() <= func_idx {
+        st.t3_tried.push(false)
+    }
+    st.t3_tried[func_idx] = val
+}
+
+@overflow(wrap)
+pub fn BgT3State.reset_tried(mut st: BgT3State, func_idx: u64) {
+    if func_idx < st.t3_tried.len() {
+        st.t3_tried[func_idx] = false
+    }
+}
+
+@overflow(wrap)
+priv fn bg_t3_remove_one_pin(mut bg_plan_roots: Vec<u64>, pin_val: u64) {
+    let n: u64 = bg_plan_roots.len()
+    for i in 0..n {
+        if bg_plan_roots[i] == pin_val {
+            let last: u64 = n - 1u64
+            if i < last {
+                bg_plan_roots[i] = bg_plan_roots[last]
+            }
+            bg_plan_roots.truncate(last)
+            return
+        }
+    }
+}
+
+/// Removes the in-flight tracking entry for `(plan_id, func_idx)` and unpins every
+/// `codegc_pin_fidx(...)` root it registered in `bg_plan_roots`.
+@overflow(wrap)
+pub fn BgT3State.unpin_plan(mut st: BgT3State, plan_id: u64, func_idx: u32, mut bg_plan_roots: Vec<u64>) {
+    let n: u64 = st.in_flight_fidxs.len()
+    let match_idx: u64 = n
+    for i in 0..n {
+        if i < st.in_flight_plans.len() && st.in_flight_plans[i] == plan_id {
+            match_idx = i
+            break
+        }
+    }
+    if match_idx >= n {
+        for i in 0..n {
+            if st.in_flight_fidxs[i] == func_idx {
+                match_idx = i
+                break
+            }
+        }
+    }
+    if match_idx >= n {
+        return
+    }
+    if match_idx < st.in_flight_pins.len() {
+        let pins: Vec<u64> = std.mem.take(mut st.in_flight_pins[match_idx])
+        for pi in 0..pins.len() {
+            bg_t3_remove_one_pin(mut bg_plan_roots, pins[pi])
+        }
+    }
+    let last: u64 = n - 1u64
+    if match_idx < last {
+        st.in_flight_fidxs[match_idx] = st.in_flight_fidxs[last]
+        if last < st.in_flight_plans.len() {
+            st.in_flight_plans[match_idx] = st.in_flight_plans[last]
+        }
+        if last < st.in_flight_pins.len() {
+            let moved_pins: Vec<u64> = std.mem.take(mut st.in_flight_pins[last])
+            st.in_flight_pins[match_idx] = move moved_pins
+        }
+    }
+    st.in_flight_fidxs.truncate(last)
+    if st.in_flight_plans.len() > last { st.in_flight_plans.truncate(last) }
+    if st.in_flight_pins.len() > last { st.in_flight_pins.truncate(last) }
+}
+
+/// Lazily spawns the persistent worker thread(s) on first enqueue.
+@overflow(wrap)
+pub fn BgT3State.ensure_pool(mut st: BgT3State) -> bool needs { aorta.cage.CageSys } {
+    if !st.enabled || st.requested_threads == 0u32 {
+        return false
+    }
+    if st.pool_handle != 0u64 {
+        return true
+    }
+    let req: BgT3EnsureReq = BgT3EnsureReq {
+        existing_handle: st.pool_handle
+        requested_threads: st.requested_threads
+    }
+    let req_h: u64 = bg_t3_box_or_zero<BgT3EnsureReq>(move req)
+    if req_h == 0u64 {
+        return false
+    }
+    let ph: u64 = aorta.cage.CageSys.bg_t3_call(BG_T3_OP_ENSURE_POOL, req_h)
+    if ph == 0u64 {
+        return false
+    }
+    st.pool_handle = ph
+    st.worker_spawned = true
+    true
+}
+
+/// Enqueues `job` onto the persistent BG T3 worker pool with deduplication, bounded capacity
+/// (`BG_T3_MAX_QUEUE = 64`), lazy worker spawn, and `bg_plan_roots` pinning.
+@overflow(wrap)
+pub fn BgT3State.enqueue_job(
+    mut st: BgT3State,
+    move job: BgT3Job,
+    move pins: Vec<u64>,
+    mut bg_plan_roots: Vec<u64>,
+) -> bool needs { aorta.cage.CageSys } {
+    if !st.enabled || st.requested_threads == 0u32 {
+        return false
+    }
+    let fidx: u32 = job.func_idx
+    if st.is_in_flight(fidx) {
+        return false
+    }
+    if st.in_flight_fidxs.len() >= BG_T3_MAX_QUEUE {
+        st.t3_dropped_full += 1u64
+        return false
+    }
+    if !st.ensure_pool() {
+        return false
+    }
+    let plan_id: u64 = st.next_plan_id
+    st.next_plan_id += 1u64
+    job.plan_id = plan_id
+
+    for pi in 0..pins.len() {
+        bg_plan_roots.push(pins[pi])
+    }
+    st.in_flight_fidxs.push(fidx)
+    st.in_flight_plans.push(plan_id)
+    st.in_flight_pins.push(move pins)
+
+    let req: BgT3EnqueueReq = BgT3EnqueueReq {
+        pool_handle: st.pool_handle
+        job: move job
+    }
+    let req_h: u64 = bg_t3_box_or_zero<BgT3EnqueueReq>(move req)
+    if req_h == 0u64 {
+        st.unpin_plan(plan_id, fidx, mut bg_plan_roots)
+        st.t3_dropped_full += 1u64
+        return false
+    }
+    let ok: u64 = aorta.cage.CageSys.bg_t3_call(BG_T3_OP_ENQUEUE, req_h)
+    if ok == 0u64 {
+        st.unpin_plan(plan_id, fidx, mut bg_plan_roots)
+        st.t3_dropped_full += 1u64
+        return false
+    }
+    st.set_tried(fidx.to_u64(), true)
+    st.t3_enqueued += 1u64
+    true
+}
+
+/// Returns current atomic `ready_count` (0 if pool not spawned).
+@overflow(wrap)
+pub fn BgT3State.ready_count(st: BgT3State) -> u64 needs { aorta.cage.CageSys } {
+    if st.pool_handle == 0u64 {
+        return 0u64
+    }
+    aorta.cage.CageSys.bg_t3_call(BG_T3_OP_READY_COUNT, st.pool_handle)
+}
+
+/// O(1) lock-free main-thread poll: returns `.None` immediately when idle or `ready_count == 0`.
+@overflow(wrap)
+pub fn BgT3State.try_take_ready(st: BgT3State) -> Option<BgT3Result> needs { aorta.cage.CageSys } {
+    if st.pool_handle == 0u64 || st.in_flight_fidxs.len() == 0u64 {
+        return .None
+    }
+    let h: u64 = aorta.cage.CageSys.bg_t3_call(BG_T3_OP_TRY_TAKE_READY, st.pool_handle)
+    if h == 0u64 {
+        return .None
+    }
+    .Some(std.hot.box_into_inner<BgT3Result>(h))
+}
+
+/// Clean, deterministic, idempotent shutdown: unpins all in-flight roots, sends `.Shutdown`,
+/// joins persistent worker thread(s), and releases all linear channels & atomics.
+@overflow(wrap)
+pub fn BgT3State.shutdown(mut st: BgT3State, mut bg_plan_roots: Vec<u64>) needs { aorta.cage.CageSys } {
+    for i in 0..st.in_flight_pins.len() {
+        let pins: Vec<u64> = std.mem.take(mut st.in_flight_pins[i])
+        for pi in 0..pins.len() {
+            bg_t3_remove_one_pin(mut bg_plan_roots, pins[pi])
+        }
+    }
+    st.in_flight_fidxs.clear()
+    st.in_flight_plans.clear()
+    st.in_flight_pins.clear()
+    if st.pool_handle != 0u64 {
+        let ph: u64 = st.pool_handle
+        st.pool_handle = 0u64
+        let _ = aorta.cage.CageSys.bg_t3_call(BG_T3_OP_SHUTDOWN, ph)
+    }
+}
+
+/// Helper: computes `(hot_req, cold_req)` byte sizes for a pre-finalized `BgT3BuiltCode`.
+@overflow(wrap)
+pub fn bg_t3_built_code_reqs(code: BgT3BuiltCode) -> (u64, u64) {
+    match code {
+        .Arm64 { buf } => (buf.hot_max_bytes(), buf.cold_max_bytes())
+        .X86_64 { buf } => (buf.hot_len(), buf.cold_len())
+    }
+}
+
+/// Finalizes a pre-built `BgT3BuiltCode` into already-allocated `SplitRxPool` slices, writes RX
+/// bytes (W^X + icache flush), and builds a `.T3Deep` `CompiledSsaFn`.
+@overflow(wrap)
+pub fn bg_t3_finalize_and_write(
+    mut gc: CodeGcManager,
+    func_idx: u32,
+    code_gen: u32,
+    epoch: u64,
+    hs: RxSlice,
+    hcnt: u32,
+    cs: RxSlice,
+    ccnt: u32,
+    move code: BgT3BuiltCode,
+    move meta: CompiledSsaMeta,
+) -> Option<CompiledSsaFn> needs { aorta.jit_os.JitOsSys } {
+    match move code {
+        .Arm64 { buf } => {
+            let emitted: EmitArm64Output = match buf.finalize(hs.base, cs.base) {
+                .Ok(e) => e
+                .Err(_) => {
+                    gc.free_code_slices(hs, hcnt, cs, ccnt)
+                    return .None
+                }
+            }
+            if !gc.write_code_slices(
+                hs, hcnt, emitted.staged.hot.view_of(),
+                cs, ccnt, emitted.staged.cold.view_of(),
+            ) {
+                gc.free_code_slices(hs, hcnt, cs, ccnt)
+                return .None
+            }
+            .Some(compiled_from_arm64_meta(
+                func_idx, code_gen, .T3Deep, hs, hcnt, cs, ccnt,
+                emitted, move meta, epoch,
+            ))
+        }
+        .X86_64 { buf } => {
+            let emitted: EmitX64Output = match buf.finalize(hs.base, cs.base) {
+                .Ok(e) => e
+                .Err(_) => {
+                    gc.free_code_slices(hs, hcnt, cs, ccnt)
+                    return .None
+                }
+            }
+            if !gc.write_code_slices(
+                hs, hcnt, emitted.staged.hot.view_of(),
+                cs, ccnt, emitted.staged.cold.view_of(),
+            ) {
+                gc.free_code_slices(hs, hcnt, cs, ccnt)
+                return .None
+            }
+            .Some(compiled_from_x86_64_meta(
+                func_idx, code_gen, .T3Deep, hs, hcnt, cs, ccnt,
+                emitted, move meta, epoch,
+            ))
+        }
+    }
+}

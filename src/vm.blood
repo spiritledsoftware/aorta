@@ -506,6 +506,7 @@ pub struct Vm {
     pub jit_baseline_tried: Vec<bool>
     pub jit_codegc: aorta.jit.CodeGcManager
     pub jit_bg_plan_roots: Vec<u64>
+    pub jit_bg_t3: aorta.jit.BgT3State
     pub jit_opt_tried: Vec<bool>
     pub jit_opt_deopt_count: Vec<u8>
     pub jit_opt_soft_count: Vec<u8>
@@ -869,6 +870,7 @@ pub fn Vm.new() -> Vm needs { std.Unsafe, aorta.cage.CageSys } {
         jit_baseline_tried: []
         jit_codegc: aorta.jit.CodeGcManager.new()
         jit_bg_plan_roots: []
+        jit_bg_t3: aorta.jit.BgT3State.new()
         jit_opt_tried: []
         jit_opt_deopt_count: []
         jit_opt_soft_count: []
@@ -1131,6 +1133,7 @@ pub fn Vm.new() -> Vm needs { std.Unsafe, aorta.cage.CageSys } {
 
 /// Releases any native `MAP_JIT` executable code pages and OS virtual-memory cages held by `vm`.
 pub fn Vm.destroy(mut vm: Vm) needs { aorta.jit_os.JitOsSys, aorta.cage.CageSys } {
+    vm.jit_bg_t3.shutdown(mut vm.jit_bg_plan_roots)
     vm.jit_codegc.destroy()
     let old_pool: Option<aorta.arm64.JitPool> = move vm.jit_pool
     vm.jit_pool = .None
@@ -1157,6 +1160,7 @@ pub fn Vm.destroy(mut vm: Vm) needs { aorta.jit_os.JitOsSys, aorta.cage.CageSys 
 
 /// Releases `vm.heap`'s OS virtual-memory cages without requiring `JitMem` (for Host/JitMem-free tests).
 pub fn Vm.destroy_heap(mut vm: Vm) needs { aorta.cage.CageSys } {
+    vm.jit_bg_t3.shutdown(mut vm.jit_bg_plan_roots)
     vm.rw_pool.destroy()
     vm.heap.destroy()
 }
@@ -2292,6 +2296,10 @@ pub fn Vm.print_jit_stats(vm: Vm) needs { std.sys.Stdio, std.Unsafe, aorta.cage.
     std.sys.Stdio.eprintln(
         "[jit-stats] codegc: bl_stubs_bytes=${bl_stubs_bytes} bl_pool_bytes=${bl_pool_bytes} t2_used_bytes=${cg_used_bytes} t2_hot_bytes=${vm.jit_codegc.hot_used_bytes()} t2_cold_bytes=${vm.jit_codegc.cold_used_bytes()} t2_peak_bytes=${vm.jit_codegc.peak_used_bytes} evictions=${vm.jit_codegc.evictions} bl_evictions=${vm.jit_codegc.bl_evictions} reclaimed_slabs=${vm.jit_codegc.reclaimed_slabs} bl_reclaimed_slabs=${vm.jit_codegc.bl_reclaimed_slabs} osr_table=${vm.jit_codegc.osr_table.len()} osr_entries=${vm.jit_opt_osr_entries} scan_hot_bytes=${scan_hot_bytes} max_fn=${max_hot_name}:${max_hot_bytes}"
     )
+    let t3_spawned_u: u64 = if vm.jit_bg_t3.worker_spawned { 1u64 } else { 0u64 }
+    std.sys.Stdio.eprintln(
+        "[jit-stats] bg_t3: t3_worker_spawned=${t3_spawned_u} t3_enqueued=${vm.jit_bg_t3.t3_enqueued} t3_published=${vm.jit_bg_t3.t3_published} t3_discarded=${vm.jit_bg_t3.t3_discarded} t3_failed=${vm.jit_bg_t3.t3_failed} t3_dropped_full=${vm.jit_bg_t3.t3_dropped_full}"
+    )
     let bf_active_chunks: u64 = 0
     for bci in 0..vm.heap.bf_chunks.len() {
         if vm.heap.bf_chunks[bci].len() > 0 { bf_active_chunks += 1 }
@@ -2382,6 +2390,8 @@ priv fn vm_reset_jit_pool_quiesced(mut vm: Vm) needs { aorta.jit_os.JitOsSys, st
     for fi in 0..vm.jit_opt_tried.len() {
         vm.jit_opt_tried[fi] = false
     }
+    vm.jit_bg_t3.t3_tried.clear()
+    vm.jit_pool_epoch_seq += 1u32
     for fi in 0..vm.jit_opt_deopt_count.len() {
         vm.jit_opt_deopt_count[fi] = 0
     }
@@ -3634,6 +3644,7 @@ priv fn vm_codegc_collect(mut vm: Vm, target_bytes: u64, pinned_fidx: u64) needs
         if efu < vm.jit_opt_tried.len() {
             vm.jit_opt_tried[efu] = false
         }
+        vm.jit_bg_t3.reset_tried(efu)
     }
 }
 
@@ -4191,57 +4202,81 @@ priv fn vm_build_ssa_input(
 
 /// Registers Wave 3 `WpSubscription`s into `vm.heap.watchpoints` targeting
 /// `WatchpointTarget.DeoptTier2Fn { func_idx, code_gen }`.
+/// Returns `false` if ANY watchpoint subscription failed to register (callers MUST abort/retire!).
 @overflow(wrap)
-priv fn vm_register_ssa_watchpoints(
+pub fn vm_register_ssa_watchpoints(
     mut vm: Vm,
     func_idx: u32,
     code_gen: u32,
     wps: [aorta.jit.WpSubscription],
     has_sunk: bool,
-) needs { std.Unsafe, aorta.cage.CageSys } {
+) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
     let target: WatchpointTarget = .DeoptTier2Fn { func_idx, code_gen }
     for i in 0..wps.len() {
         let wp: aorta.jit.WpSubscription = wps[i]
         match wp.kind {
             .ShapeWp => {
-                if wp.wp_set_id != NO_WP_SET {
-                    let _ = vm.heap.watchpoints.watch(wp.wp_set_id, target)
+                if wp.wp_set_id == NO_WP_SET {
+                    return false
+                }
+                if !vm.heap.watchpoints.watch(wp.wp_set_id, target) {
+                    return false
                 }
             }
             .PropValueWp => {
                 if wp.wp_set_id != NO_WP_SET {
-                    let _ = vm.heap.watchpoints.watch(wp.wp_set_id, target)
+                    if !vm.heap.watchpoints.watch(wp.wp_set_id, target) {
+                        return false
+                    }
                 } else if wp.holder_oid != NO_OBJ {
                     let hu: u64 = wp.holder_oid.to_u64()
-                    if hu < vm.heap.objects.len() && vm.heap.obj_alive(hu) {
-                        let sh: u32 = vm.heap.obj_shape(hu)
-                        let _ = vm.heap.shapes.watch_shape(mut vm.heap.watchpoints, sh, target)
-                        let sh_wp: u32 = vm.heap.shapes.shapes[sh.to_u64()].wp_set_id
-                        let _ = vm.heap.watchpoints.watch_prop_value(
-                            wp.holder_oid, wp.key_id, wp.slot, wp.expected_val, sh_wp, target
-                        )
+                    if hu >= vm.heap.objects.len() || !vm.heap.obj_alive(hu) {
+                        return false
                     }
+                    let sh: u32 = vm.heap.obj_shape(hu)
+                    if !vm.heap.shapes.watch_shape(mut vm.heap.watchpoints, sh, target) {
+                        return false
+                    }
+                    let sh_wp: u32 = vm.heap.shapes.shapes[sh.to_u64()].wp_set_id
+                    if vm.heap.watchpoints.watch_prop_value(
+                        wp.holder_oid, wp.key_id, wp.slot, wp.expected_val, sh_wp, target
+                    ).is_none() {
+                        return false
+                    }
+                } else {
+                    return false
                 }
             }
             .GlobalKeyWp => {
-                let _ = vm.heap.watchpoints.watch_global_key(wp.key_id, target)
+                let sid: u32 = vm.heap.watchpoints.watch_global_key(wp.key_id, target)
+                if sid == NO_WP_SET {
+                    return false
+                }
             }
             .ProtoChainWp => {
-                if wp.holder_oid != NO_OBJ {
-                    let hu: u64 = wp.holder_oid.to_u64()
-                    if hu < vm.heap.objects.len() && vm.heap.obj_alive(hu) {
-                        let sh: u32 = vm.heap.obj_shape(hu)
-                        let _ = vm.heap.shapes.watch_shape(mut vm.heap.watchpoints, sh, target)
-                    }
+                if wp.holder_oid == NO_OBJ {
+                    return false
+                }
+                let hu: u64 = wp.holder_oid.to_u64()
+                if hu >= vm.heap.objects.len() || !vm.heap.obj_alive(hu) {
+                    return false
+                }
+                let sh: u32 = vm.heap.obj_shape(hu)
+                if !vm.heap.shapes.watch_shape(mut vm.heap.watchpoints, sh, target) {
+                    return false
                 }
             }
             .BuiltinPromiseWp => {
-                if vm.heap.promise_proto != NO_OBJ {
-                    let pu: u64 = vm.heap.promise_proto.to_u64()
-                    if pu < vm.heap.objects.len() && vm.heap.obj_alive(pu) {
-                        let psh: u32 = vm.heap.obj_shape(pu)
-                        let _ = vm.heap.shapes.watch_shape(mut vm.heap.watchpoints, psh, target)
-                    }
+                if vm.heap.promise_proto == NO_OBJ {
+                    return false
+                }
+                let pu: u64 = vm.heap.promise_proto.to_u64()
+                if pu >= vm.heap.objects.len() || !vm.heap.obj_alive(pu) {
+                    return false
+                }
+                let psh: u32 = vm.heap.obj_shape(pu)
+                if !vm.heap.shapes.watch_shape(mut vm.heap.watchpoints, psh, target) {
+                    return false
                 }
             }
         }
@@ -4249,17 +4284,21 @@ priv fn vm_register_ssa_watchpoints(
     if has_sunk {
         let op_oid: u32 = vm.heap.object_proto
         let op_u: u64 = op_oid.to_u64()
-        if op_u < vm.heap.objects.len() {
-            let op_sh: u32 = vm.heap.obj_shape(op_u)
-            vm.heap.obj_set_dict_ic_watched(op_u, true)
-            vm.heap.mark_block_side_table(op_oid)
-            if vm.mega_obj_proto_shape == NO_SHAPE {
-                vm.mega_obj_proto_shape = op_sh
-                vm.mega_last_op_mut_epoch = vm.heap.obj_proto_mut_epoch
-            }
-            let _ = vm.heap.shapes.watch_shape(mut vm.heap.watchpoints, op_sh, .BumpMegaVersion)
+        if op_u >= vm.heap.objects.len() || !vm.heap.obj_alive(op_u) {
+            return false
+        }
+        let op_sh: u32 = vm.heap.obj_shape(op_u)
+        vm.heap.obj_set_dict_ic_watched(op_u, true)
+        vm.heap.mark_block_side_table(op_oid)
+        if vm.mega_obj_proto_shape == NO_SHAPE {
+            vm.mega_obj_proto_shape = op_sh
+            vm.mega_last_op_mut_epoch = vm.heap.obj_proto_mut_epoch
+        }
+        if !vm.heap.shapes.watch_shape(mut vm.heap.watchpoints, op_sh, .BumpMegaVersion) {
+            return false
         }
     }
+    true
 }
 
 /// Promotes hot mono, 2..4-way `CALL_IC_POLY4`, and prototype/own-data PIC method callees observed inside `func_idx` to Tier-2.
@@ -4551,6 +4590,25 @@ pub fn vm_ensure_tier2_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_f
     }
 
     let .Some(fn_rec) = compiled_opt else { return false }
+    if !vm_publish_compiled_ssa_fn(mut vm, func_idx, move fn_rec, false) {
+        return false
+    }
+    vm_promote_hot_callees_tier2(mut vm, func_idx, 50)
+    true
+}
+
+/// Shared main-thread publisher for Tier-2 (`.T2Fast`) and BG Tier-3 (`.T3Deep`) `CompiledSsaFn`s.
+/// Returns `false` (and immediately retires the newly published generation) if ANY watchpoint
+/// subscription fails to register, ensuring unwatched speculative code is never left active.
+@overflow(wrap)
+pub fn vm_publish_compiled_ssa_fn(
+    mut vm: Vm,
+    func_idx: u64,
+    move fn_rec: aorta.jit.CompiledSsaFn,
+    is_bg_t3: bool,
+) -> bool needs { aorta.jit_ffi.JitMem, std.Unsafe, aorta.cage.CageSys } {
+    let f32: u32 = func_idx.to_u32()
+    let code_gen: u32 = fn_rec.code_gen
     let opt_fast_a: u64 = fn_rec.fast_entry_addr
     let opt_exact_a: u64 = fn_rec.exact_arity_entry_addr
     let opt_fbytes: u32 = fn_rec.frame.frame_bytes
@@ -4560,24 +4618,25 @@ pub fn vm_ensure_tier2_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_f
     let opt_is_leaf: bool = fn_rec.is_leaf
     let opt_inl_cnt: u64 = fn_rec.inlined_calls.to_u64()
     let opt_hot_bytes: u64 = fn_rec.hot_used_bytes
-    if vm.funcs[func_idx].name.to_u64() < vm.heap.strings.items.len()
+    let has_sunk: bool = fn_rec.deopt_table.sunk_descs.len() > 0u64
+    let wps_copy: Vec<aorta.jit.WpSubscription> = fn_rec.wp_subscriptions.clone()
+
+    if vm.jit_codegc.publish(move fn_rec) is .Some(old_gen) {
+        let _ = vm.heap.watchpoints.detach_tier2_fn(f32, old_gen)
+    }
+    if !vm_register_ssa_watchpoints(mut vm, f32, code_gen, wps_copy.view_of(), has_sunk) {
+        let _ = vm_retire_tier2_fn(mut vm, func_idx, code_gen)
+        return false
+    }
+
+    if func_idx < vm.funcs.len()
+        && vm.funcs[func_idx].name.to_u64() < vm.heap.strings.items.len()
         && vm.heap.strings.to_utf8(vm.funcs[func_idx].name) == "scan"
         && opt_hot_bytes > vm.jit_opt_scan_hot_bytes
     {
         vm.jit_opt_scan_hot_bytes = opt_hot_bytes
     }
-    let has_sunk: bool = fn_rec.deopt_table.sunk_descs.len() > 0u64
-    let wps_copy: Vec<aorta.jit.WpSubscription> = fn_rec.wp_subscriptions.clone()
 
-    // 4. Publish into `CodeGcManager` (auto-registers OSR entries & retires any previous gen)
-    if vm.jit_codegc.publish(move fn_rec) is .Some(old_gen) {
-        let _ = vm.heap.watchpoints.detach_tier2_fn(f32, old_gen)
-    }
-
-    // 5. Register all `WpSubscription`s into `vm.heap.watchpoints`
-    vm_register_ssa_watchpoints(mut vm, f32, code_gen, wps_copy.view_of(), has_sunk)
-
-    // 6. Patch `NativeCodeBlock` (+28/+32/+48/+76/+80/+104/+108/+112) & all caller `CallLinkInfo`s
     let vlq_ptr: u64 = 0u64
     if func_idx < vm.jit_codegc.active_fns.len() {
         if vm.jit_codegc.active_fns[func_idx] is .Some(opt_ref) {
@@ -4605,15 +4664,336 @@ pub fn vm_ensure_tier2_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_f
         vm_patch_call_ics_for_callee(mut vm, f32, opt_fast_a, opt_exact_a, new_fl.to_u16())
     }
     vm.jit_opt_inlined_calls += opt_inl_cnt
-    vm.jit_opt_compiles += 1u64
-    // Enforce combined soft cap (`12 MiB`) after publish too so total JIT pool stays <= 15 MB on `rw01`!
+    if is_bg_t3 {
+        vm.jit_bg_t3.t3_published += 1u64
+    } else {
+        vm.jit_opt_compiles += 1u64
+    }
     let stubs_bytes_post: u64 = match vm.jit_pool { .Some(p) => p.total_allocated, .None => 0u64 }
     if stubs_bytes_post + vm.jit_codegc.total_used_bytes() > vm.jit_codegc.soft_cap_bytes {
         let tgt: u64 = vm_codegc_soft_target(vm, stubs_bytes_post)
         vm_codegc_collect(mut vm, tgt, func_idx)
     }
-    vm_promote_hot_callees_tier2(mut vm, func_idx, 50)
     true
+}
+
+/// Thin VM hook: enqueues an active `.T2Fast` function for off-thread `.T3Deep` compilation.
+/// Lazily spawns the persistent BG T3 worker thread ONLY on first enqueue; pins `func_idx`
+/// and its collected callees in `vm.jit_bg_plan_roots` while in flight.
+@overflow(wrap)
+pub fn vm_bg_t3_enqueue_fn(mut vm: Vm, func_idx: u64) -> bool needs { aorta.jit_ffi.JitMem, aorta.jit_os.JitOsSys, aorta.RtBloodSyms, std.Unsafe, aorta.cage.CageSys } {
+    if !vm.jit_bg_t3.enabled || vm.jit_bg_t3.requested_threads == 0u32 { return false }
+    if !vm_jit_arch_supported(vm) || !vm.jit_enabled || vm.step_limit > 0 { return false }
+    // P0-1: drain pending watchpoints & sync `global_wp_epoch` BEFORE inspecting `active_fns`
+    // or building `SsaCompileInput` so stale watchpoints never leak into a BG T3 job!
+    vm_drain_watchpoints(mut vm)
+    vm_global_wp_sync(mut vm)
+    if func_idx >= vm.funcs.len() || func_idx >= vm.jit_codegc.active_fns.len() { return false }
+    if vm.jit_bg_t3.is_tried(func_idx) || vm.jit_bg_t3.is_in_flight(func_idx.to_u32()) { return false }
+    let (is_t2_active, t2_code_gen): (bool, u32) = match vm.jit_codegc.active_fns[func_idx] {
+        .Some(cf) => (cf.tier is .T2Fast, cf.code_gen)
+        .None => (false, 0u32)
+    }
+    if !is_t2_active { return false }
+    let enq_deopt_cnt: u8 = if func_idx < vm.jit_opt_deopt_count.len() { vm.jit_opt_deopt_count[func_idx] } else { 0u8 }
+    let enq_soft_cnt: u8 = if func_idx < vm.jit_opt_soft_count.len() { vm.jit_opt_soft_count[func_idx] } else { 0u8 }
+    if enq_deopt_cnt >= JIT_TIER2_MAX_DEOPTS {
+        vm.jit_bg_t3.set_tried(func_idx, true)
+        return false
+    }
+    if enq_soft_cnt >= JIT_TIER2_MAX_SOFT_DEOPTS {
+        vm.jit_bg_t3.set_tried(func_idx, true)
+        return false
+    }
+    if !vm_tier2_ssa_eligible(vm.funcs[func_idx]) {
+        vm.jit_bg_t3.set_tried(func_idx, true)
+        return false
+    }
+
+    let ssa_in: aorta.jit.SsaCompileInput = vm_build_ssa_input(vm, func_idx, .T3Deep, NO_PC)
+    let pins: Vec<u64> = Vec.with_capacity<u64>(ssa_in.funcs.len() + 1u64)
+    pins.push(aorta.jit.codegc_pin_fidx(func_idx))
+    for fi in 0..ssa_in.funcs.len() {
+        let cf: u64 = ssa_in.funcs[fi].func_idx.to_u64()
+        if cf != func_idx {
+            pins.push(aorta.jit.codegc_pin_fidx(cf))
+        }
+    }
+    let target: aorta.jit.LirTarget = if vm.jit_arch == aorta.jit_ffi.JIT_ARCH_ARM64 {
+        .Arm64
+    } else if vm.jit_arch == aorta.jit_ffi.JIT_ARCH_X86_64_WIN64 {
+        .X86_64Win64
+    } else {
+        .X86_64SysV
+    }
+    let math_addrs: aorta.jit.JitMathAddrs = aorta.jit.JitMathAddrs {
+        sin: aorta.RtBloodSyms.math_sin().raw()
+        cos: aorta.RtBloodSyms.math_cos().raw()
+        tan: aorta.RtBloodSyms.math_tan().raw()
+        exp: aorta.RtBloodSyms.math_exp().raw()
+        log: aorta.RtBloodSyms.math_log().raw()
+    }
+    let arr_clean: bool = ssa_in.arr_elem_clean
+    let pp_idx: u64 = vm.heap.promise_proto.to_u64()
+    let pp_shape: u32 = if vm.heap.promise_proto != NO_OBJ && pp_idx < vm.heap.objects.len() && vm.heap.obj_alive(pp_idx) {
+        vm.heap.obj_shape(pp_idx)
+    } else {
+        NO_SHAPE
+    }
+    let job: aorta.jit.BgT3Job = aorta.jit.BgT3Job {
+        plan_id: 0u64
+        func_idx: func_idx.to_u32()
+        enqueued_wp_seq: vm.heap.watchpoints.fire_count
+        enqueued_shape_epoch: vm.heap.shapes.retire_epoch
+        enqueued_global_wp_epoch: vm.global_wp_epoch
+        enqueued_dict_epoch: vm.heap.dict_epoch
+        enqueued_proto_shape_epoch: vm.heap.proto_shape_epoch
+        enqueued_pool_epoch: vm.jit_pool_epoch_seq
+        enqueued_obj_proto_mut_epoch: vm.heap.obj_proto_mut_epoch
+        enqueued_arr_elem_clean: arr_clean
+        enqueued_promise_proto_shape: pp_shape
+        enqueued_t2_code_gen: t2_code_gen
+        enqueued_deopt_count: enq_deopt_cnt
+        enqueued_soft_count: enq_soft_cnt
+        target
+        math_addrs
+        fmod_ptr: aorta.RtBloodSyms.math_fmod().raw()
+        pow_ptr: aorta.RtBloodSyms.math_pow().raw()
+        use_jscvt: aorta.jit_ffi.jit_arm64_has_jscvt()
+        input: move ssa_in
+    }
+    vm.jit_bg_t3.enqueue_job(move job, move pins, mut vm.jit_bg_plan_roots)
+}
+
+/// Thin VM hook: triggers background `.T3Deep` enqueue once a `.T2Fast` function stays hot.
+@inline
+@overflow(wrap)
+pub fn vm_maybe_promote_t3(mut vm: Vm, func_idx: u64) needs { aorta.jit_ffi.JitMem, aorta.jit_os.JitOsSys, aorta.RtBloodSyms, std.Unsafe, aorta.cage.CageSys } {
+    if !vm.jit_bg_t3.enabled || vm.jit_bg_t3.requested_threads == 0u32 || func_idx >= vm.funcs.len() {
+        return
+    }
+    if vm.jit_bg_t3.is_tried(func_idx) { return }
+    if vm.funcs[func_idx].backedge_count >= aorta.jit.BG_T3_BACKEDGE_THRESHOLD
+        || vm.funcs[func_idx].call_count >= aorta.jit.BG_T3_CALL_THRESHOLD
+    {
+        let _ = vm_bg_t3_enqueue_fn(mut vm, func_idx)
+    }
+}
+
+/// Validates enqueued watchpoint/shape/dict/pool/generation epochs and every `WpSubscription` before T3 publish.
+@overflow(wrap)
+pub fn vm_bg_t3_result_is_valid(
+    vm: Vm,
+    res: aorta.jit.BgT3Result,
+    meta: aorta.jit.CompiledSsaMeta,
+) -> bool needs { std.Unsafe, aorta.cage.CageSys } {
+    if !vm.jit_enabled || vm.step_limit > 0 { return false }
+    let func_idx: u64 = res.func_idx.to_u64()
+    if func_idx >= vm.funcs.len() || func_idx >= vm.jit_codegc.active_fns.len() { return false }
+    // P1-1: require active code to still be the exact `.T2Fast` generation we enqueued from,
+    // and require eager & soft deopt counts to be unchanged.
+    let active_matches: bool = match vm.jit_codegc.active_fns[func_idx] {
+        .Some(cf) => (cf.tier is .T2Fast) && cf.code_gen == res.enqueued_t2_code_gen
+        .None => false
+    }
+    if !active_matches { return false }
+    let cur_deopt_cnt: u8 = if func_idx < vm.jit_opt_deopt_count.len() { vm.jit_opt_deopt_count[func_idx] } else { 0u8 }
+    let cur_soft_cnt: u8 = if func_idx < vm.jit_opt_soft_count.len() { vm.jit_opt_soft_count[func_idx] } else { 0u8 }
+    if cur_deopt_cnt != res.enqueued_deopt_count || cur_soft_cnt != res.enqueued_soft_count {
+        return false
+    }
+    if cur_deopt_cnt >= JIT_TIER2_MAX_DEOPTS || cur_soft_cnt >= JIT_TIER2_MAX_SOFT_DEOPTS {
+        return false
+    }
+    if res.enqueued_wp_seq != vm.heap.watchpoints.fire_count { return false }
+    if res.enqueued_shape_epoch != vm.heap.shapes.retire_epoch { return false }
+    if res.enqueued_dict_epoch != vm.heap.dict_epoch { return false }
+    if res.enqueued_pool_epoch != vm.jit_pool_epoch_seq { return false }
+    if res.enqueued_proto_shape_epoch != vm.heap.proto_shape_epoch { return false }
+    let op_idx: u64 = vm.heap.object_proto.to_u64()
+    let ap_idx: u64 = vm.heap.array_proto.to_u64()
+    if res.enqueued_arr_elem_clean {
+        let live_arr_clean: bool = !vm.heap.proto_has_indexed_prop
+            && ap_idx < vm.heap.objects.len() && vm.heap.obj_proto(ap_idx) == vm.heap.object_proto
+            && op_idx < vm.heap.objects.len() && vm.heap.obj_proto(op_idx) == NO_OBJ
+        if !live_arr_clean { return false }
+    }
+    if meta.deopt_table.sunk_descs.len() > 0u64 {
+        if res.enqueued_obj_proto_mut_epoch != vm.heap.obj_proto_mut_epoch { return false }
+        if op_idx >= vm.heap.objects.len() || vm.heap.obj_proto(op_idx) != NO_OBJ { return false }
+    }
+    for i in 0..meta.wp_subscriptions.len() {
+        let wp: aorta.jit.WpSubscription = meta.wp_subscriptions[i]
+        match wp.kind {
+            .ShapeWp => {
+                if wp.wp_set_id == NO_WP_SET || !WatchpointTable.is_valid(vm.heap.watchpoints, wp.wp_set_id) {
+                    return false
+                }
+            }
+            .PropValueWp => {
+                if wp.wp_set_id != NO_WP_SET && !WatchpointTable.is_valid(vm.heap.watchpoints, wp.wp_set_id) {
+                    return false
+                }
+                if wp.holder_oid != NO_OBJ {
+                    let hu: u64 = wp.holder_oid.to_u64()
+                    let sl: u64 = wp.slot.to_u64()
+                    if hu >= vm.heap.objects.len() || !vm.heap.obj_alive(hu) || sl >= vm.heap.slot_len(hu) {
+                        return false
+                    }
+                    // Verify `(holder_oid, key_id)` is NOT tombstoned (`active == false`) or diverged.
+                    let pkey: PropWpKey = PropWpKey { holder_oid: wp.holder_oid, key_id: wp.key_id }
+                    if vm.heap.watchpoints.prop_wps.lookup(pkey) is .Some(pidx) {
+                        let pidx_u: u64 = pidx.to_u64()
+                        if pidx_u >= vm.heap.watchpoints.adaptive_props.len() {
+                            return false
+                        }
+                        if !vm.heap.watchpoints.adaptive_props[pidx_u].active {
+                            return false
+                        }
+                        if vm.heap.watchpoints.adaptive_props[pidx_u].inferred_val.bits != wp.expected_val.bits {
+                            return false
+                        }
+                        let ap_wp_id: u32 = vm.heap.watchpoints.adaptive_props[pidx_u].wp_set_id
+                        if ap_wp_id != NO_WP_SET && !WatchpointTable.is_valid(vm.heap.watchpoints, ap_wp_id) {
+                            return false
+                        }
+                    }
+                    // Verify `holder_oid`'s live shape still resolves `key_id` to non-accessor data slot `wp.slot`.
+                    let .Some(entry) = vm.heap.get_own_prop_entry(wp.holder_oid, prop_key_str(wp.key_id)) else {
+                        return false
+                    }
+                    if (entry.attrs & ATTR_ACCESSOR) != 0u8 || entry.slot != wp.slot {
+                        return false
+                    }
+                    if vm.heap.get_slot(hu, sl).bits != wp.expected_val.bits {
+                        return false
+                    }
+                } else if wp.wp_set_id == NO_WP_SET {
+                    return false
+                }
+            }
+            .GlobalKeyWp => {
+                if res.enqueued_global_wp_epoch != vm.global_wp_epoch { return false }
+            }
+            .ProtoChainWp => {
+                if wp.holder_oid == NO_OBJ { return false }
+                let hu: u64 = wp.holder_oid.to_u64()
+                if hu >= vm.heap.objects.len() || !vm.heap.obj_alive(hu) { return false }
+                let sh: u64 = vm.heap.obj_shape(hu).to_u64()
+                if sh >= vm.heap.shapes.shapes.len() || vm.heap.shapes.shapes[sh].is_dead_proto {
+                    return false
+                }
+            }
+            .BuiltinPromiseWp => {
+                let pu: u64 = vm.heap.promise_proto.to_u64()
+                if vm.heap.promise_proto == NO_OBJ || pu >= vm.heap.objects.len() || !vm.heap.obj_alive(pu) {
+                    return false
+                }
+                if res.enqueued_promise_proto_shape == NO_SHAPE || vm.heap.obj_shape(pu) != res.enqueued_promise_proto_shape {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// O(1) lock-free main-thread safepoint poll for completed BG `.T3Deep` compiles.
+/// Validates epochs, finalizes into `SplitRxPool`, publishes & patches call sites, and unpins roots.
+@overflow(wrap)
+pub fn vm_poll_bg_t3_publish(mut vm: Vm) -> u64 needs { aorta.jit_ffi.JitMem, aorta.jit_os.JitOsSys, std.Unsafe, aorta.cage.CageSys } {
+    if vm.jit_bg_t3.pool_handle == 0u64 || vm.jit_bg_t3.in_flight_fidxs.len() == 0u64 {
+        return 0u64
+    }
+    let published_now: u64 = 0u64
+    while true {
+        let .Some(res) = vm.jit_bg_t3.try_take_ready() else { break }
+        let plan_id: u64 = res.plan_id
+        let f32: u32 = res.func_idx
+        let func_idx: u64 = f32.to_u64()
+        let wp_seq: u64 = res.enqueued_wp_seq
+        let sh_ep: u64 = res.enqueued_shape_epoch
+        let gwp_ep: u32 = res.enqueued_global_wp_epoch
+        let dict_ep: u32 = res.enqueued_dict_epoch
+        let proto_ep: u32 = res.enqueued_proto_shape_epoch
+        let pool_ep: u32 = res.enqueued_pool_epoch
+        let op_ep: u32 = res.enqueued_obj_proto_mut_epoch
+        let arr_cl: bool = res.enqueued_arr_elem_clean
+        let pp_sh: u32 = res.enqueued_promise_proto_shape
+        let t2_gen: u32 = res.enqueued_t2_code_gen
+        let deopt_c: u8 = res.enqueued_deopt_count
+        let soft_c: u8 = res.enqueued_soft_count
+        let hdr_res: aorta.jit.BgT3Result = aorta.jit.BgT3Result {
+            plan_id
+            func_idx: f32
+            enqueued_wp_seq: wp_seq
+            enqueued_shape_epoch: sh_ep
+            enqueued_global_wp_epoch: gwp_ep
+            enqueued_dict_epoch: dict_ep
+            enqueued_proto_shape_epoch: proto_ep
+            enqueued_pool_epoch: pool_ep
+            enqueued_obj_proto_mut_epoch: op_ep
+            enqueued_arr_elem_clean: arr_cl
+            enqueued_promise_proto_shape: pp_sh
+            enqueued_t2_code_gen: t2_gen
+            enqueued_deopt_count: deopt_c
+            enqueued_soft_count: soft_c
+            payload: .Failed
+        }
+        match move res.payload {
+            .Failed => {
+                vm.jit_bg_t3.t3_failed += 1u64
+                vm.jit_bg_t3.unpin_plan(plan_id, f32, mut vm.jit_bg_plan_roots)
+            }
+            .Ok { code, meta } => {
+                vm_drain_watchpoints(mut vm)
+                vm_global_wp_sync(mut vm)
+                if !vm_bg_t3_result_is_valid(vm, hdr_res, meta) {
+                    vm.jit_bg_t3.t3_discarded += 1u64
+                    vm.jit_bg_t3.reset_tried(func_idx)
+                    vm.jit_bg_t3.unpin_plan(plan_id, f32, mut vm.jit_bg_plan_roots)
+                    continue
+                }
+                let stubs_bytes_pre: u64 = match vm.jit_pool { .Some(p) => p.total_allocated, .None => 0u64 }
+                if stubs_bytes_pre + vm.jit_codegc.total_used_bytes() > vm.jit_codegc.soft_cap_bytes {
+                    let tgt: u64 = vm_codegc_soft_target(vm, stubs_bytes_pre)
+                    vm_codegc_collect(mut vm, tgt, func_idx)
+                }
+                let (h_req, c_req) = aorta.jit.bg_t3_built_code_reqs(code)
+                let alloc_opt = vm.jit_codegc.alloc_code_slices(h_req, c_req)
+                if alloc_opt.is_none() {
+                    vm_codegc_collect(mut vm, vm.jit_codegc.soft_cap_bytes / 2u64, func_idx)
+                    alloc_opt = vm.jit_codegc.alloc_code_slices(h_req, c_req)
+                }
+                let .Some((hs, hcnt, cs, ccnt)) = alloc_opt else {
+                    vm.jit_bg_t3.t3_failed += 1u64
+                    vm.jit_bg_t3.reset_tried(func_idx)
+                    vm.jit_bg_t3.unpin_plan(plan_id, f32, mut vm.jit_bg_plan_roots)
+                    continue
+                }
+                let code_gen: u32 = vm.jit_codegc.next_gen()
+                let cur_epoch: u64 = vm.jit_codegc.bump_epoch()
+                let fn_opt: Option<aorta.jit.CompiledSsaFn> = aorta.jit.bg_t3_finalize_and_write(
+                    mut vm.jit_codegc, f32, code_gen, cur_epoch, hs, hcnt, cs, ccnt, move code, move meta,
+                )
+                if fn_opt is .Some(fn_rec) {
+                    if vm_publish_compiled_ssa_fn(mut vm, func_idx, move fn_rec, true) {
+                        published_now += 1u64
+                    } else {
+                        vm.jit_bg_t3.t3_discarded += 1u64
+                        vm.jit_bg_t3.reset_tried(func_idx)
+                        if func_idx < vm.jit_opt_tried.len() {
+                            vm.jit_opt_tried[func_idx] = false
+                        }
+                    }
+                } else {
+                    vm.jit_bg_t3.t3_failed += 1u64
+                }
+                vm.jit_bg_t3.unpin_plan(plan_id, f32, mut vm.jit_bg_plan_roots)
+            }
+        }
+    }
+    published_now
 }
 
 /// Retires an active Tier-2 `CompiledSsaFn` into `CodeGcManager.retired_fns`, unregisters its OSR
@@ -5393,6 +5773,7 @@ priv fn vm_tier2_deopt_plan(
                     if func_idx_0 < vm.jit_opt_exit_mask.len() { vm.jit_opt_exit_mask[func_idx_0].clear() }
                 } else {
                     vm.jit_opt_tried[func_idx_0] = false
+                    vm.jit_bg_t3.reset_tried(func_idx_0)
                 }
             } else {
                 let eager_cur: u8 = vm.jit_opt_deopt_count[func_idx_0]
@@ -5403,6 +5784,7 @@ priv fn vm_tier2_deopt_plan(
                     if func_idx_0 < vm.jit_opt_exit_mask.len() { vm.jit_opt_exit_mask[func_idx_0].clear() }
                 } else {
                     vm.jit_opt_tried[func_idx_0] = false
+                    vm.jit_bg_t3.reset_tried(func_idx_0)
                 }
             }
         }
@@ -5748,6 +6130,7 @@ pub fn vm_drain_watchpoints(mut vm: Vm) needs { std.Unsafe, aorta.cage.CageSys }
                     if fi < vm.jit_codegc.active_fns.len() && vm.jit_codegc.active_fns[fi].is_some() {
                         if vm_retire_tier2_fn(mut vm, fi, code_gen) && fi < vm.jit_opt_tried.len() {
                             vm.jit_opt_tried[fi] = false
+                            vm.jit_bg_t3.reset_tried(fi)
                         }
                     }
                 }
@@ -5792,7 +6175,7 @@ priv fn vm_bump_mega_version(mut vm: Vm) needs { std.Unsafe, aorta.cage.CageSys 
     vm.mega_last_accessor_epoch = vm.heap.accessor_epoch
     vm.mega_last_dict_epoch = vm.heap.dict_epoch
     vm.mega_last_proto_epoch = vm.heap.proto_shape_epoch
-    if obj_proto_changed && vm.jit_opt_compiles > 0 {
+    if obj_proto_changed && (vm.jit_opt_compiles > 0 || vm.jit_bg_t3.t3_published > 0) {
         for fi in 0..vm.jit_codegc.active_fns.len() {
             let need_retire: bool = match vm.jit_codegc.active_fns[fi] {
                 .Some(opt) => opt.deopt_table.sunk_descs.len() > 0u64
@@ -5801,6 +6184,7 @@ priv fn vm_bump_mega_version(mut vm: Vm) needs { std.Unsafe, aorta.cage.CageSys 
             if need_retire {
                 if vm_retire_tier2_fn(mut vm, fi, 0u32) && fi < vm.jit_opt_tried.len() {
                     vm.jit_opt_tried[fi] = false
+                    vm.jit_bg_t3.reset_tried(fi)
                 }
             }
         }
@@ -11680,6 +12064,7 @@ priv fn vm_jit_slow_op_dispatch_native(
             vm_restore_baseline_on_cb(mut vm, target_fi)
         }
         vm_drain_watchpoints(mut vm)
+        let _ = vm_poll_bg_t3_publish(mut vm)
         if vm.heap.closure_hot_dirty {
             vm_pin_jit_tables(mut vm)
         }
@@ -11789,6 +12174,8 @@ priv fn vm_jit_slow_op_dispatch_native(
         if vm.heap.gc_pending || vm.heap.strings.gc_pending {
             vm_maybe_gc_jit(mut vm)
         }
+        vm_maybe_promote_t3(mut vm, func_idx)
+        let _ = vm_poll_bg_t3_publish(mut vm)
         vm_native_refresh_ctx_fast(mut vm, ctx_ptr, 0, 65536, in_layout_epoch, in_bf_active, in_snfree_ptr, in_gobj_shape)
         return aorta.jit_ffi.SLOW_OP_RET_OK
     }
@@ -11845,6 +12232,7 @@ priv fn vm_jit_slow_op_dispatch_native(
         // P1-1: drain pending watchpoints before looking up OSR entry, AND re-verify after
         // GC + `vm_native_refresh_ctx_raw` so we never jump to a retired OSR trampoline!
         vm_drain_watchpoints(mut vm)
+        let _ = vm_poll_bg_t3_publish(mut vm)
         let osr_hdr_key: u64 = (func_idx << 32) | hdr_pc.to_u64()
         let osr_fails: u8 = vm.jit_opt_osr_fails.lookup(osr_hdr_key) ?? 0u8
         if osr_fails < JIT_TIER2_MAX_OSR_FAILS && (argc_flags & aorta.jit_ffi.AF_HAS_DYNAMIC_SCOPE) == 0 {
@@ -13357,6 +13745,7 @@ priv fn vm_run_native_baseline_frames(
                 let _ = vm_ensure_tier2_fn(mut vm, func_idx)
             }
         }
+        let _ = vm_poll_bg_t3_publish(mut vm)
         if ctx_vec[0].fn_slow_op == 0 {
             ctx_vec[0] = vm.jit_baseline_ctx[0]
         }
@@ -13386,10 +13775,15 @@ priv fn vm_run_native_baseline_frames(
             let cur_fast_a: u64 = 0
             let cur_exact_a: u64 = 0
             if func_idx < vm.jit_codegc.active_fns.len() {
+                let promote_t3_here: bool = false
                 if vm.jit_codegc.active_fns[func_idx] is .Some(opt_cur) {
                     cur_fast_a = opt_cur.fast_entry_addr
                     cur_exact_a = opt_cur.exact_arity_entry_addr
+                    promote_t3_here = opt_cur.tier is .T2Fast
                     vm.jit_codegc.touch(func_idx.to_u32())
+                }
+                if promote_t3_here {
+                    vm_maybe_promote_t3(mut vm, func_idx)
                 }
             }
             if cur_fast_a == 0 {
