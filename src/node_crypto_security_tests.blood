@@ -1,0 +1,366 @@
+namespace aorta
+
+// ============================================================================
+// Issue #125 Regression Tests: Crypto & TLS Security Fixes
+// ============================================================================
+
+priv fn ncst_setup_vm() -> Vm needs { std.sys.Host, std.Unsafe, aorta.cage.CageSys } {
+    let vm = Vm.new()
+    let g = vm.heap.global_obj
+    let names = [
+        ("crypto", "node_crypto"),
+        ("tls", "node_tls"),
+        ("net", "node_net"),
+    ]
+    for i in 0..names.len() {
+        let (mod_name, var_name) = names[i]
+        let loaded = try node_load_builtin(mut vm, mod_name)
+        match loaded {
+            .Ok(.Some(exports)) => {
+                node_def_val(mut vm, g, var_name, exports, ATTR_DEFAULT)
+            }
+            _ => {
+                assert false
+            }
+        }
+    }
+    vm
+}
+
+priv fn ncst_eval_str(mut vm: Vm, src: str) -> str needs { std.sys.Host, std.Unsafe, aorta.cage.CageSys } {
+    let res = try vm.eval_script(src)
+    match res {
+        .Ok(v) => {
+            let sid = match try vm_to_string(mut vm, v) { .Ok(s) => s, .Err(_) => STR_EMPTY }
+            vm.heap.strings.to_utf8(sid)
+        }
+        .Err(e) => {
+            let msg = vm.format_error(e.value)
+            std.sys.Stdio.eprintln("JS ERROR: ${msg}")
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn ncst_drain_next_ticks(mut vm: Vm) needs { std.sys.Host, std.Unsafe, aorta.cage.CageSys } {
+    let guard: u32 = 0
+    while (vm.node.next_ticks.len() > 0 || vm.has_microtasks()) && guard < 10000 {
+        guard += 1
+        if vm.node.next_ticks.len() > 0 {
+            let batch: Vec<NodeNextTick> = []
+            let n = vm.node.next_ticks.len()
+            for i in 0..n {
+                let it = vm.node.next_ticks[i]
+                let acopy: Vec<Val> = Vec.with_capacity<Val>(it.args.len())
+                for j in 0..it.args.len() { acopy.push(it.args[j]) }
+                batch.push(NodeNextTick { callback: it.callback, args: move acopy })
+            }
+            vm.node.next_ticks.clear()
+            for i in 0..batch.len() {
+                let r = try vm.call_val(batch[i].callback, Val.undefined(), batch[i].args.view_of())
+                if r is .Err(e) {
+                    let msg = vm.format_error(e.value)
+                    std.sys.Stdio.eprintln("NEXT_TICK ERROR: ${msg}")
+                    assert false
+                }
+            }
+        }
+        vm.drain_microtasks()
+    }
+}
+
+priv fn ncst_drain_io(mut vm: Vm) needs { std.sys.Host, std.Unsafe, aorta.cage.CageSys } {
+    ncst_drain_next_ticks(mut vm)
+    let iters: u32 = 0
+    while (node_net_crypto_has_active_handles(vm) || vm.node.next_ticks.len() > 0) && iters < 2000 {
+        if node_net_crypto_has_active_handles(vm) {
+            let r = try node_net_crypto_poll_step(mut vm, 20_000_000)
+            if r is .Err(e) {
+                let msg = vm.format_error(e.value)
+                std.sys.Stdio.eprintln("IO LOOP ERROR: ${msg}")
+                assert false
+                break
+            }
+        }
+        ncst_drain_next_ticks(mut vm)
+        iters += 1
+    }
+    ncst_drain_next_ticks(mut vm)
+}
+
+test "crypto security (#125): reject blowfish/md4 substitution, preserve real aes-128-cbc-cts, decipher auth-fail zeroization" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        provide { std.sys.Host } {
+            let vm = ncst_setup_vm()
+            defer vm.destroy_heap()
+
+            let res = ncst_eval_str(mut vm, "
+                const crypto = require('crypto');
+                // Push --openssl-legacy-provider to verify blowfish/md4 are rejected rather than substituted even when requested
+                if (typeof process !== 'undefined' && Array.isArray(process.execArgv)) {
+                    process.execArgv.push('--openssl-legacy-provider');
+                }
+                let bfCipherErr = '';
+                try {
+                    crypto.createCipheriv('blowfish', Buffer.alloc(16, 1), Buffer.alloc(8, 2));
+                } catch (e) { bfCipherErr = e.code || e.message; }
+
+                let bfDecipherErr = '';
+                try {
+                    crypto.createDecipheriv('blowfish', Buffer.alloc(16, 1), Buffer.alloc(8, 2));
+                } catch (e) { bfDecipherErr = e.code || e.message; }
+
+                let md4Err = '';
+                try {
+                    crypto.createHash('md4');
+                } catch (e) { md4Err = e.code || e.message; }
+
+                const noFakeList = !crypto.getCiphers().includes('blowfish')
+                    && !crypto.getHashes().includes('md4')
+                    && crypto.getCipherInfo('blowfish') === undefined;
+
+                // Real aes-128-cbc-cts (non-multiple-of-16 length stays 20 bytes, NOT padded 32 bytes like aes-128-cbc!)
+                const k = Buffer.alloc(16, 0x11);
+                const iv = Buffer.alloc(16, 0x22);
+                const pt = Buffer.from('0123456789abcdefghij'); // 20 bytes
+                const cCts = crypto.createCipheriv('aes-128-cbc-cts', k, iv);
+                const ctCts = Buffer.concat([cCts.update(pt), cCts.final()]);
+                const dCts = crypto.createDecipheriv('aes-128-cbc-cts', k, iv);
+                const decCts = Buffer.concat([dCts.update(ctCts), dCts.final()]);
+                const ctsOk = ctCts.length === 20 && decCts.equals(pt);
+
+                // FIPS mode blocks aes-128-cbc-cts on both cipher and decipher
+                crypto.setFips(1);
+                let fipsCtsEnc = false;
+                try { crypto.createCipheriv('aes-128-cbc-cts', k, iv); } catch (e) { fipsCtsEnc = e.code === 'ERR_CRYPTO_UNKNOWN_CIPHER'; }
+                let fipsCtsDec = false;
+                try { crypto.createDecipheriv('aes-128-cbc-cts', k, iv); } catch (e) { fipsCtsDec = e.code === 'ERR_CRYPTO_UNKNOWN_CIPHER'; }
+                crypto.setFips(0);
+
+                // Decipher auth failure marks decipher done & non-reusable across AES-GCM and ChaCha20-Poly1305
+                function checkAuthFailDone(alg, keyLen, ivLen, tagLen) {
+                    const key = Buffer.alloc(keyLen, 0x33);
+                    const nonce = Buffer.alloc(ivLen, 0x44);
+                    const opts = tagLen === 16 ? undefined : { authTagLength: tagLen };
+                    const ci = crypto.createCipheriv(alg, key, nonce, opts);
+                    const ct = Buffer.concat([ci.update(Buffer.from('hello aead world')), ci.final()]);
+                    const badTag = Buffer.from(ci.getAuthTag());
+                    badTag[0] ^= 0xff;
+                    const dc = crypto.createDecipheriv(alg, key, nonce, opts);
+                    dc.setAuthTag(badTag);
+                    dc.update(ct);
+                    let firstFailed = false;
+                    try { dc.final(); } catch (_) { firstFailed = true; }
+                    let secondStateErr = false;
+                    try { dc.final(); } catch (e) { secondStateErr = e.code === 'ERR_CRYPTO_INVALID_STATE'; }
+                    let updateStateErr = false;
+                    try { dc.update(Buffer.from('x')); } catch (e) { updateStateErr = e.code === 'ERR_CRYPTO_INVALID_STATE'; }
+                    return firstFailed && secondStateErr && updateStateErr;
+                }
+                const gcm128Ok = checkAuthFailDone('aes-128-gcm', 16, 12, 16);
+                const gcm256Ok = checkAuthFailDone('aes-256-gcm', 32, 12, 16);
+                const chacha16Ok = checkAuthFailDone('chacha20-poly1305', 32, 12, 16);
+                const chacha12Ok = checkAuthFailDone('chacha20-poly1305', 32, 12, 12);
+
+                // Missing auth tag on final() must also zeroize & mark decipher done (non-reusable)
+                const dcNoTag = crypto.createDecipheriv('aes-128-gcm', k, Buffer.alloc(12, 0x55));
+                dcNoTag.update(Buffer.from('ciphertext'));
+                let noTagFirstFail = false;
+                try { dcNoTag.final(); } catch (_) { noTagFirstFail = true; }
+                let noTagSecondStateErr = false;
+                try { dcNoTag.final(); } catch (e) { noTagSecondStateErr = e.code === 'ERR_CRYPTO_INVALID_STATE'; }
+                let noTagUpdateStateErr = false;
+                try { dcNoTag.update(Buffer.from('x')); } catch (e) { noTagUpdateStateErr = e.code === 'ERR_CRYPTO_INVALID_STATE'; }
+                const missingTagDoneOk = noTagFirstFail && noTagSecondStateErr && noTagUpdateStateErr;
+
+                [
+                    bfCipherErr === 'ERR_OSSL_EVP_UNSUPPORTED',
+                    bfDecipherErr === 'ERR_OSSL_EVP_UNSUPPORTED',
+                    md4Err === 'ERR_OSSL_EVP_UNSUPPORTED',
+                    noFakeList,
+                    ctsOk,
+                    fipsCtsEnc,
+                    fipsCtsDec,
+                    gcm128Ok,
+                    gcm256Ok,
+                    chacha16Ok,
+                    chacha12Ok,
+                    missingTagDoneOk,
+                ].join('|');
+            ")
+            assert res == "true|true|true|true|true|true|true|true|true|true|true|true"
+        }
+    }
+}
+
+test "crypto security (#125): RSA/DH key lengths honored, PKCS#1 DER preserves CRT & oth, BER 4-byte length overflow rejected" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        provide { std.sys.Host } {
+            let vm = ncst_setup_vm()
+            defer vm.destroy_heap()
+
+            let res = ncst_eval_str(mut vm, "
+                const crypto = require('crypto');
+                const tls = require('tls');
+
+                // 1. RSA modulusLength > 2048 is honored (not silently clamped to 2048)
+                const rsa3072 = crypto.generateKeyPairSync('rsa', { modulusLength: 3072 });
+                const rsaJwk = rsa3072.publicKey.export({ format: 'jwk' });
+                const nBuf = Buffer.from(rsaJwk.n, 'base64url');
+                const rsaBitsOk = nBuf.length === 384 && (nBuf[0] & 0x80) !== 0;
+
+                // 2. DH primeLength > 512 is honored (not silently clamped to 512)
+                const dh768 = crypto.generateKeyPairSync('dh', { primeLength: 768 });
+                const dhDer = dh768.publicKey.export({ format: 'der', type: 'spki' });
+                // Parse SPKI AlgorithmIdentifier parameters SEQUENCE { p INTEGER, g INTEGER }
+                // Extract the largest INTEGER >= 96 bytes from DER
+                let foundDh96 = false;
+                for (let i = 0; i + 4 < dhDer.length; i++) {
+                    if (dhDer[i] === 0x02 && dhDer[i + 1] === 0x61 && dhDer[i + 2] === 0x00 && (dhDer[i + 3] & 0x80) !== 0) {
+                        foundDh96 = true;
+                        break;
+                    }
+                    if (dhDer[i] === 0x02 && dhDer[i + 1] === 0x60 && (dhDer[i + 2] & 0x80) !== 0) {
+                        foundDh96 = true;
+                        break;
+                    }
+                }
+                let dhHugeErr = false;
+                try { crypto.generateKeyPairSync('dh', { primeLength: 20000 }); } catch (e) { dhHugeErr = e.code === 'ERR_OUT_OF_RANGE'; }
+
+                // 3. createPrivateKey DER PKCS#1 preserves CRT (dp, dq, qi) and multi-prime oth entries
+                function derLen(n) {
+                    if (n < 128) return Buffer.from([n]);
+                    const bytes = [];
+                    let v = n;
+                    while (v > 0) { bytes.unshift(v & 0xff); v >>= 8; }
+                    return Buffer.from([0x80 | bytes.length, ...bytes]);
+                }
+                function derTag(t, body) { return Buffer.concat([Buffer.from([t]), derLen(body.length), body]); }
+                function derInt(hex) {
+                    let b = Buffer.from(hex, 'hex');
+                    if (b[0] & 0x80) b = Buffer.concat([Buffer.from([0]), b]);
+                    return derTag(0x02, b);
+                }
+                // Multi-prime PKCS#1 RSAPrivateKey (version=1) with distinct CRT & oth values
+                const othTriple = derTag(0x30, Buffer.concat([derInt('0b'), derInt('0d'), derInt('11')]));
+                const othSeq = derTag(0x30, othTriple);
+                const pkcs1Der = derTag(0x30, Buffer.concat([
+                    derInt('01'), // version = 1 (multi-prime)
+                    derInt('00e1'), // n
+                    derInt('010001'), // e
+                    derInt('23'), // d
+                    derInt('0f'), // p
+                    derInt('0f'), // q
+                    derInt('07'), // dp (distinct custom CRT exponent)
+                    derInt('09'), // dq (distinct custom CRT exponent)
+                    derInt('05'), // qi (distinct custom CRT coeff)
+                    othSeq,
+                ]));
+                const privObj = crypto.createPrivateKey({ key: pkcs1Der, format: 'der', type: 'pkcs1' });
+                const privJwk = privObj.export({ format: 'jwk' });
+                const crtPreserved = Buffer.from(privJwk.dp, 'base64url').toString('hex') === '07'
+                    && Buffer.from(privJwk.dq, 'base64url').toString('hex') === '09'
+                    && Buffer.from(privJwk.qi, 'base64url').toString('hex') === '05'
+                    && Array.isArray(privJwk.oth) && privJwk.oth.length === 1
+                    && Buffer.from(privJwk.oth[0].r, 'base64url').toString('hex') === '0b'
+                    && Buffer.from(privJwk.oth[0].d, 'base64url').toString('hex') === '0d'
+                    && Buffer.from(privJwk.oth[0].t, 'base64url').toString('hex') === '11';
+
+                // 4. Signed 32-bit BER/DER 4-byte length overflow nested inside a SEQUENCE:
+                //    inner 0x04 0x84 ff ff ff fa yields len = -6 under signed (len << 8) => next = 6 + (-6) = 0 (infinite loop pre-fix)
+                const badBer = Buffer.from([0x30, 0x08, 0x04, 0x84, 0xff, 0xff, 0xff, 0xfa, 0x00, 0x00]);
+                let derOvRejected = false;
+                try { crypto.createPrivateKey({ key: badBer, format: 'der', type: 'pkcs1' }); } catch (_) { derOvRejected = true; }
+                let pfxOvRejected = false;
+                try { tls.createSecureContext({ pfx: badBer, passphrase: '' }); } catch (_) { pfxOvRejected = true; }
+
+                [rsaBitsOk, foundDh96, dhHugeErr, crtPreserved, derOvRejected, pfxOvRejected].join('|');
+            ")
+            assert res == "true|true|true|true|true|true"
+        }
+    }
+}
+
+test "tls security (#125): TLSSocket.prototype.exportKeyingMaterial uses real RFC 8446 session secret" {
+    provide { std.Unsafe, aorta.cage.CageSys } {
+        provide { std.sys.Host } {
+            let vm = ncst_setup_vm()
+            defer vm.destroy_heap()
+
+            let .Ok((cert_der, seed)) = aorta.tls13.try_generate_self_signed_ed25519_cert("127.0.0.1") else {
+                assert false
+                return
+            }
+            let cert_b64 = std.enc.base64_str(cert_der.view_of(), .Standard)
+            let cert_pem = "-----BEGIN CERTIFICATE-----\n${cert_b64}\n-----END CERTIFICATE-----\n"
+            let pkcs8_prefix: [u8; 16] = [
+                0x30u8, 0x2Eu8, 0x02u8, 0x01u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8,
+                0x03u8, 0x2Bu8, 0x65u8, 0x70u8, 0x04u8, 0x22u8, 0x04u8, 0x20u8,
+            ]
+            let pkcs8: Vec<u8> = []
+            pkcs8.push_bytes(pkcs8_prefix)
+            pkcs8.push_bytes(seed)
+            let key_b64 = std.enc.base64_str(pkcs8.view_of(), .Standard)
+            let key_pem = "-----BEGIN PRIVATE KEY-----\n${key_b64}\n-----END PRIVATE KEY-----\n"
+            let g = vm.heap.global_obj
+            node_def_val(mut vm, g, "__tCert", Val.string(vm.heap.strings.intern(cert_pem)), ATTR_DEFAULT)
+            node_def_val(mut vm, g, "__tKey", Val.string(vm.heap.strings.intern(key_pem)), ATTR_DEFAULT)
+
+            let _ = ncst_eval_str(mut vm, "
+                const tls = require('tls');
+                globalThis.__ekmResult = 'pending';
+                const srvEkms = [];
+                const cliEkms = [];
+                const srv = tls.createServer({ cert: globalThis.__tCert, key: globalThis.__tKey }, (sock) => {
+                    const ekm = sock.exportKeyingMaterial(32, 'EXPORTER-aorta-test', Buffer.from('ctx-val'));
+                    srvEkms.push(ekm.toString('hex'));
+                    sock.end();
+                });
+                srv.listen(0, '127.0.0.1', () => {
+                    const port = srv.address().port;
+                    function runOne(cb) {
+                        const cli = tls.connect({ host: '127.0.0.1', port, ca: globalThis.__tCert }, () => {
+                            const ekm = cli.exportKeyingMaterial(32, 'EXPORTER-aorta-test', Buffer.from('ctx-val'));
+                            cliEkms.push(ekm.toString('hex'));
+                            if (cliEkms.length === 1) {
+                                // RFC 8446 §7.5: omitted context is equivalent to empty context
+                                const ekmOmit = cli.exportKeyingMaterial(32, 'EXPORTER-aorta-test');
+                                const ekmEmpty = cli.exportKeyingMaterial(32, 'EXPORTER-aorta-test', Buffer.alloc(0));
+                                globalThis.__ekmOmitEqEmpty = ekmOmit.equals(ekmEmpty) && !ekmOmit.equals(ekm);
+                                // Native helper rejects NaN / negative / non-string args safely
+                                let natBadLen = false;
+                                try { tls._exportKeyingMaterialNative(cli, NaN, 'lbl', undefined); } catch (e) { natBadLen = e.code === 'ERR_OUT_OF_RANGE'; }
+                                let natNegLen = false;
+                                try { tls._exportKeyingMaterialNative(cli, -1, 'lbl', undefined); } catch (e) { natNegLen = e.code === 'ERR_OUT_OF_RANGE'; }
+                                let natBadLbl = false;
+                                try { tls._exportKeyingMaterialNative(cli, 32, 123, undefined); } catch (e) { natBadLbl = e.code === 'ERR_INVALID_ARG_TYPE'; }
+                                globalThis.__ekmNativeGuardOk = natBadLen && natNegLen && natBadLbl;
+                            }
+                            cli.end();
+                        });
+                        cli.on('close', cb);
+                    }
+                    runOne(() => {
+                        runOne(() => {
+                            srv.close(() => {
+                                // Unestablished socket must fail with ERR_TLS_INVALID_STATE
+                                const dummy = new tls.TLSSocket();
+                                let unestErr = '';
+                                try { dummy.exportKeyingMaterial(32, 'EXPORTER-aorta-test'); } catch (e) { unestErr = e.code || e.message; }
+                                const match1 = cliEkms.length === 2 && srvEkms.length === 2 && cliEkms[0] === srvEkms[0];
+                                const match2 = cliEkms[1] === srvEkms[1];
+                                const distinctSessions = cliEkms[0] !== cliEkms[1];
+                                globalThis.__ekmResult = [match1, match2, distinctSessions, unestErr === 'ERR_TLS_INVALID_STATE', !!globalThis.__ekmOmitEqEmpty, !!globalThis.__ekmNativeGuardOk].join('|');
+                            });
+                        });
+                    });
+                });
+            ")
+            ncst_drain_io(mut vm)
+            let out = ncst_eval_str(mut vm, "globalThis.__ekmResult")
+            assert out == "true|true|true|true|true|true"
+        }
+    }
+}
