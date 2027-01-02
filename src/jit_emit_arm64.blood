@@ -1,0 +1,4497 @@
+namespace aorta.jit
+
+// ============================================================================
+// Wave 3 Pillar 3B-Emit-ARM64 — Thin Pure-Blood ARM64 Shared-LIR Machine Code
+//   Emitter (`LirProgram -> Arm64CodeBuf { hot, cold } -> EmitArm64Output`)
+//
+// - 100% panic/trap-free (`@overflow(wrap)`, explicit bounds/offset checks ->
+//   `Result<_, EmitErr>`, zero `assert` traps, BG T3 worker-thread safe!)
+// - `EmitArm64Output` / `EmittedCodeMeta` / `Arm64EmitBuf` are `std.Portable`
+// - Frozen Wave 1/2 ARM64 Hardware `CallFrame` & Register Contract:
+//     Fixed:    X19=CTX, X20=CAGE_BASE, X28=TAG_INT32, X29=FP, X30=LR
+//     Forbidden: X18, D8..D15 (NEVER touched!)
+//     CalleeGP: X21..X27 (saved/restored per `callee_save_gp_mask`)
+//     Volatile: X4..X15 (GP), D2..D7, D16..D31 (FP)
+//     Scratch:  X0..X3, X16(IP0), X17(IP1), D0, D1
+// - Hot/Cold Split via `Arm64CodeBuf`: ALL deopt stubs, OOL fallbacks,
+//   overflow/guard-miss traps, stack-overflow, arity-pad & backedge helpers
+//   live strictly in `buf.cold`; ONE shared `cold_deopt_bridge` dispatches to
+//   `[CTX + CTX_OFF_STUB_DEOPT_COMMON]` with `W16 = deopt_idx`.
+// ============================================================================
+
+// --- PR #123 `TypedArrayHot` & Shared Safepoint Anchor Offsets ---
+pub const EMIT_CTX_OFF_TA_HOT_LEN: u32 = 596
+pub const EMIT_CTX_OFF_TA_HOT_PTR: u32 = 680
+pub const EMIT_CTX_OFF_SAFEPOINT_PC: u32 = CTX_OFF_RT_ARG3 // +632 (untouched by Wave 2C RT thunks!)
+
+pub const TA_HOT_STRIDE_SHIFT: u32 = 5 // 32-byte `TypedArrayHot` entries
+pub const TA_HOT_OFF_DATA_PTR: u32 = 0
+pub const TA_HOT_OFF_ELEM_LEN: u32 = 8
+pub const TA_HOT_OFF_ELEM_KIND: u32 = 12
+pub const TA_HOT_OFF_ELEM_SHIFT: u32 = 13
+pub const TA_HOT_OFF_FLAGS: u32 = 14
+pub const TA_HOT_FLAG_DETACHED: u32 = 1
+
+// --- Frozen Wave 1/2 ARM64 Register Aliases ---
+priv const E64_CTX: u32 = aorta.arm64.X19
+priv const E64_CAGE: u32 = aorta.arm64.X20
+priv const E64_TAG_I32: u32 = aorta.arm64.X28
+priv const E64_FP: u32 = aorta.arm64.FP
+priv const E64_LR: u32 = aorta.arm64.LR
+priv const E64_SP: u32 = aorta.arm64.SP
+priv const E64_XZR: u32 = aorta.arm64.XZR
+
+priv const E64_S0: u32 = aorta.arm64.X0
+priv const E64_S1: u32 = aorta.arm64.X1
+priv const E64_S2: u32 = aorta.arm64.X2
+priv const E64_S3: u32 = aorta.arm64.X3
+priv const E64_IP0: u32 = aorta.arm64.X16
+priv const E64_IP1: u32 = aorta.arm64.X17
+priv const E64_F0: u32 = aorta.arm64.D0
+priv const E64_F1: u32 = aorta.arm64.D1
+
+priv const E64_MAX_FRAME_BYTES: u32 = 1_048_576
+priv const E64_NO_DEOPT: u32 = 0xFFFF_FFFF
+
+// ============================================================================
+// Public `std.Portable` Output Contract (Shared with PR 3B-Cutover & PR 3C BG T3)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum EmitErrKind {
+    WrongTarget
+    UnverifiedProgram
+    EmptyProgram
+    InvalidBlock
+    InvalidVreg
+    InvalidOperand
+    UnsupportedOp
+    FrameTooLarge
+    UnboundTarget
+    CodeBufError
+}
+
+pub struct EmitErr {
+    pub kind: EmitErrKind
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub struct EmittedOsrEntry {
+    pub header_pc: u32
+    pub hot_off: u32
+}
+
+@derive(Copy, Eq)
+pub struct EmittedSafepoint {
+    pub ret_hot_off: u32
+    pub stackmap_idx: u32
+    pub deopt_idx: u32
+}
+
+pub struct EmittedCodeMeta {
+    pub fast_entry_off: u32
+    pub exact_arity_entry_off: u32
+    pub osr_entries: Vec<EmittedOsrEntry>
+    pub safepoint_pcs: Vec<EmittedSafepoint>
+    pub deopt_trampoline_count: u32
+    pub frame_bytes: u32
+    pub gc_spill_slots: u16
+    pub non_gc_spill_slots: u16
+    pub callee_save_gp_mask: u32
+}
+
+/// Complete `std.Portable` emitted ARM64 artifact (staged hot+cold bytes & metadata).
+pub struct EmitArm64Output {
+    pub staged: StagedCode
+    pub fast_entry_off: u32
+    pub exact_arity_entry_off: u32
+    pub osr_entries: Vec<EmittedOsrEntry>
+    pub safepoint_pcs: Vec<EmittedSafepoint>
+    pub deopt_trampoline_count: u32
+    pub frame_bytes: u32
+    pub gc_spill_slots: u16
+    pub non_gc_spill_slots: u16
+    pub callee_save_gp_mask: u32
+}
+
+pub fn EmitArm64Output.meta(out: EmitArm64Output) -> EmittedCodeMeta {
+    EmittedCodeMeta {
+        fast_entry_off: out.fast_entry_off
+        exact_arity_entry_off: out.exact_arity_entry_off
+        osr_entries: out.osr_entries.clone()
+        safepoint_pcs: out.safepoint_pcs.clone()
+        deopt_trampoline_count: out.deopt_trampoline_count
+        frame_bytes: out.frame_bytes
+        gc_spill_slots: out.gc_spill_slots
+        non_gc_spill_slots: out.non_gc_spill_slots
+        callee_save_gp_mask: out.callee_save_gp_mask
+    }
+}
+
+/// Phase-1 pre-relocation ARM64 code buffer (`std.Portable`) exposing exact hot/cold
+/// sizes before reserving `SplitRxPool` slices and calling `.finalize(hot_base, cold_base)`.
+pub struct Arm64EmitBuf {
+    pub codebuf: Arm64CodeBuf
+    pub meta: EmittedCodeMeta
+}
+
+@overflow(wrap)
+pub fn Arm64EmitBuf.hot_len(b: Arm64EmitBuf) -> u64 {
+    b.codebuf.hot.code.len() * 4u64
+}
+
+@overflow(wrap)
+pub fn Arm64EmitBuf.cold_len(b: Arm64EmitBuf) -> u64 {
+    b.codebuf.cold.code.len() * 4u64
+}
+
+/// Upper-bound byte size of `hot` including worst-case 1-insn hot-tail veneers.
+@overflow(wrap)
+pub fn Arm64EmitBuf.hot_max_bytes(b: Arm64EmitBuf) -> u64 {
+    (b.codebuf.hot.code.len() + b.codebuf.hot_to_cold.len()) * 4u64
+}
+
+/// Upper-bound byte size of `cold` including worst-case 1-insn cold-tail veneers.
+@overflow(wrap)
+pub fn Arm64EmitBuf.cold_max_bytes(b: Arm64EmitBuf) -> u64 {
+    (b.codebuf.cold.code.len() + b.codebuf.cold_to_hot.len()) * 4u64
+}
+
+@overflow(wrap)
+pub fn Arm64EmitBuf.finalize(
+    b: Arm64EmitBuf,
+    hot_base_addr: u64,
+    cold_base_addr: u64,
+) -> Result<EmitArm64Output, EmitErr> {
+    let staged: StagedCode = match b.codebuf.finalize_to_staging(hot_base_addr, cold_base_addr) {
+        .Ok(s) => s
+        .Err(e) => return .Err(EmitErr { kind: .CodeBufError, message: e.message })
+    }
+    .Ok(EmitArm64Output {
+        staged: move staged
+        fast_entry_off: b.meta.fast_entry_off
+        exact_arity_entry_off: b.meta.exact_arity_entry_off
+        osr_entries: b.meta.osr_entries.clone()
+        safepoint_pcs: b.meta.safepoint_pcs.clone()
+        deopt_trampoline_count: b.meta.deopt_trampoline_count
+        frame_bytes: b.meta.frame_bytes
+        gc_spill_slots: b.meta.gc_spill_slots
+        non_gc_spill_slots: b.meta.non_gc_spill_slots
+        callee_save_gp_mask: b.meta.callee_save_gp_mask
+    })
+}
+
+// ============================================================================
+// Pure Extra ARM64 Instruction Encodings & Trap-Free Addressing Primitives
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn e64_r5(r: u32) -> u32 {
+    r & 0x1Fu32
+}
+
+/// `clz wd, wn` (32-bit count leading zeros, exact JS `Math.clz32`).
+@inline
+@overflow(wrap)
+priv fn e64_clz_w(mut a: aorta.arm64.Arm64Asm, rd: u32, rn: u32) {
+    a.emit(0x5AC0_1000u32 | (e64_r5(rn) << 5) | e64_r5(rd))
+}
+
+/// `fmax dd, dn, dm` (IEEE-754 max propagating NaN & `+0.0` over `-0.0` — exact JS `Math.max`).
+@inline
+@overflow(wrap)
+priv fn e64_fmax_d(mut a: aorta.arm64.Arm64Asm, rd: u32, rn: u32, rm: u32) {
+    a.emit(0x1E60_4800u32 | (e64_r5(rm) << 16) | (e64_r5(rn) << 5) | e64_r5(rd))
+}
+
+/// `fmin dd, dn, dm` (IEEE-754 min propagating NaN & `-0.0` over `+0.0` — exact JS `Math.min`).
+@inline
+@overflow(wrap)
+priv fn e64_fmin_d(mut a: aorta.arm64.Arm64Asm, rd: u32, rn: u32, rm: u32) {
+    a.emit(0x1E60_5800u32 | (e64_r5(rm) << 16) | (e64_r5(rn) << 5) | e64_r5(rd))
+}
+
+/// `ldur dt, [xn|sp, #imm9]` (`-256 <= imm9 <= 255`).
+@inline
+@overflow(wrap)
+priv fn e64_ldur_d(mut a: aorta.arm64.Arm64Asm, rt: u32, rn: u32, imm9: i32) {
+    let u9: u32 = imm9.to_u32() & 0x1FFu32
+    a.emit(0xFC40_0000u32 | (u9 << 12) | (e64_r5(rn) << 5) | e64_r5(rt))
+}
+
+/// `stur dt, [xn|sp, #imm9]` (`-256 <= imm9 <= 255`).
+@inline
+@overflow(wrap)
+priv fn e64_stur_d(mut a: aorta.arm64.Arm64Asm, rt: u32, rn: u32, imm9: i32) {
+    let u9: u32 = imm9.to_u32() & 0x1FFu32
+    a.emit(0xFC00_0000u32 | (u9 << 12) | (e64_r5(rn) << 5) | e64_r5(rt))
+}
+
+@inline
+priv fn e64_has_jscvt_pure() -> bool {
+    std.os.target() is .MacOs && std.os.host_cpu() is .Aarch64
+}
+
+/// Trap-free `sub sp, sp, #bytes` for arbitrary `u32` byte size.
+@overflow(wrap)
+priv fn e64_sub_sp(mut a: aorta.arm64.Arm64Asm, bytes: u32, t0: u32, t1: u32) {
+    if bytes == 0 { return }
+    if bytes <= 4095 {
+        a.sub_sp(bytes)
+    } else {
+        a.mov_imm32(t0, bytes.to_i32())
+        a.mov_sp_to_x(t1)
+        a.sub_x(t1, t1, t0)
+        a.mov_x_to_sp(t1)
+    }
+}
+
+/// Trap-free `add sp, sp, #bytes` for arbitrary `u32` byte size.
+@overflow(wrap)
+priv fn e64_add_sp(mut a: aorta.arm64.Arm64Asm, bytes: u32, t0: u32, t1: u32) {
+    if bytes == 0 { return }
+    if bytes <= 4095 {
+        a.add_sp(bytes)
+    } else {
+        a.mov_imm32(t0, bytes.to_i32())
+        a.mov_sp_to_x(t1)
+        a.add_x(t1, t1, t0)
+        a.mov_x_to_sp(t1)
+    }
+}
+
+/// Trap-free `add xd, xn, #off` (handles arbitrary `u32` offset).
+@overflow(wrap)
+priv fn e64_add_x_u32(mut a: aorta.arm64.Arm64Asm, rd: u32, rn: u32, off: u32, tmp: u32) {
+    if off == 0 {
+        if rd != rn { a.mov_x(rd, rn) }
+    } else if off <= 4095 {
+        a.add_x_imm(rd, rn, off)
+    } else {
+        a.mov_imm32(tmp, off.to_i32())
+        a.add_x(rd, rn, tmp)
+    }
+}
+
+/// Trap-free `sub xd, xn, #off` (handles arbitrary `u32` offset).
+@overflow(wrap)
+priv fn e64_sub_x_u32(mut a: aorta.arm64.Arm64Asm, rd: u32, rn: u32, off: u32, tmp: u32) {
+    if off == 0 {
+        if rd != rn { a.mov_x(rd, rn) }
+    } else if off <= 4095 {
+        a.sub_x_imm(rd, rn, off)
+    } else {
+        a.mov_imm32(tmp, off.to_i32())
+        a.sub_x(rd, rn, tmp)
+    }
+}
+
+/// Trap-free `cmp wn, #imm` for arbitrary `u32` immediate.
+@overflow(wrap)
+priv fn e64_cmp_w_u32(mut a: aorta.arm64.Arm64Asm, rn: u32, imm: u32, tmp: u32) {
+    if imm <= 4095 {
+        a.cmp_w_imm(rn, imm)
+    } else {
+        a.mov_imm32(tmp, imm.to_i32())
+        a.cmp_w(rn, tmp)
+    }
+}
+
+/// Trap-free signed FP-relative 64-bit GP load `[FP + fp_off]`, using ONLY `addr_tmp` on large offsets.
+@overflow(wrap)
+priv fn e64_ldr_x_fp(mut a: aorta.arm64.Arm64Asm, rt: u32, fp_off: i32, addr_tmp: u32) {
+    if fp_off >= -256 && fp_off <= 255 {
+        a.ldur_x(rt, E64_FP, fp_off)
+    } else if fp_off > 0 && (fp_off & 7) == 0 && fp_off <= 32760 {
+        a.ldr_x(rt, E64_FP, fp_off.to_u32())
+    } else if fp_off < 0 {
+        let mag: u32 = (-fp_off).to_u32()
+        e64_sub_x_u32(mut a, addr_tmp, E64_FP, mag, addr_tmp)
+        a.ldr_x(rt, addr_tmp, 0)
+    } else {
+        let mag: u32 = fp_off.to_u32()
+        e64_add_x_u32(mut a, addr_tmp, E64_FP, mag, addr_tmp)
+        a.ldr_x(rt, addr_tmp, 0)
+    }
+}
+
+/// Trap-free signed FP-relative 64-bit GP store `[FP + fp_off]`, using ONLY `addr_tmp` on large offsets.
+@overflow(wrap)
+priv fn e64_str_x_fp(mut a: aorta.arm64.Arm64Asm, rt: u32, fp_off: i32, addr_tmp: u32) {
+    if fp_off >= -256 && fp_off <= 255 {
+        a.stur_x(rt, E64_FP, fp_off)
+    } else if fp_off > 0 && (fp_off & 7) == 0 && fp_off <= 32760 {
+        a.str_x(rt, E64_FP, fp_off.to_u32())
+    } else if fp_off < 0 {
+        let mag: u32 = (-fp_off).to_u32()
+        e64_sub_x_u32(mut a, addr_tmp, E64_FP, mag, addr_tmp)
+        a.str_x(rt, addr_tmp, 0)
+    } else {
+        let mag: u32 = fp_off.to_u32()
+        e64_add_x_u32(mut a, addr_tmp, E64_FP, mag, addr_tmp)
+        a.str_x(rt, addr_tmp, 0)
+    }
+}
+
+/// Trap-free signed FP-relative 64-bit FP load `[FP + fp_off]`, using ONLY `addr_tmp` on large offsets.
+@overflow(wrap)
+priv fn e64_ldr_d_fp(mut a: aorta.arm64.Arm64Asm, dt: u32, fp_off: i32, addr_tmp: u32) {
+    if fp_off >= -256 && fp_off <= 255 {
+        e64_ldur_d(mut a, dt, E64_FP, fp_off)
+    } else if fp_off > 0 && (fp_off & 7) == 0 && fp_off <= 32760 {
+        a.ldr_d(dt, E64_FP, fp_off.to_u32())
+    } else if fp_off < 0 {
+        let mag: u32 = (-fp_off).to_u32()
+        e64_sub_x_u32(mut a, addr_tmp, E64_FP, mag, addr_tmp)
+        a.ldr_d(dt, addr_tmp, 0)
+    } else {
+        let mag: u32 = fp_off.to_u32()
+        e64_add_x_u32(mut a, addr_tmp, E64_FP, mag, addr_tmp)
+        a.ldr_d(dt, addr_tmp, 0)
+    }
+}
+
+/// Trap-free signed FP-relative 64-bit FP store `[FP + fp_off]`, using ONLY `addr_tmp` on large offsets.
+@overflow(wrap)
+priv fn e64_str_d_fp(mut a: aorta.arm64.Arm64Asm, dt: u32, fp_off: i32, addr_tmp: u32) {
+    if fp_off >= -256 && fp_off <= 255 {
+        e64_stur_d(mut a, dt, E64_FP, fp_off)
+    } else if fp_off > 0 && (fp_off & 7) == 0 && fp_off <= 32760 {
+        a.str_d(dt, E64_FP, fp_off.to_u32())
+    } else if fp_off < 0 {
+        let mag: u32 = (-fp_off).to_u32()
+        e64_sub_x_u32(mut a, addr_tmp, E64_FP, mag, addr_tmp)
+        a.str_d(dt, addr_tmp, 0)
+    } else {
+        let mag: u32 = fp_off.to_u32()
+        e64_add_x_u32(mut a, addr_tmp, E64_FP, mag, addr_tmp)
+        a.str_d(dt, addr_tmp, 0)
+    }
+}
+
+/// Trap-free indexed memory load `[rn + off]` (size = 1, 4, 8 GP or 8 FP).
+@overflow(wrap)
+priv fn e64_ldr_off(mut a: aorta.arm64.Arm64Asm, size: u32, is_fp: bool, rt: u32, rn: u32, off: u32, tmp: u32) {
+    if is_fp {
+        if (off & 7) == 0 && off <= 32760 {
+            a.ldr_d(rt, rn, off)
+        } else {
+            e64_add_x_u32(mut a, tmp, rn, off, tmp)
+            a.ldr_d(rt, tmp, 0)
+        }
+    } else if size == 8 {
+        if (off & 7) == 0 && off <= 32760 {
+            a.ldr_x(rt, rn, off)
+        } else {
+            e64_add_x_u32(mut a, tmp, rn, off, tmp)
+            a.ldr_x(rt, tmp, 0)
+        }
+    } else if size == 4 {
+        if (off & 3) == 0 && off <= 16380 {
+            a.ldr_w(rt, rn, off)
+        } else {
+            e64_add_x_u32(mut a, tmp, rn, off, tmp)
+            a.ldr_w(rt, tmp, 0)
+        }
+    } else {
+        if off <= 4095 {
+            a.ldrb_imm(rt, rn, off)
+        } else {
+            e64_add_x_u32(mut a, tmp, rn, off, tmp)
+            a.ldrb_imm(rt, tmp, 0)
+        }
+    }
+}
+
+/// Trap-free indexed memory store `[rn + off]` (size = 1, 4, 8 GP or 8 FP).
+@overflow(wrap)
+priv fn e64_str_off(mut a: aorta.arm64.Arm64Asm, size: u32, is_fp: bool, rt: u32, rn: u32, off: u32, tmp: u32) {
+    if is_fp {
+        if (off & 7) == 0 && off <= 32760 {
+            a.str_d(rt, rn, off)
+        } else {
+            e64_add_x_u32(mut a, tmp, rn, off, tmp)
+            a.str_d(rt, tmp, 0)
+        }
+    } else if size == 8 {
+        if (off & 7) == 0 && off <= 32760 {
+            a.str_x(rt, rn, off)
+        } else {
+            e64_add_x_u32(mut a, tmp, rn, off, tmp)
+            a.str_x(rt, tmp, 0)
+        }
+    } else if size == 4 {
+        if (off & 3) == 0 && off <= 16380 {
+            a.str_w(rt, rn, off)
+        } else {
+            e64_add_x_u32(mut a, tmp, rn, off, tmp)
+            a.str_w(rt, tmp, 0)
+        }
+    } else {
+        if off <= 4095 {
+            a.strb_imm(rt, rn, off)
+        } else {
+            e64_add_x_u32(mut a, tmp, rn, off, tmp)
+            a.strb_imm(rt, tmp, 0)
+        }
+    }
+}
+
+/// Save/restore JS-callee-saved GP registers (`X21..X27` per `callee_save_gp_mask`)
+/// in ascending order into Region 2a at `[FP - region1_bytes - (i + 1) * 8]`.
+@overflow(wrap)
+priv fn e64_save_callee_gp(mut a: aorta.arm64.Arm64Asm, regs: [u32], region1_bytes: u32) {
+    for i in 0..regs.len() {
+        let neg_off: i32 = -((region1_bytes + (i.to_u32() + 1) * 8).to_i32())
+        e64_str_x_fp(mut a, regs[i], neg_off, E64_IP0)
+    }
+}
+
+@overflow(wrap)
+priv fn e64_restore_callee_gp(mut a: aorta.arm64.Arm64Asm, regs: [u32], region1_bytes: u32) {
+    for i in 0..regs.len() {
+        let neg_off: i32 = -((region1_bytes + (i.to_u32() + 1) * 8).to_i32())
+        e64_ldr_x_fp(mut a, regs[i], neg_off, E64_IP0)
+    }
+}
+
+/// Box an `f64` in `src_d` into canonical NaN-boxed `Val` in `dst_x`.
+@overflow(wrap)
+priv fn e64_box_f64_raw(mut a: aorta.arm64.Arm64Asm, dst_x: u32, src_d: u32) {
+    let ok: aorta.arm64.Label = a.new_label()
+    a.fmov_d_to_x(dst_x, src_d)
+    a.fcmp_d(src_d, src_d)
+    a.b_cond(.Vc, ok)
+    a.mov_imm64(dst_x, aorta.CANONICAL_NAN_BITS)
+    a.bind(ok)
+}
+
+@inline
+priv fn e64_cond_i32(cc: u32) -> aorta.arm64.Cond {
+    match cc {
+        0 => .Eq
+        1 => .Ne
+        2 => .Lt
+        3 => .Le
+        4 => .Gt
+        _ => .Ge
+    }
+}
+
+/// Exact IEEE-754 ARM64 `FCMP` condition codes (`NZCV = 0011` on NaN):
+/// EQ/LT/LE/GT/GE are all false on NaN; NE is true on NaN!
+@inline
+priv fn e64_cond_f64(cc: u32) -> aorta.arm64.Cond {
+    match cc {
+        0 => .Eq
+        1 => .Ne
+        2 => .Mi
+        3 => .Ls
+        4 => .Gt
+        _ => .Ge
+    }
+}
+
+// ============================================================================
+// Internal Emitter State & Cold OOL Stub Records
+// ============================================================================
+
+priv const E64_OOL_STRICT_EQ: u8 = 0
+priv const E64_OOL_TO_BOOL: u8 = 1
+priv const E64_OOL_BACKEDGE: u8 = 2
+priv const E64_OOL_CALL_IC_MISS: u8 = 3
+priv const E64_OOL_CALL_EXC: u8 = 4
+priv const E64_OOL_LOAD_IC_MISS: u8 = 5
+priv const E64_OOL_STORE_IC_MISS: u8 = 6
+priv const E64_OOL_SLOW_OP: u8 = 7
+priv const E64_OOL_ALLOC_SLOW: u8 = 8
+
+@derive(Copy, Eq)
+priv struct E64ColdOol {
+    pub kind: u8
+    pub flags: u8
+    pub inst_idx: u32
+    pub dst_vreg: u32
+    pub a_vreg: u32
+    pub b_vreg: u32
+    pub aux: u32
+    pub meta_id: u32
+    pub snap_id: u32
+    pub stub_cold_lbl: aorta.arm64.Label
+    pub ret_hot_lbl: aorta.arm64.Label
+}
+
+@derive(Copy, Eq)
+priv struct E64SwitchFixup {
+    pub word_idx: u64
+    pub table_word_idx: u64
+    pub target_lbl: aorta.arm64.Label
+}
+
+priv struct E64State {
+    pub buf: Arm64CodeBuf
+    pub math: JitMathAddrs
+    pub callee_gp_regs: Vec<u32>
+    pub blk_lbls: Vec<aorta.arm64.Label>
+    pub deopt_cold_lbls: Vec<aorta.arm64.Label>
+    pub deopt_used: Vec<bool>
+    pub deopt_ids: Vec<u32>
+    pub fallback_deopt_lbl: aorta.arm64.Label
+    pub fallback_deopt_used: bool
+    pub ool_stubs: Vec<E64ColdOol>
+    pub switch_fixups: Vec<E64SwitchFixup>
+    pub pending_osr: Vec<(u32, u32)>
+    pub osr_entries: Vec<EmittedOsrEntry>
+    pub safepoint_pcs: Vec<EmittedSafepoint>
+    pub inst_to_sm: Vec<u32>
+    pub exact_entry_lbl: aorta.arm64.Label
+    pub hot_ret_epilogue: aorta.arm64.Label
+    pub hot_unwind_epilogue: aorta.arm64.Label
+    pub cold_deopt_bridge: aorta.arm64.Label
+    pub cold_stack_ovf: aorta.arm64.Label
+    pub cold_arity_pad: aorta.arm64.Label
+    pub cold_epilogue_slow: aorta.arm64.Label
+    pub cold_backedge_helper: aorta.arm64.Label
+    pub cold_slow_op_helper: aorta.arm64.Label
+    pub need_arity_pad: bool
+    pub need_backedge_helper: bool
+    pub need_slow_op_helper: bool
+}
+
+/// Returns the cold deopt stub label for `snap_id` (lazily deduplicated; 0 duplicate pads!).
+@overflow(wrap)
+priv fn e64_deopt_lbl(mut st: E64State, snap_id: u32) -> aorta.arm64.Label {
+    if snap_id == SSA_NO_SNAP {
+        st.fallback_deopt_used = true
+        return st.fallback_deopt_lbl
+    }
+    let si: u64 = snap_id.to_u64()
+    if si < st.deopt_cold_lbls.len() {
+        st.deopt_used[si] = true
+        return st.deopt_cold_lbls[si]
+    }
+    // Extended snap_id beyond `deopt_descs.len()` (e.g. synthetic LIR tests)
+    for i in 0..st.deopt_ids.len() {
+        if st.deopt_ids[i] == snap_id {
+            let idx: u64 = st.deopt_cold_lbls.len() - st.deopt_ids.len() + i
+            st.deopt_used[idx] = true
+            return st.deopt_cold_lbls[idx]
+        }
+    }
+    let lbl: aorta.arm64.Label = st.buf.new_cold_label()
+    st.deopt_cold_lbls.push(lbl)
+    st.deopt_used.push(true)
+    st.deopt_ids.push(snap_id)
+    lbl
+}
+
+@inline
+@overflow(wrap)
+priv fn e64_vreg_rep(prog: LirProgram, vr: u32) -> u8 {
+    let vi: u64 = vr.to_u64()
+    if vi < prog.vregs.len() { prog.vregs.rep[vi] } else { L2_REP_VOID }
+}
+
+@inline
+@overflow(wrap)
+priv fn e64_vreg_fp_off(prog: LirProgram, vr: u32) -> Option<i32> {
+    let vi: u64 = vr.to_u64()
+    if vi >= prog.vregs.len() { return .None }
+    let sl: i16 = prog.vregs.spill_slot[vi]
+    if sl < 0 { return .None }
+    let rg: u8 = prog.vregs.spill_region[vi]
+    if rg == LIR_SPILL_GC_R1 {
+        .Some(prog.frame.gc_spill_fp_off(sl.to_u32()))
+    } else if rg == LIR_SPILL_NON_GC_R2 {
+        .Some(prog.frame.non_gc_spill_fp_off(sl.to_u32()))
+    } else {
+        .None
+    }
+}
+
+/// Loads GP vreg `vr` into `dst_x` (works for GP reg or Region 1/2 spill). Clobbers `addr_tmp` only if spill > 256 B.
+@overflow(wrap)
+priv fn e64_load_gp(mut a: aorta.arm64.Arm64Asm, prog: LirProgram, dst_x: u32, vr: u32, addr_tmp: u32) {
+    let vi: u64 = vr.to_u64()
+    if vi >= prog.vregs.len() {
+        a.mov_imm64(dst_x, aorta.VAL_UNDEFINED)
+        return
+    }
+    let pr: i16 = prog.vregs.phys_reg[vi]
+    if pr >= 0 {
+        let r: u32 = pr.to_u32()
+        if r != dst_x { a.mov_x(dst_x, r) }
+        return
+    }
+    if e64_vreg_fp_off(prog, vr) is .Some(off) {
+        e64_ldr_x_fp(mut a, dst_x, off, addr_tmp)
+        return
+    }
+    a.mov_imm64(dst_x, aorta.VAL_UNDEFINED)
+}
+
+/// Returns allocated GP reg for `vr` directly (0 moves!), else loads into `fallback` and returns `fallback`.
+@overflow(wrap)
+priv fn e64_src_gp(mut a: aorta.arm64.Arm64Asm, prog: LirProgram, fallback: u32, vr: u32) -> u32 {
+    let vi: u64 = vr.to_u64()
+    if vi < prog.vregs.len() && prog.vregs.phys_reg[vi] >= 0 {
+        return prog.vregs.phys_reg[vi].to_u32()
+    }
+    e64_load_gp(mut a, prog, fallback, vr, E64_IP1)
+    fallback
+}
+
+/// Returns allocated GP reg for destination `vr`, else `fallback`.
+@inline
+@overflow(wrap)
+priv fn e64_dst_gp(prog: LirProgram, fallback: u32, vr: u32) -> u32 {
+    let vi: u64 = vr.to_u64()
+    if vi < prog.vregs.len() && prog.vregs.phys_reg[vi] >= 0 {
+        prog.vregs.phys_reg[vi].to_u32()
+    } else {
+        fallback
+    }
+}
+
+/// Stores `src_x` into `vr`'s allocated GP reg or Region 1/2 spill slot.
+@overflow(wrap)
+priv fn e64_store_gp(mut a: aorta.arm64.Arm64Asm, prog: LirProgram, vr: u32, src_x: u32, addr_tmp: u32) {
+    let vi: u64 = vr.to_u64()
+    if vi >= prog.vregs.len() { return }
+    let pr: i16 = prog.vregs.phys_reg[vi]
+    if pr >= 0 {
+        let r: u32 = pr.to_u32()
+        if r != src_x { a.mov_x(r, src_x) }
+        return
+    }
+    if e64_vreg_fp_off(prog, vr) is .Some(off) {
+        e64_str_x_fp(mut a, src_x, off, addr_tmp)
+    }
+}
+
+/// Loads FP vreg `vr` into `dst_d`.
+@overflow(wrap)
+priv fn e64_load_fp(mut a: aorta.arm64.Arm64Asm, prog: LirProgram, dst_d: u32, vr: u32, addr_tmp: u32) {
+    let vi: u64 = vr.to_u64()
+    if vi >= prog.vregs.len() { return }
+    let pr: i16 = prog.vregs.phys_reg[vi]
+    if pr >= 0 {
+        let r: u32 = pr.to_u32()
+        if r != dst_d { a.fmov_d(dst_d, r) }
+        return
+    }
+    if e64_vreg_fp_off(prog, vr) is .Some(off) {
+        e64_ldr_d_fp(mut a, dst_d, off, addr_tmp)
+    }
+}
+
+@overflow(wrap)
+priv fn e64_src_fp(mut a: aorta.arm64.Arm64Asm, prog: LirProgram, fallback_d: u32, vr: u32) -> u32 {
+    let vi: u64 = vr.to_u64()
+    if vi < prog.vregs.len() && prog.vregs.phys_reg[vi] >= 0 {
+        return prog.vregs.phys_reg[vi].to_u32()
+    }
+    e64_load_fp(mut a, prog, fallback_d, vr, E64_IP1)
+    fallback_d
+}
+
+@inline
+@overflow(wrap)
+priv fn e64_dst_fp(prog: LirProgram, fallback_d: u32, vr: u32) -> u32 {
+    let vi: u64 = vr.to_u64()
+    if vi < prog.vregs.len() && prog.vregs.phys_reg[vi] >= 0 {
+        prog.vregs.phys_reg[vi].to_u32()
+    } else {
+        fallback_d
+    }
+}
+
+@overflow(wrap)
+priv fn e64_store_fp(mut a: aorta.arm64.Arm64Asm, prog: LirProgram, vr: u32, src_d: u32, addr_tmp: u32) {
+    let vi: u64 = vr.to_u64()
+    if vi >= prog.vregs.len() { return }
+    let pr: i16 = prog.vregs.phys_reg[vi]
+    if pr >= 0 {
+        let r: u32 = pr.to_u32()
+        if r != src_d { a.fmov_d(r, src_d) }
+        return
+    }
+    if e64_vreg_fp_off(prog, vr) is .Some(off) {
+        e64_str_d_fp(mut a, src_d, off, addr_tmp)
+    }
+}
+
+/// Loads ANY LIR vreg `vr` as a canonical 64-bit NaN-boxed `Val` into `dst_x`.
+/// Clobbers `E64_IP0`, `E64_IP1`, `E64_F0`.
+@overflow(wrap)
+priv fn e64_load_boxed(mut a: aorta.arm64.Arm64Asm, prog: LirProgram, dst_x: u32, vr: u32) {
+    let vi: u64 = vr.to_u64()
+    if vi >= prog.vregs.len() {
+        a.mov_imm64(dst_x, aorta.VAL_UNDEFINED)
+        return
+    }
+    let rep: u8 = prog.vregs.rep[vi]
+    if rep == L2_REP_VAL {
+        e64_load_gp(mut a, prog, dst_x, vr, E64_IP1)
+    } else if rep == L2_REP_I32 {
+        e64_load_gp(mut a, prog, dst_x, vr, E64_IP1)
+        a.uxtw(dst_x, dst_x)
+        a.orr_x(dst_x, dst_x, E64_TAG_I32)
+    } else if rep == L2_REP_F64 {
+        let fsrc: u32 = e64_src_fp(mut a, prog, E64_F0, vr)
+        e64_box_f64_raw(mut a, dst_x, fsrc)
+    } else if rep == L2_REP_BOOL {
+        e64_load_gp(mut a, prog, dst_x, vr, E64_IP1)
+        a.cmp_w_imm(dst_x, 0)
+        a.cset_x(dst_x, .Ne)
+        a.mov_imm64(E64_IP0, aorta.VAL_FALSE)
+        a.orr_x(dst_x, dst_x, E64_IP0)
+    } else if rep == L2_REP_CAGE32 {
+        e64_load_gp(mut a, prog, dst_x, vr, E64_IP1)
+        a.uxtw(dst_x, dst_x)
+        a.movz_x(E64_IP0, 0xFFFC, 48)
+        a.orr_x(dst_x, dst_x, E64_IP0)
+    } else if rep == L2_REP_I64 {
+        e64_load_gp(mut a, prog, dst_x, vr, E64_IP1)
+        let box_as_f64: aorta.arm64.Label = a.new_label()
+        let box_done: aorta.arm64.Label = a.new_label()
+        a.sxtw(E64_IP0, dst_x)
+        a.cmp_x(dst_x, E64_IP0)
+        a.b_cond(.Ne, box_as_f64)
+        a.uxtw(dst_x, dst_x)
+        a.orr_x(dst_x, dst_x, E64_TAG_I32)
+        a.b(box_done)
+        a.bind(box_as_f64)
+        a.scvtf_x_to_d(E64_F0, dst_x)
+        a.fmov_d_to_x(dst_x, E64_F0)
+        a.bind(box_done)
+    } else {
+        a.mov_imm64(dst_x, aorta.VAL_UNDEFINED)
+    }
+}
+
+/// Computes 64-byte `ObjCell*` pointer into `out_cell` from vreg `vr` (`Ptr`, `Cage32`, or boxed `Val`).
+/// Single instruction `add_x_lsl` for `L2_REP_CAGE32`!
+@overflow(wrap)
+priv fn e64_deref_cell(mut a: aorta.arm64.Arm64Asm, prog: LirProgram, out_cell: u32, vr: u32, tmp: u32) {
+    let rep: u8 = e64_vreg_rep(prog, vr)
+    if rep == L2_REP_PTR {
+        e64_load_gp(mut a, prog, out_cell, vr, tmp)
+    } else if rep == L2_REP_CAGE32 {
+        let r_oid: u32 = e64_src_gp(mut a, prog, tmp, vr)
+        a.add_x_lsl(out_cell, E64_CAGE, r_oid, 6)
+    } else {
+        let r_val: u32 = e64_src_gp(mut a, prog, tmp, vr)
+        a.uxtw(tmp, r_val)
+        a.add_x_lsl(out_cell, E64_CAGE, tmp, 6)
+    }
+}
+
+/// Records an `EmittedSafepoint` at the current `buf.hot` byte offset for instruction `inst_idx`.
+@overflow(wrap)
+priv fn e64_record_safepoint(mut st: E64State, inst_idx: u32, snap_id: u32) {
+    let sm_idx: u32 = if inst_idx.to_u64() < st.inst_to_sm.len() {
+        st.inst_to_sm[inst_idx.to_u64()]
+    } else {
+        E64_NO_DEOPT
+    }
+    let hot_off: u32 = (st.buf.hot.code.len() * 4u64).to_u32()
+    st.safepoint_pcs.push(EmittedSafepoint {
+        ret_hot_off: hot_off
+        stackmap_idx: sm_idx
+        deopt_idx: if snap_id == SSA_NO_SNAP { E64_NO_DEOPT } else { snap_id }
+    })
+}
+
+/// 2-store safepoint anchor: `[CTX + TOP_JS_FP] = FP`, `[CTX + EMIT_CTX_OFF_SAFEPOINT_PC] = ret_pc_lbl`.
+@overflow(wrap)
+priv fn e64_anchor_safepoint_hot(mut a: aorta.arm64.Arm64Asm, ret_pc_lbl: aorta.arm64.Label) {
+    a.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+    a.adr_label(E64_IP0, ret_pc_lbl)
+    a.str_x(E64_IP0, E64_CTX, EMIT_CTX_OFF_SAFEPOINT_PC)
+}
+
+// ============================================================================
+// Cycle-Safe Edge Move Emission (NEVER Clobbers X16/X17/D0/D1 Swap Scratch!)
+// ============================================================================
+
+@overflow(wrap)
+priv fn e64_edge_has_moves(prog: LirProgram, pred_blk: u32, succ_blk: u32) -> bool {
+    for i in 0..prog.lowered_moves.len() {
+        let m: LirMove = prog.lowered_moves[i]
+        if m.pred_blk == pred_blk && m.succ_blk == succ_blk {
+            return true
+        }
+    }
+    false
+}
+
+/// Emits sequentialized cycle-safe moves on `(pred_blk -> succ_blk)`.
+/// Uses ONLY `E64_S2`/`E64_S3` (`X2`/`X3`) for large spill offset arithmetic so
+/// parallel-copy cycle scratch registers (`X16`, `X17`, `D0`, `D1`) stay 100% intact!
+@overflow(wrap)
+priv fn e64_emit_edge_moves(mut a: aorta.arm64.Arm64Asm, prog: LirProgram, pred_blk: u32, succ_blk: u32) {
+    for i in 0..prog.lowered_moves.len() {
+        let mv: LirMove = prog.lowered_moves[i]
+        if mv.pred_blk != pred_blk || mv.succ_blk != succ_blk { continue }
+        let sk: u8 = mv.src_kind
+        let dk: u8 = mv.dst_kind
+        if sk == dk && mv.src_idx == mv.dst_idx { continue }
+        let is_fp: bool = mv.rep == L2_REP_F64 || sk == LIR_LOC_FP || dk == LIR_LOC_FP
+
+        if sk == LIR_LOC_GP && dk == LIR_LOC_GP {
+            a.mov_x(mv.dst_idx, mv.src_idx)
+        } else if sk == LIR_LOC_FP && dk == LIR_LOC_FP {
+            a.fmov_d(mv.dst_idx, mv.src_idx)
+        } else if sk == LIR_LOC_GP && (dk == LIR_LOC_SPILL_GC || dk == LIR_LOC_SPILL_NON_GC) {
+            let off: i32 = if dk == LIR_LOC_SPILL_GC {
+                prog.frame.gc_spill_fp_off(mv.dst_idx)
+            } else {
+                prog.frame.non_gc_spill_fp_off(mv.dst_idx)
+            }
+            e64_str_x_fp(mut a, mv.src_idx, off, E64_S2)
+        } else if (sk == LIR_LOC_SPILL_GC || sk == LIR_LOC_SPILL_NON_GC) && dk == LIR_LOC_GP {
+            let off: i32 = if sk == LIR_LOC_SPILL_GC {
+                prog.frame.gc_spill_fp_off(mv.src_idx)
+            } else {
+                prog.frame.non_gc_spill_fp_off(mv.src_idx)
+            }
+            e64_ldr_x_fp(mut a, mv.dst_idx, off, E64_S2)
+        } else if sk == LIR_LOC_FP && dk == LIR_LOC_SPILL_NON_GC {
+            let off: i32 = prog.frame.non_gc_spill_fp_off(mv.dst_idx)
+            e64_str_d_fp(mut a, mv.src_idx, off, E64_S2)
+        } else if sk == LIR_LOC_SPILL_NON_GC && dk == LIR_LOC_FP {
+            let off: i32 = prog.frame.non_gc_spill_fp_off(mv.src_idx)
+            e64_ldr_d_fp(mut a, mv.dst_idx, off, E64_S2)
+        } else if sk == LIR_LOC_CONST_I32 {
+            if dk == LIR_LOC_GP {
+                a.mov_imm32(mv.dst_idx, mv.src_idx.to_i32())
+            } else if dk == LIR_LOC_SPILL_NON_GC {
+                a.mov_imm32(E64_S3, mv.src_idx.to_i32())
+                e64_str_x_fp(mut a, E64_S3, prog.frame.non_gc_spill_fp_off(mv.dst_idx), E64_S2)
+            }
+        } else if sk == LIR_LOC_CONST_VAL {
+            let val_bits: u64 = if mv.src_idx.to_u64() < prog.val_pool.len() {
+                prog.val_pool[mv.src_idx.to_u64()]
+            } else {
+                aorta.VAL_UNDEFINED
+            }
+            if dk == LIR_LOC_GP {
+                a.mov_imm64(mv.dst_idx, val_bits)
+            } else if dk == LIR_LOC_SPILL_GC {
+                a.mov_imm64(E64_S3, val_bits)
+                e64_str_x_fp(mut a, E64_S3, prog.frame.gc_spill_fp_off(mv.dst_idx), E64_S2)
+            } else if dk == LIR_LOC_SPILL_NON_GC {
+                a.mov_imm64(E64_S3, val_bits)
+                e64_str_x_fp(mut a, E64_S3, prog.frame.non_gc_spill_fp_off(mv.dst_idx), E64_S2)
+            }
+        } else if sk == LIR_LOC_CONST_F64 {
+            let f_bits: u64 = if mv.src_idx.to_u64() < prog.f64_pool.len() {
+                std.f64.to_bits(prog.f64_pool[mv.src_idx.to_u64()])
+            } else {
+                0u64
+            }
+            a.mov_imm64(E64_S3, f_bits)
+            if dk == LIR_LOC_FP {
+                a.fmov_x_to_d(mv.dst_idx, E64_S3)
+            } else if dk == LIR_LOC_SPILL_NON_GC {
+                e64_str_x_fp(mut a, E64_S3, prog.frame.non_gc_spill_fp_off(mv.dst_idx), E64_S2)
+            }
+        } else if (sk == LIR_LOC_SPILL_GC || sk == LIR_LOC_SPILL_NON_GC)
+            && (dk == LIR_LOC_SPILL_GC || dk == LIR_LOC_SPILL_NON_GC)
+        {
+            // Defensive spill-to-spill staging via `E64_S3` (never touches swap scratch!)
+            let soff: i32 = if sk == LIR_LOC_SPILL_GC {
+                prog.frame.gc_spill_fp_off(mv.src_idx)
+            } else {
+                prog.frame.non_gc_spill_fp_off(mv.src_idx)
+            }
+            let doff: i32 = if dk == LIR_LOC_SPILL_GC {
+                prog.frame.gc_spill_fp_off(mv.dst_idx)
+            } else {
+                prog.frame.non_gc_spill_fp_off(mv.dst_idx)
+            }
+            e64_ldr_x_fp(mut a, E64_S3, soff, E64_S2)
+            e64_str_x_fp(mut a, E64_S3, doff, E64_S2)
+            let _ = is_fp
+        }
+    }
+}
+
+// ============================================================================
+// Overflow Butterfly & Dense Elements Inline Resolvers (Miss -> Cold Deopt!)
+// ============================================================================
+
+/// Resolves overflow butterfly `&slots[0]` into `out_ptr` for `ov_idx = slot_idx - 4`.
+/// Miss branches cleanly to `fail_cold` via `b_cond_to_cold` / `cbz_x_to_cold`!
+/// Clobbers `E64_IP0`, `E64_IP1`.
+@overflow(wrap)
+priv fn e64_resolve_slots_ov_hot(
+    mut b: Arm64CodeBuf,
+    cell_reg: u32,
+    ov_idx: u32,
+    out_ptr: u32,
+    fail_cold: aorta.arm64.Label,
+) {
+    let large_lbl: aorta.arm64.Label = b.new_hot_label()
+    let done_lbl: aorta.arm64.Label = b.new_hot_label()
+    b.hot.ldr_w(E64_IP0, cell_reg, CELL_OFF_BF_ID)
+    b.hot.lsr_w_imm(E64_IP1, E64_IP0, 31)
+    b.hot.cbnz_w(E64_IP1, large_lbl)
+    b.hot.ldr_x(out_ptr, cell_reg, CELL_OFF_BF_PTR)
+    b.cbz_x_to_cold(out_ptr, fail_cold)
+    bl_ldurh(mut b.hot, E64_IP0, out_ptr, -8)
+    e64_cmp_w_u32(mut b.hot, E64_IP0, ov_idx, E64_IP1)
+    b.b_cond_to_cold(.Ls, fail_cold)
+    b.hot.b(done_lbl)
+    b.bind_hot(large_lbl)
+    b.hot.cmn_w_imm(E64_IP0, 1)
+    b.b_cond_to_cold(.Eq, fail_cold)
+    b.hot.lsl_w_imm(E64_IP0, E64_IP0, 1)
+    b.hot.lsr_w_imm(E64_IP0, E64_IP0, 1)
+    b.hot.ldr_w(E64_IP1, E64_CTX, CTX_OFF_LARGE_BF_HDRS_LEN)
+    b.hot.cmp_w(E64_IP0, E64_IP1)
+    b.b_cond_to_cold(.Hs, fail_cold)
+    b.hot.ldr_x(out_ptr, E64_CTX, CTX_OFF_LARGE_BF_HDRS_PTR)
+    b.cbz_x_to_cold(out_ptr, fail_cold)
+    b.hot.uxtw(E64_IP0, E64_IP0)
+    b.hot.lsl_x_imm(E64_IP0, E64_IP0, 5)
+    b.hot.add_x(out_ptr, out_ptr, E64_IP0)
+    b.hot.ldr_w(E64_IP0, out_ptr, LBF_OFF_SLOTS_LEN)
+    e64_cmp_w_u32(mut b.hot, E64_IP0, ov_idx, E64_IP1)
+    b.b_cond_to_cold(.Ls, fail_cold)
+    b.hot.ldr_x(out_ptr, out_ptr, LBF_OFF_SLOTS_PTR)
+    b.cbz_x_to_cold(out_ptr, fail_cold)
+    b.bind_hot(done_lbl)
+}
+
+/// Resolves dense array `&elems[0]` (`out_ptr`) and `elems_len` (`out_len`) across slab & `LargeBfHdr`.
+/// Miss branches cleanly to `fail_cold`. Clobbers `E64_IP0`, `E64_IP1`.
+@overflow(wrap)
+priv fn e64_resolve_elems_hot(
+    mut b: Arm64CodeBuf,
+    cell_reg: u32,
+    out_ptr: u32,
+    out_len: u32,
+    fail_cold: aorta.arm64.Label,
+) {
+    let large_lbl: aorta.arm64.Label = b.new_hot_label()
+    let done_lbl: aorta.arm64.Label = b.new_hot_label()
+    b.hot.ldr_w(E64_IP0, cell_reg, CELL_OFF_BF_ID)
+    b.hot.lsr_w_imm(E64_IP1, E64_IP0, 31)
+    b.hot.cbnz_w(E64_IP1, large_lbl)
+    b.hot.ldr_x(out_ptr, cell_reg, CELL_OFF_BF_PTR)
+    b.cbz_x_to_cold(out_ptr, fail_cold)
+    bl_ldurh(mut b.hot, out_len, out_ptr, -4)
+    bl_ldurh(mut b.hot, E64_IP0, out_ptr, -6)
+    b.hot.lsl_x_imm(E64_IP0, E64_IP0, 3)
+    b.hot.add_x(out_ptr, out_ptr, E64_IP0)
+    b.hot.b(done_lbl)
+    b.bind_hot(large_lbl)
+    b.hot.cmn_w_imm(E64_IP0, 1)
+    b.b_cond_to_cold(.Eq, fail_cold)
+    b.hot.lsl_w_imm(E64_IP0, E64_IP0, 1)
+    b.hot.lsr_w_imm(E64_IP0, E64_IP0, 1)
+    b.hot.ldr_w(E64_IP1, E64_CTX, CTX_OFF_LARGE_BF_HDRS_LEN)
+    b.hot.cmp_w(E64_IP0, E64_IP1)
+    b.b_cond_to_cold(.Hs, fail_cold)
+    b.hot.ldr_x(out_ptr, E64_CTX, CTX_OFF_LARGE_BF_HDRS_PTR)
+    b.cbz_x_to_cold(out_ptr, fail_cold)
+    b.hot.uxtw(E64_IP0, E64_IP0)
+    b.hot.lsl_x_imm(E64_IP0, E64_IP0, 5)
+    b.hot.add_x(out_ptr, out_ptr, E64_IP0)
+    b.hot.ldr_w(out_len, out_ptr, LBF_OFF_ELEMS_LEN)
+    b.hot.ldr_x(out_ptr, out_ptr, LBF_OFF_ELEMS_PTR)
+    b.cbz_x_to_cold(out_ptr, fail_cold)
+    b.bind_hot(done_lbl)
+}
+
+/// Strict `CARD_DIRTY = 1` tag-first 5-tag (`tag >= 0xFFFB`, incl. `TAG_UPVAL_BOX`) write barrier.
+/// Container `oid_reg` holds zero-extended `oid` (low 32 bits), `cell_reg` holds `ObjCell*`.
+@overflow(wrap)
+priv fn e64_emit_wb_obj_inline(
+    mut a: aorta.arm64.Arm64Asm,
+    cell_reg: u32,
+    oid_reg: u32,
+    val_reg: u32,
+    t0: u32,
+    t1: u32,
+    t2: u32,
+) {
+    let wb_done: aorta.arm64.Label = a.new_label()
+    a.asr_x_imm(t0, val_reg, 48)
+    a.add_x_imm(t0, t0, 5)
+    a.cmp_x_imm(t0, 4)
+    a.b_cond(.Hi, wb_done)
+    a.ldr_w(t0, cell_reg, CELL_OFF_FLAGS)
+    a.tbz(t0, 8, wb_done) // CELL_FLAG_OLD (bit 8)
+    a.ldr_x(t1, E64_CTX, CTX_OFF_CARD_TABLE_PTR)
+    a.cbz_x(t1, wb_done)
+    a.movz_x(t2, aorta.cage.CARD_DIRTY.to_u32(), 0) // strict CARD_DIRTY = 1
+    a.lsr_w_imm(t0, oid_reg, 4)
+    a.strb_reg_uxtw(t2, t1, t0)
+    a.bind(wb_done)
+}
+
+/// Loads `NativeCodeBlock.pics_ptr` (`([FP+24] & ~1) + NCB_OFF_PICS_PTR`) into `dst` (0 if null `CodeBlock*`).
+@overflow(wrap)
+priv fn e64_load_pics_ptr(mut a: aorta.arm64.Arm64Asm, dst: u32) {
+    let null_cb: aorta.arm64.Label = a.new_label()
+    a.ldr_x(dst, E64_FP, 24)
+    a.lsr_x_imm(dst, dst, 1)
+    a.lsl_x_imm(dst, dst, 1)
+    a.cbz_x(dst, null_cb)
+    a.ldr_x(dst, dst, NCB_OFF_PICS_PTR)
+    a.bind(null_cb)
+}
+
+// ============================================================================
+// Prologue, Epilogue & Cold Shared Helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn e64_emit_prologue(mut st: E64State, prog: LirProgram) -> (u32, u32) {
+    let fast_off: u32 = (st.buf.hot.code.len() * 4u64).to_u32()
+
+    // --- Entrypoint 1: `fast_entry` (arity check -> cold pad/adapter when argc or N_args < param_count) ---
+    if prog.param_count > 0 {
+        st.need_arity_pad = true
+        e64_cmp_w_u32(mut st.buf.hot, E64_S2, prog.param_count.to_u32(), E64_IP0)
+        st.buf.b_cond_to_cold(.Lo, st.cold_arity_pad)
+        st.buf.hot.lsr_x_imm(E64_IP0, E64_S2, 48)
+        e64_cmp_w_u32(mut st.buf.hot, E64_IP0, prog.param_count.to_u32(), E64_IP1)
+        st.buf.b_cond_to_cold(.Lo, st.cold_arity_pad)
+    }
+
+    // --- Entrypoint 2: `exact_arity_entry` (skips arity check!) ---
+    let exact_off: u32 = (st.buf.hot.code.len() * 4u64).to_u32()
+    st.buf.bind_hot(st.exact_entry_lbl)
+
+    // Save hardware CallFrame header:
+    //   [FP+0]=prev_FP, [FP+8]=LR, [FP+16]=callee(X3), [FP+24]=CodeBlock*|1(X0|1),
+    //   [FP+32]=argc_flags(X2), [FP+40]=this(X1)
+    st.buf.hot.stp_pre(E64_FP, E64_LR, E64_SP, -16)
+    st.buf.hot.mov_sp_to_x(E64_FP)
+    st.buf.hot.movz_x(E64_IP0, 1, 0)
+    st.buf.hot.orr_x(E64_S0, E64_S0, E64_IP0)
+    st.buf.hot.stp_x(E64_S3, E64_S0, E64_FP, 16)
+    st.buf.hot.stp_x(E64_S2, E64_S1, E64_FP, 32)
+
+    // Allocate frame & check `[CTX + CTX_OFF_STACK_LIMIT]`
+    if prog.frame.frame_bytes > 0 {
+        e64_sub_sp(mut st.buf.hot, prog.frame.frame_bytes, E64_IP0, E64_IP1)
+    }
+    st.buf.hot.ldr_x(E64_IP0, E64_CTX, CTX_OFF_STACK_LIMIT)
+    st.buf.hot.mov_sp_to_x(E64_IP1)
+    st.buf.hot.cmp_x(E64_IP1, E64_IP0)
+    st.buf.b_cond_to_cold(.Lo, st.cold_stack_ovf)
+
+    // Save used JS-callee-saved GP regs (`X21..X27`) in Region 2a
+    if st.callee_gp_regs.len() > 0 {
+        e64_save_callee_gp(mut st.buf.hot, st.callee_gp_regs.view_of(), prog.frame.region1_bytes)
+    }
+
+    // Zero Region-1 GC spill slots to `VAL_UNDEFINED` before first safepoint!
+    let gc_slots: u32 = prog.frame.gc_spill_slots.to_u32()
+    if gc_slots > 0 {
+        st.buf.hot.movz_x(E64_S0, 0xFFFA, 48)
+        if gc_slots <= 8 {
+            for s in 0..gc_slots {
+                e64_str_x_fp(mut st.buf.hot, E64_S0, prog.frame.gc_spill_fp_off(s), E64_IP0)
+            }
+        } else {
+            e64_sub_x_u32(mut st.buf.hot, E64_S1, E64_FP, prog.frame.region1_bytes, E64_IP0)
+            st.buf.hot.mov_imm32(E64_S2, gc_slots.to_i32())
+            st.buf.hot.uxtw(E64_S2, E64_S2)
+            st.buf.hot.movz_x(E64_S3, 0, 0)
+            let z_loop: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.bind_hot(z_loop)
+            st.buf.hot.str_x_reg_lsl3(E64_S0, E64_S1, E64_S3)
+            st.buf.hot.add_x_imm(E64_S3, E64_S3, 1)
+            st.buf.hot.cmp_x(E64_S3, E64_S2)
+            st.buf.hot.b_cond(.Lo, z_loop)
+        }
+    }
+
+    (fast_off, exact_off)
+}
+
+@overflow(wrap)
+priv fn e64_emit_hot_epilogue(mut st: E64State, prog: LirProgram) {
+    // Shared normal return (`X0 = Val`, check slow epilogue flags -> cold, set `X1 = 0`)
+    st.buf.bind_hot(st.hot_ret_epilogue)
+    st.buf.hot.ldr_x(E64_S2, E64_FP, 32)
+    st.buf.hot.movz_x(E64_S3, 0x0037, 32) // exact `AF_EPILOGUE_SLOW_MASK` = 0x0000_0037_0000_0000
+    st.buf.hot.tst_x(E64_S2, E64_S3)
+    st.buf.b_cond_to_cold(.Ne, st.cold_epilogue_slow)
+    st.buf.hot.movz_x(E64_S1, 0, 0)
+
+    // Shared unwind/return exit (`X0 = Val/Err`, `X1 = exc_flag`)
+    st.buf.bind_hot(st.hot_unwind_epilogue)
+    if st.callee_gp_regs.len() > 0 {
+        e64_restore_callee_gp(mut st.buf.hot, st.callee_gp_regs.view_of(), prog.frame.region1_bytes)
+    }
+    st.buf.hot.mov_x_to_sp(E64_FP)
+    st.buf.hot.ldp_post(E64_FP, E64_LR, E64_SP, 16)
+    st.buf.hot.ret()
+}
+
+// ============================================================================
+// Instruction Lowering — ALL 86 `LirOp`s (0..85)
+// ============================================================================
+
+@overflow(wrap)
+priv fn e64_emit_inst(
+    mut st: E64State,
+    prog: LirProgram,
+    blk_id: u32,
+    next_rpo_blk: u32,
+    pos: u64,
+) -> Result<(), EmitErr> {
+    let fl: u16 = prog.insts.flags[pos]
+    if (fl & LIR_FLAG_DEAD) != 0 { return .Ok(()) }
+
+    let op: u16 = prog.insts.op[pos]
+    let dst: u32 = prog.insts.dst[pos]
+    let a: u32 = prog.insts.a[pos]
+    let b: u32 = prog.insts.b[pos]
+    let aux: u32 = prog.insts.aux[pos]
+    let meta_id: u32 = prog.insts.meta_id[pos]
+    let snap_id: u32 = prog.insts.snap_id[pos]
+    let pos32: u32 = pos.to_u32()
+
+    // --- Group 1: Moves, Spills, Constants & Frame Inputs (0..8) ---
+    if op == LIR_OP_NOP {
+        return .Ok(())
+    }
+
+    if op == LIR_OP_MOV {
+        if dst == LIR_NO_VREG || a == LIR_NO_VREG { return .Ok(()) }
+        let rep: u8 = e64_vreg_rep(prog, dst)
+        if rep == L2_REP_F64 {
+            let fsrc: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+            e64_store_fp(mut st.buf.hot, prog, dst, fsrc, E64_IP1)
+        } else {
+            let gsrc: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            e64_store_gp(mut st.buf.hot, prog, dst, gsrc, E64_IP1)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_SPILL {
+        let is_gc: bool = (fl & LIR_FLAG_SPILL_GC) != 0 || meta_id == LIR_SPILL_GC_R1.to_u32()
+        let fp_off: i32 = if is_gc {
+            prog.frame.gc_spill_fp_off(aux)
+        } else {
+            prog.frame.non_gc_spill_fp_off(aux)
+        }
+        if e64_vreg_rep(prog, a) == L2_REP_F64 {
+            let fsrc: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+            e64_str_d_fp(mut st.buf.hot, fsrc, fp_off, E64_IP1)
+        } else {
+            let gsrc: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            e64_str_x_fp(mut st.buf.hot, gsrc, fp_off, E64_IP1)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_RELOAD {
+        let is_gc: bool = (fl & LIR_FLAG_SPILL_GC) != 0 || meta_id == LIR_SPILL_GC_R1.to_u32()
+        let fp_off: i32 = if is_gc {
+            prog.frame.gc_spill_fp_off(aux)
+        } else {
+            prog.frame.non_gc_spill_fp_off(aux)
+        }
+        if e64_vreg_rep(prog, dst) == L2_REP_F64 {
+            let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+            e64_ldr_d_fp(mut st.buf.hot, fdst, fp_off, E64_IP1)
+            e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        } else {
+            let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+            e64_ldr_x_fp(mut st.buf.hot, gdst, fp_off, E64_IP1)
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CONST_I32 {
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        st.buf.hot.mov_imm32(gdst, aux.to_i32())
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CONST_I64 {
+        let bits: u64 = if aux.to_u64() < prog.i64_pool.len() {
+            prog.i64_pool[aux.to_u64()].to_u64()
+        } else {
+            0u64
+        }
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        st.buf.hot.mov_imm64(gdst, bits)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CONST_F64 {
+        let bits: u64 = if aux.to_u64() < prog.f64_pool.len() {
+            std.f64.to_bits(prog.f64_pool[aux.to_u64()])
+        } else {
+            0u64
+        }
+        let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+        st.buf.hot.mov_imm64(E64_IP0, bits)
+        st.buf.hot.fmov_x_to_d(fdst, E64_IP0)
+        e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CONST_VAL {
+        let val_bits: u64 = if aux.to_u64() < prog.val_pool.len() {
+            prog.val_pool[aux.to_u64()]
+        } else {
+            aorta.VAL_UNDEFINED
+        }
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        st.buf.hot.mov_imm64(gdst, val_bits)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_LOAD_FRAME {
+        let kind: u32 = aux >> 28
+        let idx: u32 = aux & 0x0FFF_FFFFu32
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        if kind == LIR_FRAME_PARAM {
+            let arg_off: u32 = 48u32 + idx * 8u32
+            e64_ldr_off(mut st.buf.hot, 8, false, gdst, E64_FP, arg_off, E64_IP0)
+        } else if kind == LIR_FRAME_THIS {
+            st.buf.hot.ldr_x(gdst, E64_FP, 40)
+        } else if kind == LIR_FRAME_NEW_TARGET {
+            let not_ctor: aorta.arm64.Label = st.buf.new_hot_label()
+            let nt_done: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.ldr_x(E64_IP0, E64_FP, 32)
+            st.buf.hot.movz_x(E64_IP1, 1, 32) // AF_IS_CTOR
+            st.buf.hot.tst_x(E64_IP0, E64_IP1)
+            st.buf.hot.b_cond(.Eq, not_ctor)
+            st.buf.hot.ldr_x(gdst, E64_FP, 16)
+            st.buf.hot.b(nt_done)
+            st.buf.bind_hot(not_ctor)
+            st.buf.hot.mov_imm64(gdst, aorta.VAL_UNDEFINED)
+            st.buf.bind_hot(nt_done)
+        } else if kind == LIR_FRAME_SUPER {
+            st.buf.hot.ldr_x(gdst, E64_FP, 16)
+        } else {
+            // LIR_FRAME_CATCH_VAL
+            st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_RET_VAL)
+        }
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    // --- Group 2: Int / Bitwise / Overflow-Checked ALU & Conversions (9..12) ---
+    if op == LIR_OP_INT_ALU {
+        let is_ovf: bool = (fl & LIR_FLAG_OVF_CHECK) != 0
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        if aux == LIR_ALU_NEG {
+            if is_ovf {
+                let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+                st.buf.hot.negs_w(E64_S2, ra)
+                st.buf.b_cond_to_cold(.Vs, d_lbl)
+                st.buf.cbz_w_to_cold(E64_S2, d_lbl) // -0 -> deopt to f64(-0.0)
+                st.buf.hot.mov_w(gdst, E64_S2)
+            } else {
+                st.buf.hot.neg_w(gdst, ra)
+            }
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            return .Ok(())
+        }
+        if aux == LIR_ALU_NOT {
+            st.buf.hot.mvn_w(gdst, ra)
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            return .Ok(())
+        }
+        let rb: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S1, b)
+        if aux == LIR_ALU_ADD {
+            if is_ovf {
+                let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+                st.buf.hot.adds_w(E64_S2, ra, rb)
+                st.buf.b_cond_to_cold(.Vs, d_lbl)
+                st.buf.hot.mov_w(gdst, E64_S2)
+            } else {
+                st.buf.hot.add_w(gdst, ra, rb)
+            }
+        } else if aux == LIR_ALU_SUB {
+            if is_ovf {
+                let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+                st.buf.hot.subs_w(E64_S2, ra, rb)
+                st.buf.b_cond_to_cold(.Vs, d_lbl)
+                st.buf.hot.mov_w(gdst, E64_S2)
+            } else {
+                st.buf.hot.sub_w(gdst, ra, rb)
+            }
+        } else if aux == LIR_ALU_MUL {
+            if is_ovf {
+                let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+                st.buf.hot.smull(E64_S2, ra, rb)
+                st.buf.hot.sxtw(E64_S3, E64_S2)
+                st.buf.hot.cmp_x(E64_S2, E64_S3)
+                st.buf.b_cond_to_cold(.Ne, d_lbl)
+                let m_ok: aorta.arm64.Label = st.buf.new_hot_label()
+                st.buf.hot.cbnz_w(E64_S2, m_ok)
+                st.buf.hot.orr_w(E64_S3, ra, rb)
+                st.buf.hot.cmp_w_imm(E64_S3, 0)
+                st.buf.b_cond_to_cold(.Lt, d_lbl) // negative * 0 -> -0.0
+                st.buf.bind_hot(m_ok)
+                st.buf.hot.mov_w(gdst, E64_S2)
+            } else {
+                st.buf.hot.mul_w(gdst, ra, rb)
+            }
+        } else if aux == LIR_ALU_MOD {
+            let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+            st.buf.cbz_w_to_cold(rb, d_lbl)
+            let not_m1: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.cmn_w_imm(rb, 1)
+            st.buf.hot.b_cond(.Ne, not_m1)
+            st.buf.hot.mov_imm32(E64_IP0, -2_147_483_648i32)
+            st.buf.hot.cmp_w(ra, E64_IP0)
+            st.buf.b_cond_to_cold(.Eq, d_lbl)
+            st.buf.bind_hot(not_m1)
+            st.buf.hot.sdiv_w(E64_S2, ra, rb)
+            st.buf.hot.msub_w(E64_S3, E64_S2, rb, ra)
+            if is_ovf {
+                let rem_ok: aorta.arm64.Label = st.buf.new_hot_label()
+                st.buf.hot.cbnz_w(E64_S3, rem_ok)
+                st.buf.hot.cmp_w_imm(ra, 0)
+                st.buf.b_cond_to_cold(.Lt, d_lbl) // (-x) % y == -0.0
+                st.buf.bind_hot(rem_ok)
+            }
+            st.buf.hot.mov_w(gdst, E64_S3)
+        } else if aux == LIR_ALU_AND {
+            st.buf.hot.and_w(gdst, ra, rb)
+        } else if aux == LIR_ALU_OR {
+            st.buf.hot.orr_w(gdst, ra, rb)
+        } else if aux == LIR_ALU_XOR {
+            st.buf.hot.eor_w(gdst, ra, rb)
+        } else if aux == LIR_ALU_SHL {
+            st.buf.hot.lsl_w_reg(gdst, ra, rb)
+        } else if aux == LIR_ALU_SHR {
+            st.buf.hot.asr_w_reg(gdst, ra, rb)
+        } else {
+            // LIR_ALU_USHR
+            st.buf.hot.lsr_w_reg(gdst, ra, rb)
+        }
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_IMUL {
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let rb: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S1, b)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        st.buf.hot.mul_w(gdst, ra, rb)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CLZ32 {
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        e64_clz_w(mut st.buf.hot, gdst, ra)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_SCALAR_CVT {
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        if aux == LIR_CVT_U32_TO_F64 {
+            let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+            st.buf.hot.ucvtf_w_to_d(fdst, ra)
+            e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+            return .Ok(())
+        }
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        if aux == LIR_CVT_I32_TO_I64 {
+            st.buf.hot.sxtw(gdst, ra)
+        } else if aux == LIR_CVT_BOX_BOOL {
+            st.buf.hot.cmp_w_imm(ra, 0)
+            st.buf.hot.cset_x(gdst, .Ne)
+            st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_FALSE)
+            st.buf.hot.orr_x(gdst, gdst, E64_IP0)
+        } else if aux == LIR_CVT_UNBOX_BOOL {
+            st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_TRUE)
+            st.buf.hot.cmp_x(ra, E64_IP0)
+            st.buf.hot.cset_x(gdst, .Eq)
+        } else if aux == LIR_CVT_BOX_CAGE32 {
+            st.buf.hot.uxtw(gdst, ra)
+            st.buf.hot.movz_x(E64_IP0, 0xFFFC, 48)
+            st.buf.hot.orr_x(gdst, gdst, E64_IP0)
+        } else {
+            // LIR_CVT_UNBOX_CAGE32
+            st.buf.hot.uxtw(gdst, ra)
+        }
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    // --- Group 3: Float64 & Hardware Math (13..23) ---
+    if op == LIR_OP_F64_ALU {
+        let fa: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+        let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+        if aux == LIR_F64_NEG {
+            st.buf.hot.fneg_d(fdst, fa)
+            e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+            return .Ok(())
+        }
+        let fb: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F1, b)
+        if aux == LIR_F64_ADD {
+            st.buf.hot.fadd_d(fdst, fa, fb)
+        } else if aux == LIR_F64_SUB {
+            st.buf.hot.fsub_d(fdst, fa, fb)
+        } else if aux == LIR_F64_MUL {
+            st.buf.hot.fmul_d(fdst, fa, fb)
+        } else if aux == LIR_F64_DIV {
+            st.buf.hot.fdiv_d(fdst, fa, fb)
+        } else {
+            // LIR_F64_MOD: exact finite/zero/Inf/NaN IEEE-754 remainder `a - trunc(a / b) * b`
+            // Save `fa`/`fb` bits in GP scratch `S2`/`S3` so `fa == F0` / `fb == F1` never alias!
+            let ret_nan: aorta.arm64.Label = st.buf.new_hot_label()
+            let ret_a: aorta.arm64.Label = st.buf.new_hot_label()
+            let mod_done: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.fmov_d_to_x(E64_S2, fa)
+            st.buf.hot.fmov_d_to_x(E64_S3, fb)
+            st.buf.hot.fcmp_d_zero(fb)
+            st.buf.hot.b_cond(.Vs, ret_nan)
+            st.buf.hot.b_cond(.Eq, ret_nan)
+            st.buf.hot.fdiv_d(E64_F0, fa, fb)
+            st.buf.hot.fcmp_d(E64_F0, E64_F0)
+            st.buf.hot.b_cond(.Vs, ret_nan)
+            // If `|b| == Inf` and `a` is finite -> `q == +-0.0` -> returns `a`
+            st.buf.hot.fmov_x_to_d(E64_F1, E64_S3)
+            st.buf.hot.fabs_d(E64_F1, E64_F1)
+            st.buf.hot.mov_imm64(E64_IP0, 0x7FF0_0000_0000_0000u64)
+            st.buf.hot.fmov_d_to_x(E64_IP1, E64_F1)
+            st.buf.hot.cmp_x(E64_IP1, E64_IP0)
+            st.buf.hot.b_cond(.Eq, ret_a)
+            st.buf.hot.frintz_d(E64_F0, E64_F0)
+            st.buf.hot.fmov_x_to_d(E64_F1, E64_S3)
+            st.buf.hot.fmul_d(E64_F0, E64_F0, E64_F1)
+            st.buf.hot.fmov_x_to_d(E64_F1, E64_S2)
+            st.buf.hot.fsub_d(fdst, E64_F1, E64_F0)
+            st.buf.hot.b(mod_done)
+            st.buf.bind_hot(ret_a)
+            st.buf.hot.fmov_x_to_d(fdst, E64_S2)
+            st.buf.hot.b(mod_done)
+            st.buf.bind_hot(ret_nan)
+            st.buf.hot.mov_imm64(E64_IP0, aorta.CANONICAL_NAN_BITS)
+            st.buf.hot.fmov_x_to_d(fdst, E64_IP0)
+            st.buf.bind_hot(mod_done)
+        }
+        e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_SQRT_F64 || op == LIR_OP_FLOOR_F64 || op == LIR_OP_CEIL_F64
+        || op == LIR_OP_TRUNC_F64 || op == LIR_OP_ABS_F64
+    {
+        let fa: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+        let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+        if op == LIR_OP_SQRT_F64 {
+            st.buf.hot.fsqrt_d(fdst, fa)
+        } else if op == LIR_OP_FLOOR_F64 {
+            st.buf.hot.frintm_d(fdst, fa)
+        } else if op == LIR_OP_CEIL_F64 {
+            st.buf.hot.frintp_d(fdst, fa)
+        } else if op == LIR_OP_TRUNC_F64 {
+            st.buf.hot.frintz_d(fdst, fa)
+        } else {
+            st.buf.hot.fabs_d(fdst, fa)
+        }
+        e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_ROUND_F64 {
+        // Exact ES2024 `Math.round(x)`: ties toward +Infinity, `-0.5 <= x < 0 -> -0.0`, NaN/Inf/huge unchanged.
+        let fa: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+        let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+        let rd_passthrough: aorta.arm64.Label = st.buf.new_hot_label()
+        let rd_neg_zero: aorta.arm64.Label = st.buf.new_hot_label()
+        let rd_normal: aorta.arm64.Label = st.buf.new_hot_label()
+        let rd_done: aorta.arm64.Label = st.buf.new_hot_label()
+
+        // If `fa` is NaN, Inf, or `|fa| >= 2^52`: passthrough (unsigned bit compare of `|fa|` >= 0x4330... catches all 3 without touching F0!)
+        st.buf.hot.fabs_d(E64_F1, fa)
+        st.buf.hot.fmov_d_to_x(E64_IP1, E64_F1)
+        st.buf.hot.mov_imm64(E64_IP0, 0x4330_0000_0000_0000u64) // 2^52
+        st.buf.hot.cmp_x(E64_IP1, E64_IP0)
+        st.buf.hot.b_cond(.Hs, rd_passthrough)
+
+        // Check `+-0.0` (passthrough preserving sign) and `-0.5 <= fa < 0.0 -> -0.0` (uses F1, never clobbers `fa == F0`!)
+        st.buf.hot.fcmp_d_zero(fa)
+        st.buf.hot.b_cond(.Eq, rd_passthrough)
+        st.buf.hot.b_cond(.Gt, rd_normal)
+        st.buf.hot.mov_imm64(E64_IP0, 0xBFE0_0000_0000_0000u64) // -0.5
+        st.buf.hot.fmov_x_to_d(E64_F1, E64_IP0)
+        st.buf.hot.fcmp_d(fa, E64_F1)
+        st.buf.hot.b_cond(.Ge, rd_neg_zero)
+
+        st.buf.bind_hot(rd_normal)
+        // `t = floor(x); if (x - t) >= 0.5 -> t + 1.0 else t`
+        st.buf.hot.frintm_d(E64_F1, fa)
+        st.buf.hot.fsub_d(E64_F0, fa, E64_F1)
+        st.buf.hot.mov_imm64(E64_IP0, 0x3FE0_0000_0000_0000u64) // 0.5
+        st.buf.hot.fmov_d_to_x(E64_IP1, E64_F0)
+        st.buf.hot.cmp_x(E64_IP1, E64_IP0)
+        let rd_keep_t: aorta.arm64.Label = st.buf.new_hot_label()
+        st.buf.hot.b_cond(.Lo, rd_keep_t)
+        st.buf.hot.mov_imm64(E64_IP0, 0x3FF0_0000_0000_0000u64) // 1.0
+        st.buf.hot.fmov_x_to_d(E64_F0, E64_IP0)
+        st.buf.hot.fadd_d(fdst, E64_F1, E64_F0)
+        st.buf.hot.b(rd_done)
+        st.buf.bind_hot(rd_keep_t)
+        if fdst != E64_F1 { st.buf.hot.fmov_d(fdst, E64_F1) }
+        st.buf.hot.b(rd_done)
+
+        st.buf.bind_hot(rd_neg_zero)
+        st.buf.hot.mov_imm64(E64_IP0, 0x8000_0000_0000_0000u64) // -0.0
+        st.buf.hot.fmov_x_to_d(fdst, E64_IP0)
+        st.buf.hot.b(rd_done)
+
+        st.buf.bind_hot(rd_passthrough)
+        if fdst != fa { st.buf.hot.fmov_d(fdst, fa) }
+        st.buf.bind_hot(rd_done)
+        e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_MIN_F64 || op == LIR_OP_MAX_F64 {
+        let fa: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+        let fb: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F1, b)
+        let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+        if op == LIR_OP_MIN_F64 {
+            e64_fmin_d(mut st.buf.hot, fdst, fa, fb)
+        } else {
+            e64_fmax_d(mut st.buf.hot, fdst, fa, fb)
+        }
+        e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_I32_TO_F64 {
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+        st.buf.hot.scvtf_w_to_d(fdst, ra)
+        e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_F64_TO_I32 {
+        let fa: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        if (fl & LIR_FLAG_GUARD) != 0 {
+            let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+            st.buf.hot.fcvtzs_d_to_w(E64_S2, fa)
+            st.buf.hot.scvtf_w_to_d(E64_F1, E64_S2)
+            st.buf.hot.fcmp_d(fa, E64_F1)
+            st.buf.b_cond_to_cold(.Ne, d_lbl) // catches fractional, OOB & NaN!
+            let nz_ok: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.cbnz_w(E64_S2, nz_ok)
+            st.buf.hot.fmov_d_to_x(E64_IP0, fa)
+            st.buf.cbnz_x_to_cold(E64_IP0, d_lbl) // reject -0.0
+            st.buf.bind_hot(nz_ok)
+            st.buf.hot.mov_w(gdst, E64_S2)
+        } else if e64_has_jscvt_pure() {
+            st.buf.hot.fjcvtzs_d_to_w(gdst, fa)
+        } else {
+            st.buf.hot.fcvtzs_d_to_x(E64_S2, fa)
+            st.buf.hot.mov_w(gdst, E64_S2)
+        }
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    // --- Group 4: Comparisons & Pure JS Predicates (24..27) ---
+    if op == LIR_OP_CMP_I32 {
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let rb: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S1, b)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        st.buf.hot.cmp_w(ra, rb)
+        st.buf.hot.cset_x(gdst, e64_cond_i32(aux))
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CMP_F64 {
+        let fa: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+        let fb: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F1, b)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        st.buf.hot.fcmp_d(fa, fb)
+        st.buf.hot.cset_x(gdst, e64_cond_f64(aux))
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_STRICT_EQ {
+        let is_ne: bool = aux != 0
+        e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+        e64_load_boxed(mut st.buf.hot, prog, E64_S1, b)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        let not_same: aorta.arm64.Label = st.buf.new_hot_label()
+        let eq_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let ne_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let done_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let cold_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+
+        st.buf.hot.cmp_x(E64_S0, E64_S1)
+        st.buf.hot.b_cond(.Ne, not_same)
+        // Identical bits: equal unless f64 NaN!
+        st.buf.hot.lsr_x_imm(E64_S2, E64_S0, 48)
+        st.buf.hot.mov_imm32(E64_IP0, 0xFFF8)
+        st.buf.hot.cmp_w(E64_S2, E64_IP0)
+        st.buf.hot.b_cond(.Hs, eq_lbl)
+        st.buf.hot.fmov_x_to_d(E64_F0, E64_S0)
+        st.buf.hot.fcmp_d(E64_F0, E64_F0)
+        st.buf.hot.b_cond(.Vs, ne_lbl)
+        st.buf.hot.b(eq_lbl)
+
+        st.buf.bind_hot(not_same)
+        st.buf.hot.lsr_x_imm(E64_S2, E64_S0, 48)
+        st.buf.hot.lsr_x_imm(E64_S3, E64_S1, 48)
+        // Fast reject: both same non-string/non-bigint/non-f64 tag (i32/special/obj/sym) with different bits -> NE!
+        st.buf.hot.cmp_w(E64_S2, E64_S3)
+        st.buf.b_cond_to_cold(.Ne, cold_lbl)
+        st.buf.hot.mov_imm32(E64_IP0, 0xFFF9)
+        st.buf.hot.cmp_w(E64_S2, E64_IP0)
+        st.buf.hot.b_cond(.Eq, ne_lbl)
+        st.buf.hot.mov_imm32(E64_IP0, 0xFFFA)
+        st.buf.hot.cmp_w(E64_S2, E64_IP0)
+        st.buf.hot.b_cond(.Eq, ne_lbl)
+        st.buf.hot.mov_imm32(E64_IP0, 0xFFFC)
+        st.buf.hot.cmp_w(E64_S2, E64_IP0)
+        st.buf.hot.b_cond(.Eq, ne_lbl)
+        st.buf.hot.mov_imm32(E64_IP0, 0xFFFD)
+        st.buf.hot.cmp_w(E64_S2, E64_IP0)
+        st.buf.hot.b_cond(.Eq, ne_lbl)
+        st.buf.b_to_cold(cold_lbl)
+
+        st.buf.bind_hot(eq_lbl)
+        st.buf.hot.movz_x(gdst, if is_ne { 0 } else { 1 }, 0)
+        st.buf.hot.b(done_lbl)
+        st.buf.bind_hot(ne_lbl)
+        st.buf.hot.movz_x(gdst, if is_ne { 1 } else { 0 }, 0)
+        st.buf.bind_hot(done_lbl)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_STRICT_EQ
+            flags: if is_ne { 1u8 } else { 0u8 }
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: a
+            b_vreg: b
+            aux
+            meta_id
+            snap_id
+            stub_cold_lbl: cold_lbl
+            ret_hot_lbl: done_lbl
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_JS_PRED {
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        if aux == LIR_PRED_IS_NULLISH {
+            e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.mov_imm64(E64_IP0, 0xFFFF_FFFF_FFFF_FFFEu64)
+            st.buf.hot.and_x(E64_S0, E64_S0, E64_IP0)
+            st.buf.hot.movz_x(E64_IP0, 0xFFFA, 48)
+            st.buf.hot.cmp_x(E64_S0, E64_IP0)
+            st.buf.hot.cset_x(gdst, .Eq)
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            return .Ok(())
+        }
+        if aux == LIR_PRED_NOT_BOOL {
+            let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.cmp_w_imm(ra, 0)
+            st.buf.hot.cset_x(gdst, .Eq)
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            return .Ok(())
+        }
+        if aux == LIR_PRED_ITER_DONE {
+            e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.mov_imm64(E64_IP0, VAL_ITER_DONE_SENTINEL)
+            st.buf.hot.cmp_x(E64_S0, E64_IP0)
+            st.buf.hot.cset_x(gdst, .Eq)
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            return .Ok(())
+        }
+        if aux == LIR_PRED_TO_BOOL {
+            e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+            let chk_spec: aorta.arm64.Label = st.buf.new_hot_label()
+            let chk_str: aorta.arm64.Label = st.buf.new_hot_label()
+            let ret_true: aorta.arm64.Label = st.buf.new_hot_label()
+            let ret_false: aorta.arm64.Label = st.buf.new_hot_label()
+            let tb_done: aorta.arm64.Label = st.buf.new_hot_label()
+            let cold_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+
+            st.buf.hot.lsr_x_imm(E64_S1, E64_S0, 48)
+            st.buf.hot.mov_imm32(E64_IP0, 0xFFF9)
+            st.buf.hot.cmp_w(E64_S1, E64_IP0)
+            st.buf.hot.b_cond(.Ne, chk_spec)
+            st.buf.hot.cmp_w_imm(E64_S0, 0)
+            st.buf.hot.cset_x(gdst, .Ne)
+            st.buf.hot.b(tb_done)
+
+            st.buf.bind_hot(chk_spec)
+            st.buf.hot.mov_imm32(E64_IP0, 0xFFFA)
+            st.buf.hot.cmp_w(E64_S1, E64_IP0)
+            st.buf.hot.b_cond(.Ne, chk_str)
+            st.buf.hot.cmp_w_imm(E64_S0, 3) // VAL_TRUE low32 == 3
+            st.buf.hot.cset_x(gdst, .Eq)
+            st.buf.hot.b(tb_done)
+
+            st.buf.bind_hot(chk_str)
+            st.buf.hot.mov_imm32(E64_IP0, 0xFFFB)
+            st.buf.hot.cmp_w(E64_S1, E64_IP0)
+            st.buf.hot.b_cond(.Ne, ret_true) // check obj/sym vs f64/bigint below
+            st.buf.hot.cmp_w_imm(E64_S0, 0)  // STR_EMPTY == 0
+            st.buf.hot.cset_x(gdst, .Ne)
+            st.buf.hot.b(tb_done)
+
+            st.buf.bind_hot(ret_true)
+            st.buf.hot.mov_imm32(E64_IP0, 0xFFFC)
+            st.buf.hot.cmp_w(E64_S1, E64_IP0)
+            st.buf.hot.b_cond(.Eq, ret_false)
+            st.buf.hot.mov_imm32(E64_IP0, 0xFFFD)
+            st.buf.hot.cmp_w(E64_S1, E64_IP0)
+            st.buf.b_cond_to_cold(.Ne, cold_lbl) // f64 or BigInt -> cold!
+            st.buf.bind_hot(ret_false)
+            st.buf.hot.movz_x(gdst, 1, 0) // Object / Symbol are always truthy
+            st.buf.bind_hot(tb_done)
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+
+            st.ool_stubs.push(E64ColdOol {
+                kind: E64_OOL_TO_BOOL
+                flags: 0
+                inst_idx: pos32
+                dst_vreg: dst
+                a_vreg: a
+                b_vreg: LIR_NO_VREG
+                aux
+                meta_id
+                snap_id
+                stub_cold_lbl: cold_lbl
+                ret_hot_lbl: tb_done
+            })
+            return .Ok(())
+        }
+        // LIR_PRED_TYPEOF
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+        let t_num: aorta.arm64.Label = st.buf.new_hot_label()
+        let t_sp: aorta.arm64.Label = st.buf.new_hot_label()
+        let t_str: aorta.arm64.Label = st.buf.new_hot_label()
+        let t_obj: aorta.arm64.Label = st.buf.new_hot_label()
+        let t_sym: aorta.arm64.Label = st.buf.new_hot_label()
+        let t_fn: aorta.arm64.Label = st.buf.new_hot_label()
+        let t_obj_ret: aorta.arm64.Label = st.buf.new_hot_label()
+        let t_done: aorta.arm64.Label = st.buf.new_hot_label()
+
+        st.buf.hot.lsr_x_imm(E64_S1, E64_S0, 48)
+        st.buf.hot.mov_imm32(E64_S2, 0xFFF9)
+        st.buf.hot.cmp_w(E64_S1, E64_S2)
+        st.buf.hot.b_cond(.Ls, t_num)
+        st.buf.hot.mov_imm32(E64_S2, 0xFFFA)
+        st.buf.hot.cmp_w(E64_S1, E64_S2)
+        st.buf.hot.b_cond(.Eq, t_sp)
+        st.buf.hot.mov_imm32(E64_S2, 0xFFFB)
+        st.buf.hot.cmp_w(E64_S1, E64_S2)
+        st.buf.hot.b_cond(.Eq, t_str)
+        st.buf.hot.mov_imm32(E64_S2, 0xFFFC)
+        st.buf.hot.cmp_w(E64_S1, E64_S2)
+        st.buf.hot.b_cond(.Eq, t_obj)
+        st.buf.hot.mov_imm32(E64_S2, 0xFFFD)
+        st.buf.hot.cmp_w(E64_S1, E64_S2)
+        st.buf.hot.b_cond(.Eq, t_sym)
+        st.buf.hot.mov_imm32(E64_S2, 0xFFFE)
+        st.buf.hot.cmp_w(E64_S1, E64_S2)
+        st.buf.hot.b_cond(.Ne, t_num)
+        st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_TYPEOF_BIGINT)
+        st.buf.hot.b(t_done)
+        st.buf.bind_hot(t_num)
+        st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_TYPEOF_NUM)
+        st.buf.hot.b(t_done)
+        st.buf.bind_hot(t_sp)
+        let t_null: aorta.arm64.Label = st.buf.new_hot_label()
+        let t_bool: aorta.arm64.Label = st.buf.new_hot_label()
+        st.buf.hot.cbnz_w(E64_S0, t_null)
+        st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_TYPEOF_UNDEF)
+        st.buf.hot.b(t_done)
+        st.buf.bind_hot(t_null)
+        st.buf.hot.cmp_w_imm(E64_S0, 1)
+        st.buf.hot.b_cond(.Ne, t_bool)
+        st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_TYPEOF_OBJ)
+        st.buf.hot.b(t_done)
+        st.buf.bind_hot(t_bool)
+        st.buf.hot.cmp_w_imm(E64_S0, 3)
+        st.buf.b_cond_to_cold(.Hi, d_lbl)
+        st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_TYPEOF_BOOL)
+        st.buf.hot.b(t_done)
+        st.buf.bind_hot(t_str)
+        st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_TYPEOF_STR)
+        st.buf.hot.b(t_done)
+        st.buf.bind_hot(t_sym)
+        st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_TYPEOF_SYM)
+        st.buf.hot.b(t_done)
+        st.buf.bind_hot(t_obj)
+        st.buf.hot.uxtw(E64_S1, E64_S0)
+        st.buf.hot.add_x_lsl(E64_S1, E64_CAGE, E64_S1, 6)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_FLAGS)
+        st.buf.hot.mov_imm32(E64_IP0, aorta.CELL_KIND_MASK.to_i32())
+        st.buf.hot.and_w(E64_S2, E64_S2, E64_IP0)
+        st.buf.hot.cmp_w_imm(E64_S2, aorta.CELL_KIND_PROXY)
+        st.buf.b_cond_to_cold(.Eq, d_lbl)
+        st.buf.hot.cmp_w_imm(E64_S2, aorta.CELL_KIND_FREE)
+        st.buf.b_cond_to_cold(.Eq, d_lbl)
+        st.buf.hot.cmp_w_imm(E64_S2, aorta.CELL_KIND_FUNCTION)
+        st.buf.hot.b_cond(.Eq, t_fn)
+        st.buf.hot.cmp_w_imm(E64_S2, aorta.CELL_KIND_NATIVE_FN)
+        st.buf.hot.b_cond(.Eq, t_fn)
+        st.buf.hot.cmp_w_imm(E64_S2, aorta.CELL_KIND_BOUND_FN)
+        st.buf.hot.b_cond(.Ne, t_obj_ret)
+        st.buf.bind_hot(t_fn)
+        st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_TYPEOF_FN)
+        st.buf.hot.b(t_done)
+        st.buf.bind_hot(t_obj_ret)
+        st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_TYPEOF_OBJ)
+        st.buf.bind_hot(t_done)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    // --- Group 5: Cage, Memory, TypedArray, Slots, Dense Elements, Upvals & CardWB (28..48) ---
+    if op == LIR_OP_CAGE_DEREF {
+        // 1-instruction `add xd, X20, xm, lsl #6` when input is `L2_REP_CAGE32`!
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        if e64_vreg_rep(prog, a) == L2_REP_CAGE32 {
+            let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.add_x_lsl(gdst, E64_CAGE, ra, 6)
+        } else {
+            let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.uxtw(E64_IP0, ra)
+            st.buf.hot.add_x_lsl(gdst, E64_CAGE, E64_IP0, 6)
+        }
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_LOAD_8 || op == LIR_OP_LOAD_32 || op == LIR_OP_LOAD_64 || op == LIR_OP_LOAD_F64 {
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        if op == LIR_OP_LOAD_F64 {
+            let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+            e64_ldr_off(mut st.buf.hot, 8, true, fdst, ra, aux, E64_IP0)
+            e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        } else {
+            let sz: u32 = if op == LIR_OP_LOAD_8 { 1 } else if op == LIR_OP_LOAD_32 { 4 } else { 8 }
+            let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+            e64_ldr_off(mut st.buf.hot, sz, false, gdst, ra, aux, E64_IP0)
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_STORE_8 || op == LIR_OP_STORE_32 || op == LIR_OP_STORE_64 || op == LIR_OP_STORE_F64 {
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        if op == LIR_OP_STORE_F64 {
+            let fb: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, b)
+            e64_str_off(mut st.buf.hot, 8, true, fb, ra, aux, E64_IP0)
+        } else {
+            let sz: u32 = if op == LIR_OP_STORE_8 { 1 } else if op == LIR_OP_STORE_32 { 4 } else { 8 }
+            let rb: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S1, b)
+            e64_str_off(mut st.buf.hot, sz, false, rb, ra, aux, E64_IP0)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_LOAD_TA_DATA_PTR {
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_AUX)
+        st.buf.hot.ldr_x(E64_S3, E64_CTX, EMIT_CTX_OFF_TA_HOT_PTR)
+        st.buf.hot.uxtw(E64_S2, E64_S2)
+        st.buf.hot.lsl_x_imm(E64_S2, E64_S2, TA_HOT_STRIDE_SHIFT)
+        st.buf.hot.add_x(E64_S3, E64_S3, E64_S2)
+        st.buf.hot.ldr_x(gdst, E64_S3, TA_HOT_OFF_DATA_PTR)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_TYPED_ARRAY_LOAD {
+        let r_ptr: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let r_idx: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S1, b)
+        let tk: u8 = aux.to_u8()
+        st.buf.hot.uxtw(E64_IP0, r_idx)
+        if tk == SSA_TA_FLOAT64 {
+            let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+            st.buf.hot.ldr_d_reg_lsl3(fdst, r_ptr, E64_IP0)
+            let ok_nan: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.fcmp_d(fdst, fdst)
+            st.buf.hot.b_cond(.Vc, ok_nan)
+            st.buf.hot.mov_imm64(E64_IP1, aorta.CANONICAL_NAN_BITS)
+            st.buf.hot.fmov_x_to_d(fdst, E64_IP1)
+            st.buf.bind_hot(ok_nan)
+            e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        } else if tk == SSA_TA_FLOAT32 {
+            let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+            st.buf.hot.ldr_s_reg_lsl2(E64_F1, r_ptr, E64_IP0)
+            st.buf.hot.fcvt_s_to_d(fdst, E64_F1)
+            let ok_nan: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.fcmp_d(fdst, fdst)
+            st.buf.hot.b_cond(.Vc, ok_nan)
+            st.buf.hot.mov_imm64(E64_IP1, aorta.CANONICAL_NAN_BITS)
+            st.buf.hot.fmov_x_to_d(fdst, E64_IP1)
+            st.buf.bind_hot(ok_nan)
+            e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        } else if tk == SSA_TA_UINT32 {
+            st.buf.hot.ldr_w_reg_lsl2(E64_S2, r_ptr, E64_IP0)
+            if e64_vreg_rep(prog, dst) == L2_REP_F64 {
+                let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+                st.buf.hot.ucvtf_w_to_d(fdst, E64_S2)
+                e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+            } else {
+                let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+                st.buf.hot.uxtw(gdst, E64_S2)
+                e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            }
+        } else {
+            let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+            if tk == SSA_TA_INT32 {
+                st.buf.hot.ldr_w_reg_lsl2(gdst, r_ptr, E64_IP0)
+            } else if tk == SSA_TA_INT8 {
+                st.buf.hot.ldrsb_w_reg(gdst, r_ptr, E64_IP0)
+            } else if tk == SSA_TA_INT16 {
+                st.buf.hot.ldrsh_w_reg_lsl1(gdst, r_ptr, E64_IP0)
+            } else if tk == SSA_TA_UINT16 {
+                st.buf.hot.ldrh_reg_lsl1(gdst, r_ptr, E64_IP0)
+            } else {
+                // SSA_TA_UINT8 / SSA_TA_UINT8C
+                st.buf.hot.ldrb_reg(gdst, r_ptr, E64_IP0)
+            }
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_TYPED_ARRAY_STORE {
+        let r_ptr: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let r_idx: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S1, b)
+        let tk: u8 = aux.to_u8()
+        let val_v: u32 = meta_id
+        st.buf.hot.uxtw(E64_IP0, r_idx)
+        if tk == SSA_TA_FLOAT64 {
+            let fv: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, val_v)
+            let ok_nan: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.fmov_d(E64_F1, fv)
+            st.buf.hot.fcmp_d(E64_F1, E64_F1)
+            st.buf.hot.b_cond(.Vc, ok_nan)
+            st.buf.hot.mov_imm64(E64_IP1, aorta.CANONICAL_NAN_BITS)
+            st.buf.hot.fmov_x_to_d(E64_F1, E64_IP1)
+            st.buf.bind_hot(ok_nan)
+            st.buf.hot.str_d_reg_lsl3(E64_F1, r_ptr, E64_IP0)
+        } else if tk == SSA_TA_FLOAT32 {
+            let fv: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, val_v)
+            st.buf.hot.fcvt_d_to_s(E64_F1, fv)
+            st.buf.hot.str_s_reg_lsl2(E64_F1, r_ptr, E64_IP0)
+        } else if tk == SSA_TA_UINT32 {
+            if e64_vreg_rep(prog, val_v) == L2_REP_F64 {
+                let fv: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, val_v)
+                if e64_has_jscvt_pure() {
+                    st.buf.hot.fjcvtzs_d_to_w(E64_S2, fv)
+                } else {
+                    st.buf.hot.fcvtzu_d_to_w(E64_S2, fv)
+                }
+                st.buf.hot.str_w_reg_lsl2(E64_S2, r_ptr, E64_IP0)
+            } else {
+                let rv: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, val_v)
+                st.buf.hot.str_w_reg_lsl2(rv, r_ptr, E64_IP0)
+            }
+        } else if tk == SSA_TA_UINT8C {
+            if e64_vreg_rep(prog, val_v) == L2_REP_F64 {
+                let fv: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, val_v)
+                st.buf.hot.frintn_d(E64_F1, fv)
+                st.buf.hot.fcvtzu_d_to_w(E64_S2, E64_F1)
+                st.buf.hot.mov_imm32(E64_S3, 255)
+                st.buf.hot.cmp_w_imm(E64_S2, 255)
+                st.buf.hot.csel_w(E64_S2, E64_S3, E64_S2, .Hi)
+            } else {
+                let rv: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, val_v)
+                st.buf.hot.cmp_w_imm(rv, 0)
+                st.buf.hot.csel_w(E64_S2, E64_XZR, rv, .Lt)
+                st.buf.hot.mov_imm32(E64_S3, 255)
+                st.buf.hot.cmp_w_imm(E64_S2, 255)
+                st.buf.hot.csel_w(E64_S2, E64_S3, E64_S2, .Gt)
+            }
+            st.buf.hot.strb_reg(E64_S2, r_ptr, E64_IP0)
+        } else if tk == SSA_TA_INT32 {
+            let rv: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, val_v)
+            st.buf.hot.str_w_reg_lsl2(rv, r_ptr, E64_IP0)
+        } else if tk == SSA_TA_INT16 || tk == SSA_TA_UINT16 {
+            let rv: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, val_v)
+            st.buf.hot.strh_reg_lsl1(rv, r_ptr, E64_IP0)
+        } else {
+            // SSA_TA_INT8 / SSA_TA_UINT8
+            let rv: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, val_v)
+            st.buf.hot.strb_reg(rv, r_ptr, E64_IP0)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_LOAD_SLOT_INLINE {
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        let boff: u32 = CELL_OFF_S0 + (aux & 3u32) * 8u32
+        st.buf.hot.ldr_x(gdst, E64_S1, boff)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_LOAD_SLOT_OOL {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        let ov_idx: u32 = if aux >= 4u32 { aux - 4u32 } else { 0u32 }
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        e64_resolve_slots_ov_hot(mut st.buf, E64_S1, ov_idx, E64_S2, d_lbl)
+        e64_ldr_off(mut st.buf.hot, 8, false, gdst, E64_S2, ov_idx * 8u32, E64_IP0)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_STORE_SLOT_INLINE {
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        let rb: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, b)
+        let boff: u32 = CELL_OFF_S0 + (aux & 3u32) * 8u32
+        st.buf.hot.str_x(rb, E64_S1, boff)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_STORE_SLOT_OOL {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        let ov_idx: u32 = if aux >= 4u32 { aux - 4u32 } else { 0u32 }
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        e64_resolve_slots_ov_hot(mut st.buf, E64_S1, ov_idx, E64_S2, d_lbl)
+        let rb: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S3, b)
+        e64_str_off(mut st.buf.hot, 8, false, rb, E64_S2, ov_idx * 8u32, E64_IP0)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_LOAD_ELEM_DENSE {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        e64_resolve_elems_hot(mut st.buf, E64_S1, E64_S2, E64_S3, d_lbl)
+        let r_idx: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, b)
+        st.buf.hot.cmp_w(r_idx, E64_S3)
+        st.buf.b_cond_to_cold(.Hs, d_lbl)
+        st.buf.hot.uxtw(E64_IP0, r_idx)
+        st.buf.hot.ldr_x_reg_lsl3(E64_S3, E64_S2, E64_IP0)
+        st.buf.hot.mov_imm64(E64_IP1, aorta.VAL_HOLE)
+        st.buf.hot.cmp_x(E64_S3, E64_IP1)
+        st.buf.b_cond_to_cold(.Eq, d_lbl)
+        if gdst != E64_S3 { st.buf.hot.mov_x(gdst, E64_S3) }
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_STORE_ELEM_DENSE {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        e64_resolve_elems_hot(mut st.buf, E64_S1, E64_S2, E64_S3, d_lbl)
+        let r_idx: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, b)
+        st.buf.hot.cmp_w(r_idx, E64_S3)
+        st.buf.b_cond_to_cold(.Hs, d_lbl)
+        st.buf.hot.uxtw(E64_IP0, r_idx)
+        let r_val: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S3, meta_id)
+        st.buf.hot.str_x_reg_lsl3(r_val, E64_S2, E64_IP0)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_LOAD_LEN {
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        if aux == LIR_LEN_ARR {
+            e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+            st.buf.hot.ldr_w(gdst, E64_S1, CELL_OFF_AUX)
+        } else if aux == LIR_LEN_TA {
+            e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+            st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_AUX)
+            st.buf.hot.ldr_x(E64_S3, E64_CTX, EMIT_CTX_OFF_TA_HOT_PTR)
+            st.buf.hot.uxtw(E64_S2, E64_S2)
+            st.buf.hot.lsl_x_imm(E64_S2, E64_S2, TA_HOT_STRIDE_SHIFT)
+            st.buf.hot.add_x(E64_S3, E64_S3, E64_S2)
+            st.buf.hot.ldr_w(gdst, E64_S3, TA_HOT_OFF_ELEM_LEN)
+        } else {
+            // LIR_LEN_STR
+            let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+            let r_str: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S1, a)
+            st.buf.hot.uxtw(E64_S1, r_str)
+            st.buf.hot.ldr_x(E64_S2, E64_CTX, CTX_OFF_STR_HOT_LEN)
+            st.buf.hot.cmp_x(E64_S1, E64_S2)
+            st.buf.b_cond_to_cold(.Hs, d_lbl)
+            st.buf.hot.ldr_x(E64_S2, E64_CTX, CTX_OFF_STR_HOT_PTR)
+            st.buf.hot.lsl_x_imm(E64_S1, E64_S1, 4)
+            st.buf.hot.add_x(E64_S1, E64_S2, E64_S1)
+            st.buf.hot.ldr_w(E64_S2, E64_S1, SH_OFF_UTF16_LEN)
+            st.buf.hot.cmp_w_imm(E64_S2, 0)
+            st.buf.b_cond_to_cold(.Lt, d_lbl)
+            st.buf.hot.mov_w(gdst, E64_S2)
+        }
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_UPVAL_ACCESS {
+        let is_store: bool = (aux & LIR_UV_STORE) != 0
+        let is_box: bool = (aux & LIR_UV_BOX_FLAG) != 0
+        if is_box {
+            let r_uid: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.uxtw(E64_IP0, r_uid)
+            st.buf.hot.lsl_x_imm(E64_IP0, E64_IP0, 4)
+            st.buf.hot.ldr_x(E64_S1, E64_CTX, CTX_OFF_UPVALS_ALL_PTR)
+            st.buf.hot.add_x(E64_S1, E64_S1, E64_IP0)
+            if !is_store {
+                let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+                st.buf.hot.ldr_x(gdst, E64_S1, UV_OFF_VAL)
+                e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            } else {
+                let r_val: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, b)
+                st.buf.hot.str_x(r_val, E64_S1, UV_OFF_VAL)
+            }
+            return .Ok(())
+        }
+        // Closure upvalue load / store via `[FP+16]` -> `ClosureHot` -> `Upvalue`
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        let uidx: u32 = if is_store { meta_id } else { a }
+        st.buf.hot.ldr_x(E64_S0, E64_FP, 16)
+        st.buf.hot.asr_x_imm(E64_S1, E64_S0, 48)
+        st.buf.hot.cmn_x_imm(E64_S1, 4)
+        st.buf.b_cond_to_cold(.Ne, d_lbl)
+        st.buf.hot.uxtw(E64_S1, E64_S0)
+        st.buf.hot.add_x_lsl(E64_S1, E64_CAGE, E64_S1, 6)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_AUX)
+        st.buf.hot.ldr_w(E64_S3, E64_CTX, CTX_OFF_CLOSURE_HOT_LEN)
+        st.buf.hot.cmp_w(E64_S2, E64_S3)
+        st.buf.b_cond_to_cold(.Hs, d_lbl)
+        st.buf.hot.ldr_x(E64_S3, E64_CTX, CTX_OFF_CLOSURE_HOT_PTR)
+        st.buf.cbz_x_to_cold(E64_S3, d_lbl)
+        st.buf.hot.uxtw(E64_S2, E64_S2)
+        st.buf.hot.lsl_x_imm(E64_S2, E64_S2, 5)
+        st.buf.hot.add_x(E64_S3, E64_S3, E64_S2)
+        st.buf.hot.ldr_w(E64_S2, E64_S3, CH_OFF_UV_LEN)
+        st.buf.hot.mov_imm32(E64_S1, uidx.to_i32())
+        st.buf.hot.cmp_w(E64_S1, E64_S2)
+        st.buf.b_cond_to_cold(.Hs, d_lbl)
+        st.buf.hot.uxtw(E64_S1, E64_S1)
+        st.buf.hot.ldr_x(E64_S2, E64_S3, CH_OFF_UV_PTR)
+        if uidx < 4 {
+            let uv_inl: aorta.arm64.Label = st.buf.new_hot_label()
+            let uv_got: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.cbz_x(E64_S2, uv_inl)
+            st.buf.hot.ldr_w_reg_lsl2(E64_S0, E64_S2, E64_S1)
+            st.buf.hot.b(uv_got)
+            st.buf.bind_hot(uv_inl)
+            st.buf.hot.ldr_w_reg_lsl2(E64_S0, E64_S3, E64_S1)
+            st.buf.bind_hot(uv_got)
+        } else {
+            st.buf.cbz_x_to_cold(E64_S2, d_lbl)
+            st.buf.hot.ldr_w_reg_lsl2(E64_S0, E64_S2, E64_S1)
+        }
+        st.buf.hot.uxtw(E64_S0, E64_S0)
+        st.buf.hot.lsl_x_imm(E64_S0, E64_S0, 4)
+        st.buf.hot.ldr_x(E64_S1, E64_CTX, CTX_OFF_UPVALS_ALL_PTR)
+        st.buf.hot.add_x(E64_S1, E64_S1, E64_S0)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, UV_OFF_IS_OPEN)
+        st.buf.cbnz_w_to_cold(E64_S2, d_lbl)
+        if !is_store {
+            let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+            st.buf.hot.ldr_x(gdst, E64_S1, UV_OFF_VAL)
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        } else {
+            let r_val: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, a)
+            st.buf.hot.str_x(r_val, E64_S1, UV_OFF_VAL)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CARD_WB {
+        // Strict `CARD_DIRTY = 1`, tag-first `tag >= 0xFFFB` (String/Obj/Sym/BigInt/UpvalBox)!
+        let r_val: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, b)
+        if aux == LIR_WB_OBJ {
+            let r_oid: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            if e64_vreg_rep(prog, a) == L2_REP_CAGE32 {
+                st.buf.hot.add_x_lsl(E64_S1, E64_CAGE, r_oid, 6)
+                e64_emit_wb_obj_inline(mut st.buf.hot, E64_S1, r_oid, r_val, E64_IP0, E64_IP1, E64_S3)
+            } else {
+                st.buf.hot.uxtw(E64_S0, r_oid)
+                st.buf.hot.add_x_lsl(E64_S1, E64_CAGE, E64_S0, 6)
+                e64_emit_wb_obj_inline(mut st.buf.hot, E64_S1, E64_S0, r_val, E64_IP0, E64_IP1, E64_S3)
+            }
+        } else {
+            // LIR_WB_UPVAL
+            let wb_done: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.asr_x_imm(E64_IP0, r_val, 48)
+            st.buf.hot.add_x_imm(E64_IP0, E64_IP0, 5)
+            st.buf.hot.cmp_x_imm(E64_IP0, 4)
+            st.buf.hot.b_cond(.Hi, wb_done)
+            st.buf.hot.ldr_x(E64_IP1, E64_CTX, CTX_OFF_UV_CARD_TABLE_PTR)
+            st.buf.hot.cbz_x(E64_IP1, wb_done)
+            if (fl & LIR_FLAG_A_IS_VREG) != 0 {
+                let r_uid: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+                st.buf.hot.lsr_w_imm(E64_S3, r_uid, 4)
+            } else {
+                // Closure upvalue index in `a`: resolve uid via `[FP+16]` -> `ClosureHot`
+                st.buf.hot.ldr_x(E64_S0, E64_FP, 16)
+                st.buf.hot.uxtw(E64_S0, E64_S0)
+                st.buf.hot.add_x_lsl(E64_S0, E64_CAGE, E64_S0, 6)
+                st.buf.hot.ldr_w(E64_S0, E64_S0, CELL_OFF_AUX)
+                st.buf.hot.ldr_x(E64_S1, E64_CTX, CTX_OFF_CLOSURE_HOT_PTR)
+                st.buf.hot.cbz_x(E64_S1, wb_done)
+                st.buf.hot.uxtw(E64_S0, E64_S0)
+                st.buf.hot.lsl_x_imm(E64_S0, E64_S0, 5)
+                st.buf.hot.add_x(E64_S1, E64_S1, E64_S0)
+                st.buf.hot.mov_imm32(E64_S0, a.to_i32())
+                st.buf.hot.uxtw(E64_S0, E64_S0)
+                st.buf.hot.ldr_x(E64_S3, E64_S1, CH_OFF_UV_PTR)
+                let use_inl: aorta.arm64.Label = st.buf.new_hot_label()
+                let got_uid: aorta.arm64.Label = st.buf.new_hot_label()
+                st.buf.hot.cbz_x(E64_S3, use_inl)
+                st.buf.hot.ldr_w_reg_lsl2(E64_S3, E64_S3, E64_S0)
+                st.buf.hot.b(got_uid)
+                st.buf.bind_hot(use_inl)
+                st.buf.hot.ldr_w_reg_lsl2(E64_S3, E64_S1, E64_S0)
+                st.buf.bind_hot(got_uid)
+                st.buf.hot.lsr_w_imm(E64_S3, E64_S3, 4)
+            }
+            st.buf.hot.movz_x(E64_IP0, aorta.cage.CARD_DIRTY.to_u32(), 0)
+            st.buf.hot.strb_reg_uxtw(E64_IP0, E64_IP1, E64_S3)
+            st.buf.bind_hot(wb_done)
+        }
+        return .Ok(())
+    }
+
+    // --- Group 6: Guards & NaN-Box (49..59) ---
+    if op == LIR_OP_CHECK_TAG {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        if aux == LIR_TAG_I32 {
+            st.buf.hot.asr_x_imm(E64_IP0, ra, 48)
+            st.buf.hot.cmn_x_imm(E64_IP0, 7)
+            st.buf.b_cond_to_cold(.Ne, d_lbl)
+            if dst != LIR_NO_VREG {
+                let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+                st.buf.hot.mov_w(gdst, ra)
+                e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            }
+        } else if aux == LIR_TAG_F64 {
+            st.buf.hot.lsr_x_imm(E64_IP0, ra, 48)
+            st.buf.hot.mov_imm32(E64_IP1, 0xFFF8)
+            st.buf.hot.cmp_w(E64_IP0, E64_IP1)
+            st.buf.b_cond_to_cold(.Hs, d_lbl)
+            if dst != LIR_NO_VREG {
+                if e64_vreg_rep(prog, dst) == L2_REP_F64 {
+                    let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+                    st.buf.hot.fmov_x_to_d(fdst, ra)
+                    e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+                } else {
+                    let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+                    if gdst != ra { st.buf.hot.mov_x(gdst, ra) }
+                    e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+                }
+            }
+        } else if aux == LIR_TAG_NUMBER_F64 {
+            let fdst: u32 = if dst != LIR_NO_VREG { e64_dst_fp(prog, E64_F0, dst) } else { E64_F0 }
+            let is_i32_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+            let num_done: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.lsr_x_imm(E64_IP0, ra, 48)
+            st.buf.hot.mov_imm32(E64_IP1, 0xFFF8)
+            st.buf.hot.cmp_w(E64_IP0, E64_IP1)
+            st.buf.hot.b_cond(.Hs, is_i32_lbl)
+            st.buf.hot.fmov_x_to_d(fdst, ra)
+            st.buf.hot.b(num_done)
+            st.buf.bind_hot(is_i32_lbl)
+            st.buf.hot.mov_imm32(E64_IP1, 0xFFF9)
+            st.buf.hot.cmp_w(E64_IP0, E64_IP1)
+            st.buf.b_cond_to_cold(.Ne, d_lbl)
+            st.buf.hot.scvtf_w_to_d(fdst, ra)
+            st.buf.bind_hot(num_done)
+            if dst != LIR_NO_VREG {
+                e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+            }
+        } else if aux == LIR_TAG_CAGE32 {
+            st.buf.hot.asr_x_imm(E64_IP0, ra, 48)
+            st.buf.hot.cmn_x_imm(E64_IP0, 4)
+            st.buf.b_cond_to_cold(.Ne, d_lbl)
+            if dst != LIR_NO_VREG {
+                let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+                st.buf.hot.uxtw(gdst, ra)
+                e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            }
+        } else if aux == LIR_TAG_STR {
+            st.buf.hot.asr_x_imm(E64_IP0, ra, 48)
+            st.buf.hot.cmn_x_imm(E64_IP0, 5)
+            st.buf.b_cond_to_cold(.Ne, d_lbl)
+            if dst != LIR_NO_VREG {
+                let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+                if gdst != ra { st.buf.hot.mov_x(gdst, ra) }
+                e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            }
+        } else {
+            // LIR_TAG_TDZ
+            st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
+            st.buf.hot.cmp_x(ra, E64_IP0)
+            st.buf.b_cond_to_cold(.Eq, d_lbl)
+            if dst != LIR_NO_VREG {
+                let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+                if gdst != ra { st.buf.hot.mov_x(gdst, ra) }
+                e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            }
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CHECK_SHAPE {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        if e64_vreg_rep(prog, a) == L2_REP_VAL {
+            let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.asr_x_imm(E64_IP0, ra, 48)
+            st.buf.hot.cmn_x_imm(E64_IP0, 4)
+            st.buf.b_cond_to_cold(.Ne, d_lbl)
+        }
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_SHAPE_ID)
+        e64_cmp_w_u32(mut st.buf.hot, E64_S2, aux, E64_IP0)
+        st.buf.b_cond_to_cold(.Ne, d_lbl)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CHECK_CALLEE {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        if e64_vreg_rep(prog, a) != L2_REP_CAGE32 {
+            let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.asr_x_imm(E64_IP0, ra, 48)
+            st.buf.hot.cmn_x_imm(E64_IP0, 4)
+            st.buf.b_cond_to_cold(.Ne, d_lbl)
+        }
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_FLAGS)
+        st.buf.hot.mov_imm32(E64_IP0, (aorta.CELL_KIND_MASK | aorta.CELL_FLAG_ALIVE).to_i32())
+        st.buf.hot.and_w(E64_S2, E64_S2, E64_IP0)
+        let want_kind: u32 = (if b == 1 { aorta.CELL_KIND_NATIVE_FN } else { aorta.CELL_KIND_FUNCTION })
+            | aorta.CELL_FLAG_ALIVE
+        e64_cmp_w_u32(mut st.buf.hot, E64_S2, want_kind, E64_IP0)
+        st.buf.b_cond_to_cold(.Ne, d_lbl)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_FAST_ID)
+        e64_cmp_w_u32(mut st.buf.hot, E64_S2, aux, E64_IP0)
+        st.buf.b_cond_to_cold(.Ne, d_lbl)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CHECK_DENSE_ARR {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        if e64_vreg_rep(prog, a) != L2_REP_CAGE32 {
+            let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.asr_x_imm(E64_IP0, ra, 48)
+            st.buf.hot.cmn_x_imm(E64_IP0, 4)
+            st.buf.b_cond_to_cold(.Ne, d_lbl)
+        }
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_FLAGS)
+        st.buf.hot.mov_imm32(E64_IP0, DENSE_ARR_KIND_MASK.to_i32())
+        st.buf.hot.and_w(E64_S2, E64_S2, E64_IP0)
+        e64_cmp_w_u32(mut st.buf.hot, E64_S2, DENSE_ARR_KIND_EXACT, E64_IP0)
+        st.buf.b_cond_to_cold(.Ne, d_lbl)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CHECK_TYPED_ARR {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        if e64_vreg_rep(prog, a) != L2_REP_CAGE32 {
+            let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.asr_x_imm(E64_IP0, ra, 48)
+            st.buf.hot.cmn_x_imm(E64_IP0, 4)
+            st.buf.b_cond_to_cold(.Ne, d_lbl)
+        }
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_FLAGS)
+        st.buf.hot.mov_imm32(E64_IP0, (aorta.CELL_KIND_MASK | aorta.CELL_FLAG_ALIVE).to_i32())
+        st.buf.hot.and_w(E64_S2, E64_S2, E64_IP0)
+        let want_ta: u32 = aorta.CELL_KIND_TYPED_ARRAY | aorta.CELL_FLAG_ALIVE
+        e64_cmp_w_u32(mut st.buf.hot, E64_S2, want_ta, E64_IP0)
+        st.buf.b_cond_to_cold(.Ne, d_lbl)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_AUX)
+        st.buf.hot.ldr_w(E64_S3, E64_CTX, EMIT_CTX_OFF_TA_HOT_LEN)
+        st.buf.hot.cmp_w(E64_S2, E64_S3)
+        st.buf.b_cond_to_cold(.Hs, d_lbl)
+        st.buf.hot.ldr_x(E64_S3, E64_CTX, EMIT_CTX_OFF_TA_HOT_PTR)
+        st.buf.cbz_x_to_cold(E64_S3, d_lbl)
+        if aux != SSA_TA_UNKNOWN.to_u32() {
+            st.buf.hot.uxtw(E64_S2, E64_S2)
+            st.buf.hot.lsl_x_imm(E64_S2, E64_S2, TA_HOT_STRIDE_SHIFT)
+            st.buf.hot.add_x(E64_S3, E64_S3, E64_S2)
+            st.buf.hot.ldrb_imm(E64_IP0, E64_S3, TA_HOT_OFF_ELEM_KIND)
+            e64_cmp_w_u32(mut st.buf.hot, E64_IP0, aux, E64_IP1)
+            st.buf.b_cond_to_cold(.Ne, d_lbl)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CHECK_TA_DETACHED {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_AUX)
+        st.buf.hot.ldr_w(E64_S3, E64_CTX, EMIT_CTX_OFF_TA_HOT_LEN)
+        st.buf.hot.cmp_w(E64_S2, E64_S3)
+        st.buf.b_cond_to_cold(.Hs, d_lbl)
+        st.buf.hot.ldr_x(E64_S3, E64_CTX, EMIT_CTX_OFF_TA_HOT_PTR)
+        st.buf.cbz_x_to_cold(E64_S3, d_lbl)
+        st.buf.hot.uxtw(E64_S2, E64_S2)
+        st.buf.hot.lsl_x_imm(E64_S2, E64_S2, TA_HOT_STRIDE_SHIFT)
+        st.buf.hot.add_x(E64_S3, E64_S3, E64_S2)
+        // Check detached flag (bit 0) AND non-null `data_ptr`!
+        st.buf.hot.ldrh_imm(E64_IP0, E64_S3, TA_HOT_OFF_FLAGS)
+        st.buf.hot.movz_x(E64_IP1, TA_HOT_FLAG_DETACHED, 0)
+        st.buf.hot.tst_x(E64_IP0, E64_IP1)
+        st.buf.b_cond_to_cold(.Ne, d_lbl)
+        st.buf.hot.ldr_x(E64_IP0, E64_S3, TA_HOT_OFF_DATA_PTR)
+        st.buf.cbz_x_to_cold(E64_IP0, d_lbl)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CHECK_BOUNDS {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        let r_idx: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let r_len: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S1, b)
+        st.buf.hot.cmp_w(r_idx, r_len)
+        st.buf.b_cond_to_cold(.Hs, d_lbl)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_BOX_I32 {
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        st.buf.hot.uxtw(gdst, ra)
+        st.buf.hot.orr_x(gdst, gdst, E64_TAG_I32)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_UNBOX_I32 {
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        st.buf.hot.mov_w(gdst, ra)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_BOX_F64 {
+        let fa: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+        e64_box_f64_raw(mut st.buf.hot, gdst, fa)
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_UNBOX_F64 {
+        let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+        st.buf.hot.fmov_x_to_d(fdst, ra)
+        e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+        return .Ok(())
+    }
+
+    // --- Group 7: Control Flow & Async (60..69) ---
+    if op == LIR_OP_JMP {
+        let tgt: u32 = aux
+        if tgt.to_u64() >= st.blk_lbls.len() {
+            return .Err(EmitErr { kind: .InvalidBlock, message: "LIR_OP_JMP target block out of bounds" })
+        }
+        e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, tgt)
+        if tgt != next_rpo_blk {
+            st.buf.hot.b(st.blk_lbls[tgt.to_u64()])
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_BRANCH {
+        if meta_id.to_u64() >= prog.branch_targets.len() {
+            return .Err(EmitErr { kind: .InvalidOperand, message: "LIR_OP_BRANCH target meta out of bounds" })
+        }
+        let bt: LirBranchTarget = prog.branch_targets[meta_id.to_u64()]
+        if bt.true_blk.to_u64() >= st.blk_lbls.len() || bt.false_blk.to_u64() >= st.blk_lbls.len() {
+            return .Err(EmitErr { kind: .InvalidBlock, message: "LIR_OP_BRANCH block target out of bounds" })
+        }
+        let r_cond: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+        let t_mv: bool = e64_edge_has_moves(prog, blk_id, bt.true_blk)
+        let f_mv: bool = e64_edge_has_moves(prog, blk_id, bt.false_blk)
+        if !t_mv && bt.true_blk == next_rpo_blk {
+            if !f_mv {
+                st.buf.hot.cbz_w(r_cond, st.blk_lbls[bt.false_blk.to_u64()])
+            } else {
+                st.buf.hot.cbnz_w(r_cond, st.blk_lbls[bt.true_blk.to_u64()])
+                e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.false_blk)
+                st.buf.hot.b(st.blk_lbls[bt.false_blk.to_u64()])
+            }
+        } else if !f_mv && bt.false_blk == next_rpo_blk {
+            if !t_mv {
+                st.buf.hot.cbnz_w(r_cond, st.blk_lbls[bt.true_blk.to_u64()])
+            } else {
+                st.buf.hot.cbz_w(r_cond, st.blk_lbls[bt.false_blk.to_u64()])
+                e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.true_blk)
+                st.buf.hot.b(st.blk_lbls[bt.true_blk.to_u64()])
+            }
+        } else if !f_mv {
+            st.buf.hot.cbz_w(r_cond, st.blk_lbls[bt.false_blk.to_u64()])
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.true_blk)
+            st.buf.hot.b(st.blk_lbls[bt.true_blk.to_u64()])
+        } else if !t_mv {
+            st.buf.hot.cbnz_w(r_cond, st.blk_lbls[bt.true_blk.to_u64()])
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.false_blk)
+            st.buf.hot.b(st.blk_lbls[bt.false_blk.to_u64()])
+        } else {
+            let f_edge: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.cbz_w(r_cond, f_edge)
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.true_blk)
+            st.buf.hot.b(st.blk_lbls[bt.true_blk.to_u64()])
+            st.buf.bind_hot(f_edge)
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.false_blk)
+            if bt.false_blk != next_rpo_blk {
+                st.buf.hot.b(st.blk_lbls[bt.false_blk.to_u64()])
+            }
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_BRANCH_CMP {
+        if meta_id.to_u64() >= prog.branch_targets.len() {
+            return .Err(EmitErr { kind: .InvalidOperand, message: "LIR_OP_BRANCH_CMP target meta out of bounds" })
+        }
+        let bt: LirBranchTarget = prog.branch_targets[meta_id.to_u64()]
+        if bt.true_blk.to_u64() >= st.blk_lbls.len() || bt.false_blk.to_u64() >= st.blk_lbls.len() {
+            return .Err(EmitErr { kind: .InvalidBlock, message: "LIR_OP_BRANCH_CMP block target out of bounds" })
+        }
+        let cc: u32 = aux & 0xFFu32
+        let is_f64: bool = (aux >> 8) != 0
+        let t_cond: aorta.arm64.Cond = if is_f64 {
+            let fa: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+            let fb: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F1, b)
+            st.buf.hot.fcmp_d(fa, fb)
+            e64_cond_f64(cc)
+        } else {
+            let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+            let rb: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S1, b)
+            st.buf.hot.cmp_w(ra, rb)
+            e64_cond_i32(cc)
+        }
+        let f_cond: aorta.arm64.Cond = t_cond.invert()
+        let t_mv: bool = e64_edge_has_moves(prog, blk_id, bt.true_blk)
+        let f_mv: bool = e64_edge_has_moves(prog, blk_id, bt.false_blk)
+        if !t_mv && bt.true_blk == next_rpo_blk {
+            if !f_mv {
+                st.buf.hot.b_cond(f_cond, st.blk_lbls[bt.false_blk.to_u64()])
+            } else {
+                st.buf.hot.b_cond(t_cond, st.blk_lbls[bt.true_blk.to_u64()])
+                e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.false_blk)
+                st.buf.hot.b(st.blk_lbls[bt.false_blk.to_u64()])
+            }
+        } else if !f_mv && bt.false_blk == next_rpo_blk {
+            if !t_mv {
+                st.buf.hot.b_cond(t_cond, st.blk_lbls[bt.true_blk.to_u64()])
+            } else {
+                st.buf.hot.b_cond(f_cond, st.blk_lbls[bt.false_blk.to_u64()])
+                e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.true_blk)
+                st.buf.hot.b(st.blk_lbls[bt.true_blk.to_u64()])
+            }
+        } else if !f_mv {
+            st.buf.hot.b_cond(f_cond, st.blk_lbls[bt.false_blk.to_u64()])
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.true_blk)
+            st.buf.hot.b(st.blk_lbls[bt.true_blk.to_u64()])
+        } else if !t_mv {
+            st.buf.hot.b_cond(t_cond, st.blk_lbls[bt.true_blk.to_u64()])
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.false_blk)
+            st.buf.hot.b(st.blk_lbls[bt.false_blk.to_u64()])
+        } else {
+            let f_edge: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.b_cond(f_cond, f_edge)
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.true_blk)
+            st.buf.hot.b(st.blk_lbls[bt.true_blk.to_u64()])
+            st.buf.bind_hot(f_edge)
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, bt.false_blk)
+            if bt.false_blk != next_rpo_blk {
+                st.buf.hot.b(st.blk_lbls[bt.false_blk.to_u64()])
+            }
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_SWITCH {
+        if aux == LIR_SWITCH_POLY_SHAPE {
+            if meta_id.to_u64() >= prog.poly_dispatches.len() {
+                return .Err(EmitErr { kind: .InvalidOperand, message: "LIR_OP_SWITCH poly meta out of bounds" })
+            }
+            let pd: SsaPolyDispatchMeta = prog.poly_dispatches[meta_id.to_u64()]
+            if pd.fallback_blk.to_u64() >= st.blk_lbls.len() {
+                return .Err(EmitErr { kind: .InvalidBlock, message: "LIR_OP_SWITCH poly fallback out of bounds" })
+            }
+            let fb_edge: aorta.arm64.Label = st.buf.new_hot_label()
+            if e64_vreg_rep(prog, a) != L2_REP_CAGE32 {
+                let ra: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
+                st.buf.hot.asr_x_imm(E64_IP0, ra, 48)
+                st.buf.hot.cmn_x_imm(E64_IP0, 4)
+                st.buf.hot.b_cond(.Ne, fb_edge)
+            }
+            e64_deref_cell(mut st.buf.hot, prog, E64_S1, a, E64_IP0)
+            st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_SHAPE_ID)
+            for ai in 0..pd.arms_len.to_u64() {
+                let idx: u64 = pd.arms_off.to_u64() + ai
+                if idx >= prog.poly_arms.len() { break }
+                let arm: SsaPolyArmMeta = prog.poly_arms[idx]
+                if arm.arm_blk.to_u64() >= st.blk_lbls.len() {
+                    return .Err(EmitErr { kind: .InvalidBlock, message: "LIR_OP_SWITCH poly arm out of bounds" })
+                }
+                let next_arm: aorta.arm64.Label = st.buf.new_hot_label()
+                e64_cmp_w_u32(mut st.buf.hot, E64_S2, arm.receiver_shape_id, E64_IP0)
+                st.buf.hot.b_cond(.Ne, next_arm)
+                e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, arm.arm_blk)
+                st.buf.hot.b(st.blk_lbls[arm.arm_blk.to_u64()])
+                st.buf.bind_hot(next_arm)
+            }
+            st.buf.bind_hot(fb_edge)
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, pd.fallback_blk)
+            st.buf.hot.b(st.blk_lbls[pd.fallback_blk.to_u64()])
+            return .Ok(())
+        }
+        // LIR_SWITCH_INT: PC-relative 32-bit jump table in hot stream
+        if meta_id.to_u64() >= prog.switch_metas.len() {
+            return .Err(EmitErr { kind: .InvalidOperand, message: "LIR_OP_SWITCH int meta out of bounds" })
+        }
+        let sm: SsaSwitchMeta = prog.switch_metas[meta_id.to_u64()]
+        if sm.default_blk.to_u64() >= st.blk_lbls.len() {
+            return .Err(EmitErr { kind: .InvalidBlock, message: "LIR_OP_SWITCH default block out of bounds" })
+        }
+        let def_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        if e64_vreg_rep(prog, a) == L2_REP_I32 {
+            e64_load_gp(mut st.buf.hot, prog, E64_S0, a, E64_IP0)
+        } else {
+            let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+            let chk_ok: aorta.arm64.Label = st.buf.new_hot_label()
+            e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.lsr_x_imm(E64_S1, E64_S0, 48)
+            st.buf.hot.mov_imm32(E64_S2, 0xFFF9)
+            st.buf.hot.cmp_w(E64_S1, E64_S2)
+            st.buf.hot.b_cond(.Eq, chk_ok)
+            st.buf.hot.mov_imm32(E64_S2, 0xFFF8)
+            st.buf.hot.cmp_w(E64_S1, E64_S2)
+            st.buf.b_cond_to_cold(.Lo, d_lbl) // f64 (e.g. -0.0 or 2.0) -> deopt
+            st.buf.hot.b(def_lbl)
+            st.buf.bind_hot(chk_ok)
+        }
+        if sm.min_val != 0 {
+            st.buf.hot.mov_imm32(E64_S1, sm.min_val)
+            st.buf.hot.sub_w(E64_S0, E64_S0, E64_S1)
+        }
+        e64_cmp_w_u32(mut st.buf.hot, E64_S0, sm.targets_len, E64_S1)
+        st.buf.hot.b_cond(.Hs, def_lbl)
+        let tbl_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        st.buf.hot.adr_label(E64_S2, tbl_lbl)
+        st.buf.hot.uxtw(E64_S0, E64_S0)
+        st.buf.hot.ldrsw_x_reg_lsl2(E64_S1, E64_S2, E64_S0)
+        st.buf.hot.add_x(E64_S2, E64_S2, E64_S1)
+        st.buf.hot.br(E64_S2)
+        st.buf.bind_hot(tbl_lbl)
+        let tbl_word: u64 = st.buf.hot.code.len()
+        let edge_lbls: Vec<aorta.arm64.Label> = []
+        let edge_blks: Vec<u32> = []
+        for ti in 0..sm.targets_len.to_u64() {
+            let tidx: u64 = sm.targets_off.to_u64() + ti
+            if tidx >= prog.switch_targets.len() {
+                return .Err(EmitErr { kind: .InvalidOperand, message: "LIR_OP_SWITCH target index out of bounds" })
+            }
+            let tb: u32 = prog.switch_targets[tidx]
+            if tb.to_u64() >= st.blk_lbls.len() {
+                return .Err(EmitErr { kind: .InvalidBlock, message: "LIR_OP_SWITCH case target out of bounds" })
+            }
+            let t_lbl: aorta.arm64.Label = if e64_edge_has_moves(prog, blk_id, tb) {
+                let el: aorta.arm64.Label = st.buf.new_hot_label()
+                edge_lbls.push(el)
+                edge_blks.push(tb)
+                el
+            } else {
+                st.blk_lbls[tb.to_u64()]
+            }
+            st.switch_fixups.push(E64SwitchFixup {
+                word_idx: st.buf.hot.code.len()
+                table_word_idx: tbl_word
+                target_lbl: t_lbl
+            })
+            st.buf.hot.emit_u32_data(0)
+        }
+        for ei in 0..edge_lbls.len() {
+            st.buf.bind_hot(edge_lbls[ei])
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, edge_blks[ei])
+            st.buf.hot.b(st.blk_lbls[edge_blks[ei].to_u64()])
+        }
+        st.buf.bind_hot(def_lbl)
+        e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, sm.default_blk)
+        st.buf.hot.b(st.blk_lbls[sm.default_blk.to_u64()])
+        return .Ok(())
+    }
+
+    if op == LIR_OP_RET {
+        if a != LIR_NO_VREG {
+            e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+        } else {
+            st.buf.hot.mov_imm64(E64_S0, aorta.VAL_UNDEFINED)
+        }
+        st.buf.hot.b(st.hot_ret_epilogue)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_THROW {
+        if a != LIR_NO_VREG {
+            e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+        } else {
+            st.buf.hot.mov_imm64(E64_S0, aorta.VAL_UNDEFINED)
+        }
+        let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
+        st.buf.hot.str_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+        e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+        let no_cb: aorta.arm64.Label = st.buf.new_hot_label()
+        st.buf.hot.ldr_x(E64_IP1, E64_CTX, CTX_OFF_FN_SLOW_OP)
+        st.buf.hot.cbz_x(E64_IP1, no_cb)
+        st.buf.hot.mov_x(E64_S0, E64_CTX)
+        st.buf.hot.mov_imm32(E64_S1, aux.to_i32())
+        st.buf.hot.movz_x(E64_S2, SLOW_OP_TAG_THROW, 0)
+        st.buf.hot.blr(E64_IP1)
+        st.buf.bind_hot(ret_pc)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
+        st.buf.hot.ldr_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+        st.buf.bind_hot(no_cb)
+        st.buf.hot.movz_x(E64_S1, 1, 0)
+        st.buf.hot.b(st.hot_unwind_epilogue)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_OSR_ENTRY {
+        if dst == LIR_NO_VREG {
+            // Zero-instruction marker inside the hot loop header!
+            // The out-of-line OSR frame-upgrade trampoline is emitted after `hot_unwind_epilogue`
+            // so normal loop iterations pay ZERO overhead and NEVER overwrite saved `X21..X27`.
+            let hdr_pc: u32 = if aux.to_u64() < prog.osr_entries.len() {
+                prog.osr_entries[aux.to_u64()].header_pc
+            } else {
+                aux
+            }
+            st.pending_osr.push((hdr_pc, blk_id))
+        } else {
+            // OSR value import from live Baseline Region 1 `[FP - 8 * (reg_count - vreg)]`
+            let rc: u32 = prog.reg_count.to_u32()
+            let off_pos: u32 = if rc > aux { (rc - aux) * 8u32 } else { 8u32 }
+            let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+            e64_ldr_x_fp(mut st.buf.hot, gdst, -(off_pos.to_i32()), E64_IP0)
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_DEOPT_GUARD {
+        let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)
+        if aux == LIR_GUARD_WATCHPOINT {
+            // Watchpoint epoch check: if `meta_id != 0`, verify `global_wp_epoch == meta_id`
+            if meta_id != 0 {
+                st.buf.hot.ldr_w(E64_IP0, E64_CTX, CTX_OFF_GLOBAL_WP_EPOCH)
+                e64_cmp_w_u32(mut st.buf.hot, E64_IP0, meta_id, E64_IP1)
+                st.buf.b_cond_to_cold(.Ne, d_lbl)
+            }
+        } else {
+            st.buf.b_to_cold(d_lbl)
+        }
+        return .Ok(())
+    }
+
+    if op == LIR_OP_ASYNC_SUSPEND {
+        let bc_pc: u32 = if meta_id.to_u64() < prog.async_suspends.len() {
+            prog.async_suspends[meta_id.to_u64()].bc_pc
+        } else {
+            aux
+        }
+        if a != LIR_NO_VREG {
+            e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+            st.buf.hot.str_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+        }
+        let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
+        let ool_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+        st.need_slow_op_helper = true
+        e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+        st.buf.b_to_cold(ool_lbl)
+        st.buf.bind_hot(ret_pc)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_SLOW_OP
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: LIR_NO_VREG
+            a_vreg: LIR_NO_VREG
+            b_vreg: LIR_NO_VREG
+            aux: bc_pc
+            meta_id: RT_TAG_SLOW_OP.to_u32()
+            snap_id
+            stub_cold_lbl: ool_lbl
+            ret_hot_lbl: ret_pc
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_ASYNC_RESUME {
+        e64_record_safepoint(mut st, pos32, snap_id)
+        if dst != LIR_NO_VREG {
+            let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+            st.buf.hot.ldr_x(gdst, E64_CTX, CTX_OFF_RET_VAL)
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        }
+        return .Ok(())
+    }
+
+    // --- Group 8: Calls, ICs, Allocs & Safepoints (70..85) ---
+    if op == LIR_OP_CALL_DIRECT || op == LIR_OP_CALL_IC {
+        let has_cm: bool = (fl & LIR_FLAG_CALL_META) != 0 && meta_id.to_u64() < prog.call_metas.len()
+        let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
+        let done_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let exc_cold: aorta.arm64.Label = st.buf.new_cold_label()
+        let miss_cold: aorta.arm64.Label = st.buf.new_cold_label()
+
+        if !has_cm {
+            // Bare direct call without `SsaCallMeta`: `a = callee`, `b = this`, `aux = target_entry_addr_or_0`
+            e64_load_boxed(mut st.buf.hot, prog, E64_S3, a)
+            if b != LIR_NO_VREG {
+                e64_load_boxed(mut st.buf.hot, prog, E64_S1, b)
+            } else {
+                st.buf.hot.movz_x(E64_S1, 0xFFFA, 48)
+            }
+            e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+            st.buf.b_to_cold(miss_cold)
+            st.buf.bind_hot(ret_pc)
+            e64_record_safepoint(mut st, pos32, snap_id)
+            st.buf.bind_hot(done_lbl)
+            if dst != LIR_NO_VREG {
+                e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+            }
+            st.ool_stubs.push(E64ColdOol {
+                kind: E64_OOL_CALL_IC_MISS
+                flags: 0
+                inst_idx: pos32
+                dst_vreg: dst
+                a_vreg: a
+                b_vreg: b
+                aux
+                meta_id: LIR_NO_META
+                snap_id
+                stub_cold_lbl: miss_cold
+                ret_hot_lbl: done_lbl
+            })
+            return .Ok(())
+        }
+
+        let cm: SsaCallMeta = prog.call_metas[meta_id.to_u64()]
+        let argc_u32: u32 = cm.argc.to_u32()
+        let out_bytes: u32 = 32u32 + (((argc_u32 * 8u32) + 15u32) & 0xFFFF_FFF0u32)
+
+        if op == LIR_OP_CALL_IC && (aux == LIR_CALL_NEW || cm.is_new) {
+            e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+            st.buf.b_to_cold(miss_cold)
+            st.buf.bind_hot(ret_pc)
+            e64_record_safepoint(mut st, pos32, snap_id)
+            st.buf.bind_hot(done_lbl)
+            if dst != LIR_NO_VREG {
+                e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+            }
+            st.ool_stubs.push(E64ColdOol {
+                kind: E64_OOL_CALL_IC_MISS
+                flags: 2u8 // is_new
+                inst_idx: pos32
+                dst_vreg: dst
+                a_vreg: cm.callee_node
+                b_vreg: cm.this_node
+                aux
+                meta_id
+                snap_id
+                stub_cold_lbl: miss_cold
+                ret_hot_lbl: done_lbl
+            })
+            return .Ok(())
+        }
+
+        // Inline monomorphic `CallLinkInfo` fast path (from `RwPool`, 0 hit_count RMW in hot!):
+        let callee_v: u32 = if cm.callee_node != LIR_NO_VREG { cm.callee_node } else { a }
+        let this_v: u32 = if cm.this_node != LIR_NO_VREG { cm.this_node } else { b }
+        e64_load_boxed(mut st.buf.hot, prog, E64_S3, callee_v)
+
+        // Probe `NativeCodeBlock.call_ics_ptr[cm.call_ic_idx]`
+        st.buf.hot.ldr_x(E64_IP0, E64_FP, 24)
+        st.buf.hot.lsr_x_imm(E64_IP0, E64_IP0, 1)
+        st.buf.hot.lsl_x_imm(E64_IP0, E64_IP0, 1)
+        st.buf.cbz_x_to_cold(E64_IP0, miss_cold)
+        st.buf.hot.ldr_x(E64_IP0, E64_IP0, NCB_OFF_CALL_ICS_PTR)
+        st.buf.cbz_x_to_cold(E64_IP0, miss_cold)
+        let ic_off: u32 = cm.call_ic_idx * 32u32
+        if ic_off > 0 {
+            e64_add_x_u32(mut st.buf.hot, E64_IP0, E64_IP0, ic_off, E64_IP1)
+        }
+        st.buf.hot.ldr_x(E64_IP1, E64_IP0, NCI_OFF_EXPECTED_CALLEE)
+        st.buf.hot.cmp_x(E64_S3, E64_IP1)
+        st.buf.b_cond_to_cold(.Ne, miss_cold)
+
+        // HIT! Load `X17 = target_entry_addr` (+8) & `X0 = callee CodeBlock*` (+16)
+        st.buf.hot.ldp_x(E64_IP1, E64_S0, E64_IP0, 8)
+        e64_sub_sp(mut st.buf.hot, out_bytes, E64_IP0, E64_S2)
+        // Stash `(cb_ptr, target_entry)` in `[SP+16..24]` while materializing outgoing args at `[SP+32+8*i]`
+        st.buf.hot.stp_x(E64_S0, E64_IP1, E64_SP, 16)
+        for ai in 0..argc_u32 {
+            let ap: u64 = cm.args_off.to_u64() + ai.to_u64()
+            let av: u32 = if ap < prog.call_arg_vregs.len() { prog.call_arg_vregs[ap] } else { LIR_NO_VREG }
+            e64_load_boxed(mut st.buf.hot, prog, E64_S0, av)
+            e64_str_off(mut st.buf.hot, 8, false, E64_S0, E64_SP, 32u32 + ai * 8u32, E64_IP0)
+        }
+        if cm.is_method && this_v != LIR_NO_VREG {
+            e64_load_boxed(mut st.buf.hot, prog, E64_S1, this_v)
+        } else {
+            st.buf.hot.movz_x(E64_S1, 0xFFFA, 48)
+        }
+        e64_load_boxed(mut st.buf.hot, prog, E64_S3, callee_v)
+        if argc_u32 == 0 {
+            st.buf.hot.movz_x(E64_S2, 0, 0)
+        } else {
+            let ac16: u32 = argc_u32 & 0xFFFFu32
+            st.buf.hot.movz_x(E64_S2, ac16, 0)
+            st.buf.hot.movk_x(E64_S2, ac16, 48)
+        }
+        st.buf.hot.ldp_x(E64_S0, E64_IP1, E64_SP, 16)
+        e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+        st.buf.hot.blr(E64_IP1)
+        st.buf.bind_hot(ret_pc)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        e64_add_sp(mut st.buf.hot, out_bytes, E64_IP0, E64_IP1)
+        st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
+        st.buf.cbnz_x_to_cold(E64_S1, exc_cold)
+        st.buf.bind_hot(done_lbl)
+        if dst != LIR_NO_VREG {
+            e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+        }
+
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_CALL_IC_MISS
+            flags: if cm.is_method { 1u8 } else { 0u8 }
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: callee_v
+            b_vreg: this_v
+            aux
+            meta_id
+            snap_id
+            stub_cold_lbl: miss_cold
+            ret_hot_lbl: done_lbl
+        })
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_CALL_EXC
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: LIR_NO_VREG
+            b_vreg: LIR_NO_VREG
+            aux: cm.call_pc
+            meta_id
+            snap_id
+            stub_cold_lbl: exc_cold
+            ret_hot_lbl: done_lbl
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CALL_RT {
+        // Wave 2C 10 RX tail-jump RT thunks + 2-store safepoint anchor!
+        let thunk_off: u32 = lir_rt_thunk_ctx_off(aux.to_u64())
+        let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
+        let exc_cold: aorta.arm64.Label = st.buf.new_cold_label()
+
+        if (fl & LIR_FLAG_A_IS_VREG) != 0 && a != LIR_NO_VREG {
+            e64_load_boxed(mut st.buf.hot, prog, E64_S1, a)
+        } else {
+            st.buf.hot.mov_imm32(E64_S1, a.to_i32())
+        }
+        if (fl & LIR_FLAG_B_IS_VREG) != 0 && b != LIR_NO_VREG {
+            e64_load_boxed(mut st.buf.hot, prog, E64_S2, b)
+        } else {
+            st.buf.hot.mov_imm32(E64_S2, meta_id.to_i32())
+        }
+        st.buf.hot.mov_imm32(E64_S3, aux.to_i32())
+        st.buf.hot.mov_x(E64_S0, E64_CTX)
+        e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+        st.buf.hot.ldr_x(E64_IP1, E64_CTX, thunk_off)
+        st.buf.cbz_x_to_cold(E64_IP1, exc_cold)
+        st.buf.hot.blr(E64_IP1)
+        st.buf.bind_hot(ret_pc)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
+        if dst != LIR_NO_VREG {
+            e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+        }
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_CALL_EXC
+            flags: 1u8
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: LIR_NO_VREG
+            b_vreg: LIR_NO_VREG
+            aux
+            meta_id
+            snap_id
+            stub_cold_lbl: exc_cold
+            ret_hot_lbl: ret_pc
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CALL_IC_STUB {
+        // Leaf `DataIC` stub call OR `Array.prototype.push` inline bump -> cold OOL fallback
+        let done_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let ool_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+        if aux == SSA_INTR_ARR_PUSH.to_u32() {
+            // Fast in-cap slab `Array.push(val)` + strict `CARD_DIRTY=1` WB!
+            e64_load_gp(mut st.buf.hot, prog, E64_S0, a, E64_IP0)
+            if e64_vreg_rep(prog, a) != L2_REP_CAGE32 {
+                st.buf.hot.asr_x_imm(E64_IP0, E64_S0, 48)
+                st.buf.hot.cmn_x_imm(E64_IP0, 4)
+                st.buf.b_cond_to_cold(.Ne, ool_lbl)
+                st.buf.hot.uxtw(E64_S0, E64_S0)
+            }
+            st.buf.hot.add_x_lsl(E64_S1, E64_CAGE, E64_S0, 6)
+            st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_BF_ID)
+            st.buf.hot.lsr_w_imm(E64_IP0, E64_S2, 31)
+            st.buf.cbnz_w_to_cold(E64_IP0, ool_lbl)
+            st.buf.hot.ldr_x(E64_S3, E64_S1, CELL_OFF_BF_PTR)
+            st.buf.cbz_x_to_cold(E64_S3, ool_lbl)
+            st.buf.hot.ldr_w(E64_IP0, E64_S1, CELL_OFF_AUX) // len
+            bl_ldurh(mut st.buf.hot, E64_IP1, E64_S3, -2)   // elems_cap
+            st.buf.hot.cmp_w(E64_IP0, E64_IP1)
+            st.buf.b_cond_to_cold(.Hs, ool_lbl)
+            e64_load_boxed(mut st.buf.hot, prog, E64_S2, b)
+            st.buf.hot.ldr_w(E64_IP0, E64_S1, CELL_OFF_AUX)
+            bl_ldurh(mut st.buf.hot, E64_IP1, E64_S3, -6)   // slots_cap
+            st.buf.hot.lsl_x_imm(E64_IP1, E64_IP1, 3)
+            st.buf.hot.add_x(E64_IP1, E64_S3, E64_IP1)
+            st.buf.hot.uxtw(E64_IP0, E64_IP0)
+            st.buf.hot.str_x_reg_lsl3(E64_S2, E64_IP1, E64_IP0)
+            st.buf.hot.add_w_imm(E64_IP0, E64_IP0, 1)
+            bl_sturh(mut st.buf.hot, E64_IP0, E64_S3, -4)   // elems_len
+            st.buf.hot.str_w(E64_IP0, E64_S1, CELL_OFF_AUX) // array.length
+            e64_emit_wb_obj_inline(mut st.buf.hot, E64_S1, E64_S0, E64_S2, E64_IP0, E64_IP1, E64_S3)
+            if dst != LIR_NO_VREG {
+                st.buf.hot.ldr_w(E64_S0, E64_S1, CELL_OFF_AUX)
+                if e64_vreg_rep(prog, dst) == L2_REP_VAL {
+                    st.buf.hot.uxtw(E64_S0, E64_S0)
+                    st.buf.hot.orr_x(E64_S0, E64_S0, E64_TAG_I32)
+                }
+            }
+            st.buf.bind_hot(done_lbl)
+            e64_record_safepoint(mut st, pos32, snap_id)
+            if dst != LIR_NO_VREG {
+                e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+            }
+            st.need_slow_op_helper = true
+            st.ool_stubs.push(E64ColdOol {
+                kind: E64_OOL_SLOW_OP
+                flags: 0
+                inst_idx: pos32
+                dst_vreg: dst
+                a_vreg: a
+                b_vreg: b
+                aux: 0
+                meta_id: RT_TAG_SLOW_OP.to_u32()
+                snap_id
+                stub_cold_lbl: ool_lbl
+                ret_hot_lbl: done_lbl
+            })
+            return .Ok(())
+        }
+        // Generic `DataIC` stub call: `X0 = obj`, `X1 = &pics[aux]`
+        e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+        e64_load_pics_ptr(mut st.buf.hot, E64_S1)
+        st.buf.cbz_x_to_cold(E64_S1, ool_lbl)
+        e64_add_x_u32(mut st.buf.hot, E64_S1, E64_S1, aux * 16u32, E64_IP0)
+        st.buf.hot.ldr_x(E64_IP1, E64_S1, DIC_OFF_HANDLER_PTR)
+        st.buf.cbz_x_to_cold(E64_IP1, ool_lbl)
+        st.buf.hot.blr(E64_IP1)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
+        st.buf.hot.cmp_x(E64_S0, E64_IP0)
+        st.buf.b_cond_to_cold(.Eq, ool_lbl)
+        st.buf.bind_hot(done_lbl)
+        if dst != LIR_NO_VREG {
+            e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+        }
+        st.need_slow_op_helper = true
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_SLOW_OP
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: a
+            b_vreg: b
+            aux: 0
+            meta_id: RT_TAG_SLOW_OP.to_u32()
+            snap_id
+            stub_cold_lbl: ool_lbl
+            ret_hot_lbl: done_lbl
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_CALL_INTRINSIC {
+        let intr_id: u16 = ssa_unpack_intrinsic_id(aux)
+        if intr_id == SSA_INTR_MATH_FROUND {
+            let fa: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+            let fdst: u32 = e64_dst_fp(prog, E64_F0, dst)
+            st.buf.hot.fcvt_d_to_s(E64_F1, fa)
+            st.buf.hot.fcvt_s_to_d(fdst, E64_F1)
+            e64_store_fp(mut st.buf.hot, prog, dst, fdst, E64_IP1)
+            return .Ok(())
+        }
+        // Bare `@c_fn` transcendental math (`aorta_rt_math_{sin,cos,tan,exp,log}`) when `JitMathAddrs` provided
+        let math_fn: u64 = if intr_id == SSA_INTR_MATH_SIN { st.math.sin }
+            else if intr_id == SSA_INTR_MATH_COS { st.math.cos }
+            else if intr_id == SSA_INTR_MATH_TAN { st.math.tan }
+            else if intr_id == SSA_INTR_MATH_EXP { st.math.exp }
+            else if intr_id == SSA_INTR_MATH_LOG { st.math.log }
+            else { 0u64 }
+        if math_fn != 0u64 {
+            e64_load_fp(mut st.buf.hot, prog, E64_F0, a, E64_IP0)
+            st.buf.hot.mov_imm64(E64_IP1, math_fn)
+            st.buf.hot.blr(E64_IP1)
+            if dst != LIR_NO_VREG {
+                e64_store_fp(mut st.buf.hot, prog, dst, E64_F0, E64_IP1)
+            }
+            return .Ok(())
+        }
+        // Inline pure `Number.isNaN` / `Number.isFinite` / `Array.isArray`
+        if intr_id == SSA_INTR_NUM_IS_NAN {
+            let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+            if e64_vreg_rep(prog, a) == L2_REP_F64 {
+                let fa: u32 = e64_src_fp(mut st.buf.hot, prog, E64_F0, a)
+                st.buf.hot.fcmp_d(fa, fa)
+                st.buf.hot.cset_x(gdst, .Vs)
+            } else {
+                e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+                let not_f64: aorta.arm64.Label = st.buf.new_hot_label()
+                let done_nan: aorta.arm64.Label = st.buf.new_hot_label()
+                st.buf.hot.lsr_x_imm(E64_S1, E64_S0, 48)
+                st.buf.hot.mov_imm32(E64_IP0, 0xFFF8)
+                st.buf.hot.cmp_w(E64_S1, E64_IP0)
+                st.buf.hot.b_cond(.Hs, not_f64)
+                st.buf.hot.fmov_x_to_d(E64_F0, E64_S0)
+                st.buf.hot.fcmp_d(E64_F0, E64_F0)
+                st.buf.hot.cset_x(gdst, .Vs)
+                st.buf.hot.b(done_nan)
+                st.buf.bind_hot(not_f64)
+                st.buf.hot.movz_x(gdst, 0, 0)
+                st.buf.bind_hot(done_nan)
+            }
+            e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+            return .Ok(())
+        }
+        // RT fallback via Wave 2C `fn_native_fast` / `fn_slow_op`
+        let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
+        let ool_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+        st.need_slow_op_helper = true
+        e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+        st.buf.b_to_cold(ool_lbl)
+        st.buf.bind_hot(ret_pc)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        if dst != LIR_NO_VREG {
+            if e64_vreg_rep(prog, dst) == L2_REP_F64 {
+                st.buf.hot.fmov_x_to_d(E64_F0, E64_S0)
+                e64_store_fp(mut st.buf.hot, prog, dst, E64_F0, E64_IP1)
+            } else {
+                e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+            }
+        }
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_SLOW_OP
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: a
+            b_vreg: b
+            aux
+            meta_id: RT_TAG_CALL_NATIVE_FAST.to_u32()
+            snap_id
+            stub_cold_lbl: ool_lbl
+            ret_hot_lbl: ret_pc
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_ALLOC_BUMP {
+        let done_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let slow_cold: aorta.arm64.Label = st.buf.new_cold_label()
+        let has_am: bool = (fl & LIR_FLAG_ALLOC_META) != 0 && meta_id.to_u64() < prog.alloc_metas.len()
+
+        if aux == LIR_ALLOC_OBJ && has_am {
+            let am: SsaAllocMeta = prog.alloc_metas[meta_id.to_u64()]
+            if am.field_count <= 4 && am.shape_id != aorta.NO_SHAPE {
+                // Fast inline nursery ObjCell bump allocation!
+                st.buf.hot.ldr_w(E64_S0, E64_CTX, CTX_OFF_NURSERY_OID_CUR)
+                st.buf.hot.ldr_w(E64_S1, E64_CTX, CTX_OFF_NURSERY_OID_END)
+                st.buf.hot.cmp_w(E64_S0, E64_S1)
+                st.buf.b_cond_to_cold(.Hs, slow_cold)
+                st.buf.hot.add_w_imm(E64_S1, E64_S0, 1)
+                st.buf.hot.str_w(E64_S1, E64_CTX, CTX_OFF_NURSERY_OID_CUR)
+                st.buf.hot.uxtw(E64_S0, E64_S0)
+                st.buf.hot.add_x_lsl(E64_S1, E64_CAGE, E64_S0, 6)
+                st.buf.hot.mov_imm32(E64_IP0, am.shape_id.to_i32())
+                st.buf.hot.str_w(E64_IP0, E64_S1, CELL_OFF_SHAPE_ID)
+                st.buf.hot.str_w(E64_XZR, E64_S1, CELL_OFF_ALLOC_META)
+                let cell_fl: u32 = aorta.CELL_KIND_PLAIN | aorta.CELL_FLAG_EXTENSIBLE | aorta.CELL_FLAG_ALIVE
+                    | (am.field_count.to_u32() << aorta.CELL_INLINE_LEN_SHIFT)
+                st.buf.hot.mov_imm32(E64_IP0, cell_fl.to_i32())
+                st.buf.hot.str_w(E64_IP0, E64_S1, CELL_OFF_FLAGS)
+                st.buf.hot.str_w(E64_XZR, E64_S1, CELL_OFF_AUX)
+                st.buf.hot.str_w(E64_XZR, E64_S1, CELL_OFF_FAST_ID)
+                st.buf.hot.mov_imm32(E64_IP0, -1)
+                st.buf.hot.str_w(E64_IP0, E64_S1, CELL_OFF_BF_ID)
+                st.buf.hot.str_x(E64_XZR, E64_S1, CELL_OFF_BF_PTR)
+                for fi in 0u32..4u32 {
+                    if fi < am.field_count.to_u32() {
+                        let ip: u64 = am.init_off.to_u64() + fi.to_u64()
+                        let fv: u32 = if ip < prog.alloc_init_vregs.len() { prog.alloc_init_vregs[ip] } else { LIR_NO_VREG }
+                        e64_load_boxed(mut st.buf.hot, prog, E64_S2, fv)
+                        st.buf.hot.str_x(E64_S2, E64_S1, CELL_OFF_S0 + fi * 8u32)
+                    } else {
+                        st.buf.hot.movz_x(E64_S2, 0xFFFA, 48)
+                        st.buf.hot.str_x(E64_S2, E64_S1, CELL_OFF_S0 + fi * 8u32)
+                    }
+                }
+                if e64_vreg_rep(prog, dst) != L2_REP_CAGE32 {
+                    st.buf.hot.movz_x(E64_IP0, 0xFFFC, 48)
+                    st.buf.hot.orr_x(E64_S0, E64_S0, E64_IP0)
+                }
+                st.buf.bind_hot(done_lbl)
+                e64_record_safepoint(mut st, pos32, snap_id)
+                if dst != LIR_NO_VREG {
+                    e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+                }
+                st.ool_stubs.push(E64ColdOol {
+                    kind: E64_OOL_ALLOC_SLOW
+                    flags: 0
+                    inst_idx: pos32
+                    dst_vreg: dst
+                    a_vreg: a
+                    b_vreg: b
+                    aux
+                    meta_id
+                    snap_id
+                    stub_cold_lbl: slow_cold
+                    ret_hot_lbl: done_lbl
+                })
+                return .Ok(())
+            }
+        }
+        // Fallback: Wave 2C `fn_alloc_fast` RT thunk in cold OOL
+        let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
+        e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+        st.buf.b_to_cold(slow_cold)
+        st.buf.bind_hot(ret_pc)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        if dst != LIR_NO_VREG {
+            if e64_vreg_rep(prog, dst) == L2_REP_CAGE32 {
+                st.buf.hot.uxtw(E64_S0, E64_S0)
+            }
+            e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+        }
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_ALLOC_SLOW
+            flags: 1u8
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: a
+            b_vreg: b
+            aux
+            meta_id
+            snap_id
+            stub_cold_lbl: slow_cold
+            ret_hot_lbl: ret_pc
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_MAT_ALLOC {
+        let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
+        let ool_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+        st.need_slow_op_helper = true
+        e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+        st.buf.b_to_cold(ool_lbl)
+        st.buf.bind_hot(ret_pc)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        if dst != LIR_NO_VREG {
+            if e64_vreg_rep(prog, dst) == L2_REP_CAGE32 {
+                st.buf.hot.uxtw(E64_S0, E64_S0)
+            }
+            e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+        }
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_SLOW_OP
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: LIR_NO_VREG
+            b_vreg: LIR_NO_VREG
+            aux: meta_id
+            meta_id: RT_TAG_NEW_OBJ_MAT.to_u32()
+            snap_id
+            stub_cold_lbl: ool_lbl
+            ret_hot_lbl: ret_pc
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_SAFEPOINT {
+        if (fl & LIR_FLAG_ALLOC) != 0 {
+            let sp_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+            e64_anchor_safepoint_hot(mut st.buf.hot, sp_lbl)
+            st.buf.bind_hot(sp_lbl)
+        }
+        e64_record_safepoint(mut st, pos32, snap_id)
+        return .Ok(())
+    }
+
+    if op == LIR_OP_LOOP_BACKEDGE {
+        // 4 hot instructions + 1 shared `cold_backedge_helper` (ZERO 272 B/loop save stubs!)
+        st.need_backedge_helper = true
+        let poll_cold: aorta.arm64.Label = st.buf.new_cold_label()
+        let resume_hot: aorta.arm64.Label = st.buf.new_hot_label()
+        st.buf.hot.ldr_w(E64_IP0, E64_CTX, CTX_OFF_BACKEDGE_BUDGET)
+        st.buf.hot.subs_w_imm(E64_IP0, E64_IP0, 1)
+        st.buf.hot.str_w(E64_IP0, E64_CTX, CTX_OFF_BACKEDGE_BUDGET)
+        st.buf.b_cond_to_cold(.Le, poll_cold)
+        st.buf.bind_hot(resume_hot)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        // `LIR_OP_LOOP_BACKEDGE` is a block terminator (`a = target loop header block`)!
+        if a.to_u64() < st.blk_lbls.len() {
+            e64_emit_edge_moves(mut st.buf.hot, prog, blk_id, a)
+            if a != next_rpo_blk {
+                st.buf.hot.b(st.blk_lbls[a.to_u64()])
+            }
+        }
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_BACKEDGE
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: LIR_NO_VREG
+            a_vreg: LIR_NO_VREG
+            b_vreg: LIR_NO_VREG
+            aux
+            meta_id
+            snap_id
+            stub_cold_lbl: poll_cold
+            ret_hot_lbl: resume_hot
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_GET_PROP_IC {
+        let done_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let miss_cold: aorta.arm64.Label = st.buf.new_cold_label()
+        let has_pm: bool = meta_id.to_u64() < prog.prop_metas.len()
+        let ic_idx: u32 = if has_pm { prog.prop_metas[meta_id.to_u64()].ic_idx } else { aux }
+        let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
+
+        if has_pm && prog.prop_metas[meta_id.to_u64()].mono_shape != aorta.NO_SHAPE
+            && prog.prop_metas[meta_id.to_u64()].mono_slot < 4
+        {
+            let pm: SsaPropMeta = prog.prop_metas[meta_id.to_u64()]
+            e64_load_gp(mut st.buf.hot, prog, E64_S0, a, E64_IP0)
+            if e64_vreg_rep(prog, a) != L2_REP_CAGE32 {
+                st.buf.hot.asr_x_imm(E64_IP0, E64_S0, 48)
+                st.buf.hot.cmn_x_imm(E64_IP0, 4)
+                st.buf.b_cond_to_cold(.Ne, miss_cold)
+                st.buf.hot.uxtw(E64_S0, E64_S0)
+            }
+            st.buf.hot.add_x_lsl(E64_S1, E64_CAGE, E64_S0, 6)
+            st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_SHAPE_ID)
+            e64_cmp_w_u32(mut st.buf.hot, E64_S2, pm.mono_shape, E64_IP0)
+            st.buf.b_cond_to_cold(.Ne, miss_cold)
+            st.buf.hot.ldr_x(E64_S0, E64_S1, CELL_OFF_S0 + pm.mono_slot * 8u32)
+        } else {
+            // Separate-RW 16-B `DataIC` stub call (`X0 = obj, X1 = &pics[ic_idx]`)
+            e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+            e64_load_pics_ptr(mut st.buf.hot, E64_S1)
+            st.buf.cbz_x_to_cold(E64_S1, miss_cold)
+            e64_add_x_u32(mut st.buf.hot, E64_S1, E64_S1, ic_idx * 16u32, E64_IP0)
+            st.buf.hot.ldr_x(E64_IP1, E64_S1, DIC_OFF_HANDLER_PTR)
+            st.buf.cbz_x_to_cold(E64_IP1, miss_cold)
+            st.buf.hot.blr(E64_IP1)
+            st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
+            st.buf.hot.cmp_x(E64_S0, E64_IP0)
+            st.buf.b_cond_to_cold(.Eq, miss_cold)
+        }
+        st.buf.bind_hot(done_lbl)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        if gdst != E64_S0 { st.buf.hot.mov_x(gdst, E64_S0) }
+        e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
+        st.need_slow_op_helper = true
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_LOAD_IC_MISS
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: a
+            b_vreg: LIR_NO_VREG
+            aux: ic_idx
+            meta_id
+            snap_id
+            stub_cold_lbl: miss_cold
+            ret_hot_lbl: done_lbl
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_SET_PROP_IC {
+        let done_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let miss_cold: aorta.arm64.Label = st.buf.new_cold_label()
+        let has_pm: bool = meta_id.to_u64() < prog.prop_metas.len()
+        let ic_idx: u32 = if has_pm { prog.prop_metas[meta_id.to_u64()].ic_idx } else { aux }
+
+        if has_pm && prog.prop_metas[meta_id.to_u64()].mono_shape != aorta.NO_SHAPE
+            && prog.prop_metas[meta_id.to_u64()].mono_slot < 4
+        {
+            let pm: SsaPropMeta = prog.prop_metas[meta_id.to_u64()]
+            e64_load_gp(mut st.buf.hot, prog, E64_S0, a, E64_IP0)
+            if e64_vreg_rep(prog, a) != L2_REP_CAGE32 {
+                st.buf.hot.asr_x_imm(E64_IP0, E64_S0, 48)
+                st.buf.hot.cmn_x_imm(E64_IP0, 4)
+                st.buf.b_cond_to_cold(.Ne, miss_cold)
+                st.buf.hot.uxtw(E64_S0, E64_S0)
+            }
+            st.buf.hot.add_x_lsl(E64_S1, E64_CAGE, E64_S0, 6)
+            st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_SHAPE_ID)
+            e64_cmp_w_u32(mut st.buf.hot, E64_S2, pm.mono_shape, E64_IP0)
+            st.buf.b_cond_to_cold(.Ne, miss_cold)
+            e64_load_boxed(mut st.buf.hot, prog, E64_S2, b)
+            st.buf.hot.str_x(E64_S2, E64_S1, CELL_OFF_S0 + pm.mono_slot * 8u32)
+            e64_emit_wb_obj_inline(mut st.buf.hot, E64_S1, E64_S0, E64_S2, E64_IP0, E64_IP1, E64_S3)
+        } else {
+            e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+            e64_load_boxed(mut st.buf.hot, prog, E64_S1, b)
+            e64_load_pics_ptr(mut st.buf.hot, E64_S2)
+            st.buf.cbz_x_to_cold(E64_S2, miss_cold)
+            e64_add_x_u32(mut st.buf.hot, E64_S2, E64_S2, ic_idx * 16u32, E64_IP0)
+            st.buf.hot.ldr_x(E64_IP1, E64_S2, DIC_OFF_HANDLER_PTR)
+            st.buf.cbz_x_to_cold(E64_IP1, miss_cold)
+            st.buf.hot.blr(E64_IP1)
+            st.buf.cbz_x_to_cold(E64_S0, miss_cold)
+        }
+        st.buf.bind_hot(done_lbl)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        st.need_slow_op_helper = true
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_STORE_IC_MISS
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: LIR_NO_VREG
+            a_vreg: a
+            b_vreg: b
+            aux: ic_idx
+            meta_id
+            snap_id
+            stub_cold_lbl: miss_cold
+            ret_hot_lbl: done_lbl
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_GET_ELEM_KEYED {
+        // Inline dense-array integer-key fast path -> cold OOL slow-op on string/proto/miss
+        let done_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let ool_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+        e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+        e64_load_boxed(mut st.buf.hot, prog, E64_S1, b)
+        st.buf.hot.asr_x_imm(E64_IP0, E64_S0, 48)
+        st.buf.hot.cmn_x_imm(E64_IP0, 4)
+        st.buf.b_cond_to_cold(.Ne, ool_lbl)
+        st.buf.hot.asr_x_imm(E64_IP0, E64_S1, 48)
+        st.buf.hot.cmn_x_imm(E64_IP0, 7)
+        st.buf.b_cond_to_cold(.Ne, ool_lbl)
+        st.buf.hot.uxtw(E64_S0, E64_S0)
+        st.buf.hot.add_x_lsl(E64_S0, E64_CAGE, E64_S0, 6)
+        st.buf.hot.ldr_w(E64_S2, E64_S0, CELL_OFF_FLAGS)
+        st.buf.hot.mov_imm32(E64_IP0, DENSE_ARR_KIND_MASK.to_i32())
+        st.buf.hot.and_w(E64_S2, E64_S2, E64_IP0)
+        e64_cmp_w_u32(mut st.buf.hot, E64_S2, DENSE_ARR_KIND_EXACT, E64_IP0)
+        st.buf.b_cond_to_cold(.Ne, ool_lbl)
+        e64_resolve_elems_hot(mut st.buf, E64_S0, E64_S2, E64_S3, ool_lbl)
+        st.buf.hot.cmp_w(E64_S1, E64_S3)
+        st.buf.b_cond_to_cold(.Hs, ool_lbl)
+        st.buf.hot.uxtw(E64_S1, E64_S1)
+        st.buf.hot.ldr_x_reg_lsl3(E64_S0, E64_S2, E64_S1)
+        st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
+        st.buf.hot.cmp_x(E64_S0, E64_IP0)
+        st.buf.b_cond_to_cold(.Eq, ool_lbl)
+        st.buf.bind_hot(done_lbl)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        if dst != LIR_NO_VREG {
+            e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+        }
+        st.need_slow_op_helper = true
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_SLOW_OP
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: a
+            b_vreg: b
+            aux
+            meta_id: RT_TAG_SLOW_OP.to_u32()
+            snap_id
+            stub_cold_lbl: ool_lbl
+            ret_hot_lbl: done_lbl
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_SET_ELEM_KEYED {
+        let done_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let ool_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+        e64_load_boxed(mut st.buf.hot, prog, E64_S0, a)
+        e64_load_boxed(mut st.buf.hot, prog, E64_S1, b)
+        st.buf.hot.asr_x_imm(E64_IP0, E64_S0, 48)
+        st.buf.hot.cmn_x_imm(E64_IP0, 4)
+        st.buf.b_cond_to_cold(.Ne, ool_lbl)
+        st.buf.hot.asr_x_imm(E64_IP0, E64_S1, 48)
+        st.buf.hot.cmn_x_imm(E64_IP0, 7)
+        st.buf.b_cond_to_cold(.Ne, ool_lbl)
+        st.buf.hot.uxtw(E64_S0, E64_S0)
+        st.buf.hot.add_x_lsl(E64_S2, E64_CAGE, E64_S0, 6)
+        st.buf.hot.ldr_w(E64_S3, E64_S2, CELL_OFF_FLAGS)
+        st.buf.hot.mov_imm32(E64_IP0, DENSE_ARR_KIND_MASK.to_i32())
+        st.buf.hot.and_w(E64_S3, E64_S3, E64_IP0)
+        e64_cmp_w_u32(mut st.buf.hot, E64_S3, DENSE_ARR_KIND_EXACT, E64_IP0)
+        st.buf.b_cond_to_cold(.Ne, ool_lbl)
+        e64_resolve_elems_hot(mut st.buf, E64_S2, E64_S3, E64_S0, ool_lbl)
+        st.buf.hot.cmp_w(E64_S1, E64_S0)
+        st.buf.b_cond_to_cold(.Hs, ool_lbl)
+        st.buf.hot.uxtw(E64_S1, E64_S1)
+        st.buf.hot.lsl_x_imm(E64_S1, E64_S1, 3)
+        st.buf.hot.add_x(E64_S3, E64_S3, E64_S1)
+        e64_load_boxed(mut st.buf.hot, prog, E64_S1, meta_id)
+        st.buf.hot.str_x(E64_S1, E64_S3, 0)
+        e64_load_gp(mut st.buf.hot, prog, E64_S0, a, E64_IP0)
+        st.buf.hot.uxtw(E64_S0, E64_S0)
+        e64_emit_wb_obj_inline(mut st.buf.hot, E64_S2, E64_S0, E64_S1, E64_IP0, E64_IP1, E64_S3)
+        st.buf.bind_hot(done_lbl)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        st.need_slow_op_helper = true
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_SLOW_OP
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: LIR_NO_VREG
+            a_vreg: a
+            b_vreg: b
+            aux
+            meta_id: RT_TAG_SLOW_OP.to_u32()
+            snap_id
+            stub_cold_lbl: ool_lbl
+            ret_hot_lbl: done_lbl
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_GET_GLOBAL_IC {
+        // Separate-RW 16-B global `DataIC` stub (`X1 = &pics[ic_idx]`) -> cold OOL on `VAL_HOLE`
+        let done_lbl: aorta.arm64.Label = st.buf.new_hot_label()
+        let ool_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+        e64_load_pics_ptr(mut st.buf.hot, E64_S1)
+        st.buf.cbz_x_to_cold(E64_S1, ool_lbl)
+        e64_add_x_u32(mut st.buf.hot, E64_S1, E64_S1, aux * 16u32, E64_IP0)
+        st.buf.hot.ldr_x(E64_IP1, E64_S1, DIC_OFF_HANDLER_PTR)
+        st.buf.cbz_x_to_cold(E64_IP1, ool_lbl)
+        st.buf.hot.blr(E64_IP1)
+        st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
+        st.buf.hot.cmp_x(E64_S0, E64_IP0)
+        st.buf.b_cond_to_cold(.Eq, ool_lbl)
+        st.buf.bind_hot(done_lbl)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        if dst != LIR_NO_VREG {
+            e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+        }
+        st.need_slow_op_helper = true
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_SLOW_OP
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: LIR_NO_VREG
+            b_vreg: LIR_NO_VREG
+            aux
+            meta_id: RT_TAG_SLOW_OP.to_u32()
+            snap_id
+            stub_cold_lbl: ool_lbl
+            ret_hot_lbl: done_lbl
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_SET_GLOBAL_IC {
+        let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
+        let ool_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+        st.need_slow_op_helper = true
+        e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+        st.buf.b_to_cold(ool_lbl)
+        st.buf.bind_hot(ret_pc)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_SLOW_OP
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: LIR_NO_VREG
+            a_vreg: a
+            b_vreg: LIR_NO_VREG
+            aux
+            meta_id: RT_TAG_SLOW_OP.to_u32()
+            snap_id
+            stub_cold_lbl: ool_lbl
+            ret_hot_lbl: ret_pc
+        })
+        return .Ok(())
+    }
+
+    if op == LIR_OP_SLOW_OP {
+        let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
+        let ool_lbl: aorta.arm64.Label = st.buf.new_cold_label()
+        st.need_slow_op_helper = true
+        e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+        st.buf.b_to_cold(ool_lbl)
+        st.buf.bind_hot(ret_pc)
+        e64_record_safepoint(mut st, pos32, snap_id)
+        if dst != LIR_NO_VREG {
+            if e64_vreg_rep(prog, dst) == L2_REP_F64 {
+                st.buf.hot.fmov_x_to_d(E64_F0, E64_S0)
+                e64_store_fp(mut st.buf.hot, prog, dst, E64_F0, E64_IP1)
+            } else {
+                e64_store_gp(mut st.buf.hot, prog, dst, E64_S0, E64_IP1)
+            }
+        }
+        let rt_tag: u32 = if aux == RT_TAG_STR_ADD.to_u32() {
+            RT_TAG_STR_ADD.to_u32()
+        } else {
+            RT_TAG_SLOW_OP.to_u32()
+        }
+        st.ool_stubs.push(E64ColdOol {
+            kind: E64_OOL_SLOW_OP
+            flags: 0
+            inst_idx: pos32
+            dst_vreg: dst
+            a_vreg: if (fl & LIR_FLAG_A_IS_VREG) != 0 { a } else { LIR_NO_VREG }
+            b_vreg: if (fl & LIR_FLAG_B_IS_VREG) != 0 { b } else { LIR_NO_VREG }
+            aux: meta_id
+            meta_id: rt_tag
+            snap_id
+            stub_cold_lbl: ool_lbl
+            ret_hot_lbl: ret_pc
+        })
+        return .Ok(())
+    }
+
+    .Err(EmitErr { kind: .UnsupportedOp, message: "unrecognized LIR opcode in ARM64 emitter" })
+}
+
+// ============================================================================
+// Cold Stream Emission (`buf.cold` ONLY — Zero Hot L1i Bloat!)
+// ============================================================================
+
+@overflow(wrap)
+priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> u32 {
+    // 1. Cold arity check / padding adapter (`fast_entry` miss -> pad to `param_count` -> `exact_arity_entry`)
+    if st.need_arity_pad {
+        st.buf.bind_cold(st.cold_arity_pad)
+        let pc_u32: u32 = prog.param_count.to_u32()
+        let need_adapter: aorta.arm64.Label = st.buf.new_cold_label()
+        // Check if caller already allocated `N_args >= param_count`: if so, pad in place!
+        st.buf.cold.lsr_x_imm(E64_IP0, E64_S2, 48)
+        e64_cmp_w_u32(mut st.buf.cold, E64_IP0, pc_u32, E64_IP1)
+        st.buf.cold.b_cond(.Lo, need_adapter)
+        // In-place pad `[SP + 32 + 8*i] = VAL_UNDEFINED` for `i = argc .. param_count - 1`
+        st.buf.cold.uxtw(E64_IP0, E64_S2) // argc
+        st.buf.cold.mov_imm32(E64_IP1, pc_u32.to_i32())
+        st.buf.cold.uxtw(E64_IP1, E64_IP1)
+        // At JS function entry, X4..X15 are caller-saved volatile registers!
+        st.buf.cold.add_x_imm(aorta.arm64.X4, E64_SP, 32)
+        st.buf.cold.movz_x(aorta.arm64.X5, 0xFFFA, 48)
+        let pad_loop: aorta.arm64.Label = st.buf.new_cold_label()
+        let pad_done: aorta.arm64.Label = st.buf.new_cold_label()
+        st.buf.bind_cold(pad_loop)
+        st.buf.cold.cmp_x(E64_IP0, E64_IP1)
+        st.buf.cold.b_cond(.Hs, pad_done)
+        st.buf.cold.str_x_reg_lsl3(aorta.arm64.X5, aorta.arm64.X4, E64_IP0)
+        st.buf.cold.add_x_imm(E64_IP0, E64_IP0, 1)
+        st.buf.cold.b(pad_loop)
+        st.buf.bind_cold(pad_done)
+        st.buf.b_to_hot(st.exact_entry_lbl)
+
+        // Stack-expanding adapter when `N_args < param_count` (preserves caller's FP chain cleanly!)
+        st.buf.bind_cold(need_adapter)
+        let pad_bytes: u32 = 32u32 + (((pc_u32 * 8u32) + 15u32) & 0xFFFF_FFF0u32)
+        // Save orig LR + pad_bytes header (16 B), then allocate `pad_bytes` for padded args
+        st.buf.cold.mov_sp_to_x(aorta.arm64.X6) // X6 = orig SP (incoming args at `[X6 + 32 + 8*i]`)
+        st.buf.cold.stp_pre(E64_XZR, E64_LR, E64_SP, -16)
+        e64_sub_sp(mut st.buf.cold, pad_bytes, E64_IP0, E64_IP1)
+        // Copy `min(argc, N_args)` args from `[X6 + 32]` -> `[SP + 32]`
+        st.buf.cold.uxtw(aorta.arm64.X7, E64_S2)      // argc
+        st.buf.cold.lsr_x_imm(aorta.arm64.X8, E64_S2, 48) // N_args
+        st.buf.cold.cmp_x(aorta.arm64.X7, aorta.arm64.X8)
+        st.buf.cold.csel_x(aorta.arm64.X7, aorta.arm64.X7, aorta.arm64.X8, .Lo)
+        st.buf.cold.add_x_imm(aorta.arm64.X6, aorta.arm64.X6, 32)
+        st.buf.cold.add_x_imm(aorta.arm64.X4, E64_SP, 32)
+        st.buf.cold.movz_x(aorta.arm64.X9, 0, 0)
+        let cp_loop: aorta.arm64.Label = st.buf.new_cold_label()
+        let cp_done: aorta.arm64.Label = st.buf.new_cold_label()
+        st.buf.bind_cold(cp_loop)
+        st.buf.cold.cmp_x(aorta.arm64.X9, aorta.arm64.X7)
+        st.buf.cold.b_cond(.Hs, cp_done)
+        st.buf.cold.ldr_x_reg_lsl3(E64_IP0, aorta.arm64.X6, aorta.arm64.X9)
+        st.buf.cold.str_x_reg_lsl3(E64_IP0, aorta.arm64.X4, aorta.arm64.X9)
+        st.buf.cold.add_x_imm(aorta.arm64.X9, aorta.arm64.X9, 1)
+        st.buf.cold.b(cp_loop)
+        st.buf.bind_cold(cp_done)
+        st.buf.cold.mov_imm32(aorta.arm64.X8, pc_u32.to_i32())
+        st.buf.cold.uxtw(aorta.arm64.X8, aorta.arm64.X8)
+        st.buf.cold.movz_x(aorta.arm64.X5, 0xFFFA, 48)
+        let ap_loop: aorta.arm64.Label = st.buf.new_cold_label()
+        let ap_done: aorta.arm64.Label = st.buf.new_cold_label()
+        st.buf.bind_cold(ap_loop)
+        st.buf.cold.cmp_x(aorta.arm64.X9, aorta.arm64.X8)
+        st.buf.cold.b_cond(.Hs, ap_done)
+        st.buf.cold.str_x_reg_lsl3(aorta.arm64.X5, aorta.arm64.X4, aorta.arm64.X9)
+        st.buf.cold.add_x_imm(aorta.arm64.X9, aorta.arm64.X9, 1)
+        st.buf.cold.b(ap_loop)
+        st.buf.bind_cold(ap_done)
+        // Update high 16 bits of `X2` (`N_args = param_count`), preserving low 48 bits (`argc` & flags)
+        st.buf.cold.movk_x(E64_S2, pc_u32 & 0xFFFFu32, 48)
+        st.buf.bl_to_hot(st.exact_entry_lbl)
+        e64_add_sp(mut st.buf.cold, pad_bytes, E64_IP0, E64_IP1)
+        st.buf.cold.ldp_post(E64_IP0, E64_LR, E64_SP, 16)
+        st.buf.cold.ret()
+    }
+
+    // 2. Cold stack overflow exit (callee-saved regs NOT yet clobbered -> unwind cleanly!)
+    st.buf.bind_cold(st.cold_stack_ovf)
+    st.buf.cold.mov_x_to_sp(E64_FP)
+    st.buf.cold.ldr_x(E64_S0, E64_FP, 0)
+    st.buf.cold.str_x(E64_S0, E64_CTX, CTX_OFF_TOP_JS_FP)
+    st.buf.cold.ldr_x(E64_S0, E64_FP, 8)
+    st.buf.cold.str_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+    let no_so_cb: aorta.arm64.Label = st.buf.new_cold_label()
+    st.buf.cold.ldr_x(E64_IP0, E64_CTX, CTX_OFF_FN_SLOW_OP)
+    st.buf.cold.cbz_x(E64_IP0, no_so_cb)
+    st.buf.cold.mov_x(E64_S0, E64_CTX)
+    st.buf.cold.movz_x(E64_S1, 0, 0)
+    st.buf.cold.movz_x(E64_S2, SLOW_OP_TAG_STACK_OVERFLOW, 0)
+    st.buf.cold.blr(E64_IP0)
+    st.buf.cold.ldr_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+    st.buf.bind_cold(no_so_cb)
+    st.buf.cold.movz_x(E64_S1, 1, 0)
+    st.buf.cold.ldp_post(E64_FP, E64_LR, E64_SP, 16)
+    st.buf.cold.ret()
+
+    // 3. Cold epilogue slow path (mapped arguments / dynamic scope / constructor return rule)
+    st.buf.bind_cold(st.cold_epilogue_slow)
+    let ep_no_clean: aorta.arm64.Label = st.buf.new_cold_label()
+    let ep_ret_ok: aorta.arm64.Label = st.buf.new_cold_label()
+    st.buf.cold.mov_imm64(E64_S3, aorta.jit_ffi.AF_HAS_MAPPED_ARGUMENTS | aorta.jit_ffi.AF_HAS_DYNAMIC_SCOPE | aorta.jit_ffi.AF_HAS_DYN_TRY)
+    st.buf.cold.tst_x(E64_S2, E64_S3)
+    st.buf.cold.b_cond(.Eq, ep_no_clean)
+    st.buf.cold.ldr_x(E64_IP0, E64_CTX, CTX_OFF_FN_SLOW_OP)
+    st.buf.cold.cbz_x(E64_IP0, ep_no_clean)
+    st.buf.cold.stp_pre(E64_S0, E64_S2, E64_SP, -16)
+    st.buf.cold.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+    st.buf.cold.mov_x(E64_S0, E64_CTX)
+    st.buf.cold.movz_x(E64_S1, 0, 0)
+    st.buf.cold.movz_x(E64_S2, SLOW_OP_TAG_FRAME_CLEANUP, 0)
+    st.buf.cold.blr(E64_IP0)
+    st.buf.cold.ldp_post(E64_S0, E64_S2, E64_SP, 16)
+    st.buf.bind_cold(ep_no_clean)
+    st.buf.cold.movz_x(E64_S3, 1, 32) // AF_IS_CTOR
+    st.buf.cold.tst_x(E64_S2, E64_S3)
+    st.buf.cold.b_cond(.Eq, ep_ret_ok)
+    st.buf.cold.asr_x_imm(E64_S3, E64_S0, 48)
+    st.buf.cold.cmn_x_imm(E64_S3, 4)
+    st.buf.cold.b_cond(.Eq, ep_ret_ok)
+    let ep_not_derived: aorta.arm64.Label = st.buf.new_cold_label()
+    st.buf.cold.movz_x(E64_S3, 0x10, 32) // AF_IS_DERIVED_CTOR
+    st.buf.cold.tst_x(E64_S2, E64_S3)
+    st.buf.cold.b_cond(.Eq, ep_not_derived)
+    let ep_derived_err: aorta.arm64.Label = st.buf.new_cold_label()
+    st.buf.cold.movz_x(E64_S3, 0xFFFA, 48)
+    st.buf.cold.cmp_x(E64_S0, E64_S3)
+    st.buf.cold.b_cond(.Ne, ep_derived_err)
+    st.buf.cold.ldr_x(E64_IP0, E64_FP, 40)
+    st.buf.cold.mov_imm64(E64_S3, aorta.VAL_HOLE)
+    st.buf.cold.cmp_x(E64_IP0, E64_S3)
+    st.buf.cold.b_cond(.Eq, ep_derived_err)
+    st.buf.cold.mov_x(E64_S0, E64_IP0)
+    st.buf.cold.b(ep_ret_ok)
+    st.buf.bind_cold(ep_derived_err)
+    st.buf.cold.str_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+    st.buf.cold.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+    st.buf.cold.ldr_x(E64_IP0, E64_CTX, CTX_OFF_FN_SLOW_OP)
+    let no_dc_cb: aorta.arm64.Label = st.buf.new_cold_label()
+    st.buf.cold.cbz_x(E64_IP0, no_dc_cb)
+    st.buf.cold.mov_x(E64_S0, E64_CTX)
+    st.buf.cold.movz_x(E64_S1, 0, 0)
+    st.buf.cold.movz_x(E64_S2, SLOW_OP_TAG_DERIVED_CTOR_ERR, 0)
+    st.buf.cold.blr(E64_IP0)
+    st.buf.cold.ldr_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+    st.buf.bind_cold(no_dc_cb)
+    st.buf.cold.movz_x(E64_S1, 1, 0)
+    st.buf.b_to_hot(st.hot_unwind_epilogue)
+    st.buf.bind_cold(ep_not_derived)
+    st.buf.cold.ldr_x(E64_S0, E64_FP, 40)
+    st.buf.bind_cold(ep_ret_ok)
+    st.buf.cold.movz_x(E64_S1, 0, 0)
+    st.buf.b_to_hot(st.hot_unwind_epilogue)
+
+    // 4. Shared ONE cold backedge helper (saves volatile regs ONCE per fn -> zero 272 B/loop stubs!)
+    // Entry: `W16 = bc_pc`, `LR = return point in cold stub`.
+    if st.need_backedge_helper {
+        st.buf.bind_cold(st.cold_backedge_helper)
+        // Save LR + all volatile GP (X4..X15 = 12 regs) + all volatile FP (D2..D7, D16..D31 = 22 regs)
+        // Total = 1 + 1 + 12 + 22 = 36 * 8 = 288 bytes (16-byte aligned!)
+        st.buf.cold.sub_sp(288)
+        st.buf.cold.stp_x(E64_LR, E64_IP0, E64_SP, 0)
+        st.buf.cold.stp_x(aorta.arm64.X4, aorta.arm64.X5, E64_SP, 16)
+        st.buf.cold.stp_x(aorta.arm64.X6, aorta.arm64.X7, E64_SP, 32)
+        st.buf.cold.stp_x(aorta.arm64.X8, aorta.arm64.X9, E64_SP, 48)
+        st.buf.cold.stp_x(aorta.arm64.X10, aorta.arm64.X11, E64_SP, 64)
+        st.buf.cold.stp_x(aorta.arm64.X12, aorta.arm64.X13, E64_SP, 80)
+        st.buf.cold.stp_x(aorta.arm64.X14, aorta.arm64.X15, E64_SP, 96)
+        let foff: u32 = 112
+        for fi in 2u32..8u32 {
+            st.buf.cold.str_d(fi, E64_SP, foff)
+            foff += 8
+        }
+        for fi in 16u32..32u32 {
+            st.buf.cold.str_d(fi, E64_SP, foff)
+            foff += 8
+        }
+        let be_no_cb: aorta.arm64.Label = st.buf.new_cold_label()
+        st.buf.cold.ldr_x(E64_IP1, E64_CTX, CTX_OFF_FN_SLOW_OP)
+        st.buf.cold.cbz_x(E64_IP1, be_no_cb)
+        st.buf.cold.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+        st.buf.cold.mov_x(E64_S0, E64_CTX)
+        st.buf.cold.uxtw(E64_S1, E64_IP0)
+        st.buf.cold.movz_x(E64_S2, SLOW_OP_TAG_OPT_BACKEDGE, 0)
+        st.buf.cold.blr(E64_IP1)
+        st.buf.cold.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
+        let be_ok: aorta.arm64.Label = st.buf.new_cold_label()
+        st.buf.cold.cbz_w(E64_S0, be_ok)
+        // Unwind requested by VM (e.g. interrupt/timeout)
+        st.buf.cold.add_sp(288)
+        st.buf.cold.ldr_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+        st.buf.cold.movz_x(E64_S1, 2, 0)
+        st.buf.b_to_hot(st.hot_unwind_epilogue)
+        st.buf.bind_cold(be_no_cb)
+        // Standalone test without slow_op callback: refill budget and continue cleanly
+        st.buf.cold.mov_imm32(E64_S0, 10000)
+        st.buf.cold.str_w(E64_S0, E64_CTX, CTX_OFF_BACKEDGE_BUDGET)
+        st.buf.bind_cold(be_ok)
+        let rfoff: u32 = 112
+        for fi in 2u32..8u32 {
+            st.buf.cold.ldr_d(fi, E64_SP, rfoff)
+            rfoff += 8
+        }
+        for fi in 16u32..32u32 {
+            st.buf.cold.ldr_d(fi, E64_SP, rfoff)
+            rfoff += 8
+        }
+        st.buf.cold.ldp_x(aorta.arm64.X14, aorta.arm64.X15, E64_SP, 96)
+        st.buf.cold.ldp_x(aorta.arm64.X12, aorta.arm64.X13, E64_SP, 80)
+        st.buf.cold.ldp_x(aorta.arm64.X10, aorta.arm64.X11, E64_SP, 64)
+        st.buf.cold.ldp_x(aorta.arm64.X8, aorta.arm64.X9, E64_SP, 48)
+        st.buf.cold.ldp_x(aorta.arm64.X6, aorta.arm64.X7, E64_SP, 32)
+        st.buf.cold.ldp_x(aorta.arm64.X4, aorta.arm64.X5, E64_SP, 16)
+        st.buf.cold.ldp_x(E64_LR, E64_IP0, E64_SP, 0)
+        st.buf.cold.add_sp(288)
+        st.buf.cold.ret()
+    }
+
+    // 5. Shared ONE cold slow-op helper (`W16 = bc_pc_or_arg`, `X17 = rt_thunk_ctx_off`, `LR = caller`)
+    if st.need_slow_op_helper {
+        st.buf.bind_cold(st.cold_slow_op_helper)
+        st.buf.cold.stp_pre(E64_XZR, E64_LR, E64_SP, -16)
+        let so_no_cb: aorta.arm64.Label = st.buf.new_cold_label()
+        st.buf.cold.add_x(E64_IP1, E64_CTX, E64_IP1)
+        st.buf.cold.ldr_x(E64_IP1, E64_IP1, 0)
+        st.buf.cold.cbz_x(E64_IP1, so_no_cb)
+        st.buf.cold.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+        st.buf.cold.mov_x(E64_S0, E64_CTX)
+        st.buf.cold.uxtw(E64_S1, E64_IP0)
+        st.buf.cold.movz_x(E64_S2, SLOW_OP_TAG_OP, 0)
+        st.buf.cold.blr(E64_IP1)
+        st.buf.cold.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
+        let so_ok: aorta.arm64.Label = st.buf.new_cold_label()
+        st.buf.cold.cbz_w(E64_S0, so_ok)
+        st.buf.cold.cmp_w_imm(E64_S0, aorta.jit_ffi.SLOW_OP_RET_UNWIND)
+        let so_not_unw: aorta.arm64.Label = st.buf.new_cold_label()
+        st.buf.cold.b_cond(.Ne, so_not_unw)
+        st.buf.cold.add_sp(16)
+        st.buf.cold.ldr_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+        st.buf.cold.movz_x(E64_S1, 1, 0)
+        st.buf.b_to_hot(st.hot_unwind_epilogue)
+        st.buf.bind_cold(so_not_unw)
+        st.buf.cold.cmp_w_imm(E64_S0, aorta.jit_ffi.SLOW_OP_RET_RET_UNDEF)
+        st.buf.cold.b_cond(.Ne, so_ok)
+        st.buf.cold.add_sp(16)
+        st.buf.cold.movz_x(E64_S0, 0xFFFA, 48)
+        st.buf.b_to_hot(st.hot_ret_epilogue)
+        st.buf.bind_cold(so_no_cb)
+        st.buf.cold.movz_x(E64_S0, 0xFFFA, 48)
+        st.buf.cold.ldp_post(E64_IP0, E64_LR, E64_SP, 16)
+        st.buf.cold.ret()
+        st.buf.bind_cold(so_ok)
+        st.buf.cold.ldr_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+        st.buf.cold.ldp_post(E64_IP0, E64_LR, E64_SP, 16)
+        st.buf.cold.ret()
+    }
+
+    // 6. Emit all per-instruction cold OOL stubs into `buf.cold`
+    for oi in 0..st.ool_stubs.len() {
+        let ool: E64ColdOol = st.ool_stubs[oi]
+        st.buf.bind_cold(ool.stub_cold_lbl)
+
+        if ool.kind == E64_OOL_STRICT_EQ {
+            // Leaf OOL string / numeric / BigInt `===` / `!==` (uses ONLY X0..X3, X16, X17, D0, D1!)
+            let is_ne: bool = (ool.flags & 1) != 0
+            let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, ool.snap_id)
+            let gdst: u32 = e64_dst_gp(prog, E64_S0, ool.dst_vreg)
+            let seq_eq: aorta.arm64.Label = st.buf.new_cold_label()
+            let seq_ne: aorta.arm64.Label = st.buf.new_cold_label()
+            let seq_num: aorta.arm64.Label = st.buf.new_cold_label()
+            let seq_done: aorta.arm64.Label = st.buf.new_cold_label()
+
+            // Both TAG_STRING (0xFFFB)? Compare flat ASCII bytes!
+            let not_str: aorta.arm64.Label = st.buf.new_cold_label()
+            st.buf.cold.mov_imm32(E64_IP0, 0xFFFB)
+            st.buf.cold.cmp_w(E64_S2, E64_IP0)
+            st.buf.cold.b_cond(.Ne, not_str)
+            st.buf.cold.cmp_w(E64_S3, E64_IP0)
+            st.buf.cold.b_cond(.Ne, not_str)
+            st.buf.cold.uxtw(E64_S0, E64_S0)
+            st.buf.cold.uxtw(E64_S1, E64_S1)
+            st.buf.cold.ldr_x(E64_IP0, E64_CTX, CTX_OFF_STR_HOT_LEN)
+            st.buf.cold.cmp_x(E64_S0, E64_IP0)
+            st.buf.cold.b_cond(.Hs, d_lbl)
+            st.buf.cold.cmp_x(E64_S1, E64_IP0)
+            st.buf.cold.b_cond(.Hs, d_lbl)
+            st.buf.cold.ldr_x(E64_IP0, E64_CTX, CTX_OFF_STR_HOT_PTR)
+            st.buf.cold.lsl_x_imm(E64_S0, E64_S0, 4)
+            st.buf.cold.add_x(E64_S0, E64_IP0, E64_S0)
+            st.buf.cold.lsl_x_imm(E64_S1, E64_S1, 4)
+            st.buf.cold.add_x(E64_S1, E64_IP0, E64_S1)
+            st.buf.cold.ldr_w(E64_S2, E64_S0, SH_OFF_UTF16_LEN)
+            st.buf.cold.ldr_w(E64_S3, E64_S1, SH_OFF_UTF16_LEN)
+            st.buf.cold.orr_w(E64_IP0, E64_S2, E64_S3)
+            st.buf.cold.cmp_w_imm(E64_IP0, 0)
+            st.buf.cold.b_cond(.Lt, d_lbl)
+            st.buf.cold.cmp_w(E64_S2, E64_S3)
+            st.buf.cold.b_cond(.Ne, seq_ne)
+            st.buf.cold.cbz_w(E64_S2, seq_eq)
+            st.buf.cold.ldr_w(E64_S3, E64_S0, SH_OFF_FLAGS)
+            st.buf.cold.ldr_w(E64_IP0, E64_S1, SH_OFF_FLAGS)
+            st.buf.cold.and_w(E64_S3, E64_S3, E64_IP0)
+            st.buf.cold.mov_imm32(E64_IP0, aorta.jit_ffi.STR_HOT_FLAG_FLAT_ASCII.to_i32())
+            st.buf.cold.and_w(E64_S3, E64_S3, E64_IP0)
+            st.buf.cold.cbz_w(E64_S3, d_lbl)
+            st.buf.cold.ldr_x(E64_S0, E64_S0, SH_OFF_BYTES_PTR)
+            st.buf.cold.ldr_x(E64_S1, E64_S1, SH_OFF_BYTES_PTR)
+            st.buf.cold.cmp_x(E64_S0, E64_S1)
+            st.buf.cold.b_cond(.Eq, seq_eq)
+            st.buf.cold.uxtw(E64_S2, E64_S2)
+            let s_loop: aorta.arm64.Label = st.buf.new_cold_label()
+            st.buf.bind_cold(s_loop)
+            st.buf.cold.sub_x_imm(E64_S2, E64_S2, 1)
+            st.buf.cold.ldrb_reg(E64_S3, E64_S0, E64_S2)
+            st.buf.cold.ldrb_reg(E64_IP0, E64_S1, E64_S2)
+            st.buf.cold.cmp_w(E64_S3, E64_IP0)
+            st.buf.cold.b_cond(.Ne, seq_ne)
+            st.buf.cold.cbnz_x(E64_S2, s_loop)
+            st.buf.cold.b(seq_eq)
+
+            // Both BigInt (0xFFFE) -> deopt
+            st.buf.bind_cold(not_str)
+            st.buf.cold.mov_imm32(E64_IP0, 0xFFFE)
+            st.buf.cold.cmp_w(E64_S2, E64_IP0)
+            st.buf.cold.b_cond(.Ne, seq_num)
+            st.buf.cold.cmp_w(E64_S3, E64_IP0)
+            st.buf.cold.b_cond(.Eq, d_lbl)
+            st.buf.cold.b(seq_ne)
+
+            // Numeric f64/i32 cross-compare (`0.0 === -0.0`, `1.0 === 1`)
+            st.buf.bind_cold(seq_num)
+            let l_i32: aorta.arm64.Label = st.buf.new_cold_label()
+            let r_chk: aorta.arm64.Label = st.buf.new_cold_label()
+            let r_i32: aorta.arm64.Label = st.buf.new_cold_label()
+            let do_fc: aorta.arm64.Label = st.buf.new_cold_label()
+            st.buf.cold.mov_imm32(E64_IP0, 0xFFF8)
+            st.buf.cold.cmp_w(E64_S2, E64_IP0)
+            st.buf.cold.b_cond(.Hs, l_i32)
+            st.buf.cold.fmov_x_to_d(E64_F0, E64_S0)
+            st.buf.cold.b(r_chk)
+            st.buf.bind_cold(l_i32)
+            st.buf.cold.mov_imm32(E64_IP1, 0xFFF9)
+            st.buf.cold.cmp_w(E64_S2, E64_IP1)
+            st.buf.cold.b_cond(.Ne, seq_ne)
+            st.buf.cold.scvtf_w_to_d(E64_F0, E64_S0)
+            st.buf.bind_cold(r_chk)
+            st.buf.cold.cmp_w(E64_S3, E64_IP0)
+            st.buf.cold.b_cond(.Hs, r_i32)
+            st.buf.cold.fmov_x_to_d(E64_F1, E64_S1)
+            st.buf.cold.b(do_fc)
+            st.buf.bind_cold(r_i32)
+            st.buf.cold.mov_imm32(E64_IP1, 0xFFF9)
+            st.buf.cold.cmp_w(E64_S3, E64_IP1)
+            st.buf.cold.b_cond(.Ne, seq_ne)
+            st.buf.cold.scvtf_w_to_d(E64_F1, E64_S1)
+            st.buf.bind_cold(do_fc)
+            st.buf.cold.fcmp_d(E64_F0, E64_F1)
+            st.buf.cold.cset_x(gdst, if is_ne { .Ne } else { .Eq })
+            st.buf.cold.b(seq_done)
+
+            st.buf.bind_cold(seq_eq)
+            st.buf.cold.movz_x(gdst, if is_ne { 0 } else { 1 }, 0)
+            st.buf.cold.b(seq_done)
+            st.buf.bind_cold(seq_ne)
+            st.buf.cold.movz_x(gdst, if is_ne { 1 } else { 0 }, 0)
+            st.buf.bind_cold(seq_done)
+            st.buf.b_to_hot(ool.ret_hot_lbl)
+        } else if ool.kind == E64_OOL_TO_BOOL {
+            // Leaf OOL f64 / BigInt `ToBoolean`: `X0 = val`, `W1 = top16`
+            let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, ool.snap_id)
+            let gdst: u32 = e64_dst_gp(prog, E64_S0, ool.dst_vreg)
+            let set_f: aorta.arm64.Label = st.buf.new_cold_label()
+            let done_b: aorta.arm64.Label = st.buf.new_cold_label()
+            st.buf.cold.mov_imm32(E64_IP0, 0xFFF8)
+            st.buf.cold.cmp_w(E64_S1, E64_IP0)
+            st.buf.cold.b_cond(.Hs, d_lbl) // BigInt -> deopt
+            st.buf.cold.fmov_x_to_d(E64_F0, E64_S0)
+            st.buf.cold.fcmp_d_zero(E64_F0)
+            st.buf.cold.b_cond(.Vs, set_f)
+            st.buf.cold.b_cond(.Eq, set_f)
+            st.buf.cold.movz_x(gdst, 1, 0)
+            st.buf.cold.b(done_b)
+            st.buf.bind_cold(set_f)
+            st.buf.cold.movz_x(gdst, 0, 0)
+            st.buf.bind_cold(done_b)
+            st.buf.b_to_hot(ool.ret_hot_lbl)
+        } else if ool.kind == E64_OOL_BACKEDGE {
+            // 3-insn cold stub delegating to ONE shared `cold_backedge_helper`!
+            st.buf.cold.mov_imm32(E64_IP0, ool.aux.to_i32())
+            st.buf.cold.bl(st.cold_backedge_helper)
+            st.buf.b_to_hot(ool.ret_hot_lbl)
+        } else if ool.kind == E64_OOL_CALL_IC_MISS {
+            let is_new: bool = (ool.flags & 2) != 0
+            let is_method: bool = (ool.flags & 1) != 0
+            let stub_off: u32 = if is_new { CTX_OFF_STUB_NEW_IC } else { CTX_OFF_STUB_CALL_IC }
+            let no_stub: aorta.arm64.Label = st.buf.new_cold_label()
+            st.buf.cold.ldr_x(E64_IP1, E64_CTX, stub_off)
+            st.buf.cold.cbz_x(E64_IP1, no_stub)
+            st.buf.cold.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+            e64_load_boxed(mut st.buf.cold, prog, E64_S0, ool.a_vreg)
+            if is_method && ool.b_vreg != LIR_NO_VREG {
+                e64_load_boxed(mut st.buf.cold, prog, E64_S1, ool.b_vreg)
+            } else {
+                st.buf.cold.movz_x(E64_S1, 0xFFFA, 48)
+            }
+            if ool.meta_id != LIR_NO_META && ool.meta_id.to_u64() < prog.call_metas.len() {
+                let cm: SsaCallMeta = prog.call_metas[ool.meta_id.to_u64()]
+                let packed: u64 = (cm.argc.to_u64() << 16)
+                    | ((if is_method { 1u64 } else { 0u64 }) << 32)
+                    | (prog.reg_count.to_u64() << 48)
+                st.buf.cold.mov_imm64(E64_S2, packed)
+                let pc_ic: u64 = cm.call_pc.to_u64() | (cm.call_ic_idx.to_u64() << 32)
+                st.buf.cold.mov_imm64(E64_S3, pc_ic)
+            } else {
+                st.buf.cold.movz_x(E64_S2, 0, 0)
+                st.buf.cold.movz_x(E64_S3, 0, 0)
+            }
+            st.buf.cold.blr(E64_IP1)
+            st.buf.cold.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
+            let ok_c: aorta.arm64.Label = st.buf.new_cold_label()
+            st.buf.cold.cbz_x(E64_S1, ok_c)
+            st.buf.b_to_hot(st.hot_unwind_epilogue)
+            st.buf.bind_cold(no_stub)
+            st.buf.cold.movz_x(E64_S0, 0xFFFA, 48)
+            st.buf.bind_cold(ok_c)
+            st.buf.b_to_hot(ool.ret_hot_lbl)
+        } else if ool.kind == E64_OOL_CALL_EXC {
+            if ool.flags == 1u8 {
+                // Null RT thunk fallback in standalone tests -> return VAL_UNDEFINED
+                st.buf.cold.movz_x(E64_S0, 0xFFFA, 48)
+                st.buf.b_to_hot(ool.ret_hot_lbl)
+            } else {
+                st.buf.cold.str_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
+                st.buf.b_to_hot(st.hot_unwind_epilogue)
+            }
+        } else if ool.kind == E64_OOL_LOAD_IC_MISS {
+            let ic_ok: aorta.arm64.Label = st.buf.new_cold_label()
+            let do_so: aorta.arm64.Label = st.buf.new_cold_label()
+            st.buf.cold.ldr_x(E64_IP1, E64_CTX, CTX_OFF_STUB_LOAD_IC)
+            st.buf.cold.cbz_x(E64_IP1, do_so)
+            e64_load_boxed(mut st.buf.cold, prog, E64_S0, ool.a_vreg)
+            st.buf.cold.mov_imm32(E64_S1, ool.aux.to_i32())
+            let key_id: u32 = if ool.meta_id.to_u64() < prog.prop_metas.len() {
+                prog.prop_metas[ool.meta_id.to_u64()].key_id
+            } else {
+                0u32
+            }
+            st.buf.cold.mov_imm32(E64_S2, key_id.to_i32())
+            st.buf.cold.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+            st.buf.cold.blr(E64_IP1)
+            st.buf.cold.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
+            st.buf.cold.mov_imm64(E64_IP0, aorta.VAL_HOLE)
+            st.buf.cold.cmp_x(E64_S0, E64_IP0)
+            st.buf.cold.b_cond(.Ne, ic_ok)
+            st.buf.bind_cold(do_so)
+            st.buf.cold.mov_imm32(E64_IP0, ool.aux.to_i32())
+            st.buf.cold.mov_imm32(E64_IP1, CTX_OFF_FN_SLOW_OP.to_i32())
+            st.buf.cold.bl(st.cold_slow_op_helper)
+            st.buf.bind_cold(ic_ok)
+            st.buf.b_to_hot(ool.ret_hot_lbl)
+        } else if ool.kind == E64_OOL_STORE_IC_MISS {
+            let ic_ok: aorta.arm64.Label = st.buf.new_cold_label()
+            let do_so: aorta.arm64.Label = st.buf.new_cold_label()
+            st.buf.cold.ldr_x(E64_IP1, E64_CTX, CTX_OFF_STUB_STORE_IC)
+            st.buf.cold.cbz_x(E64_IP1, do_so)
+            e64_load_boxed(mut st.buf.cold, prog, E64_S0, ool.a_vreg)
+            e64_load_boxed(mut st.buf.cold, prog, E64_S1, ool.b_vreg)
+            st.buf.cold.mov_imm32(E64_S2, ool.aux.to_i32())
+            let key_id: u32 = if ool.meta_id.to_u64() < prog.prop_metas.len() {
+                prog.prop_metas[ool.meta_id.to_u64()].key_id
+            } else {
+                0u32
+            }
+            st.buf.cold.mov_imm32(E64_S3, key_id.to_i32())
+            st.buf.cold.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+            st.buf.cold.blr(E64_IP1)
+            st.buf.cold.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
+            st.buf.cold.cbnz_x(E64_S0, ic_ok)
+            st.buf.bind_cold(do_so)
+            st.buf.cold.mov_imm32(E64_IP0, ool.aux.to_i32())
+            st.buf.cold.mov_imm32(E64_IP1, CTX_OFF_FN_SLOW_OP.to_i32())
+            st.buf.cold.bl(st.cold_slow_op_helper)
+            st.buf.bind_cold(ic_ok)
+            st.buf.b_to_hot(ool.ret_hot_lbl)
+        } else if ool.kind == E64_OOL_ALLOC_SLOW {
+            let no_al: aorta.arm64.Label = st.buf.new_cold_label()
+            let done_al: aorta.arm64.Label = st.buf.new_cold_label()
+            st.buf.cold.ldr_x(E64_IP1, E64_CTX, CTX_OFF_FN_ALLOC_FAST)
+            st.buf.cold.cbz_x(E64_IP1, no_al)
+            st.buf.cold.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+            st.buf.cold.mov_x(E64_S0, E64_CTX)
+            st.buf.cold.mov_imm32(E64_S1, ool.aux.to_i32())
+            st.buf.cold.mov_imm32(E64_S2, ool.meta_id.to_i32())
+            st.buf.cold.movz_x(E64_S3, 0, 0)
+            st.buf.cold.blr(E64_IP1)
+            st.buf.cold.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
+            st.buf.cold.b(done_al)
+            st.buf.bind_cold(no_al)
+            st.buf.cold.movz_x(E64_S0, 0xFFFA, 48)
+            st.buf.bind_cold(done_al)
+            st.buf.b_to_hot(ool.ret_hot_lbl)
+        } else {
+            // E64_OOL_SLOW_OP: 3-insn delegate to ONE shared `cold_slow_op_helper`!
+            let thunk_off: u32 = lir_rt_thunk_ctx_off(ool.meta_id.to_u64())
+            st.buf.cold.mov_imm32(E64_IP0, ool.aux.to_i32())
+            st.buf.cold.mov_imm32(E64_IP1, thunk_off.to_i32())
+            st.buf.cold.bl(st.cold_slow_op_helper)
+            st.buf.b_to_hot(ool.ret_hot_lbl)
+        }
+    }
+
+    // 7. Emit deduplicated 2-insn cold deopt trampolines (`mov_imm32 x16, #di; b cold_deopt_bridge`)
+    let deopt_count: u32 = 0
+    let base_deopt_n: u64 = st.deopt_cold_lbls.len() - st.deopt_ids.len()
+    for di in 0..st.deopt_cold_lbls.len() {
+        if !st.deopt_used[di] { continue }
+        let d_id: u32 = if di < base_deopt_n {
+            di.to_u32()
+        } else {
+            st.deopt_ids[di - base_deopt_n]
+        }
+        st.buf.bind_cold(st.deopt_cold_lbls[di])
+        st.buf.cold.mov_imm32(E64_IP0, d_id.to_i32())
+        st.buf.cold.b(st.cold_deopt_bridge)
+        deopt_count += 1
+    }
+    if st.fallback_deopt_used {
+        st.buf.bind_cold(st.fallback_deopt_lbl)
+        st.buf.cold.movz_x(E64_IP0, 0, 0)
+        st.buf.cold.b(st.cold_deopt_bridge)
+        deopt_count += 1
+    }
+
+    // 8. ONE shared `cold_deopt_bridge` dispatching to `[CTX + CTX_OFF_STUB_DEOPT_COMMON]`!
+    // Entry: `W16 = deopt_idx`, `X19 = CTX`, `X29 = FP`, `SP = orig_t2_sp` (ALL X0..X15, X21..X27, D0..D31 intact!).
+    st.buf.bind_cold(st.cold_deopt_bridge)
+    let standalone_deopt: aorta.arm64.Label = st.buf.new_cold_label()
+    st.buf.cold.ldr_x(E64_IP1, E64_CTX, CTX_OFF_STUB_DEOPT_COMMON)
+    st.buf.cold.cbz_x(E64_IP1, standalone_deopt)
+    st.buf.cold.br(E64_IP1)
+    // Graceful standalone-test fallback when `stub_deopt_common == 0`:
+    // stores `deopt_idx` to `[CTX + CTX_OFF_RESUME_OFF]`, restores callee-saved regs, returns `(deopt_idx, 3)`.
+    st.buf.bind_cold(standalone_deopt)
+    st.buf.cold.str_w(E64_IP0, E64_CTX, CTX_OFF_RESUME_OFF)
+    st.buf.cold.uxtw(E64_S0, E64_IP0)
+    st.buf.cold.movz_x(E64_S1, 3, 0) // BASELINE_STATUS_SLOW_UNWIND
+    st.buf.b_to_hot(st.hot_unwind_epilogue)
+
+    deopt_count
+}
+
+// ============================================================================
+// Public Entrypoints (Two-Phase `jit_emit_arm64_build` + One-Phase `jit_emit_arm64`)
+// ============================================================================
+
+/// Phase 1: Lowers a verified `LirProgram` (`LirTarget.Arm64`) into a pre-relocation
+/// `Arm64EmitBuf` (`std.Portable`, 100% panic/trap-free, zero `JitOsSys` access).
+@overflow(wrap)
+pub fn jit_emit_arm64_build_with_math(
+    prog: LirProgram,
+    math: JitMathAddrs,
+) -> Result<Arm64EmitBuf, EmitErr> {
+    if prog.target != .Arm64 {
+        return .Err(EmitErr { kind: .WrongTarget, message: "jit_emit_arm64 requires LirTarget.Arm64" })
+    }
+    if !prog.verified || !prog.regalloc_done {
+        return .Err(EmitErr { kind: .UnverifiedProgram, message: "LirProgram must pass regalloc and lir_verify_program" })
+    }
+    let bcnt: u64 = prog.blocks.len()
+    if bcnt == 0 || prog.rpo_order.len() == 0 {
+        return .Err(EmitErr { kind: .EmptyProgram, message: "LirProgram has no basic blocks" })
+    }
+    if prog.frame.frame_bytes > E64_MAX_FRAME_BYTES {
+        return .Err(EmitErr { kind: .FrameTooLarge, message: "ARM64 frame size exceeds 1 MiB limit" })
+    }
+
+    // Collect used callee-saved GP registers (`X21..X27`) in ascending order matching `deopt_common`
+    let callee_gp_regs: Vec<u32> = []
+    for r in 21u32..28u32 {
+        if (prog.frame.callee_save_gp_mask & (1u32 << r)) != 0 {
+            callee_gp_regs.push(r)
+        }
+    }
+
+    // Build `inst_idx -> stackmap_idx` lookup table
+    let inst_to_sm: Vec<u32> = Vec.filled<u32>(prog.insts.len(), E64_NO_DEOPT)
+    for smi in 0..prog.stackmaps.len() {
+        let ii: u64 = prog.stackmaps[smi].inst_idx.to_u64()
+        if ii < inst_to_sm.len() {
+            inst_to_sm[ii] = smi.to_u32()
+        }
+    }
+
+    let buf: Arm64CodeBuf = Arm64CodeBuf.new()
+    let blk_lbls: Vec<aorta.arm64.Label> = Vec.with_capacity<aorta.arm64.Label>(bcnt)
+    for _ in 0..bcnt {
+        blk_lbls.push(buf.new_hot_label())
+    }
+    let dcnt: u64 = prog.deopt_descs.len()
+    let deopt_cold_lbls: Vec<aorta.arm64.Label> = Vec.with_capacity<aorta.arm64.Label>(dcnt)
+    let deopt_used: Vec<bool> = Vec.filled<bool>(dcnt, false)
+    for _ in 0..dcnt {
+        deopt_cold_lbls.push(buf.new_cold_label())
+    }
+
+    let exact_entry_lbl: aorta.arm64.Label = buf.new_hot_label()
+    let hot_ret_epilogue: aorta.arm64.Label = buf.new_hot_label()
+    let hot_unwind_epilogue: aorta.arm64.Label = buf.new_hot_label()
+    let cold_deopt_bridge: aorta.arm64.Label = buf.new_cold_label()
+    let cold_stack_ovf: aorta.arm64.Label = buf.new_cold_label()
+    let cold_arity_pad: aorta.arm64.Label = buf.new_cold_label()
+    let cold_epilogue_slow: aorta.arm64.Label = buf.new_cold_label()
+    let cold_backedge_helper: aorta.arm64.Label = buf.new_cold_label()
+    let cold_slow_op_helper: aorta.arm64.Label = buf.new_cold_label()
+    let fallback_deopt_lbl: aorta.arm64.Label = buf.new_cold_label()
+
+    let st: E64State = E64State {
+        buf: move buf
+        math
+        callee_gp_regs: move callee_gp_regs
+        blk_lbls: move blk_lbls
+        deopt_cold_lbls: move deopt_cold_lbls
+        deopt_used: move deopt_used
+        deopt_ids: []
+        fallback_deopt_lbl
+        fallback_deopt_used: false
+        ool_stubs: []
+        switch_fixups: []
+        pending_osr: []
+        osr_entries: []
+        safepoint_pcs: []
+        inst_to_sm: move inst_to_sm
+        exact_entry_lbl
+        hot_ret_epilogue
+        hot_unwind_epilogue
+        cold_deopt_bridge
+        cold_stack_ovf
+        cold_arity_pad
+        cold_epilogue_slow
+        cold_backedge_helper
+        cold_slow_op_helper
+        need_arity_pad: false
+        need_backedge_helper: false
+        need_slow_op_helper: false
+    }
+
+    // 1. Emit dual-entrypoint prologue (`fast_entry` + `exact_arity_entry`) into `buf.hot`
+    let (fast_off, exact_off) = e64_emit_prologue(mut st, prog)
+
+    // Build filtered live RPO order so fallthrough elision is exact
+    let live_rpo: Vec<u32> = []
+    for ri in 0..prog.rpo_order.len() {
+        let bid: u32 = prog.rpo_order[ri]
+        let bi: u64 = bid.to_u64()
+        if bi < bcnt && (prog.blocks[bi].flags & BLK_FLAG_DEAD) == 0 {
+            live_rpo.push(bid)
+        }
+    }
+    if live_rpo.len() == 0 {
+        return .Err(EmitErr { kind: .EmptyProgram, message: "LirProgram has no live basic blocks" })
+    }
+
+    // Jump from prologue into entry block if entry block isn't first in RPO
+    if live_rpo[0] != 0u32 && (prog.blocks[0].flags & BLK_FLAG_DEAD) == 0 {
+        st.buf.hot.b(st.blk_lbls[0])
+    }
+
+    // 2. Emit every live basic block in RPO order into `buf.hot`
+    for ri in 0..live_rpo.len() {
+        let bid: u32 = live_rpo[ri]
+        let bi: u64 = bid.to_u64()
+        let next_blk: u32 = if ri + 1 < live_rpo.len() { live_rpo[ri + 1] } else { LIR_NO_BLOCK }
+        st.buf.bind_hot(st.blk_lbls[bi])
+        let b: LirBlock = prog.blocks[bi]
+        let ioff: u64 = b.insts_off.to_u64()
+        let ilen: u64 = b.insts_len.to_u64()
+        for k in 0..ilen {
+            let pos: u64 = ioff + k
+            if pos >= prog.insts.len() { break }
+            match e64_emit_inst(mut st, prog, bid, next_blk, pos) {
+                .Ok(()) => ()
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+
+    // 3. Emit shared hot epilogue + out-of-line OSR entry trampolines (0 overhead in hot loops!)
+    e64_emit_hot_epilogue(mut st, prog)
+    for oi in 0..st.pending_osr.len() {
+        let (hdr_pc, osr_blk) = st.pending_osr[oi]
+        if osr_blk.to_u64() >= st.blk_lbls.len() { continue }
+        let hot_off: u32 = (st.buf.hot.code.len() * 4u64).to_u32()
+        st.osr_entries.push(EmittedOsrEntry { header_pc: hdr_pc, hot_off })
+        // OSR upgrade over live Baseline CallFrame: flip `[FP+24] |= 1`, resize SP, save callee GPs, zero R1 GC slots
+        st.buf.hot.ldr_x(E64_IP0, E64_FP, 24)
+        st.buf.hot.movz_x(E64_IP1, 1, 0)
+        st.buf.hot.orr_x(E64_IP0, E64_IP0, E64_IP1)
+        st.buf.hot.str_x(E64_IP0, E64_FP, 24)
+        st.buf.hot.mov_x_to_sp(E64_FP)
+        if prog.frame.frame_bytes > 0 {
+            e64_sub_sp(mut st.buf.hot, prog.frame.frame_bytes, E64_IP0, E64_IP1)
+        }
+        if st.callee_gp_regs.len() > 0 {
+            e64_save_callee_gp(mut st.buf.hot, st.callee_gp_regs.view_of(), prog.frame.region1_bytes)
+        }
+        let gc_slots: u32 = prog.frame.gc_spill_slots.to_u32()
+        if gc_slots > 0 {
+            st.buf.hot.movz_x(E64_S0, 0xFFFA, 48)
+            for s in 0..gc_slots {
+                e64_str_x_fp(mut st.buf.hot, E64_S0, prog.frame.gc_spill_fp_off(s), E64_IP0)
+            }
+        }
+        st.buf.hot.b(st.blk_lbls[osr_blk.to_u64()])
+    }
+
+    // 4. Patch all hot-stream `LIR_OP_SWITCH` PC-relative 32-bit jump tables
+    for sfi in 0..st.switch_fixups.len() {
+        let sf: E64SwitchFixup = st.switch_fixups[sfi]
+        let lid: u64 = sf.target_lbl.id.to_u64()
+        if lid >= st.buf.hot.labels.len() {
+            return .Err(EmitErr { kind: .UnboundTarget, message: "switch target label id out of bounds" })
+        }
+        let .Some(tgt_w) = st.buf.hot.labels[lid] else {
+            return .Err(EmitErr { kind: .UnboundTarget, message: "switch target label unbound" })
+        }
+        let delta_bytes: i32 = ((tgt_w.to_i64() - sf.table_word_idx.to_i64()) * 4i64).to_i32()
+        st.buf.hot.patch_u32_data(sf.word_idx, delta_bytes.to_u32())
+    }
+
+    // 5. Emit ALL cold stubs, shared helpers, deopt trampolines & `cold_deopt_bridge` into `buf.cold`
+    let deopt_count: u32 = e64_emit_cold_section(mut st, prog)
+
+    let meta: EmittedCodeMeta = EmittedCodeMeta {
+        fast_entry_off: fast_off
+        exact_arity_entry_off: exact_off
+        osr_entries: move st.osr_entries
+        safepoint_pcs: move st.safepoint_pcs
+        deopt_trampoline_count: deopt_count
+        frame_bytes: prog.frame.frame_bytes
+        gc_spill_slots: prog.frame.gc_spill_slots
+        non_gc_spill_slots: prog.frame.non_gc_spill_slots
+        callee_save_gp_mask: prog.frame.callee_save_gp_mask
+    }
+
+    .Ok(Arm64EmitBuf {
+        codebuf: move st.buf
+        meta: move meta
+    })
+}
+
+/// Phase 1 convenience entrypoint (pure, zero `JitMathAddrs` required).
+@overflow(wrap)
+pub fn jit_emit_arm64_build(prog: LirProgram) -> Result<Arm64EmitBuf, EmitErr> {
+    jit_emit_arm64_build_with_math(prog, JitMathAddrs.zero())
+}
+
+/// One-phase ARM64 Shared-LIR emitter producing `std.Portable` `EmitArm64Output`.
+@overflow(wrap)
+pub fn jit_emit_arm64(
+    prog: LirProgram,
+    hot_base_addr: u64,
+    cold_base_addr: u64,
+) -> Result<EmitArm64Output, EmitErr> {
+    let eb: Arm64EmitBuf = jit_emit_arm64_build(prog)?
+    eb.finalize(hot_base_addr, cold_base_addr)
+}
+
+/// One-phase ARM64 Shared-LIR emitter with explicit `@c_fn` `JitMathAddrs`.
+@overflow(wrap)
+pub fn jit_emit_arm64_with_config(
+    prog: LirProgram,
+    hot_base_addr: u64,
+    cold_base_addr: u64,
+    math: JitMathAddrs,
+) -> Result<EmitArm64Output, EmitErr> {
+    let eb: Arm64EmitBuf = jit_emit_arm64_build_with_math(prog, math)?
+    eb.finalize(hot_base_addr, cold_base_addr)
+}
