@@ -1,0 +1,2406 @@
+namespace aorta.gc_conc
+
+/// 64-byte `@repr(C)` atomic snapshot buffer matching `aorta.ObjCell` word-for-word.
+@repr(C)
+@derive(Copy, Eq)
+pub struct RawCell64 {
+    pub w0: u64 // +0:  shape_id (lo32) | alloc_meta (hi32)
+    pub w1: u64 // +8:  flags (lo32)    | aux (hi32)
+    pub w2: u64 // +16: fast_id (lo32)  | bf_id (hi32)
+    pub w3: u64 // +24: bf_ptr
+    pub w4: u64 // +32: s0
+    pub w5: u64 // +40: s1
+    pub w6: u64 // +48: s2
+    pub w7: u64 // +56: s3
+}
+
+@inline
+pub fn RawCell64.zero() -> RawCell64 {
+    RawCell64 { w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0 }
+}
+
+/// Shareable concurrent-GC FFI service: C11/MSVC atomics (`csrc/jit_mem.c`) and
+/// pure-Blood `@c_fn` trampolines so workers and `PoolTasks` chunks can legally open
+/// `provide { std.Unsafe, CageSys, ConcGcSys }` with zero viral `needs` propagation.
+pub shareable extern service ConcGcSys {
+    fn atomic_load_cell64(addr: u64, mut out: RawCell64) = "aorta_atomic_load_cell64"
+    fn atomic_load_u64(addr: u64) -> u64 = "aorta_atomic_load_u64"
+    fn atomic_store_u64_rel(addr: u64, val: u64) = "aorta_atomic_store_u64_rel"
+    fn atomic_cas_card_u8(addr: u64, exp: u8, des: u8) -> u8 = "aorta_atomic_cas_card_u8"
+    fn raw_slice_ptr_u64(s: [u64]) -> u64 = "aorta_jit_raw_slice_ptr"
+    fn raw_slice_ptr_u32(s: [u32]) -> u64 = "aorta_jit_raw_slice_ptr"
+    fn gc_pool_call(op: u32, arg_handle: u64) -> u64 = "aorta_gc_pool_call"
+    fn gc_worker_tramp(arg_handle: u64) = "aorta_gc_worker_tramp"
+    fn par_scan_cards_chunk(mut task: ParCardScanTask) = "aorta_gc_par_scan_cards_chunk"
+    fn par_sweep_blocks_chunk(mut task: ParSweepChunkTask) = "aorta_gc_par_sweep_blocks_chunk"
+}
+
+// Dispatch opcodes for `aorta_gc_pool_call(op, arg_handle)`.
+pub const GC_OP_ENSURE_POOL: u32 = 1
+pub const GC_OP_START_CYCLE: u32 = 2
+pub const GC_OP_POLL_OR_PUSH: u32 = 3
+pub const GC_OP_PAUSE_FOR_MINOR: u32 = 4
+pub const GC_OP_MINOR_PROMOTE_AND_RESUME: u32 = 5
+pub const GC_OP_FINISH_CYCLE: u32 = 6
+pub const GC_OP_MARK_BIT_GET: u32 = 7
+pub const GC_OP_MARK_BIT_SET: u32 = 8
+pub const GC_OP_STR_BIT_SET: u32 = 9
+pub const GC_OP_SHUTDOWN: u32 = 10
+pub const GC_OP_PAR_SCAN_CARDS: u32 = 11
+pub const GC_OP_PAR_SWEEP_BLOCKS: u32 = 12
+pub const GC_OP_EPRINT_ERR: u32 = 13
+
+// Parallel sweep block result flag bits (packed into 1 `u64` per block).
+pub const PAR_SWEEP_FULL_BLOCK: u64 = 1u64 << 48
+pub const PAR_SWEEP_NEEDS_SLOW: u64 = 1u64 << 49
+pub const PAR_SWEEP_ALL_SKIP: u64 = 1u64 << 50
+pub const PAR_SWEEP_HALF_SHIFT: u64 = 16
+pub const PAR_SWEEP_RECLAIMED_SHIFT: u64 = 52
+
+// Fixed 64-OID work-sharing batch (`len == 0` is a non-work wakeup sentinel).
+pub const GRAY_BATCH_CAP: u64 = 64
+
+@derive(Copy, Eq)
+pub struct GrayBatch {
+    pub len: u32
+    pub oids: [u32; 64]
+}
+
+@inline
+pub fn GrayBatch.wake() -> GrayBatch {
+    GrayBatch { len: 0, oids: [0u32; 64] }
+}
+
+// Mark-start immutable side-table snapshots (old buffers kept alive in `gc_deferred_free_*`).
+@derive(Copy, Eq)
+pub struct LargeBfSnap {
+    pub slots_ptr: u64
+    pub slots_len: u32
+    pub elems_ptr: u64
+    pub elems_len: u32
+}
+
+@derive(Copy, Eq)
+pub struct MapSnap {
+    pub entries_ptr: u64
+    pub entries_len: u32
+    pub defer_remark: u32
+}
+
+@derive(Copy, Eq)
+pub struct SetSnap {
+    pub entries_ptr: u64
+    pub entries_len: u32
+}
+
+@derive(Copy, Eq)
+pub struct ClosureSnap {
+    pub home_obj: u32
+    pub name: u32
+    pub uv_len: u32
+    pub ov_start: u32
+    pub uv_inline: [u32; 4]
+}
+
+/// Immutable + atomically-updated cycle state shared across all concurrent marker workers via `Shared`.
+pub struct CycleSnapshot {
+    pub cage_base: u64
+    pub card_base: u64
+    pub mark_oid_limit: u64
+    pub num_cards: u64
+    pub str_pinned_end: u32
+    pub str_mark_limit: u64
+    pub upval_mark_limit: u64
+    pub upval_snap_ptr: u64
+    pub has_wasm_meta: bool
+    pub sweep_strings: bool
+    pub sweep_upvals: bool
+    pub mark_bitmap: Vec<std.sync.Atomic<u64>>
+    pub str_mark_bm: Vec<std.sync.Atomic<u64>>
+    pub uv_mark_bm: Vec<std.sync.Atomic<u64>>
+    pub old_eligible_block_bm: Vec<std.sync.Atomic<u64>>
+    pub shape_protos: Vec<u32>
+    pub shape_has_sym_or_acc: Vec<u64>
+    pub large_bf_snap: Vec<LargeBfSnap>
+    pub map_snap: Vec<MapSnap>
+    pub set_snap: Vec<SetSnap>
+    pub closure_snap: Vec<ClosureSnap>
+    pub closure_ov_uvs: Vec<u32>
+}
+
+/// Cache-line-padded shared control atomics (zero false sharing across cores).
+pub struct ConcCtrl {
+    /// `0` = run, `1` = pause for Minor GC, `2` = stop cycle for Remark/Abort.
+    pub pause_req: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// Exact count of queued `GrayBatch`es (`len > 0`) plus active workers.
+    pub inflight_work: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// Atomic cursor claiming 64-card chunks during concurrent dirty-card rescan.
+    pub card_cursor: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// `1` once `inflight_work` drops to `0` and all gray work + concurrent card scan completed.
+    pub cycle_done_flag: std.sync.CachePadded<std.sync.Atomic<u64>>
+}
+
+/// Commands sent per-worker over dedicated `Channel<GcWorkerCmd>`s.
+pub linear enum GcWorkerCmd {
+    StartCycle { snap: std.sync.Shared<CycleSnapshot> }
+    Resume
+    StopCycle
+    Shutdown
+}
+
+priv fn drop_worker_cmd(move cmd: GcWorkerCmd) {
+    match move cmd {
+        .StartCycle { snap } => std.sync.Shared.release(move snap)
+        .Resume => {}
+        .StopCycle => {}
+        .Shutdown => {}
+    }
+}
+
+/// Replies sent from workers back to coordinator over `reply_ch`.
+pub enum WorkerReply {
+    Parked {
+        worker_id: u32
+        cleared_cards: Vec<u32>
+    }
+    CycleDone {
+        worker_id: u32
+        objects_marked: u64
+        cards_scanned: u64
+        live_elems: u64
+        defer_oids: Vec<u32>
+        defer_sids: Vec<u32>
+        sym_ids: Vec<u32>
+        weak_oids: Vec<u32>
+        cleared_cards: Vec<u32>
+    }
+}
+
+/// Stored per-worker cycle report once a worker finishes early or at cycle end.
+priv struct SavedReport {
+    pub valid: bool
+    pub objects_marked: u64
+    pub cards_scanned: u64
+    pub live_elems: u64
+    pub defer_oids: Vec<u32>
+    pub defer_sids: Vec<u32>
+    pub sym_ids: Vec<u32>
+    pub weak_oids: Vec<u32>
+    pub cleared_cards: Vec<u32>
+}
+
+priv fn SavedReport.empty() -> SavedReport {
+    SavedReport {
+        valid: false
+        objects_marked: 0
+        cards_scanned: 0
+        live_elems: 0
+        defer_oids: []
+        defer_sids: []
+        sym_ids: []
+        weak_oids: []
+        cleared_cards: []
+    }
+}
+
+/// Owned linear argument moved into each persistent `std.sys.Thread.spawn` GC worker.
+pub linear struct GcWorkerArg {
+    pub worker_id: u32
+    pub n_workers: u32
+    pub cmd_rx: std.sync.Channel<GcWorkerCmd>
+    pub gray_rx: std.sync.Receiver<GrayBatch>
+    pub gray_tx: std.sync.Sink<GrayBatch>
+    pub reply_tx: std.sync.Sink<WorkerReply>
+    pub ctrl: std.sync.Shared<ConcCtrl>
+}
+
+/// Persistent concurrent marker pool boxed inside `std.hot` behind `Heap.conc_pool_handle`.
+priv linear struct ConcGcPool {
+    pub n_workers: u64
+    pub threads: Vec<std.sys.Thread<()>>
+    pub cmd_txs: Vec<std.sync.Sink<GcWorkerCmd>>
+    pub gray_ch: std.sync.Channel<GrayBatch>
+    pub gray_tx: std.sync.Sink<GrayBatch>
+    pub reply_ch: std.sync.Channel<WorkerReply>
+    pub reply_tx: std.sync.Sink<WorkerReply>
+    pub ctrl: std.sync.Shared<ConcCtrl>
+    pub active_snap: Option<std.sync.Shared<CycleSnapshot>>
+    pub worker_parked: Vec<bool>
+    pub worker_finished: Vec<bool>
+    pub saved_reports: Vec<SavedReport>
+    pub pending_remark_gray: Vec<u32>
+    pub cycle_active: bool
+}
+
+// ============================================================================
+// Request / Response envelopes passed across `aorta_gc_pool_call` via `std.hot`
+// ============================================================================
+
+pub struct EnsurePoolReq {
+    pub existing_handle: u64
+    pub requested_threads: u32
+}
+
+pub struct StartCycleReq {
+    pub pool_handle: u64
+    pub snapshot: CycleSnapshot
+    pub initial_gray: Vec<u32>
+}
+
+pub struct PollOrPushReq {
+    pub pool_handle: u64
+    pub extra_gray: Vec<u32>
+    pub wait_until_done: bool
+}
+
+pub struct PauseMinorResp {
+    pub cleared_cards: Vec<u32>
+}
+
+pub struct MinorResumeReq {
+    pub pool_handle: u64
+    pub promoted_oids: Vec<u32>
+    pub extra_gray: Vec<u32>
+    pub promoted_sids: Vec<u32>
+    pub newly_eligible_blocks: Vec<u32>
+    pub bm_bit_cap: u64
+    pub str_mark_limit: u64
+}
+
+pub struct MinorResumeResp {
+    pub overflow_tail: Vec<u32>
+    pub unprocessed_gray: Vec<u32>
+}
+
+pub struct FinishCycleReq {
+    pub pool_handle: u64
+    pub abort_only: bool
+}
+
+pub struct FinishCycleResp {
+    pub mark_bitmap: Vec<std.sync.Atomic<u64>>
+    pub str_mark_bm: Vec<std.sync.Atomic<u64>>
+    pub uv_mark_bm: Vec<std.sync.Atomic<u64>>
+    pub defer_oids: Vec<u32>
+    pub defer_sids: Vec<u32>
+    pub sym_ids: Vec<u32>
+    pub weak_oids: Vec<u32>
+    pub cleared_cards: Vec<u32>
+    pub remaining_gray: Vec<u32>
+    pub objects_marked: u64
+    pub cards_scanned: u64
+    pub live_elems: u64
+}
+
+pub struct BitOpReq {
+    pub pool_handle: u64
+    pub idx: u64
+}
+
+pub struct ParCardScanReq {
+    pub card_base: u64
+    pub start_card: u64
+    pub end_card: u64
+    pub use_parallel: bool
+}
+
+pub struct ParCardScanResp {
+    pub dirty_cards: Vec<u32>
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct ParCardScanTask {
+    pub card_base: u64
+    pub start_card: u64
+    pub end_card: u64
+    pub out_ptr: u64
+    pub out_count: u64
+}
+
+pub struct ParSweepReq {
+    pub cage_base: u64
+    pub objs_len: u64
+    pub start_b: u64
+    pub end_b: u64
+    pub fast_global_ok: bool
+    pub block_states: Vec<u32>
+    pub bm_words: Vec<u64>
+    pub committed_words: Vec<u64>
+    pub use_parallel: bool
+}
+
+pub struct ParSweepResp {
+    pub block_results: Vec<u64>
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct ParSweepChunkTask {
+    pub cage_base: u64
+    pub objs_len: u64
+    pub base_b: u64
+    pub chunk_start_b: u64
+    pub chunk_end_b: u64
+    pub fast_global_ok: u32
+    pub pad0: u32
+    pub block_states_ptr: u64
+    pub bm_ptr: u64
+    pub committed_ptr: u64
+    pub committed_words: u64
+    pub out_ptr: u64
+}
+
+/// Computes default concurrent GC worker count: `clamp((ncpu / 2) - 1, 1, 3)`.
+@inline
+@overflow(wrap)
+pub fn default_gc_thread_count(ncpu: u64) -> u64 {
+    if ncpu <= 4 {
+        return 1
+    }
+    let half_m1: u64 = (ncpu / 2) - 1
+    if half_m1 < 1 {
+        1
+    } else if half_m1 > 3 {
+        3
+    } else {
+        half_m1
+    }
+}
+
+// ============================================================================
+// SIMD + 4×u64 SWAR Card Scanner (`u8x16.in_range(v, 1, 255)` + `bitmask`)
+// ============================================================================
+
+/// Scans `[start_card..end_card)` in `card_base` using 4×u64 OR-skip (512 clean cells/iter)
+/// + `std.simd.u8x16.in_range(v, 1u8, 255u8)` + `std.simd.boolx16.bitmask(m)`, writing
+/// non-zero card indices into `out_ptr[0..out_count]` (where `out_ptr` has room for
+/// `end_card - start_card` `u32`s). Panic/trap-free (`@overflow(wrap)` + explicit bounds).
+@overflow(wrap)
+pub fn scan_cards_simd_into_raw(card_base: u64, start_card: u64, end_card: u64, out_ptr: u64) -> u64 needs { std.Unsafe } {
+    if card_base == 0 || start_card >= end_card || out_ptr == 0 {
+        return 0
+    }
+    let ci: u64 = start_card
+    let out_n: u64 = 0
+    // Align prefix to 32-byte boundary for 4×u64 aligned loads.
+    while ci < end_card && (ci & 31u64) != 0 {
+        let b: u8 = std.ffi.Ptr.from_raw<u8>(card_base + ci).read()
+        if b != 0u8 {
+            std.ffi.MutPtr.from_raw<u32>(out_ptr + (out_n << 2)).write(ci.to_u32())
+            out_n += 1
+        }
+        ci += 1
+    }
+    // Hot inner loop: 4×u64 OR-skip covers 32 cards = 512 ObjCells in ~1.5 ns!
+    while ci + 32 <= end_card {
+        let w0: u64 = std.ffi.Ptr.from_raw<u64>(card_base + ci).read()
+        let w1: u64 = std.ffi.Ptr.from_raw<u64>(card_base + ci + 8).read()
+        let w2: u64 = std.ffi.Ptr.from_raw<u64>(card_base + ci + 16).read()
+        let w3: u64 = std.ffi.Ptr.from_raw<u64>(card_base + ci + 24).read()
+        if (w0 | w1 | w2 | w3) == 0 {
+            ci += 32
+            continue
+        }
+        if (w0 | w1) != 0 {
+            let a0: [u8; 16] = std.ffi.Ptr.from_raw<[u8; 16]>(card_base + ci).read()
+            let v0: simd<u8, 16> = std.simd.u8x16.from_array(a0)
+            let m0: simd<bool, 16> = std.simd.u8x16.in_range(v0, 1u8, 255u8)
+            let mask0: u64 = std.simd.boolx16.bitmask(m0).to_u64() & 0xFFFFu64
+            while mask0 != 0 {
+                let bit: u64 = mask0.trailing_zeros()
+                mask0 = mask0 & (mask0 - 1)
+                std.ffi.MutPtr.from_raw<u32>(out_ptr + (out_n << 2)).write((ci + bit).to_u32())
+                out_n += 1
+            }
+        }
+        if (w2 | w3) != 0 {
+            let a1: [u8; 16] = std.ffi.Ptr.from_raw<[u8; 16]>(card_base + ci + 16).read()
+            let v1: simd<u8, 16> = std.simd.u8x16.from_array(a1)
+            let m1: simd<bool, 16> = std.simd.u8x16.in_range(v1, 1u8, 255u8)
+            let mask1: u64 = std.simd.boolx16.bitmask(m1).to_u64() & 0xFFFFu64
+            while mask1 != 0 {
+                let bit: u64 = mask1.trailing_zeros()
+                mask1 = mask1 & (mask1 - 1)
+                std.ffi.MutPtr.from_raw<u32>(out_ptr + (out_n << 2)).write((ci + 16 + bit).to_u32())
+                out_n += 1
+            }
+        }
+        ci += 32
+    }
+    // 16-byte SIMD tail.
+    if ci + 16 <= end_card {
+        let a: [u8; 16] = std.ffi.Ptr.from_raw<[u8; 16]>(card_base + ci).read()
+        let v: simd<u8, 16> = std.simd.u8x16.from_array(a)
+        let m: simd<bool, 16> = std.simd.u8x16.in_range(v, 1u8, 255u8)
+        let mask: u64 = std.simd.boolx16.bitmask(m).to_u64() & 0xFFFFu64
+        while mask != 0 {
+            let bit: u64 = mask.trailing_zeros()
+            mask = mask & (mask - 1)
+            std.ffi.MutPtr.from_raw<u32>(out_ptr + (out_n << 2)).write((ci + bit).to_u32())
+            out_n += 1
+        }
+        ci += 16
+    }
+    while ci < end_card {
+        let b: u8 = std.ffi.Ptr.from_raw<u8>(card_base + ci).read()
+        if b != 0u8 {
+            std.ffi.MutPtr.from_raw<u32>(out_ptr + (out_n << 2)).write(ci.to_u32())
+            out_n += 1
+        }
+        ci += 1
+    }
+    out_n
+}
+
+/// Scans a `[u8]` slice (`uv_card_table`) using `std.simd.u8x16.load` + `in_range(1, 255)` + `bitmask`.
+@overflow(wrap)
+pub fn scan_u8_slice_cards_simd(cards: [u8], end_card: u64, mut out: Vec<u32>) {
+    let lim: u64 = if end_card < cards.len() { end_card } else { cards.len() }
+    let ci: u64 = 0
+    while ci + 16 <= lim {
+        let v: simd<u8, 16> = std.simd.u8x16.load(cards, ci)
+        let m: simd<bool, 16> = std.simd.u8x16.in_range(v, 1u8, 255u8)
+        let mask: u64 = std.simd.boolx16.bitmask(m).to_u64() & 0xFFFFu64
+        while mask != 0 {
+            let bit: u64 = mask.trailing_zeros()
+            mask = mask & (mask - 1)
+            out.push((ci + bit).to_u32())
+        }
+        ci += 16
+    }
+    while ci < lim {
+        if cards[ci] != 0u8 {
+            out.push(ci.to_u32())
+        }
+        ci += 1
+    }
+}
+
+/// Scans `[start_card..end_card)` in `card_base` into a `Vec<u32>` using SIMD + 4×u64 skip.
+@overflow(wrap)
+pub fn scan_cards_simd_vec(card_base: u64, start_card: u64, end_card: u64, mut out: Vec<u32>) needs { std.Unsafe } {
+    if card_base == 0 || start_card >= end_card {
+        return
+    }
+    let ci: u64 = start_card
+    while ci < end_card && (ci & 31u64) != 0 {
+        if std.ffi.Ptr.from_raw<u8>(card_base + ci).read() != 0u8 {
+            out.push(ci.to_u32())
+        }
+        ci += 1
+    }
+    while ci + 32 <= end_card {
+        let w0: u64 = std.ffi.Ptr.from_raw<u64>(card_base + ci).read()
+        let w1: u64 = std.ffi.Ptr.from_raw<u64>(card_base + ci + 8).read()
+        let w2: u64 = std.ffi.Ptr.from_raw<u64>(card_base + ci + 16).read()
+        let w3: u64 = std.ffi.Ptr.from_raw<u64>(card_base + ci + 24).read()
+        if (w0 | w1 | w2 | w3) == 0 {
+            ci += 32
+            continue
+        }
+        if (w0 | w1) != 0 {
+            let a0: [u8; 16] = std.ffi.Ptr.from_raw<[u8; 16]>(card_base + ci).read()
+            let m0: simd<bool, 16> = std.simd.u8x16.in_range(std.simd.u8x16.from_array(a0), 1u8, 255u8)
+            let mask0: u64 = std.simd.boolx16.bitmask(m0).to_u64() & 0xFFFFu64
+            while mask0 != 0 {
+                let bit: u64 = mask0.trailing_zeros()
+                mask0 = mask0 & (mask0 - 1)
+                out.push((ci + bit).to_u32())
+            }
+        }
+        if (w2 | w3) != 0 {
+            let a1: [u8; 16] = std.ffi.Ptr.from_raw<[u8; 16]>(card_base + ci + 16).read()
+            let m1: simd<bool, 16> = std.simd.u8x16.in_range(std.simd.u8x16.from_array(a1), 1u8, 255u8)
+            let mask1: u64 = std.simd.boolx16.bitmask(m1).to_u64() & 0xFFFFu64
+            while mask1 != 0 {
+                let bit: u64 = mask1.trailing_zeros()
+                mask1 = mask1 & (mask1 - 1)
+                out.push((ci + 16 + bit).to_u32())
+            }
+        }
+        ci += 32
+    }
+    if ci + 16 <= end_card {
+        let a: [u8; 16] = std.ffi.Ptr.from_raw<[u8; 16]>(card_base + ci).read()
+        let m: simd<bool, 16> = std.simd.u8x16.in_range(std.simd.u8x16.from_array(a), 1u8, 255u8)
+        let mask: u64 = std.simd.boolx16.bitmask(m).to_u64() & 0xFFFFu64
+        while mask != 0 {
+            let bit: u64 = mask.trailing_zeros()
+            mask = mask & (mask - 1)
+            out.push((ci + bit).to_u32())
+        }
+        ci += 16
+    }
+    while ci < end_card {
+        if std.ffi.Ptr.from_raw<u8>(card_base + ci).read() != 0u8 {
+            out.push(ci.to_u32())
+        }
+        ci += 1
+    }
+}
+
+/// `@c_fn` worker chunk for parallel STW SIMD card scan (`std.tasks.par_for_chunks_mut`).
+@c_fn("aorta_gc_par_scan_cards_chunk")
+@overflow(wrap)
+pub fn aorta_gc_par_scan_cards_chunk(mut task: ParCardScanTask) {
+    provide { std.Unsafe } {
+        task.out_count = scan_cards_simd_into_raw(task.card_base, task.start_card, task.end_card, task.out_ptr)
+    }
+}
+
+// ============================================================================
+// Parallel STW Old-Gen Sweep Chunk (`std.tasks.par_for_chunks_mut`)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn par_poison_free_cell_hdr(cage_base: u64, idx: u64) needs { std.Unsafe } {
+    let addr: u64 = cage_base + (idx << 6)
+    std.ffi.MutPtr.from_raw<u32>(addr + aorta.cage.CELL_OFF_SHAPE_ID).write(aorta.NO_SHAPE)
+    std.ffi.MutPtr.from_raw<u32>(addr + aorta.cage.CELL_OFF_ALLOC_META).write(0u32)
+    std.ffi.MutPtr.from_raw<u32>(addr + aorta.cage.CELL_OFF_FLAGS).write(aorta.CELL_KIND_FREE)
+    std.ffi.MutPtr.from_raw<u32>(addr + aorta.cage.CELL_OFF_BF_ID).write(aorta.NO_BF)
+    std.ffi.MutPtr.from_raw<u64>(addr + aorta.cage.CELL_OFF_BF_PTR).write(0u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn par_is_block_committed(committed_ptr: u64, committed_words: u64, b: u64) -> bool needs { std.Unsafe } {
+    let w: u64 = b >> 6
+    if w >= committed_words || committed_ptr == 0 {
+        return false
+    }
+    let word: u64 = std.ffi.Ptr.from_raw<u64>(committed_ptr + (w << 3)).read()
+    (word & (1u64 << (b & 63))) != 0
+}
+
+/// `@c_fn` worker chunk for parallel STW old-gen block classification & fast header poisoning.
+/// Only poisons cells whose `bf_id == NO_BF` in `BLOCK_HAS_SIDE_TABLE == 0` blocks (zero shared
+/// allocator contention!); cells needing `bf_free_raw` or side-table cleanup flag `PAR_SWEEP_NEEDS_SLOW`.
+@c_fn("aorta_gc_par_sweep_blocks_chunk")
+@overflow(wrap)
+pub fn aorta_gc_par_sweep_blocks_chunk(mut task: ParSweepChunkTask) {
+    provide { std.Unsafe } {
+        let cage_base: u64 = task.cage_base
+        let objs_len: u64 = task.objs_len
+        let base_b: u64 = task.base_b
+        let fast_global: bool = task.fast_global_ok != 0
+        let old_alive_mask: u32 = aorta.CELL_FLAG_ALIVE | aorta.CELL_FLAG_OLD
+
+        for b in task.chunk_start_b..task.chunk_end_b {
+            let rel: u64 = b - base_b
+            let st_word: u32 = std.ffi.Ptr.from_raw<u32>(task.block_states_ptr + (rel << 2)).read()
+            let state: u8 = (st_word & 0xFFu32).to_u8()
+            let bflags: u8 = ((st_word >> 8) & 0xFFu32).to_u8()
+            let free_line_mask: u16 = ((st_word >> 16) & 0xFFFFu32).to_u16()
+
+            if state == aorta.BLOCK_FREE || state == aorta.BLOCK_NURSERY {
+                std.ffi.MutPtr.from_raw<u64>(task.out_ptr + (rel << 3)).write(PAR_SWEEP_ALL_SKIP)
+                continue
+            }
+            if !par_is_block_committed(task.committed_ptr, task.committed_words, b) {
+                std.ffi.MutPtr.from_raw<u64>(task.out_ptr + (rel << 3)).write(PAR_SWEEP_ALL_SKIP)
+                continue
+            }
+            let b_start: u64 = b << 8
+            if b_start >= objs_len {
+                std.ffi.MutPtr.from_raw<u64>(task.out_ptr + (rel << 3)).write(PAR_SWEEP_ALL_SKIP)
+                continue
+            }
+            let b_end: u64 = b_start + 256
+            if b_end > objs_len { b_end = objs_len }
+            let is_full_blk: bool = b > 0 && b_end == b_start + 256
+            let bm_off: u64 = rel * 32
+            let w0: u64 = std.ffi.Ptr.from_raw<u64>(task.bm_ptr + bm_off).read()
+            let w1: u64 = std.ffi.Ptr.from_raw<u64>(task.bm_ptr + bm_off + 8).read()
+            let w2: u64 = std.ffi.Ptr.from_raw<u64>(task.bm_ptr + bm_off + 16).read()
+            let w3: u64 = std.ffi.Ptr.from_raw<u64>(task.bm_ptr + bm_off + 24).read()
+
+            if is_full_blk && (w0 & w1 & w2 & w3) == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                std.ffi.MutPtr.from_raw<u64>(task.out_ptr + (rel << 3)).write(PAR_SWEEP_ALL_SKIP)
+                continue
+            }
+
+            let fast_poison: bool = fast_global && (bflags & aorta.BLOCK_HAS_SIDE_TABLE) == 0
+            if fast_poison && is_full_blk && (w0 | w1 | w2 | w3) == 0 && free_line_mask == 0 {
+                let all_plain_no_bf: bool = true
+                for idx in b_start..b_end {
+                    let addr: u64 = cage_base + (idx << 6)
+                    let fl: u32 = std.ffi.Ptr.from_raw<u32>(addr + aorta.cage.CELL_OFF_FLAGS).read()
+                    if (fl & old_alive_mask) != old_alive_mask {
+                        all_plain_no_bf = false
+                        break
+                    }
+                    let bid: u32 = std.ffi.Ptr.from_raw<u32>(addr + aorta.cage.CELL_OFF_BF_ID).read()
+                    if bid != aorta.NO_BF && (fl & aorta.CELL_FLAG_NURSERY_BF) == 0 {
+                        all_plain_no_bf = false
+                        break
+                    }
+                }
+                if all_plain_no_bf {
+                    for idx in b_start..b_end {
+                        par_poison_free_cell_hdr(cage_base, idx)
+                    }
+                    let res: u64 = PAR_SWEEP_FULL_BLOCK | (256u64 << PAR_SWEEP_RECLAIMED_SHIFT)
+                    std.ffi.MutPtr.from_raw<u64>(task.out_ptr + (rel << 3)).write(res)
+                    continue
+                }
+            }
+
+            if !fast_poison {
+                std.ffi.MutPtr.from_raw<u64>(task.out_ptr + (rel << 3)).write(PAR_SWEEP_NEEDS_SLOW)
+                continue
+            }
+
+            let rec_lines: u64 = 0
+            let half_lines: u64 = 0
+            let reclaimed: u64 = 0
+            let needs_slow: bool = false
+
+            for wi in 0..4u64 {
+                let w_start: u64 = b_start + wi * 64
+                if w_start >= b_end { break }
+                let w_end: u64 = w_start + 64
+                if w_end > b_end { w_end = b_end }
+                let w: u64 = std.ffi.Ptr.from_raw<u64>(task.bm_ptr + bm_off + (wi << 3)).read()
+                if w == 0xFFFF_FFFF_FFFF_FFFFu64 && w_end == w_start + 64 {
+                    continue
+                }
+                for sub in 0..4u64 {
+                    let l_start: u64 = w_start + sub * 16
+                    if l_start >= b_end { break }
+                    let l_end: u64 = l_start + 16
+                    if l_end > b_end { l_end = b_end }
+                    let line_marks: u64 = (w >> (sub * 16)) & 0xFFFFu64
+                    if line_marks == 0xFFFFu64 && l_end == l_start + 16 {
+                        continue
+                    }
+                    let line_idx: u64 = wi * 4 + sub
+                    if (free_line_mask & (1u16 << line_idx.to_u16())) != 0 {
+                        continue
+                    }
+                    if line_marks == 0 && b > 0 && l_end == l_start + 16 {
+                        let all_line_no_bf: bool = true
+                        for idx in l_start..l_end {
+                            let addr: u64 = cage_base + (idx << 6)
+                            let fl: u32 = std.ffi.Ptr.from_raw<u32>(addr + aorta.cage.CELL_OFF_FLAGS).read()
+                            if (fl & old_alive_mask) != old_alive_mask {
+                                all_line_no_bf = false
+                                break
+                            }
+                            let bid: u32 = std.ffi.Ptr.from_raw<u32>(addr + aorta.cage.CELL_OFF_BF_ID).read()
+                            if bid != aorta.NO_BF && (fl & aorta.CELL_FLAG_NURSERY_BF) == 0 {
+                                all_line_no_bf = false
+                                break
+                            }
+                        }
+                        if all_line_no_bf {
+                            for idx in l_start..l_end {
+                                par_poison_free_cell_hdr(cage_base, idx)
+                            }
+                            rec_lines = rec_lines | (1u64 << line_idx)
+                            reclaimed += 16
+                            continue
+                        }
+                    }
+                    let handled_mask: u64 = 0
+                    if b > 0 && l_end == l_start + 16 {
+                        for hi in 0..2u64 {
+                            let hshift: u64 = hi * 8
+                            if ((line_marks >> hshift) & 0xFFu64) == 0 {
+                                let hs: u64 = l_start + hshift
+                                let he: u64 = hs + 8
+                                let all_half_no_bf: bool = true
+                                for idx in hs..he {
+                                    let addr: u64 = cage_base + (idx << 6)
+                                    let fl: u32 = std.ffi.Ptr.from_raw<u32>(addr + aorta.cage.CELL_OFF_FLAGS).read()
+                                    if (fl & old_alive_mask) != old_alive_mask {
+                                        all_half_no_bf = false
+                                        break
+                                    }
+                                    let bid: u32 = std.ffi.Ptr.from_raw<u32>(addr + aorta.cage.CELL_OFF_BF_ID).read()
+                                    if bid != aorta.NO_BF && (fl & aorta.CELL_FLAG_NURSERY_BF) == 0 {
+                                        all_half_no_bf = false
+                                        break
+                                    }
+                                }
+                                if all_half_no_bf {
+                                    for idx in hs..he {
+                                        par_poison_free_cell_hdr(cage_base, idx)
+                                    }
+                                    half_lines = half_lines | (1u64 << (line_idx * 2 + hi))
+                                    reclaimed += 8
+                                    handled_mask = handled_mask | (0xFFu64 << hshift)
+                                }
+                            }
+                        }
+                    }
+                    let rem_dead: u64 = ((~line_marks) & 0xFFFFu64) & (~handled_mask)
+                    if rem_dead != 0 {
+                        // Quick check if any remaining dead bit is actually an alive OLD cell.
+                        while rem_dead != 0 {
+                            let bit: u64 = rem_dead.trailing_zeros()
+                            rem_dead = rem_dead & (rem_dead - 1)
+                            let idx: u64 = l_start + bit
+                            if idx >= l_end { break }
+                            let fl: u32 = std.ffi.Ptr.from_raw<u32>(cage_base + (idx << 6) + aorta.cage.CELL_OFF_FLAGS).read()
+                            if (fl & old_alive_mask) == old_alive_mask {
+                                needs_slow = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+
+            let out_val: u64 = if rec_lines == 0 && half_lines == 0 && !needs_slow {
+                PAR_SWEEP_ALL_SKIP
+            } else {
+                rec_lines
+                    | (half_lines << PAR_SWEEP_HALF_SHIFT)
+                    | (if needs_slow { PAR_SWEEP_NEEDS_SLOW } else { 0u64 })
+                    | (reclaimed << PAR_SWEEP_RECLAIMED_SHIFT)
+            }
+            std.ffi.MutPtr.from_raw<u64>(task.out_ptr + (rel << 3)).write(out_val)
+        }
+    }
+}
+
+// ============================================================================
+// Concurrent Marker Worker Thread (Panic/Trap-Free, 64-Cell Poll, Riptide 0/1/2)
+// ============================================================================
+
+priv struct WorkerLocal {
+    pub stack: Vec<u32>
+    pub defer_oids: Vec<u32>
+    pub defer_sids: Vec<u32>
+    pub sym_ids: Vec<u32>
+    pub weak_oids: Vec<u32>
+    pub cleared_cards: Vec<u32>
+    pub objects_marked: u64
+    pub cards_scanned: u64
+    pub live_elems: u64
+}
+
+priv fn WorkerLocal.new() -> WorkerLocal {
+    WorkerLocal {
+        stack: Vec.with_capacity<u32>(256)
+        defer_oids: Vec.with_capacity<u32>(64)
+        defer_sids: []
+        sym_ids: []
+        weak_oids: []
+        cleared_cards: []
+        objects_marked: 0
+        cards_scanned: 0
+        live_elems: 0
+    }
+}
+
+priv fn WorkerLocal.reset_for_cycle(mut wl: WorkerLocal) {
+    wl.stack.clear()
+    wl.defer_oids.clear()
+    wl.defer_sids.clear()
+    wl.sym_ids.clear()
+    wl.weak_oids.clear()
+    wl.cleared_cards.clear()
+    wl.objects_marked = 0
+    wl.cards_scanned = 0
+    wl.live_elems = 0
+}
+
+@inline
+@overflow(wrap)
+priv fn snap_is_block_eligible(snap: CycleSnapshot, blk: u64) -> bool {
+    let w: u64 = blk >> 6
+    w < snap.old_eligible_block_bm.len()
+        && (std.sync.Atomic.load(snap.old_eligible_block_bm[w], std.sync.Ordering.Acquire) & (1u64 << (blk & 63))) != 0
+}
+
+@inline
+@overflow(wrap)
+priv fn snap_mark_bit_get(snap: CycleSnapshot, idx: u64) -> bool {
+    let w: u64 = idx >> 6
+    w < snap.mark_bitmap.len()
+        && (std.sync.Atomic.load(snap.mark_bitmap[w], std.sync.Ordering.Relaxed) & (1u64 << (idx & 63))) != 0
+}
+
+@inline
+@overflow(wrap)
+priv fn snap_shape_has_sym_or_acc(snap: CycleSnapshot, su: u64) -> bool {
+    let w: u64 = su >> 6
+    w < snap.shape_has_sym_or_acc.len() && (snap.shape_has_sym_or_acc[w] & (1u64 << (su & 63))) != 0
+}
+
+/// Shares 64 OIDs from `wl.stack` to sibling workers when local work accumulates.
+@overflow(wrap)
+priv fn worker_maybe_share_batch(
+    mut wl: WorkerLocal,
+    gray_tx: std.sync.Sink<GrayBatch>,
+    ctrl: ConcCtrl,
+) {
+    if wl.stack.len() < 128 {
+        return
+    }
+    let batch: GrayBatch = GrayBatch { len: 64u32, oids: [0u32; 64] }
+    for i in 0..64u64 {
+        let oid: u32 = wl.stack.pop() catch { std.NotFound => { batch.len = i.to_u32(); break } }
+        batch.oids[i] = oid
+    }
+    if batch.len > 0 {
+        let _ = std.sync.Atomic.fetch_add(ctrl.inflight_work.value, 1u64, std.sync.Ordering.AcqRel)
+        let _ = gray_tx.send(batch)
+    }
+}
+
+/// Atomically marks an OLD object `child_oid` in `snap.mark_bitmap`, returning `true` if `child_oid`
+/// was confirmed to be a non-OLD (or deferred/out-of-bounds) target for Riptide card-clear safety.
+@inline
+@overflow(wrap)
+priv fn worker_mark_obj(
+    snap: CycleSnapshot,
+    mut wl: WorkerLocal,
+    gray_tx: std.sync.Sink<GrayBatch>,
+    ctrl: ConcCtrl,
+    child_oid: u32,
+) -> bool needs { ConcGcSys } {
+    if child_oid == aorta.NO_OBJ {
+        return false
+    }
+    let cidx: u64 = child_oid.to_u64()
+    if cidx >= snap.mark_oid_limit {
+        return true
+    }
+    let cblk: u64 = cidx >> 8
+    if !snap_is_block_eligible(snap, cblk) {
+        // Pure nursery block (young object) or previously free block: never dereference uncommitted Win64 memory!
+        return true
+    }
+    let w: u64 = cidx >> 6
+    if w >= snap.mark_bitmap.len() {
+        return true
+    }
+    let bit: u64 = 1u64 << (cidx & 63)
+    // Fast read-only check avoids dirtying shared cache lines for hot objects (e.g. Object.prototype).
+    if (std.sync.Atomic.load(snap.mark_bitmap[w], std.sync.Ordering.Relaxed) & bit) != 0 {
+        return false
+    }
+    // Load flags+aux atomically to verify live OLD (never set mark_bitmap on YOUNG or FREE cells in BLOCK_MIXED!).
+    let fl_aux: u64 = ConcGcSys.atomic_load_u64(snap.cage_base + (cidx << 6) + aorta.cage.CELL_OFF_FLAGS)
+    let cfl: u32 = (fl_aux & 0xFFFF_FFFFu64).to_u32()
+    if (cfl & (aorta.CELL_FLAG_ALIVE | aorta.CELL_FLAG_OLD)) != (aorta.CELL_FLAG_ALIVE | aorta.CELL_FLAG_OLD) {
+        return (cfl & aorta.CELL_FLAG_ALIVE) != 0
+    }
+    let prev: u64 = std.sync.Atomic.fetch_or(snap.mark_bitmap[w], bit, std.sync.Ordering.Relaxed)
+    if (prev & bit) == 0 {
+        wl.stack.push(child_oid)
+        if wl.stack.len() >= 128 {
+            worker_maybe_share_batch(mut wl, gray_tx, ctrl)
+        }
+    }
+    false
+}
+
+/// Marks a `Val` edge (`TAG_OBJECT`, `TAG_STRING`, `TAG_SYMBOL`).
+/// Returns `true` if `v` might point to a YOUNG object/string (used by card-clear check).
+@inline
+@overflow(wrap)
+priv fn worker_mark_val(
+    snap: CycleSnapshot,
+    mut wl: WorkerLocal,
+    gray_tx: std.sync.Sink<GrayBatch>,
+    ctrl: ConcCtrl,
+    v: aorta.Val,
+) -> bool needs { ConcGcSys } {
+    if v.bits < aorta.TAG_STRING || v.bits >= aorta.TAG_BIGINT {
+        return false
+    }
+    let tag: u64 = v.bits & aorta.TAG_MASK
+    if tag == aorta.TAG_OBJECT {
+        return worker_mark_obj(snap, mut wl, gray_tx, ctrl, v.as_id())
+    }
+    if tag == aorta.TAG_STRING {
+        let sid: u32 = v.as_id()
+        if sid < snap.str_pinned_end {
+            return false
+        }
+        if snap.sweep_strings {
+            let su: u64 = sid.to_u64()
+            if su < snap.str_mark_limit {
+                let sw: u64 = su >> 6
+                if sw < snap.str_mark_bm.len() {
+                    let sbit: u64 = 1u64 << (su & 63)
+                    if (std.sync.Atomic.load(snap.str_mark_bm[sw], std.sync.Ordering.Relaxed) & sbit) == 0 {
+                        let _ = std.sync.Atomic.fetch_or(snap.str_mark_bm[sw], sbit, std.sync.Ordering.Relaxed)
+                    }
+                }
+            }
+        }
+        // Any non-pinned ephemeral string could be young (in str_nursery), so keep card dirty for Minor GC!
+        return true
+    }
+    if tag == aorta.TAG_SYMBOL {
+        wl.sym_ids.push(v.as_id())
+        return false
+    }
+    false
+}
+
+/// Traces one OLD `ObjCell` atomically with zero data races and zero traps.
+/// Returns `true` if any field saw a potentially-young reference or deferred side table.
+@overflow(wrap)
+priv fn worker_trace_oid(
+    snap: CycleSnapshot,
+    mut wl: WorkerLocal,
+    gray_tx: std.sync.Sink<GrayBatch>,
+    ctrl: ConcCtrl,
+    oid: u32,
+    is_regray: bool,
+) -> bool needs { ConcGcSys } {
+    let oidx: u64 = oid.to_u64()
+    if oidx >= snap.mark_oid_limit {
+        wl.defer_oids.push(oid)
+        return true
+    }
+    let blk: u64 = oidx >> 8
+    if !snap_is_block_eligible(snap, blk) {
+        wl.defer_oids.push(oid)
+        return true
+    }
+
+    // H1: Atomic 64-byte ObjCell load (+ Acquire fence inside `aorta_atomic_load_cell64`).
+    let raw: RawCell64 = RawCell64.zero()
+    ConcGcSys.atomic_load_cell64(snap.cage_base + (oidx << 6), mut raw)
+    let shape_id: u32 = (raw.w0 & 0xFFFF_FFFFu64).to_u32()
+    let flags: u32 = (raw.w1 & 0xFFFF_FFFFu64).to_u32()
+    let aux: u32 = (raw.w1 >> 32).to_u32()
+    let fast_id: u32 = (raw.w2 & 0xFFFF_FFFFu64).to_u32()
+    let bf_id: u32 = (raw.w2 >> 32).to_u32()
+    let bf_ptr: u64 = raw.w3
+
+    if (flags & (aorta.CELL_FLAG_ALIVE | aorta.CELL_FLAG_OLD)) != (aorta.CELL_FLAG_ALIVE | aorta.CELL_FLAG_OLD) {
+        return false
+    }
+    if shape_id == aorta.NO_SHAPE {
+        return false
+    }
+    wl.objects_marked += 1
+    let saw_young_or_defer: bool = false
+
+    // H4: Lock-free prototype trace via flat mark-start `shape_protos` snapshot.
+    let su: u64 = shape_id.to_u64()
+    if su < snap.shape_protos.len() {
+        let proto: u32 = snap.shape_protos[su]
+        if proto != aorta.NO_OBJ {
+            if worker_mark_obj(snap, mut wl, gray_tx, ctrl, proto) {
+                saw_young_or_defer = true
+            }
+        }
+        if shape_id != aorta.SHAPE_EMPTY && snap_shape_has_sym_or_acc(snap, su) {
+            wl.defer_oids.push(oid)
+            saw_young_or_defer = true
+        }
+    } else {
+        wl.defer_oids.push(oid)
+        saw_young_or_defer = true
+    }
+
+    // Inline slots s0..s3.
+    let il: u8 = ((flags & aorta.CELL_INLINE_LEN_MASK) >> aorta.CELL_INLINE_LEN_SHIFT).to_u8()
+    if il > 0 {
+        if worker_mark_val(snap, mut wl, gray_tx, ctrl, aorta.Val { bits: raw.w4 }) { saw_young_or_defer = true }
+        if il >= 2 {
+            if worker_mark_val(snap, mut wl, gray_tx, ctrl, aorta.Val { bits: raw.w5 }) { saw_young_or_defer = true }
+            if il >= 3 {
+                if worker_mark_val(snap, mut wl, gray_tx, ctrl, aorta.Val { bits: raw.w6 }) { saw_young_or_defer = true }
+                if il >= 4 {
+                    if worker_mark_val(snap, mut wl, gray_tx, ctrl, aorta.Val { bits: raw.w7 }) { saw_young_or_defer = true }
+                }
+            }
+        }
+    }
+
+    // H3: Slab butterfly via fixed non-moving `bf_ptr` (never indexing `heap.bf_chunks`),
+    // or `LargeButterfly` via mark-start snapshot + deferred old buffers.
+    if (flags & aorta.CELL_FLAG_HAS_BF) != 0 {
+        if bf_ptr != 0 {
+            let hdr: aorta.Val = aorta.Val { bits: ConcGcSys.atomic_load_u64(bf_ptr - 8) }
+            let slen: u64 = aorta.bf_hdr_slots_len(hdr)
+            let scap: u64 = aorta.bf_hdr_slots_cap(hdr)
+            let elen: u64 = aorta.bf_hdr_elems_len(hdr)
+            let ecap: u64 = aorta.bf_hdr_elems_cap(hdr)
+            if scap + ecap > aorta.BF_SLAB_MAX_DATA_WORDS || slen > scap || elen > ecap {
+                wl.defer_oids.push(oid)
+                saw_young_or_defer = true
+            } else {
+                if il == aorta.INLINE_SLOTS_OVERFLOW {
+                    for i in 0..slen {
+                        let v: aorta.Val = aorta.Val { bits: ConcGcSys.atomic_load_u64(bf_ptr + (i << 3)) }
+                        if worker_mark_val(snap, mut wl, gray_tx, ctrl, v) { saw_young_or_defer = true }
+                    }
+                }
+                if elen > 0 {
+                    if !is_regray { wl.live_elems += elen }
+                    for i in 0..elen {
+                        let v: aorta.Val = aorta.Val { bits: ConcGcSys.atomic_load_u64(bf_ptr + ((scap + i) << 3)) }
+                        if worker_mark_val(snap, mut wl, gray_tx, ctrl, v) { saw_young_or_defer = true }
+                    }
+                }
+            }
+        } else if bf_id != aorta.NO_BF {
+            if (bf_id & aorta.BF_LARGE_FLAG) != 0 {
+                let lidx: u64 = (bf_id & (~aorta.BF_LARGE_FLAG)).to_u64()
+                if is_regray { saw_young_or_defer = true }
+                if lidx < snap.large_bf_snap.len() {
+                    let ls: LargeBfSnap = snap.large_bf_snap[lidx]
+                    if il == aorta.INLINE_SLOTS_OVERFLOW && ls.slots_ptr != 0 {
+                        let sn: u64 = ls.slots_len.to_u64()
+                        for i in 0..sn {
+                            let v: aorta.Val = aorta.Val { bits: ConcGcSys.atomic_load_u64(ls.slots_ptr + (i << 3)) }
+                            if worker_mark_val(snap, mut wl, gray_tx, ctrl, v) { saw_young_or_defer = true }
+                        }
+                    }
+                    if ls.elems_ptr != 0 && ls.elems_len > 0 {
+                        let en: u64 = ls.elems_len.to_u64()
+                        if !is_regray { wl.live_elems += en }
+                        for i in 0..en {
+                            let v: aorta.Val = aorta.Val { bits: ConcGcSys.atomic_load_u64(ls.elems_ptr + (i << 3)) }
+                            if worker_mark_val(snap, mut wl, gray_tx, ctrl, v) { saw_young_or_defer = true }
+                        }
+                    }
+                } else {
+                    wl.defer_oids.push(oid)
+                    saw_young_or_defer = true
+                }
+            } else {
+                // Unpinned slab butterfly (allocated after mark start or pending pin): defer cleanly.
+                wl.defer_oids.push(oid)
+                saw_young_or_defer = true
+            }
+        }
+    }
+
+    // H4: Hot kinds traced lock-free; rare <0.5% kinds deferred to STW remark.
+    let ku: u32 = flags & aorta.CELL_KIND_MASK
+    if ku == aorta.CELL_KIND_PLAIN || ku == aorta.CELL_KIND_ARRAY || ku == aorta.CELL_KIND_DATE {
+        return saw_young_or_defer
+    }
+    if ku == aorta.CELL_KIND_ITERATOR {
+        if fast_id != 0xFFFF_FFFFu32 && aux != aorta.NO_OBJ {
+            if worker_mark_obj(snap, mut wl, gray_tx, ctrl, aux) { saw_young_or_defer = true }
+        }
+        return saw_young_or_defer
+    }
+    if aux == aorta.NO_OBJ {
+        return saw_young_or_defer
+    }
+    let ex: u64 = aux.to_u64()
+    if ku == aorta.CELL_KIND_MAP {
+        if is_regray { saw_young_or_defer = true }
+        if ex < snap.map_snap.len() {
+            let ms: MapSnap = snap.map_snap[ex]
+            if ms.defer_remark != 0 {
+                wl.defer_oids.push(oid)
+                return true
+            }
+            if ms.entries_ptr != 0 {
+                let n: u64 = ms.entries_len.to_u64()
+                for i in 0..n {
+                    let off: u64 = i * 24
+                    let del_w: u64 = ConcGcSys.atomic_load_u64(ms.entries_ptr + off + 16)
+                    if (del_w & 0xFFu64) == 0 {
+                        let k: aorta.Val = aorta.Val { bits: ConcGcSys.atomic_load_u64(ms.entries_ptr + off) }
+                        let v: aorta.Val = aorta.Val { bits: ConcGcSys.atomic_load_u64(ms.entries_ptr + off + 8) }
+                        if worker_mark_val(snap, mut wl, gray_tx, ctrl, k) { saw_young_or_defer = true }
+                        if worker_mark_val(snap, mut wl, gray_tx, ctrl, v) { saw_young_or_defer = true }
+                    }
+                }
+            }
+            return saw_young_or_defer
+        }
+        wl.defer_oids.push(oid)
+        return true
+    }
+    if ku == aorta.CELL_KIND_SET {
+        if is_regray { saw_young_or_defer = true }
+        if ex < snap.set_snap.len() {
+            let ss: SetSnap = snap.set_snap[ex]
+            if ss.entries_ptr != 0 {
+                let n: u64 = ss.entries_len.to_u64()
+                for i in 0..n {
+                    let v: aorta.Val = aorta.Val { bits: ConcGcSys.atomic_load_u64(ss.entries_ptr + (i << 3)) }
+                    if !v.is_hole() {
+                        if worker_mark_val(snap, mut wl, gray_tx, ctrl, v) { saw_young_or_defer = true }
+                    }
+                }
+            }
+            return saw_young_or_defer
+        }
+        wl.defer_oids.push(oid)
+        return true
+    }
+    if ku == aorta.CELL_KIND_FUNCTION {
+        if snap.has_wasm_meta {
+            wl.defer_oids.push(oid)
+            return true
+        }
+        if ex < snap.closure_snap.len() {
+            let cs: ClosureSnap = snap.closure_snap[ex]
+            if cs.home_obj != aorta.NO_OBJ {
+                if worker_mark_obj(snap, mut wl, gray_tx, ctrl, cs.home_obj) { saw_young_or_defer = true }
+            }
+            if snap.sweep_strings && cs.name != aorta.NO_STR && cs.name >= snap.str_pinned_end {
+                let su_n: u64 = cs.name.to_u64()
+                if su_n < snap.str_mark_limit {
+                    let sw_n: u64 = su_n >> 6
+                    if sw_n < snap.str_mark_bm.len() {
+                        let sbit_n: u64 = 1u64 << (su_n & 63)
+                        if (std.sync.Atomic.load(snap.str_mark_bm[sw_n], std.sync.Ordering.Relaxed) & sbit_n) == 0 {
+                            let _ = std.sync.Atomic.fetch_or(snap.str_mark_bm[sw_n], sbit_n, std.sync.Ordering.Relaxed)
+                        }
+                    }
+                }
+                saw_young_or_defer = true
+            }
+            let ulen: u64 = cs.uv_len.to_u64()
+            let ov_base: u64 = cs.ov_start.to_u64()
+            for ui in 0..ulen {
+                let uvid: u32 = if ui < 4 {
+                    cs.uv_inline[ui]
+                } else {
+                    let oidx_u: u64 = ov_base + ui
+                    if oidx_u < snap.closure_ov_uvs.len() {
+                        snap.closure_ov_uvs[oidx_u]
+                    } else {
+                        0xFFFF_FFFFu32
+                    }
+                }
+                let uvu: u64 = uvid.to_u64()
+                if uvu < snap.upval_mark_limit {
+                    if snap.sweep_upvals {
+                        let uw: u64 = uvu >> 6
+                        if uw < snap.uv_mark_bm.len() {
+                            let ubit: u64 = 1u64 << (uvu & 63)
+                            if (std.sync.Atomic.load(snap.uv_mark_bm[uw], std.sync.Ordering.Relaxed) & ubit) == 0 {
+                                let _ = std.sync.Atomic.fetch_or(snap.uv_mark_bm[uw], ubit, std.sync.Ordering.Relaxed)
+                            }
+                        }
+                    }
+                    if snap.upval_snap_ptr != 0 {
+                        let uv_addr: u64 = snap.upval_snap_ptr + (uvu << 4)
+                        let w0: u64 = ConcGcSys.atomic_load_u64(uv_addr)
+                        if (w0 & 0xFFFF_FFFFu64) == 0 {
+                            let uv_v: aorta.Val = aorta.Val { bits: ConcGcSys.atomic_load_u64(uv_addr + 8) }
+                            if worker_mark_val(snap, mut wl, gray_tx, ctrl, uv_v) { saw_young_or_defer = true }
+                        }
+                    }
+                } else {
+                    wl.defer_oids.push(oid)
+                    saw_young_or_defer = true
+                }
+            }
+            return saw_young_or_defer
+        }
+        wl.defer_oids.push(oid)
+        return true
+    }
+    if ku == aorta.CELL_KIND_WEAKMAP || ku == aorta.CELL_KIND_WEAKSET {
+        wl.weak_oids.push(oid)
+        wl.defer_oids.push(oid)
+        return true
+    }
+    // Rare <0.5% kinds (Promise, Proxy, Generator, BoundFn, Error, TypedArray, ArrayBuffer,
+    // DataView, Boxed*, Arguments, NativeFn, RegExp): defer cleanly to STW remark!
+    wl.defer_oids.push(oid)
+    true
+}
+
+/// Riptide 3-state card scan (`CARD_DIRTY(1) -> CARD_SCANNING(2) -> CARD_CLEAN(0) | CARD_DIRTY(1)`)
+/// on a single card index `c`. Never leaves `CARD_SCANNING(2)` behind!
+@overflow(wrap)
+pub fn conc_scan_single_card(
+    snap: CycleSnapshot,
+    mut wl: WorkerLocal,
+    gray_tx: std.sync.Sink<GrayBatch>,
+    ctrl: ConcCtrl,
+    c: u64,
+) needs { ConcGcSys } {
+    if c >= snap.num_cards || snap.card_base == 0 {
+        return
+    }
+    if !snap_is_block_eligible(snap, c >> 4) {
+        return
+    }
+    let card_addr: u64 = snap.card_base + c
+    if ConcGcSys.atomic_cas_card_u8(card_addr, aorta.CARD_DIRTY, aorta.CARD_SCANNING) == 0 {
+        return
+    }
+    // H6: SeqCst fence ensures visibility of mutator stores written before `CARD_DIRTY = 1`.
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    let o_start: u64 = c << 4
+    let o_end: u64 = o_start + 16
+    let card_can_clear: bool = true
+    if o_end > snap.mark_oid_limit {
+        o_end = snap.mark_oid_limit
+        // P1: Never clear a partial tail card containing post-start OIDs `>= mark_oid_limit`.
+        card_can_clear = false
+    }
+    for ridx in o_start..o_end {
+        if snap_mark_bit_get(snap, ridx) {
+            if worker_trace_oid(snap, mut wl, gray_tx, ctrl, ridx.to_u32(), true) {
+                card_can_clear = false
+            }
+        } else {
+            // Check whether an unmarked alive OLD cell sits in this card; if so, keep card dirty
+            // so Minor GC does not lose any OLD -> YOUNG reference held by it.
+            let fl_aux: u64 = ConcGcSys.atomic_load_u64(snap.cage_base + (ridx << 6) + aorta.cage.CELL_OFF_FLAGS)
+            let rfl: u32 = (fl_aux & 0xFFFF_FFFFu64).to_u32()
+            if (rfl & (aorta.CELL_FLAG_ALIVE | aorta.CELL_FLAG_OLD)) == (aorta.CELL_FLAG_ALIVE | aorta.CELL_FLAG_OLD) {
+                card_can_clear = false
+            }
+        }
+    }
+    if card_can_clear {
+        // CAS-clear `2 -> 0` (leaves `1` untouched if mutator re-dirtied concurrently!).
+        if ConcGcSys.atomic_cas_card_u8(card_addr, aorta.CARD_SCANNING, aorta.CARD_CLEAN) != 0 {
+            wl.cleared_cards.push(c.to_u32())
+        }
+    } else {
+        // Restore `2 -> 1` so Minor GC and STW remark preserve young/deferred edges and 0 cards stay `2`.
+        let _ = ConcGcSys.atomic_cas_card_u8(card_addr, aorta.CARD_SCANNING, aorta.CARD_DIRTY)
+    }
+    wl.cards_scanned += 1
+}
+
+/// Sends `n` zero-length wakeup sentinels into `gray_tx` so parked/idle siblings wake immediately.
+priv fn send_gray_wakeups(gray_tx: std.sync.Sink<GrayBatch>, n: u64) {
+    for _ in 0..n {
+        let _ = gray_tx.send(GrayBatch.wake())
+    }
+}
+
+/// Runs one concurrent mark cycle on worker `worker_id` until `cycle_done_flag != 0` or `StopCycle`/`Shutdown`.
+/// Returns `true` if `Shutdown` was received during a pause (thread should exit immediately).
+@overflow(wrap)
+priv fn worker_run_cycle(
+    worker_id: u32,
+    n_workers: u32,
+    cmd_rx: std.sync.Channel<GcWorkerCmd>,
+    gray_rx: std.sync.Receiver<GrayBatch>,
+    gray_tx: std.sync.Sink<GrayBatch>,
+    reply_tx: std.sync.Sink<WorkerReply>,
+    ctrl_shared: std.sync.Shared<ConcCtrl>,
+    snap_shared: std.sync.Shared<CycleSnapshot>,
+    mut wl: WorkerLocal,
+) -> bool needs { std.Unsafe, ConcGcSys } {
+    wl.reset_for_cycle()
+    let shutdown_req: bool = false
+    let dirty_chunk_buf: Vec<u32> = Vec.with_capacity<u32>(64)
+
+    // Worker enters holding `+1` in `ctrl.inflight_work` (credited by `StartCycle`).
+    let holding_active_credit: bool = true
+
+    std.sync.Shared.with(ctrl_shared) { ctrl =>
+        std.sync.Shared.with(snap_shared) { snap =>
+            let poll_steps: u64 = 0
+            while true {
+                // 1. Check pause/stop request every iteration (and every 64 cells inside inner drain).
+                let preq: u64 = std.sync.Atomic.load(ctrl.pause_req.value, std.sync.Ordering.Acquire)
+                if preq == 2 {
+                    break
+                }
+                if preq == 1 {
+                    let cc: Vec<u32> = std.mem.take(mut wl.cleared_cards)
+                    let _ = reply_tx.send(WorkerReply.Parked { worker_id, cleared_cards: move cc })
+                    let next_res = try cmd_rx.recv()
+                    match move next_res {
+                        .Ok(.Resume) => continue
+                        .Ok(.StopCycle) => break
+                        .Ok(.Shutdown) => { shutdown_req = true; break }
+                        .Ok(.StartCycle { snap: unexpected }) => {
+                            std.sync.Shared.release(move unexpected)
+                            break
+                        }
+                        .Err(_) => { shutdown_req = true; break }
+                    }
+                }
+
+                // 2. Drain local gray stack (checking `pause_req` every 64 cells -> ~2 µs Minor-GC pause latency!).
+                if wl.stack.len() > 0 {
+                    while wl.stack.len() > 0 {
+                        let oid: u32 = wl.stack.pop() catch { std.NotFound => break }
+                        let _ = worker_trace_oid(snap, mut wl, gray_tx, ctrl, oid, false)
+                        poll_steps += 1
+                        if (poll_steps & 63u64) == 0 {
+                            if std.sync.Atomic.load(ctrl.pause_req.value, std.sync.Ordering.Acquire) != 0 {
+                                break
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // 3. Local stack empty: try popping a shared 64-OID `GrayBatch` without blocking!
+                match gray_rx.try_recv() {
+                    .Ok(batch) => {
+                        if batch.len == 0 {
+                            // Wakeup sentinel: re-check pause/done at top of loop.
+                            continue
+                        }
+                        // Popped a real batch (which carries its own +1 in `inflight_work`!).
+                        // If we didn't hold active credit, we now hold this batch's credit;
+                        // if we ALREADY held active credit, drop the duplicate +1 right away
+                        // after pushing the batch into `wl.stack` so `holding_active_credit` stays 1!
+                        let bn: u64 = batch.len.to_u64()
+                        let lim: u64 = if bn <= GRAY_BATCH_CAP { bn } else { GRAY_BATCH_CAP }
+                        for i in 0..lim {
+                            wl.stack.push(batch.oids[i])
+                        }
+                        if holding_active_credit {
+                            let _ = std.sync.Atomic.fetch_sub(ctrl.inflight_work.value, 1u64, std.sync.Ordering.AcqRel)
+                        } else {
+                            holding_active_credit = true
+                        }
+                        continue
+                    }
+                    .Err(.Closed) => {
+                        shutdown_req = true
+                        break
+                    }
+                    .Err(.Empty) => {}
+                }
+
+                // 4. Global gray queue empty: claim next 64-card chunk for Riptide SIMD concurrent card scan!
+                if holding_active_credit {
+                    let c_start: u64 = std.sync.Atomic.fetch_add(ctrl.card_cursor.value, 64u64, std.sync.Ordering.Relaxed)
+                    if c_start < snap.num_cards {
+                        let c_end: u64 = c_start + 64
+                        if c_end > snap.num_cards { c_end = snap.num_cards }
+                        dirty_chunk_buf.clear()
+                        scan_cards_simd_vec(snap.card_base, c_start, c_end, mut dirty_chunk_buf)
+                        for di in 0..dirty_chunk_buf.len() {
+                            if std.sync.Atomic.load(ctrl.pause_req.value, std.sync.Ordering.Acquire) != 0 {
+                                // Park/stop between cards (never mid-card -> 0 residual CARD_SCANNING!).
+                                break
+                            }
+                            conc_scan_single_card(snap, mut wl, gray_tx, ctrl, dirty_chunk_buf[di].to_u64())
+                        }
+                        continue
+                    }
+                    // No more cards AND no local/queued gray work -> release our active credit!
+                    holding_active_credit = false
+                    let prev: u64 = std.sync.Atomic.fetch_sub(ctrl.inflight_work.value, 1u64, std.sync.Ordering.AcqRel)
+                    if prev == 1 {
+                        // Last worker finished! All gray batches & cards are 100% drained!
+                        std.sync.Atomic.store(ctrl.cycle_done_flag.value, 1u64, std.sync.Ordering.Release)
+                        if n_workers > 1 {
+                            send_gray_wakeups(gray_tx, (n_workers - 1).to_u64())
+                        }
+                        break
+                    }
+                }
+
+                // 5. Idle wait: check done flag, else block on `gray_rx.recv_timeout(50 µs)` (woken in ~2 µs by sentinel!).
+                if std.sync.Atomic.load(ctrl.cycle_done_flag.value, std.sync.Ordering.Acquire) != 0 {
+                    break
+                }
+                match gray_rx.recv_timeout(50_000u64) {
+                    .Ok(batch) => {
+                        if batch.len > 0 {
+                            let bn: u64 = batch.len.to_u64()
+                            let lim: u64 = if bn <= GRAY_BATCH_CAP { bn } else { GRAY_BATCH_CAP }
+                            for i in 0..lim {
+                                wl.stack.push(batch.oids[i])
+                            }
+                            // Batch brought +1 into `inflight_work`, transferring active credit to us!
+                            holding_active_credit = true
+                        }
+                    }
+                    .Err(.Timeout) => {}
+                    .Err(.Closed) => {
+                        shutdown_req = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // If stopped early (`pause_req == 2`), preserve any remaining `wl.stack` items in `defer_oids`.
+    while wl.stack.len() > 0 {
+        let rem_oid: u32 = wl.stack.pop() catch { std.NotFound => break }
+        wl.defer_oids.push(rem_oid)
+    }
+    shutdown_req
+}
+
+priv fn gc_worker_thread_body(move arg: GcWorkerArg) needs { std.Unsafe, aorta.cage.CageSys, ConcGcSys } {
+    let GcWorkerArg { worker_id, n_workers, cmd_rx, gray_rx, gray_tx, reply_tx, ctrl } = move arg
+    let wl: WorkerLocal = WorkerLocal.new()
+    while true {
+        let cmd_res = try cmd_rx.recv()
+        match move cmd_res {
+            .Ok(.StartCycle { snap }) => {
+                let do_shutdown: bool = worker_run_cycle(
+                    worker_id, n_workers, cmd_rx, gray_rx, gray_tx, reply_tx, ctrl, snap, mut wl,
+                )
+                // MUST release `Shared<CycleSnapshot>` BEFORE sending `WorkerReply.CycleDone`
+                // so coordinator's `Shared.try_unwrap` is guaranteed strong_count == 1!
+                std.sync.Shared.release(move snap)
+                let rep = WorkerReply.CycleDone {
+                    worker_id
+                    objects_marked: wl.objects_marked
+                    cards_scanned: wl.cards_scanned
+                    live_elems: wl.live_elems
+                    defer_oids: std.mem.take(mut wl.defer_oids)
+                    defer_sids: std.mem.take(mut wl.defer_sids)
+                    sym_ids: std.mem.take(mut wl.sym_ids)
+                    weak_oids: std.mem.take(mut wl.weak_oids)
+                    cleared_cards: std.mem.take(mut wl.cleared_cards)
+                }
+                let _ = reply_tx.send(move rep)
+                if do_shutdown {
+                    break
+                }
+            }
+            .Ok(.Resume) => {}
+            .Ok(.StopCycle) => {}
+            .Ok(.Shutdown) => break
+            .Err(_) => break
+        }
+    }
+    std.sync.Channel.close_drain(move cmd_rx, |move cmd| { drop_worker_cmd(move cmd) })
+    std.sync.Receiver.release(move gray_rx)
+    std.sync.Sink.release(move gray_tx)
+    std.sync.Sink.release(move reply_tx)
+    std.sync.Shared.release(move ctrl)
+}
+
+/// Pure-Blood `@c_fn` root trampoline run on each spawned OS GC worker thread.
+/// Reuses the exact `aorta_nc_worker_tramp` pattern (`src/node_core.blood:3504`) so the child thread
+/// can legally open `provide { std.Unsafe, aorta.cage.CageSys, ConcGcSys }`.
+@c_fn("aorta_gc_worker_tramp")
+pub fn aorta_gc_worker_tramp(arg_handle: u64) {
+    let arg: GcWorkerArg = std.hot.box_into_inner<GcWorkerArg>(arg_handle)
+    provide {
+        std.Unsafe,
+        aorta.cage.CageSys,
+        ConcGcSys,
+    } {
+        gc_worker_thread_body(move arg)
+    }
+}
+
+priv fn gc_worker_spawn_entry(move arg: GcWorkerArg) needs { ConcGcSys } {
+    match std.hot.try_box_new<GcWorkerArg>(move arg) {
+        .Ok(h) => ConcGcSys.gc_worker_tramp(h)
+        .Err(a) => {
+            let GcWorkerArg { cmd_rx, gray_rx, gray_tx, reply_tx, ctrl, .. } = move a
+            std.sync.Channel.close_drain(move cmd_rx, |move cmd| { drop_worker_cmd(move cmd) })
+            std.sync.Receiver.release(move gray_rx)
+            std.sync.Sink.release(move gray_tx)
+            std.sync.Sink.release(move reply_tx)
+            std.sync.Shared.release(move ctrl)
+        }
+    }
+}
+
+// ============================================================================
+// Coordinator Operations (invoked via `aorta_gc_pool_call`)
+// ============================================================================
+
+@overflow(wrap)
+priv fn pool_push_oids_as_batches(
+    gray_tx: std.sync.Sink<GrayBatch>,
+    ctrl: ConcCtrl,
+    oids: [u32],
+) -> u64 {
+    let n: u64 = oids.len()
+    let i: u64 = 0
+    let pushed: u64 = 0
+    while i < n {
+        let take_n: u64 = if n - i >= GRAY_BATCH_CAP { GRAY_BATCH_CAP } else { n - i }
+        let batch: GrayBatch = GrayBatch { len: take_n.to_u32(), oids: [0u32; 64] }
+        for k in 0..take_n {
+            batch.oids[k] = oids[i + k]
+        }
+        let _ = std.sync.Atomic.fetch_add(ctrl.inflight_work.value, 1u64, std.sync.Ordering.AcqRel)
+        let _ = gray_tx.send(batch)
+        pushed += 1
+        i += take_n
+    }
+    pushed
+}
+
+priv fn pool_ensure(req: EnsurePoolReq) -> u64 needs { std.sys.Threads, std.tasks.Tasks, ConcGcSys } {
+    if req.existing_handle != 0 {
+        return req.existing_handle
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    let target_n: u64 = if req.requested_threads > 0 {
+        let r: u64 = req.requested_threads.to_u64()
+        if r > 8 { 8 } else { r }
+    } else {
+        default_gc_thread_count(width)
+    }
+    let gray_ch: std.sync.Channel<GrayBatch> = std.sync.Channel.unbounded<GrayBatch>()
+    let gray_tx: std.sync.Sink<GrayBatch> = gray_ch.sink()
+    let reply_ch: std.sync.Channel<WorkerReply> = std.sync.Channel.unbounded<WorkerReply>()
+    let reply_tx: std.sync.Sink<WorkerReply> = reply_ch.sink()
+    let ctrl: std.sync.Shared<ConcCtrl> = std.sync.Shared.new(ConcCtrl {
+        pause_req: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        inflight_work: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        card_cursor: std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+        cycle_done_flag: std.sync.CachePadded.new(std.sync.Atomic.new(1u64))
+    })
+
+    let threads: Vec<std.sys.Thread<()>> = []
+    let cmd_txs: Vec<std.sync.Sink<GcWorkerCmd>> = []
+    let worker_parked: Vec<bool> = []
+    let worker_finished: Vec<bool> = []
+    let saved_reports: Vec<SavedReport> = []
+
+    for _ in 0..target_n {
+        let cmd_ch: std.sync.Channel<GcWorkerCmd> = std.sync.Channel.unbounded<GcWorkerCmd>()
+        let cmd_tx: std.sync.Sink<GcWorkerCmd> = cmd_ch.sink()
+        let wrx: std.sync.Receiver<GrayBatch> = std.sync.Channel.with_receiver(gray_ch, |r| { std.sync.Receiver.share(r) })
+        let wid: u64 = threads.len()
+        let w_arg = GcWorkerArg {
+            worker_id: wid.to_u32()
+            n_workers: target_n.to_u32()
+            cmd_rx: move cmd_ch
+            gray_rx: move wrx
+            gray_tx: std.sync.Sink.share(gray_tx)
+            reply_tx: std.sync.Sink.share(reply_tx)
+            ctrl: std.sync.Shared.share(ctrl)
+        }
+        let opts = std.sys.Thread.Options { name: .Some("aorta-gc-${wid}"), stack_bytes: .Some(4_194_304u64) }
+        match std.sys.Thread.spawn(move w_arg, opts, gc_worker_spawn_entry) {
+            .Ok(thr) => {
+                threads.push(move thr)
+                cmd_txs.push(move cmd_tx)
+                worker_parked.push(false)
+                worker_finished.push(false)
+                saved_reports.push(SavedReport.empty())
+            }
+            .Err(serr) => {
+                let std.sys.Thread.SpawnError { arg: failed_arg, .. } = move serr
+                let GcWorkerArg { cmd_rx: fcrx, gray_rx: fgrx, gray_tx: fgtx, reply_tx: frtx, ctrl: fctrl, .. } = move failed_arg
+                std.sync.Sink.release(move cmd_tx)
+                std.sync.Channel.close_drain(move fcrx, |move cmd| { drop_worker_cmd(move cmd) })
+                std.sync.Receiver.release(move fgrx)
+                std.sync.Sink.release(move fgtx)
+                std.sync.Sink.release(move frtx)
+                std.sync.Shared.release(move fctrl)
+            }
+        }
+    }
+
+    let spawned_n: u64 = threads.len()
+    if spawned_n == 0 {
+        for tx in move cmd_txs { std.sync.Sink.release(move tx) }
+        for thr in move threads { std.sys.Thread.join(move thr) }
+        std.sync.Sink.release(move gray_tx)
+        std.sync.Channel.release(move gray_ch)
+        std.sync.Sink.release(move reply_tx)
+        std.sync.Channel.release(move reply_ch)
+        std.sync.Shared.release(move ctrl)
+        return 0
+    }
+
+    let pool = ConcGcPool {
+        n_workers: spawned_n
+        threads: move threads
+        cmd_txs: move cmd_txs
+        gray_ch: move gray_ch
+        gray_tx: move gray_tx
+        reply_ch: move reply_ch
+        reply_tx: move reply_tx
+        ctrl: move ctrl
+        active_snap: .None
+        worker_parked: move worker_parked
+        worker_finished: move worker_finished
+        saved_reports: move saved_reports
+        pending_remark_gray: []
+        cycle_active: false
+    }
+    match std.hot.try_box_new<ConcGcPool>(move pool) {
+        .Ok(h) => h
+        .Err(p) => {
+            pool_destroy_inner(move p)
+            0
+        }
+    }
+}
+
+priv fn box_or_zero<T: std.Storable>(move v: T) -> u64 {
+    match std.hot.try_box_new<T>(move v) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+priv fn send_worker_cmd(tx: std.sync.Sink<GcWorkerCmd>, move cmd: GcWorkerCmd) {
+    match tx.send(move cmd) {
+        .Ok(()) => {}
+        .Err(err) => {
+            let unsent: GcWorkerCmd = match move err {
+                .Full { item } => move item
+                .Closed { item } => move item
+            }
+            match move unsent {
+                .StartCycle { snap } => std.sync.Shared.release(move snap)
+                .Resume => {}
+                .StopCycle => {}
+                .Shutdown => {}
+            }
+        }
+    }
+}
+
+priv fn ctrl_start_cycle(ctrl_s: std.sync.Shared<ConcCtrl>, gray_tx: std.sync.Sink<GrayBatch>, n_workers: u64, initial_gray: [u32]) {
+    std.sync.Shared.with(ctrl_s) { ctrl =>
+        std.sync.Atomic.store(ctrl.pause_req.value, 0u64, std.sync.Ordering.Release)
+        std.sync.Atomic.store(ctrl.card_cursor.value, 0u64, std.sync.Ordering.Release)
+        std.sync.Atomic.store(ctrl.cycle_done_flag.value, 0u64, std.sync.Ordering.Release)
+        // Credit N active workers before sending StartCycle so termination never fires early.
+        std.sync.Atomic.store(ctrl.inflight_work.value, n_workers, std.sync.Ordering.Release)
+        let _ = pool_push_oids_as_batches(gray_tx, ctrl, initial_gray)
+    }
+}
+
+priv fn ctrl_poll_or_push(ctrl_s: std.sync.Shared<ConcCtrl>, gray_tx: std.sync.Sink<GrayBatch>, extra_gray: [u32]) -> bool {
+    std.sync.Shared.with(ctrl_s) { ctrl =>
+        let is_done: bool = std.sync.Atomic.load(ctrl.cycle_done_flag.value, std.sync.Ordering.Acquire) != 0
+        if !is_done && extra_gray.len() > 0 {
+            let _ = pool_push_oids_as_batches(gray_tx, ctrl, extra_gray)
+        }
+        is_done
+    }
+}
+
+priv fn ctrl_push_gray(ctrl_s: std.sync.Shared<ConcCtrl>, gray_tx: std.sync.Sink<GrayBatch>, oids: [u32]) {
+    std.sync.Shared.with(ctrl_s) { ctrl =>
+        let _ = pool_push_oids_as_batches(gray_tx, ctrl, oids)
+    }
+}
+
+priv fn pool_store_report(mut pool: ConcGcPool, move rep: WorkerReply) {
+    match move rep {
+        .Parked { worker_id, .. } => {
+            let wi: u64 = worker_id.to_u64()
+            if wi < pool.worker_parked.len() {
+                pool.worker_parked[wi] = true
+            }
+        }
+        .CycleDone {
+            worker_id, objects_marked, cards_scanned, live_elems,
+            defer_oids, defer_sids, sym_ids, weak_oids, cleared_cards,
+        } => {
+            let wi: u64 = worker_id.to_u64()
+            if wi < pool.worker_finished.len() {
+                pool.worker_finished[wi] = true
+                pool.worker_parked[wi] = false
+                pool.saved_reports[wi] = SavedReport {
+                    valid: true
+                    objects_marked
+                    cards_scanned
+                    live_elems
+                    defer_oids: move defer_oids
+                    defer_sids: move defer_sids
+                    sym_ids: move sym_ids
+                    weak_oids: move weak_oids
+                    cleared_cards: move cleared_cards
+                }
+            }
+        }
+    }
+}
+
+priv fn pool_all_finished(pool: ConcGcPool) -> bool {
+    for i in 0..pool.n_workers {
+        if !pool.worker_finished[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pool_all_paused_or_finished(pool: ConcGcPool) -> bool {
+    for i in 0..pool.n_workers {
+        if !pool.worker_parked[i] && !pool.worker_finished[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pool_start_cycle(move req: StartCycleReq) -> u64 {
+    let StartCycleReq { pool_handle, snapshot, initial_gray } = move req
+    if pool_handle == 0 {
+        return 0
+    }
+    std.hot.with_box_mut<ConcGcPool, u64>(pool_handle) { mut pool =>
+        // Drain any stale wakeups from previous cycle.
+        while true {
+            match pool.gray_ch.try_recv() {
+                .Ok(_) => {}
+                .Err(_) => break
+            }
+        }
+        while true {
+            match pool.reply_ch.try_recv() {
+                .Ok(_) => {}
+                .Err(_) => break
+            }
+        }
+        for i in 0..pool.n_workers {
+            pool.worker_parked[i] = false
+            pool.worker_finished[i] = false
+            pool.saved_reports[i] = SavedReport.empty()
+        }
+        pool.pending_remark_gray.clear()
+        let snap_shared: std.sync.Shared<CycleSnapshot> = std.sync.Shared.new(move snapshot)
+        ctrl_start_cycle(pool.ctrl, pool.gray_tx, pool.n_workers, initial_gray.view_of())
+        for i in 0..pool.n_workers {
+            let w_snap = std.sync.Shared.share(snap_shared)
+            send_worker_cmd(pool.cmd_txs[i], GcWorkerCmd.StartCycle { snap: move w_snap })
+        }
+        let prev_opt: Option<std.sync.Shared<CycleSnapshot>> = std.mem.replace(mut pool.active_snap, .Some(move snap_shared))
+        match move prev_opt {
+            .Some(old_s) => std.sync.Shared.release(move old_s)
+            .None => {}
+        }
+        pool.cycle_active = true
+        1u64
+    }
+}
+
+priv fn pool_poll_or_push(move req: PollOrPushReq) -> u64 {
+    let PollOrPushReq { pool_handle, extra_gray, wait_until_done } = move req
+    if pool_handle == 0 {
+        return 1u64
+    }
+    std.hot.with_box_mut<ConcGcPool, u64>(pool_handle) { mut pool =>
+        if !pool.cycle_active {
+            return 1u64
+        }
+        let done_now: bool = ctrl_poll_or_push(pool.ctrl, pool.gray_tx, extra_gray.view_of())
+        if done_now {
+            for ei in 0..extra_gray.len() {
+                pool.pending_remark_gray.push(extra_gray[ei])
+            }
+            return 1u64
+        }
+        if wait_until_done {
+            // Drain replies until all N workers naturally finish marking (inflight_work -> 0).
+            while !pool_all_finished(pool) {
+                match try pool.reply_ch.recv() {
+                    .Ok(rep) => pool_store_report(mut pool, move rep)
+                    .Err(_) => break
+                }
+            }
+            return 1u64
+        }
+        0u64
+    }
+}
+
+priv fn pool_pause_for_minor(pool_handle: u64) -> u64 {
+    if pool_handle == 0 {
+        return 0
+    }
+    let cleared_all: Vec<u32> = std.hot.with_box_mut<ConcGcPool, Vec<u32>>(pool_handle) { mut pool =>
+        let out_cc: Vec<u32> = []
+        if !pool.cycle_active {
+            return out_cc
+        }
+        std.sync.Shared.with(pool.ctrl) { ctrl =>
+            std.sync.Atomic.store(ctrl.pause_req.value, 1u64, std.sync.Ordering.Release)
+        }
+        send_gray_wakeups(pool.gray_tx, pool.n_workers)
+        while !pool_all_paused_or_finished(pool) {
+            match try pool.reply_ch.recv() {
+                .Ok(rep) => {
+                    match move rep {
+                        .Parked { worker_id, cleared_cards } => {
+                            for ci in 0..cleared_cards.len() {
+                                out_cc.push(cleared_cards[ci])
+                            }
+                            let wi: u64 = worker_id.to_u64()
+                            if wi < pool.worker_parked.len() {
+                                pool.worker_parked[wi] = true
+                            }
+                        }
+                        .CycleDone {
+                            worker_id, objects_marked, cards_scanned, live_elems,
+                            defer_oids, defer_sids, sym_ids, weak_oids, cleared_cards,
+                        } => {
+                            for ci in 0..cleared_cards.len() {
+                                out_cc.push(cleared_cards[ci])
+                            }
+                            let wi: u64 = worker_id.to_u64()
+                            if wi < pool.worker_finished.len() {
+                                pool.worker_finished[wi] = true
+                                pool.worker_parked[wi] = false
+                                pool.saved_reports[wi] = SavedReport {
+                                    valid: true
+                                    objects_marked
+                                    cards_scanned
+                                    live_elems
+                                    defer_oids: move defer_oids
+                                    defer_sids: move defer_sids
+                                    sym_ids: move sym_ids
+                                    weak_oids: move weak_oids
+                                    cleared_cards: []
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        out_cc
+    }
+    if cleared_all.len() == 0 {
+        return 0
+    }
+    let resp = PauseMinorResp { cleared_cards: move cleared_all }
+    box_or_zero<PauseMinorResp>(move resp)
+}
+
+@overflow(wrap)
+priv fn pool_minor_promote_and_resume(move req: MinorResumeReq) -> u64 {
+    let MinorResumeReq {
+        pool_handle, promoted_oids, extra_gray, promoted_sids,
+        newly_eligible_blocks, bm_bit_cap, str_mark_limit,
+    } = move req
+    if pool_handle == 0 {
+        return 0
+    }
+    let (overflow_tail, unprocessed_gray): (Vec<u32>, Vec<u32>) = std.hot.with_box_mut<ConcGcPool, (Vec<u32>, Vec<u32>)>(pool_handle) { mut pool =>
+        let ov_tail: Vec<u32> = []
+        let unproc: Vec<u32> = []
+        if !pool.cycle_active {
+            return (ov_tail, unproc)
+        }
+        // Workers are 100% paused here: update eligible block mask, mark promoted OLD cells black,
+        // and mark promoted strings atomically in `active_snap`.
+        let to_push: Vec<u32> = Vec.with_capacity<u32>(promoted_oids.len() + extra_gray.len())
+        if pool.active_snap is .Some(snap_s) {
+            std.sync.Shared.with(snap_s) { snap =>
+                for bi in 0..newly_eligible_blocks.len() {
+                    let blk: u64 = newly_eligible_blocks[bi].to_u64()
+                    let bw: u64 = blk >> 6
+                    if bw < snap.old_eligible_block_bm.len() {
+                        let _ = std.sync.Atomic.fetch_or(snap.old_eligible_block_bm[bw], 1u64 << (blk & 63), std.sync.Ordering.Release)
+                    }
+                }
+                for pi in 0..promoted_oids.len() {
+                    let poid: u32 = promoted_oids[pi]
+                    let pidx: u64 = poid.to_u64()
+                    if pidx < bm_bit_cap {
+                        let pw: u64 = pidx >> 6
+                        if pw < snap.mark_bitmap.len() {
+                            let pbit: u64 = 1u64 << (pidx & 63)
+                            let prev: u64 = std.sync.Atomic.fetch_or(snap.mark_bitmap[pw], pbit, std.sync.Ordering.Release)
+                            if (prev & pbit) == 0 {
+                                to_push.push(poid)
+                            }
+                        } else {
+                            ov_tail.push(poid)
+                        }
+                    } else {
+                        ov_tail.push(poid)
+                    }
+                }
+                for si in 0..promoted_sids.len() {
+                    let su: u64 = promoted_sids[si].to_u64()
+                    if su < str_mark_limit {
+                        let sw: u64 = su >> 6
+                        if sw < snap.str_mark_bm.len() {
+                            let _ = std.sync.Atomic.fetch_or(snap.str_mark_bm[sw], 1u64 << (su & 63), std.sync.Ordering.Relaxed)
+                        }
+                    }
+                }
+            }
+        }
+        for ei in 0..extra_gray.len() {
+            to_push.push(extra_gray[ei])
+        }
+
+        let cycle_done: bool = std.sync.Shared.with(pool.ctrl) { ctrl =>
+            std.sync.Atomic.load(ctrl.cycle_done_flag.value, std.sync.Ordering.Acquire) != 0
+        }
+        let any_parked: bool = false
+        for i in 0..pool.n_workers {
+            if pool.worker_parked[i] {
+                any_parked = true
+                break
+            }
+        }
+        if any_parked && !cycle_done {
+            if to_push.len() > 0 {
+                ctrl_push_gray(pool.ctrl, pool.gray_tx, to_push.view_of())
+            }
+            std.sync.Shared.with(pool.ctrl) { ctrl =>
+                std.sync.Atomic.store(ctrl.pause_req.value, 0u64, std.sync.Ordering.Release)
+            }
+            for i in 0..pool.n_workers {
+                if pool.worker_parked[i] {
+                    pool.worker_parked[i] = false
+                    send_worker_cmd(pool.cmd_txs[i], GcWorkerCmd.Resume)
+                }
+            }
+        } else {
+            // Cycle already completed (all work drained): stop any worker that parked at the boundary
+            // and return newly promoted OIDs for STW remark to trace.
+            if any_parked {
+                std.sync.Shared.with(pool.ctrl) { ctrl =>
+                    std.sync.Atomic.store(ctrl.pause_req.value, 2u64, std.sync.Ordering.Release)
+                }
+                for i in 0..pool.n_workers {
+                    if pool.worker_parked[i] {
+                        pool.worker_parked[i] = false
+                        send_worker_cmd(pool.cmd_txs[i], GcWorkerCmd.StopCycle)
+                    }
+                }
+            }
+            unproc = move to_push
+        }
+        (ov_tail, unproc)
+    }
+    let resp = MinorResumeResp { overflow_tail: move overflow_tail, unprocessed_gray: move unprocessed_gray }
+    box_or_zero<MinorResumeResp>(move resp)
+}
+
+priv fn pool_finish_cycle(move req: FinishCycleReq) -> u64 {
+    let FinishCycleReq { pool_handle, abort_only } = move req
+    if pool_handle == 0 {
+        return 0
+    }
+    let resp_opt: Option<FinishCycleResp> = std.hot.with_box_mut<ConcGcPool, Option<FinishCycleResp>>(pool_handle) { mut pool =>
+        if !pool.cycle_active {
+            return .None
+        }
+        let already_done: bool = std.sync.Shared.with(pool.ctrl) { ctrl =>
+            let d: bool = std.sync.Atomic.load(ctrl.cycle_done_flag.value, std.sync.Ordering.Acquire) != 0
+            if abort_only || !d {
+                std.sync.Atomic.store(ctrl.pause_req.value, 2u64, std.sync.Ordering.Release)
+            }
+            d
+        }
+        if abort_only || !already_done {
+            send_gray_wakeups(pool.gray_tx, pool.n_workers)
+            for i in 0..pool.n_workers {
+                if pool.worker_parked[i] {
+                    pool.worker_parked[i] = false
+                    send_worker_cmd(pool.cmd_txs[i], GcWorkerCmd.StopCycle)
+                }
+            }
+        }
+        while !pool_all_finished(pool) {
+            match try pool.reply_ch.recv() {
+                .Ok(rep) => pool_store_report(mut pool, move rep)
+                .Err(_) => break
+            }
+        }
+        // Drain leftover batches from `gray_ch` + `pending_remark_gray` (returning real OIDs for STW remark).
+        let remaining_gray: Vec<u32> = std.mem.take(mut pool.pending_remark_gray)
+        if abort_only {
+            remaining_gray.clear()
+        }
+        while true {
+            match pool.gray_ch.try_recv() {
+                .Ok(batch) => {
+                    if !abort_only && batch.len > 0 {
+                        let bn: u64 = batch.len.to_u64()
+                        let lim: u64 = if bn <= GRAY_BATCH_CAP { bn } else { GRAY_BATCH_CAP }
+                        for k in 0..lim {
+                            remaining_gray.push(batch.oids[k])
+                        }
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        let defer_oids: Vec<u32> = []
+        let defer_sids: Vec<u32> = []
+        let sym_ids: Vec<u32> = []
+        let weak_oids: Vec<u32> = []
+        let cleared_cards: Vec<u32> = []
+        let objects_marked: u64 = 0
+        let cards_scanned: u64 = 0
+        let live_elems: u64 = 0
+        for i in 0..pool.n_workers {
+            let rep = std.mem.replace(mut pool.saved_reports[i], SavedReport.empty())
+            if rep.valid {
+                objects_marked += rep.objects_marked
+                cards_scanned += rep.cards_scanned
+                live_elems += rep.live_elems
+                if !abort_only {
+                    for j in 0..rep.defer_oids.len() { defer_oids.push(rep.defer_oids[j]) }
+                    for j in 0..rep.defer_sids.len() { defer_sids.push(rep.defer_sids[j]) }
+                    for j in 0..rep.sym_ids.len() { sym_ids.push(rep.sym_ids[j]) }
+                    for j in 0..rep.weak_oids.len() { weak_oids.push(rep.weak_oids[j]) }
+                    for j in 0..rep.cleared_cards.len() { cleared_cards.push(rep.cleared_cards[j]) }
+                }
+            }
+        }
+        pool.cycle_active = false
+        let snap_opt: Option<std.sync.Shared<CycleSnapshot>> = std.mem.replace(mut pool.active_snap, .None)
+        match move snap_opt {
+            .Some(snap_s) => {
+                match std.sync.Shared.try_unwrap(move snap_s) {
+                    .Ok(snap) => {
+                        let CycleSnapshot { mark_bitmap, str_mark_bm, uv_mark_bm, .. } = move snap
+                        .Some(FinishCycleResp {
+                            mark_bitmap: move mark_bitmap
+                            str_mark_bm: move str_mark_bm
+                            uv_mark_bm: move uv_mark_bm
+                            defer_oids: move defer_oids
+                            defer_sids: move defer_sids
+                            sym_ids: move sym_ids
+                            weak_oids: move weak_oids
+                            cleared_cards: move cleared_cards
+                            remaining_gray: move remaining_gray
+                            objects_marked
+                            cards_scanned
+                            live_elems
+                        })
+                    }
+                    .Err(still_shared) => {
+                        // Should be unreachable because workers release `snap` before sending `CycleDone`.
+                        // Recover cleanly by copying bitmap words and releasing our handle.
+                        let bm_copy: Vec<std.sync.Atomic<u64>> = std.sync.Shared.with(still_shared) { s =>
+                            let n: u64 = s.mark_bitmap.len()
+                            let out: Vec<std.sync.Atomic<u64>> = std.Vec.zeroed_atomic_u64(n)
+                            for wi in 0..n {
+                                let v: u64 = std.sync.Atomic.load(s.mark_bitmap[wi], std.sync.Ordering.Relaxed)
+                                std.sync.Atomic.store(out[wi], v, std.sync.Ordering.Relaxed)
+                            }
+                            out
+                        }
+                        let str_copy: Vec<std.sync.Atomic<u64>> = std.sync.Shared.with(still_shared) { s =>
+                            let n: u64 = s.str_mark_bm.len()
+                            let out: Vec<std.sync.Atomic<u64>> = std.Vec.zeroed_atomic_u64(n)
+                            for wi in 0..n {
+                                let v: u64 = std.sync.Atomic.load(s.str_mark_bm[wi], std.sync.Ordering.Relaxed)
+                                std.sync.Atomic.store(out[wi], v, std.sync.Ordering.Relaxed)
+                            }
+                            out
+                        }
+                        let uv_copy: Vec<std.sync.Atomic<u64>> = std.sync.Shared.with(still_shared) { s =>
+                            let n: u64 = s.uv_mark_bm.len()
+                            let out: Vec<std.sync.Atomic<u64>> = std.Vec.zeroed_atomic_u64(n)
+                            for wi in 0..n {
+                                let v: u64 = std.sync.Atomic.load(s.uv_mark_bm[wi], std.sync.Ordering.Relaxed)
+                                std.sync.Atomic.store(out[wi], v, std.sync.Ordering.Relaxed)
+                            }
+                            out
+                        }
+                        std.sync.Shared.release(move still_shared)
+                        .Some(FinishCycleResp {
+                            mark_bitmap: move bm_copy
+                            str_mark_bm: move str_copy
+                            uv_mark_bm: move uv_copy
+                            defer_oids: move defer_oids
+                            defer_sids: move defer_sids
+                            sym_ids: move sym_ids
+                            weak_oids: move weak_oids
+                            cleared_cards: move cleared_cards
+                            remaining_gray: move remaining_gray
+                            objects_marked
+                            cards_scanned
+                            live_elems
+                        })
+                    }
+                }
+            }
+            .None => .None
+        }
+    }
+    match move resp_opt {
+        .Some(resp) => box_or_zero<FinishCycleResp>(move resp)
+        .None => 0
+    }
+}
+
+@overflow(wrap)
+priv fn pool_bit_op(op: u32, req: BitOpReq) -> u64 {
+    if req.pool_handle == 0 {
+        return 0
+    }
+    let idx: u64 = req.idx
+    std.hot.with_box_mut<ConcGcPool, u64>(req.pool_handle) { mut pool =>
+        let .Some(snap_s) = pool.active_snap else { return 0 }
+        std.sync.Shared.with(snap_s) { snap =>
+            let w: u64 = idx >> 6
+            let bit: u64 = 1u64 << (idx & 63)
+            if op == GC_OP_MARK_BIT_GET {
+                if w < snap.mark_bitmap.len()
+                    && (std.sync.Atomic.load(snap.mark_bitmap[w], std.sync.Ordering.Relaxed) & bit) != 0
+                {
+                    1u64
+                } else {
+                    0u64
+                }
+            } else if op == GC_OP_MARK_BIT_SET {
+                if w < snap.mark_bitmap.len() {
+                    let prev: u64 = std.sync.Atomic.fetch_or(snap.mark_bitmap[w], bit, std.sync.Ordering.Release)
+                    if (prev & bit) == 0 { 1u64 } else { 0u64 }
+                } else {
+                    0u64
+                }
+            } else {
+                // GC_OP_STR_BIT_SET
+                if w < snap.str_mark_bm.len() {
+                    let prev: u64 = std.sync.Atomic.fetch_or(snap.str_mark_bm[w], bit, std.sync.Ordering.Relaxed)
+                    if (prev & bit) == 0 { 1u64 } else { 0u64 }
+                } else {
+                    0u64
+                }
+            }
+        }
+    }
+}
+
+priv fn pool_destroy_inner(move pool: ConcGcPool) {
+    let ConcGcPool {
+        n_workers, threads, cmd_txs, gray_ch, gray_tx, reply_ch, reply_tx,
+        ctrl, active_snap, worker_parked, worker_finished, cycle_active, ..
+    } = move pool
+    if cycle_active {
+        std.sync.Shared.with(ctrl) { c =>
+            std.sync.Atomic.store(c.pause_req.value, 2u64, std.sync.Ordering.Release)
+        }
+        send_gray_wakeups(gray_tx, n_workers)
+        for i in 0..n_workers {
+            if worker_parked[i] {
+                send_worker_cmd(cmd_txs[i], GcWorkerCmd.StopCycle)
+            }
+        }
+        let done_cnt: u64 = 0
+        for i in 0..n_workers {
+            if worker_finished[i] { done_cnt += 1 }
+        }
+        while done_cnt < n_workers {
+            match try reply_ch.recv() {
+                .Ok(.CycleDone { .. }) => { done_cnt += 1 }
+                .Ok(.Parked { .. }) => {}
+                .Err(_) => break
+            }
+        }
+    }
+    match move active_snap {
+        .Some(s) => std.sync.Shared.release(move s)
+        .None => {}
+    }
+    for i in 0..cmd_txs.len() {
+        send_worker_cmd(cmd_txs[i], GcWorkerCmd.Shutdown)
+    }
+    send_gray_wakeups(gray_tx, n_workers)
+    std.sync.Channel.close(gray_ch)
+    for tx in move cmd_txs {
+        std.sync.Sink.close(tx)
+        std.sync.Sink.release(move tx)
+    }
+    for thr in move threads {
+        std.sys.Thread.join(move thr)
+    }
+    std.sync.Sink.release(move gray_tx)
+    std.sync.Channel.release(move gray_ch)
+    std.sync.Sink.release(move reply_tx)
+    std.sync.Channel.release(move reply_ch)
+    std.sync.Shared.release(move ctrl)
+}
+
+@overflow(wrap)
+priv fn pool_par_scan_cards(req: ParCardScanReq) -> u64 needs { std.Unsafe, std.tasks.Tasks, ConcGcSys } {
+    let total: u64 = if req.end_card > req.start_card { req.end_card - req.start_card } else { 0 }
+    if total == 0 || req.card_base == 0 {
+        let empty = ParCardScanResp { dirty_cards: [] }
+        return box_or_zero<ParCardScanResp>(move empty)
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    if !req.use_parallel || total < 2048 || width <= 1 {
+        let out: Vec<u32> = []
+        scan_cards_simd_vec(req.card_base, req.start_card, req.end_card, mut out)
+        let resp = ParCardScanResp { dirty_cards: move out }
+        return box_or_zero<ParCardScanResp>(move resp)
+    }
+    // Parallel STW SIMD card scan over disjoint 32-card-aligned chunks via `par_for_chunks_mut`.
+    let n_chunks: u64 = if width > 8 { 8 } else { width }
+    let chunk_cards: u64 = (((total + n_chunks - 1) / n_chunks) + 31) & (~31u64)
+    if chunk_cards < 256 { chunk_cards = 256 }
+    let scratch: Vec<u32> = Vec.filled<u32>(total, 0u32)
+    let scratch_ptr: u64 = ConcGcSys.raw_slice_ptr_u32(scratch.view_of())
+    let tasks: Vec<ParCardScanTask> = []
+    let pos: u64 = req.start_card
+    while pos < req.end_card {
+        let c_end: u64 = pos + chunk_cards
+        if c_end > req.end_card { c_end = req.end_card }
+        let rel_off: u64 = pos - req.start_card
+        tasks.push(ParCardScanTask {
+            card_base: req.card_base
+            start_card: pos
+            end_card: c_end
+            out_ptr: scratch_ptr + (rel_off << 2)
+            out_count: 0
+        })
+        pos = c_end
+    }
+    let nt: u64 = tasks.len()
+    std.tasks.par_for_chunks_mut(mut tasks.slice_mut(0, nt), 1u64) { _, mut sub =>
+        for i in 0..sub.len() {
+            ConcGcSys.par_scan_cards_chunk(mut sub[i])
+        }
+    }
+    let total_dirty: u64 = 0
+    for ti in 0..nt {
+        total_dirty += tasks[ti].out_count
+    }
+    let dirty_cards: Vec<u32> = Vec.with_capacity<u32>(total_dirty)
+    for ti in 0..nt {
+        let cnt: u64 = tasks[ti].out_count
+        if cnt == 0 { continue }
+        let rel_off: u64 = tasks[ti].start_card - req.start_card
+        for k in 0..cnt {
+            dirty_cards.push(scratch[rel_off + k])
+        }
+    }
+    let resp = ParCardScanResp { dirty_cards: move dirty_cards }
+    box_or_zero<ParCardScanResp>(move resp)
+}
+
+@overflow(wrap)
+priv fn pool_par_sweep_blocks(move req: ParSweepReq) -> u64 needs { std.Unsafe, std.tasks.Tasks, ConcGcSys } {
+    let ParSweepReq {
+        cage_base, objs_len, start_b, end_b, fast_global_ok,
+        block_states, bm_words, committed_words, use_parallel,
+    } = move req
+    let n_blocks: u64 = if end_b > start_b { end_b - start_b } else { 0 }
+    if n_blocks == 0 || cage_base == 0 {
+        let empty = ParSweepResp { block_results: [] }
+        return box_or_zero<ParSweepResp>(move empty)
+    }
+    let block_results: Vec<u64> = Vec.filled<u64>(n_blocks, PAR_SWEEP_NEEDS_SLOW)
+    let st_ptr: u64 = ConcGcSys.raw_slice_ptr_u32(block_states.view_of())
+    let bm_ptr: u64 = ConcGcSys.raw_slice_ptr_u64(bm_words.view_of())
+    let cm_ptr: u64 = ConcGcSys.raw_slice_ptr_u64(committed_words.view_of())
+    let out_ptr: u64 = ConcGcSys.raw_slice_ptr_u64(block_results.view_of())
+    let fg: u32 = if fast_global_ok { 1u32 } else { 0u32 }
+    let width: u64 = std.tasks.Tasks.width()
+
+    if !use_parallel || n_blocks < 64 || width <= 1 {
+        let t = ParSweepChunkTask {
+            cage_base
+            objs_len
+            base_b: start_b
+            chunk_start_b: start_b
+            chunk_end_b: end_b
+            fast_global_ok: fg
+            pad0: 0u32
+            block_states_ptr: st_ptr
+            bm_ptr
+            committed_ptr: cm_ptr
+            committed_words: committed_words.len()
+            out_ptr
+        }
+        ConcGcSys.par_sweep_blocks_chunk(mut t)
+        let resp = ParSweepResp { block_results: move block_results }
+        return box_or_zero<ParSweepResp>(move resp)
+    }
+
+    let n_chunks: u64 = if width > 8 { 8 } else { width }
+    let chunk_b: u64 = (n_blocks + n_chunks - 1) / n_chunks
+    if chunk_b < 16 { chunk_b = 16 }
+    let tasks: Vec<ParSweepChunkTask> = []
+    let pos: u64 = start_b
+    while pos < end_b {
+        let ce: u64 = pos + chunk_b
+        if ce > end_b { ce = end_b }
+        tasks.push(ParSweepChunkTask {
+            cage_base
+            objs_len
+            base_b: start_b
+            chunk_start_b: pos
+            chunk_end_b: ce
+            fast_global_ok: fg
+            pad0: 0u32
+            block_states_ptr: st_ptr
+            bm_ptr
+            committed_ptr: cm_ptr
+            committed_words: committed_words.len()
+            out_ptr
+        })
+        pos = ce
+    }
+    let nt: u64 = tasks.len()
+    std.tasks.par_for_chunks_mut(mut tasks.slice_mut(0, nt), 1u64) { _, mut sub =>
+        for i in 0..sub.len() {
+            ConcGcSys.par_sweep_blocks_chunk(mut sub[i])
+        }
+    }
+    // Pin backing Vecs until `par_for_chunks_mut` finishes.
+    let _ = block_states.len() + bm_words.len() + committed_words.len()
+    let resp = ParSweepResp { block_results: move block_results }
+    box_or_zero<ParSweepResp>(move resp)
+}
+
+/// Pure-Blood `@c_fn` coordinator root trampoline called via `aorta.cage.CageSys.gc_pool_call`.
+/// Opens `provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.Unsafe, aorta.cage.CageSys, ConcGcSys }`
+/// without propagating ANY extra `needs` onto `Heap` or `Vm.new()`!
+@c_fn("aorta_gc_pool_call")
+pub fn aorta_gc_pool_call(op: u32, arg_handle: u64) -> u64 {
+    provide {
+        std.sys.Threads.Live,
+        std.tasks.PoolTasks,
+        std.Unsafe,
+        aorta.cage.CageSys,
+        ConcGcSys,
+    } {
+        if op == GC_OP_ENSURE_POOL {
+            let req: EnsurePoolReq = std.hot.box_into_inner<EnsurePoolReq>(arg_handle)
+            pool_ensure(req)
+        } else if op == GC_OP_START_CYCLE {
+            let req: StartCycleReq = std.hot.box_into_inner<StartCycleReq>(arg_handle)
+            pool_start_cycle(move req)
+        } else if op == GC_OP_POLL_OR_PUSH {
+            let req: PollOrPushReq = std.hot.box_into_inner<PollOrPushReq>(arg_handle)
+            pool_poll_or_push(move req)
+        } else if op == GC_OP_PAUSE_FOR_MINOR {
+            pool_pause_for_minor(arg_handle)
+        } else if op == GC_OP_MINOR_PROMOTE_AND_RESUME {
+            let req: MinorResumeReq = std.hot.box_into_inner<MinorResumeReq>(arg_handle)
+            pool_minor_promote_and_resume(move req)
+        } else if op == GC_OP_FINISH_CYCLE {
+            let req: FinishCycleReq = std.hot.box_into_inner<FinishCycleReq>(arg_handle)
+            pool_finish_cycle(move req)
+        } else if op == GC_OP_MARK_BIT_GET || op == GC_OP_MARK_BIT_SET || op == GC_OP_STR_BIT_SET {
+            let req: BitOpReq = std.hot.box_into_inner<BitOpReq>(arg_handle)
+            pool_bit_op(op, req)
+        } else if op == GC_OP_SHUTDOWN {
+            if arg_handle != 0 {
+                let pool: ConcGcPool = std.hot.box_into_inner<ConcGcPool>(arg_handle)
+                pool_destroy_inner(move pool)
+            }
+            0u64
+        } else if op == GC_OP_PAR_SCAN_CARDS {
+            let req: ParCardScanReq = std.hot.box_into_inner<ParCardScanReq>(arg_handle)
+            pool_par_scan_cards(req)
+        } else if op == GC_OP_PAR_SWEEP_BLOCKS {
+            let req: ParSweepReq = std.hot.box_into_inner<ParSweepReq>(arg_handle)
+            pool_par_sweep_blocks(move req)
+        } else if op == GC_OP_EPRINT_ERR {
+            let msg: str = std.hot.box_into_inner<str>(arg_handle)
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln(msg)
+            }
+            0u64
+        } else {
+            0u64
+        }
+    }
+}
