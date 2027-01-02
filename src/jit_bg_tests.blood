@@ -89,6 +89,10 @@ priv fn bg_test_dummy_job(func_idx: u32, target: LirTarget) -> BgT3Job {
         enqueued_pool_epoch: 0u32
         enqueued_obj_proto_mut_epoch: 0u32
         enqueued_arr_elem_clean: true
+        enqueued_promise_proto_shape: aorta.NO_SHAPE
+        enqueued_t2_code_gen: 1u32
+        enqueued_deopt_count: 0u8
+        enqueued_soft_count: 0u8
         target
         math_addrs: JitMathAddrs.zero()
         fmod_ptr: 0u64
@@ -364,5 +368,290 @@ test "jit_bg: queue deduplication, bounded capacity (64), and repeated Vm.destro
             assert vm.jit_bg_t3.pool_handle == 0u64
             assert vm.jit_bg_plan_roots.len() == 0u64
         }
+    }
+}
+
+test "jit_bg: multi-worker (2 and 4 threads) concurrent burst compile and mid-flight shutdown join" {
+    provide { std.Unsafe, aorta.cage.CageSys, std.sys.Host, aorta.jit_ffi.JitMem, aorta.jit_os.JitOsSys, aorta.jit_os.JitCall, aorta.RtBloodSyms } {
+        // 1. Live VM concurrent burst compile across 2 workers (`--t3-threads=2`) and 4 workers (`--t3-threads=4`).
+        let thread_counts: [u32; 2] = [2u32, 4u32]
+        for ti in 0..2u64 {
+            let n_thr: u32 = thread_counts[ti]
+            let vm = aorta.Vm.new()
+            defer vm.destroy()
+            vm.jit_bg_t3.enabled = true
+            vm.jit_bg_t3.requested_threads = n_thr
+
+            let src = "
+                function mw0(n) { let s = 0; for (let i = 0; i < n; i++) s += (i & 3); return s; }
+                function mw1(n) { let s = 1; for (let i = 0; i < n; i++) s += (i & 7); return s; }
+                function mw2(n) { let s = 2; for (let i = 0; i < n; i++) s += (i & 1); return s; }
+                function mw3(n) { let s = 3; for (let i = 0; i < n; i++) s += ((i * 3) & 7); return s; }
+                function mw4(n) { let s = 4; for (let i = 0; i < n; i++) s += ((i ^ 5) & 7); return s; }
+                function mw5(n) { let s = 5; for (let i = 0; i < n; i++) s += ((i + 1) & 3); return s; }
+                mw0(200) + mw1(200) + mw2(200) + mw3(200) + mw4(200) + mw5(200);
+            "
+            let base_v = bg_test_eval_jit(mut vm, src)
+            let names: [str; 6] = ["mw0", "mw1", "mw2", "mw3", "mw4", "mw5"]
+            let fidxs: Vec<u64> = []
+            for ni in 0..6u64 {
+                let .Some(fi) = bg_test_find_func_by_name(vm, names[ni]) else {
+                    assert false
+                    return
+                }
+                assert aorta.vm_ensure_tier2_fn(mut vm, fi)
+                fidxs.push(fi)
+            }
+            for ni in 0..fidxs.len() {
+                assert aorta.vm_bg_t3_enqueue_fn(mut vm, fidxs[ni])
+            }
+            assert vm.jit_bg_t3.worker_spawned
+            assert vm.jit_bg_t3.in_flight_count() == 6u64
+            assert bg_test_wait_ready(vm.jit_bg_t3, 6u64)
+
+            let pub_n: u64 = aorta.vm_poll_bg_t3_publish(mut vm)
+            assert pub_n == 6u64
+            assert vm.jit_bg_t3.t3_published == 6u64
+            assert vm.jit_bg_t3.in_flight_count() == 0u64
+            assert vm.jit_bg_plan_roots.len() == 0u64
+
+            for ni in 0..fidxs.len() {
+                let fi: u64 = fidxs[ni]
+                let is_t3: bool = match vm.jit_codegc.active_fns[fi] {
+                    .Some(cf) => cf.tier is .T3Deep
+                    .None => false
+                }
+                assert is_t3
+            }
+            let after_v = bg_test_eval_jit(mut vm, "mw0(200) + mw1(200) + mw2(200) + mw3(200) + mw4(200) + mw5(200)")
+            assert after_v.bits == base_v.bits
+        }
+
+        // 2. 4-worker burst enqueue (32 jobs) followed immediately by mid-flight shutdown join.
+        let st: BgT3State = BgT3State.new()
+        st.requested_threads = 4u32
+        let roots: Vec<u64> = []
+        let target: LirTarget = if aorta.jit_ffi.jit_is_arm64() { .Arm64 } else { .X86_64SysV }
+        for fi in 10u32..42u32 {
+            assert st.enqueue_job(bg_test_dummy_job(fi, target), [codegc_pin_fidx(fi.to_u64())], mut roots)
+        }
+        assert st.worker_spawned
+        assert st.in_flight_count() == 32u64
+        st.shutdown(mut roots)
+        assert st.pool_handle == 0u64
+        assert st.in_flight_count() == 0u64
+        assert roots.len() == 0u64
+        st.shutdown(mut roots)
+    }
+}
+
+test "jit_bg: stale pre-deopt T3Deep discarded when t2_code_gen, deopt_count, or soft_count advances" {
+    provide { std.Unsafe, aorta.cage.CageSys, std.sys.Host, aorta.jit_ffi.JitMem, aorta.jit_os.JitOsSys, aorta.jit_os.JitCall, aorta.RtBloodSyms } {
+        let vm = aorta.Vm.new()
+        defer vm.destroy()
+        let v0 = bg_test_eval_jit(mut vm, "function genFn(n) { let s = 0; for (let i = 0; i < n; i++) s += (i & 3); return s; } genFn(200);")
+        assert v0.bits == aorta.Val.int32(300).bits
+
+        let .Some(fidx) = bg_test_find_func_by_name(vm, "genFn") else {
+            assert false
+            return
+        }
+        assert aorta.vm_ensure_tier2_fn(mut vm, fidx)
+        let gen_a: u32 = match vm.jit_codegc.active_fns[fidx] {
+            .Some(cf) => cf.code_gen
+            .None => 0u32
+        }
+        assert gen_a != 0u32
+
+        // A. Stale T3Deep from gen_a MUST NOT overwrite newer .T2Fast gen_b!
+        assert aorta.vm_bg_t3_enqueue_fn(mut vm, fidx)
+        assert bg_test_wait_ready(vm.jit_bg_t3, 1u64)
+        let _ = vm.jit_codegc.retire_fn(fidx.to_u32(), gen_a)
+        vm.jit_opt_tried[fidx] = false
+        assert aorta.vm_ensure_tier2_fn(mut vm, fidx)
+        let gen_b: u32 = match vm.jit_codegc.active_fns[fidx] {
+            .Some(cf) => cf.code_gen
+            .None => 0u32
+        }
+        assert gen_b != 0u32 && gen_b != gen_a
+
+        assert aorta.vm_poll_bg_t3_publish(mut vm) == 0u64
+        assert vm.jit_bg_t3.t3_discarded == 1u64
+        assert vm.jit_bg_t3.t3_published == 0u64
+        assert !bg_test_has_pin(vm.jit_bg_plan_roots.view_of(), fidx)
+        assert !vm.jit_bg_t3.is_tried(fidx)
+        let still_gen_b: bool = match vm.jit_codegc.active_fns[fidx] {
+            .Some(cf) => (cf.tier is .T2Fast) && cf.code_gen == gen_b
+            .None => false
+        }
+        assert still_gen_b
+
+        // B. Eager deopt_count advances while T3Deep is in flight -> discarded cleanly!
+        while vm.jit_opt_deopt_count.len() <= fidx { vm.jit_opt_deopt_count.push(0u8) }
+        while vm.jit_opt_soft_count.len() <= fidx { vm.jit_opt_soft_count.push(0u8) }
+        vm.jit_opt_deopt_count[fidx] = 0u8
+        vm.jit_opt_soft_count[fidx] = 0u8
+        assert aorta.vm_bg_t3_enqueue_fn(mut vm, fidx)
+        assert bg_test_wait_ready(vm.jit_bg_t3, 1u64)
+        vm.jit_opt_deopt_count[fidx] = 1u8
+        assert aorta.vm_poll_bg_t3_publish(mut vm) == 0u64
+        assert vm.jit_bg_t3.t3_discarded == 2u64
+        assert vm.jit_bg_t3.t3_published == 0u64
+        assert !bg_test_has_pin(vm.jit_bg_plan_roots.view_of(), fidx)
+        assert !vm.jit_bg_t3.is_tried(fidx)
+
+        // C. Soft deopt count advances while T3Deep is in flight -> discarded cleanly!
+        assert aorta.vm_bg_t3_enqueue_fn(mut vm, fidx)
+        assert bg_test_wait_ready(vm.jit_bg_t3, 1u64)
+        vm.jit_opt_soft_count[fidx] = 1u8
+        assert aorta.vm_poll_bg_t3_publish(mut vm) == 0u64
+        assert vm.jit_bg_t3.t3_discarded == 3u64
+        assert vm.jit_bg_t3.t3_published == 0u64
+        assert !bg_test_has_pin(vm.jit_bg_plan_roots.view_of(), fidx)
+        assert !vm.jit_bg_t3.is_tried(fidx)
+
+        // D. Re-enqueue cleanly with unchanged gen/deopt counts -> publishes .T3Deep!
+        assert aorta.vm_bg_t3_enqueue_fn(mut vm, fidx)
+        assert bg_test_wait_ready(vm.jit_bg_t3, 1u64)
+        assert aorta.vm_poll_bg_t3_publish(mut vm) == 1u64
+        assert vm.jit_bg_t3.t3_published == 1u64
+        let is_t3: bool = match vm.jit_codegc.active_fns[fidx] {
+            .Some(cf) => cf.tier is .T3Deep
+            .None => false
+        }
+        assert is_t3
+        let v1 = bg_test_eval_jit(mut vm, "genFn(400)")
+        assert v1.bits == aorta.Val.int32(600).bits
+    }
+}
+
+test "jit_bg: dict_epoch bump, tombstoned mark_prop_unfoldable, and checked watchpoint publish abort" {
+    provide { std.Unsafe, aorta.cage.CageSys, std.sys.Host, aorta.jit_ffi.JitMem, aorta.jit_os.JitOsSys, aorta.jit_os.JitCall, aorta.RtBloodSyms } {
+        let vm = aorta.Vm.new()
+        defer vm.destroy()
+        let v0 = bg_test_eval_jit(mut vm, "globalThis.wpHolder = { k: 77 }; function wpFn(n) { let s = 0; for (let i = 0; i < n; i++) s += (i & 1); return s; } wpFn(200);")
+        assert v0.bits == aorta.Val.int32(100).bits
+
+        let .Some(fidx) = bg_test_find_func_by_name(vm, "wpFn") else {
+            assert false
+            return
+        }
+        assert aorta.vm_ensure_tier2_fn(mut vm, fidx)
+        let t2_gen: u32 = match vm.jit_codegc.active_fns[fidx] {
+            .Some(cf) => cf.code_gen
+            .None => 0u32
+        }
+        assert t2_gen != 0u32
+
+        // 1. Live `dict_epoch` bump while T3Deep is in flight -> discarded cleanly!
+        assert aorta.vm_bg_t3_enqueue_fn(mut vm, fidx)
+        assert bg_test_wait_ready(vm.jit_bg_t3, 1u64)
+        vm.heap.dict_epoch += 1u32
+        assert aorta.vm_poll_bg_t3_publish(mut vm) == 0u64
+        assert vm.jit_bg_t3.t3_discarded == 1u64
+        assert vm.jit_bg_t3.t3_published == 0u64
+        assert !bg_test_has_pin(vm.jit_bg_plan_roots.view_of(), fidx)
+        assert !vm.jit_bg_t3.is_tried(fidx)
+
+        // 2. `.PropValueWp` validation rejects tombstoned `mark_prop_unfoldable`, accessor conversion,
+        //    and `.BuiltinPromiseWp` shape change on `Promise.prototype`!
+        let holder_val = bg_test_eval_jit(mut vm, "globalThis.wpHolder")
+        assert holder_val.is_object()
+        let holder_oid: u32 = holder_val.as_id()
+        let key_id: u32 = vm.heap.strings.intern("k")
+        let .Some(prop_entry) = vm.heap.get_own_prop_entry(holder_oid, aorta.prop_key_str(key_id)) else {
+            assert false
+            return
+        }
+        let live_k_val: aorta.Val = vm.heap.get_slot(holder_oid.to_u64(), prop_entry.slot.to_u64())
+        let cur_deopt: u8 = if fidx < vm.jit_opt_deopt_count.len() { vm.jit_opt_deopt_count[fidx] } else { 0u8 }
+        let cur_soft: u8 = if fidx < vm.jit_opt_soft_count.len() { vm.jit_opt_soft_count[fidx] } else { 0u8 }
+        let target: LirTarget = if aorta.jit_ffi.jit_is_arm64() { .Arm64 } else { .X86_64SysV }
+        let built_res: BgT3Result = bg_t3_compile_job(bg_test_dummy_job(fidx.to_u32(), target))
+        let .Ok { code: built_code, meta } = move built_res.payload else {
+            assert false
+            return
+        }
+        let pp_sh: u32 = vm.heap.obj_shape(vm.heap.promise_proto.to_u64())
+        meta.wp_subscriptions.push(WpSubscription {
+            kind: .PropValueWp
+            wp_set_id: aorta.NO_WP_SET
+            holder_oid
+            key_id
+            slot: prop_entry.slot
+            expected_val: live_k_val
+        })
+        meta.wp_subscriptions.push(WpSubscription {
+            kind: .BuiltinPromiseWp
+            wp_set_id: aorta.NO_WP_SET
+            holder_oid: aorta.NO_OBJ
+            key_id: 0u32
+            slot: 0u32
+            expected_val: aorta.Val.undefined()
+        })
+        let hdr_ok: BgT3Result = BgT3Result {
+            plan_id: 1u64
+            func_idx: fidx.to_u32()
+            enqueued_wp_seq: vm.heap.watchpoints.fire_count
+            enqueued_shape_epoch: vm.heap.shapes.retire_epoch
+            enqueued_global_wp_epoch: vm.global_wp_epoch
+            enqueued_dict_epoch: vm.heap.dict_epoch
+            enqueued_proto_shape_epoch: vm.heap.proto_shape_epoch
+            enqueued_pool_epoch: vm.jit_pool_epoch_seq
+            enqueued_obj_proto_mut_epoch: vm.heap.obj_proto_mut_epoch
+            enqueued_arr_elem_clean: true
+            enqueued_promise_proto_shape: pp_sh
+            enqueued_t2_code_gen: t2_gen
+            enqueued_deopt_count: cur_deopt
+            enqueued_soft_count: cur_soft
+            payload: .Failed
+        }
+        // Baseline valid before tombstone / mutation!
+        assert aorta.vm_bg_t3_result_is_valid(vm, hdr_ok, meta)
+
+        // Mutating `Promise.prototype` shape invalidates `.BuiltinPromiseWp`!
+        let hdr_bad_pp: BgT3Result = BgT3Result {
+            plan_id: 1u64
+            func_idx: fidx.to_u32()
+            enqueued_wp_seq: vm.heap.watchpoints.fire_count
+            enqueued_shape_epoch: vm.heap.shapes.retire_epoch
+            enqueued_global_wp_epoch: vm.global_wp_epoch
+            enqueued_dict_epoch: vm.heap.dict_epoch
+            enqueued_proto_shape_epoch: vm.heap.proto_shape_epoch
+            enqueued_pool_epoch: vm.jit_pool_epoch_seq
+            enqueued_obj_proto_mut_epoch: vm.heap.obj_proto_mut_epoch
+            enqueued_arr_elem_clean: true
+            enqueued_promise_proto_shape: pp_sh + 1u32
+            enqueued_t2_code_gen: t2_gen
+            enqueued_deopt_count: cur_deopt
+            enqueued_soft_count: cur_soft
+            payload: .Failed
+        }
+        assert !aorta.vm_bg_t3_result_is_valid(vm, hdr_bad_pp, meta)
+
+        // Tombstoning `(holder_oid, key_id)` via `mark_prop_unfoldable` MUST fail both
+        // `vm_bg_t3_result_is_valid` AND `vm_register_ssa_watchpoints` AND abort publish!
+        let _ = vm.heap.watchpoints.mark_prop_unfoldable(holder_oid, key_id, .PropertyValueChanged)
+        assert !aorta.vm_bg_t3_result_is_valid(vm, hdr_ok, meta)
+        assert !aorta.vm_register_ssa_watchpoints(mut vm, fidx.to_u32(), 999u32, meta.wp_subscriptions.view_of(), false)
+
+        // Even if publish is invoked directly with a tombstoned watchpoint subscription,
+        // `vm_publish_compiled_ssa_fn` MUST return `false` and immediately retire (never leave active)!
+        let (h_req, c_req) = bg_t3_built_code_reqs(built_code)
+        let .Some((hs, hcnt, cs, ccnt)) = vm.jit_codegc.alloc_code_slices(h_req, c_req) else {
+            assert false
+            return
+        }
+        let cg: u32 = vm.jit_codegc.next_gen()
+        let ep: u64 = vm.jit_codegc.bump_epoch()
+        let .Some(fn_rec) = bg_t3_finalize_and_write(
+            mut vm.jit_codegc, fidx.to_u32(), cg, ep, hs, hcnt, cs, ccnt, move built_code, move meta,
+        ) else {
+            assert false
+            return
+        }
+        assert !aorta.vm_publish_compiled_ssa_fn(mut vm, fidx, move fn_rec, true)
+        assert vm.jit_codegc.active_fns[fidx].is_none()
+        assert vm.jit_bg_t3.t3_published == 0u64
     }
 }
