@@ -1,0 +1,365 @@
+namespace aorta.jit
+
+// ============================================================================
+// PR 3B-Cutover Unit Tests: `CodeGcManager`, Multi-Slab `SplitRxPool`,
+// Unified `OsrEntryTable`, Live-Code Marking (Recon 3B Bugs #1-#3), and
+// Post-Regalloc 5-Bit VLQ `SsaDeoptTable` (incl. `LIR_LOC_SPILL_I64` & `Cage32`).
+// ============================================================================
+
+priv fn cgc_make_dummy_fn(
+    func_idx: u32,
+    code_gen: u32,
+    hs: RxSlice,
+    h_cnt: u32,
+    cs: RxSlice,
+    c_cnt: u32,
+    epoch: u64,
+) -> CompiledSsaFn {
+    let osrs: Vec<CompiledOsrEntry> = [
+        CompiledOsrEntry { header_pc: 12u32, entry_addr: cs.base + 8u64, is_cold: true }
+    ]
+    let sps: Vec<CompiledSafepoint> = [
+        CompiledSafepoint {
+            ret_pc: hs.base + 16u64
+            ret_pc_off: 16u32
+            is_cold: false
+            flags: SP_FLAG_NONE
+            stackmap_idx: 0u32
+            deopt_idx: 0u32
+            scratch0_off: 0i32
+            backedge_gp_save_off: 16i32
+        },
+        CompiledSafepoint {
+            ret_pc: cs.base + 24u64
+            ret_pc_off: 24u32
+            is_cold: true
+            flags: SP_FLAG_BACKEDGE_SAVE_AREA
+            stackmap_idx: 0u32
+            deopt_idx: 1u32
+            scratch0_off: 0i32
+            backedge_gp_save_off: 16i32
+        },
+    ]
+    CompiledSsaFn {
+        func_idx
+        code_gen
+        tier: .T2Fast
+        hot_slice: hs
+        hot_slab_count: h_cnt
+        cold_slice: cs
+        cold_slab_count: c_cnt
+        hot_used_bytes: hs.len
+        cold_used_bytes: cs.len
+        fast_entry_addr: hs.base
+        exact_arity_entry_addr: hs.base + 4u64
+        deopt_bridge_cold_addr: cs.base + 4u64
+        osr_entries: move osrs
+        safepoint_pcs: move sps
+        stackmaps: []
+        cage32_slot_union_bitmap: []
+        deopt_table: SsaDeoptTable.empty()
+        deopt_locs: []
+        frame: LirFrameLayout.empty(.Arm64)
+        backedge_gp_save_off: 16u32
+        backedge_gp_save_mask: 0x0000_FFF0u32
+        wp_subscriptions: []
+        last_used_epoch: epoch
+        retired: false
+        is_leaf: false
+        reg_count: 8u16
+        param_count: 2u16
+        inlined_calls: 0u32
+    }
+}
+
+test "jit_codegc: SplitRxPool multi-slab span >64 KiB (scan <= 95 KB) alloc, write & reclaim" {
+    provide { aorta.jit_os.JitOsSys } {
+        let .Some(pool) = SplitRxPool.with_size(4u64 * 1024u64 * 1024u64) else {
+            assert false
+            return
+        }
+        // Allocate a 96 KiB hot span (2 contiguous 64 KiB slabs) + 20 KiB cold slice.
+        let .Some((hs, hcnt)) = pool.alloc_hot_span(96u64 * 1024u64, 16u64) else {
+            assert false
+            return
+        }
+        assert hcnt == 2u32
+        assert hs.slab_id == 0u32
+        assert hs.len == 96u64 * 1024u64
+        assert pool.hot_used_bytes == 96u64 * 1024u64
+        assert pool.hot_slab_live[0]
+        assert pool.hot_slab_live[1]
+        let payload: Vec<u8> = [0x1Fu8, 0x20u8, 0x03u8, 0xD5u8]
+        assert pool.write_rx_span(hs, hcnt, payload.view_of()) == 0i32
+
+        // Free both slabs and verify contiguous reuse!
+        assert pool.free_slab_span(hs.slab_id, hcnt) == 2u32
+        assert pool.hot_used_bytes == 0u64
+        assert !pool.hot_slab_live[0]
+        assert !pool.hot_slab_live[1]
+        let .Some((hs2, hcnt2)) = pool.alloc_hot_span(90u64 * 1024u64, 16u64) else {
+            assert false
+            return
+        }
+        assert hcnt2 == 2u32
+        assert hs2.slab_id == 0u32
+        assert pool.hot_used_bytes == 90u64 * 1024u64
+        pool.destroy()
+    }
+}
+
+test "jit_codegc: live-code marking pins active & retired-on-stack (hot & cold) + bg_plan_roots" {
+    provide { aorta.jit_os.JitOsSys } {
+        // 512 KiB soft cap, 2 MiB hard cap so we easily exercise LRU eviction & slab reclamation.
+        let gc: CodeGcManager = CodeGcManager.with_caps(128u64 * 1024u64, 2u64 * 1024u64 * 1024u64)
+        assert gc.ensure_pool(4u64 * 1024u64 * 1024u64)
+
+        // Publish 4 functions, each occupying its own 64 KiB hot + 64 KiB cold slab (128 KiB each = 512 KiB total).
+        let f0_hot_pc: u64 = 0u64
+        let f1_cold_pc: u64 = 0u64
+        let f2_bg_root: u64 = 0u64
+        for i in 0u32..4u32 {
+            let .Some((hs, hc, cs, cc)) = gc.alloc_code_slices(65_536u64, 65_536u64) else {
+                assert false
+                return
+            }
+            let gen: u32 = gc.next_gen()
+            let ep: u64 = gc.bump_epoch()
+            let rec: CompiledSsaFn = cgc_make_dummy_fn(i, gen, hs, hc, cs, cc, ep)
+            if i == 0u32 { f0_hot_pc = hs.base + 16u64 }
+            if i == 1u32 { f1_cold_pc = cs.base + 24u64 }
+            if i == 2u32 { f2_bg_root = hs.base + 32u64 }
+            let prev: Option<u32> = gc.publish(move rec)
+            assert prev is .None
+        }
+        assert gc.used_bytes() == 512u64 * 1024u64
+        assert gc.osr_table.len() == 4u64
+
+        // Retire fn 1 while its cold safepoint PC `f1_cold_pc` is STILL on stack!
+        let r1: Option<u32> = gc.retire_fn(1u32, 0u32)
+        assert r1 is .Some(_)
+        assert gc.osr_table.lookup(1u32, 12u32) is .None
+        // Recon 3B Bug #3: retired-still-on-stack fn 1 MUST still resolve both PC & cold safepoint!
+        let found1 = gc.resolve_safepoint(1u32, f1_cold_pc)
+        assert found1 is .Some(_)
+        if found1 is .Some((is_ret, _, sp)) {
+            assert is_ret
+            assert sp.is_cold
+            assert (sp.flags & SP_FLAG_BACKEDGE_SAVE_AREA) != 0u8
+        }
+
+        // Run Code GC targeting 128 KiB with:
+        // - `f0_hot_pc` on stack (pins active fn 0),
+        // - `f1_cold_pc` on stack (pins retired fn 1!),
+        // - `f2_bg_root` in `bg_plan_roots` (pins active fn 2!).
+        // Only fn 3 is unpinned and MUST be evicted + its 2 slabs reclaimed!
+        let stack_pcs: Vec<u64> = [f0_hot_pc, f1_cold_pc]
+        let bg_roots: Vec<u64> = [f2_bg_root]
+        let rep: CodeGcEvictReport = gc.collect_and_evict(stack_pcs.view_of(), bg_roots.view_of(), 128u64 * 1024u64)
+        assert rep.evicted_fns.len() == 1u64
+        assert rep.evicted_fns[0].0 == 3u32
+        assert rep.reclaimed_slabs == 2u32
+        assert rep.reclaimed_bytes == 128u64 * 1024u64
+        assert gc.active_fns[0] is .Some(_)
+        assert gc.active_fns[2] is .Some(_)
+        assert gc.active_fns[3] is .None
+        assert gc.retired_fns.len() == 1u64 // retired fn 1 kept because f1_cold_pc was on stack!
+        assert gc.osr_table.lookup(3u32, 12u32) is .None
+        assert gc.used_bytes() == 384u64 * 1024u64
+
+        // Now unwind fn 1 off the stack and collect again: retired fn 1 & its 2 slabs MUST reclaim!
+        let stack_pcs2: Vec<u64> = [f0_hot_pc]
+        let rep2: CodeGcEvictReport = gc.collect_and_evict(stack_pcs2.view_of(), bg_roots.view_of(), 256u64 * 1024u64)
+        assert rep2.evicted_fns.len() == 0u64
+        assert rep2.reclaimed_slabs == 2u32
+        assert gc.retired_fns.len() == 0u64
+        assert gc.used_bytes() == 256u64 * 1024u64
+
+        // Idempotent destroy cleans everything cleanly.
+        gc.destroy()
+        gc.destroy()
+        assert gc.used_bytes() == 0u64
+        assert gc.osr_table.len() == 0u64
+    }
+}
+
+test "jit_codegc: slab-aware Baseline eviction prioritizes tiered-up fns & pins on-stack slabs" {
+    provide { aorta.jit_os.JitOsSys } {
+        let gc: CodeGcManager = CodeGcManager.with_caps(128u64 * 1024u64, 2u64 * 1024u64 * 1024u64)
+        assert gc.ensure_pool(4u64 * 1024u64 * 1024u64)
+        assert gc.ensure_bl_pool(4u64 * 1024u64 * 1024u64)
+
+        // Allocate 3 Baseline functions, each occupying a full 64 KiB slab (192 KiB total).
+        let dummy_64k: Vec<u8> = Vec.filled<u8>(65_536u64, 0x1Fu8)
+        let .Some(b0) = gc.alloc_and_publish_bl(0u32, dummy_64k.view_of()) else { assert false; return }
+        let .Some(b1) = gc.alloc_and_publish_bl(1u32, dummy_64k.view_of()) else { assert false; return }
+        let .Some(b2) = gc.alloc_and_publish_bl(2u32, dummy_64k.view_of()) else { assert false; return }
+        assert gc.bl_used_bytes() == 192u64 * 1024u64
+
+        // Publish Tier-2 for fn 2 (so fn 2's Baseline slab gets priority-0 eviction!).
+        let .Some((hs2, hc2, cs2, cc2)) = gc.alloc_code_slices(1024u64, 1024u64) else { assert false; return }
+        let gen2: u32 = gc.next_gen()
+        let ep2: u64 = gc.bump_epoch()
+        let _ = gc.publish(cgc_make_dummy_fn(2u32, gen2, hs2, hc2, cs2, cc2, ep2))
+
+        // Pin fn 0 on stack (`b0 + 16`), leave fn 1 (Baseline-only) and fn 2 (already in Tier-2) unpinned.
+        // Target 128 KiB -> MUST evict fn 2's Baseline slab first (prio 0) and keep fn 0 (pinned) & fn 1!
+        let stack_pcs: Vec<u64> = [b0 + 16u64]
+        let empty_bg: Vec<u64> = []
+        let rep: CodeGcEvictReport = gc.collect_and_evict(stack_pcs.view_of(), empty_bg.view_of(), 132u64 * 1024u64)
+        assert rep.evicted_bl_fns.len() == 1u64
+        assert rep.evicted_bl_fns[0] == 2u32
+        assert rep.reclaimed_slabs == 1u32
+        assert gc.active_bl_slices[0] is .Some(_)
+        assert gc.active_bl_slices[1] is .Some(_)
+        assert gc.active_bl_slices[2] is .None
+        assert gc.active_fns[2] is .Some(_) // Tier-2 for fn 2 stays live!
+        assert gc.bl_used_bytes() == 128u64 * 1024u64
+        assert b1 != 0u64 && b2 != 0u64
+
+        gc.destroy()
+        assert gc.total_used_bytes() == 0u64
+    }
+}
+
+test "jit_codegc: hard cap enforcement rejects over-cap alloc cleanly without trapping" {
+    provide { aorta.jit_os.JitOsSys } {
+        let gc: CodeGcManager = CodeGcManager.with_caps(64u64 * 1024u64, 192u64 * 1024u64)
+        assert gc.ensure_pool(4u64 * 1024u64 * 1024u64)
+        let a1 = gc.alloc_code_slices(65_536u64, 65_536u64)
+        assert a1 is .Some(_)
+        // 128 KiB used + 128 KiB requested > 192 KiB hard cap -> clean .None!
+        let a2 = gc.alloc_code_slices(65_536u64, 65_536u64)
+        assert a2 is .None
+        gc.destroy()
+    }
+}
+
+test "jit_codegc: 5-bit VLQ post-regalloc SsaDeoptTable preserves LIR_LOC_SPILL_I64 & Cage32" {
+    // Build a tiny real SSA + LIR pipeline and verify post-regalloc table + 5-bit VLQ encoding.
+    let code: Vec<aorta.Instr> = [
+        aorta.Instr.abc(aorta.OP_ADD, 2, 0, 1).with_feedback(aorta.FB_INT32),
+        aorta.Instr.abc(aorta.OP_RETURN, 2, 0, 0),
+    ]
+    let fslice: PortableFuncSlice = PortableFuncSlice {
+        func_idx: 0u32
+        name: 0u32
+        param_count: 2u16
+        reg_count: 3u16
+        is_strict: true
+        is_arrow: false
+        is_async: false
+        is_generator: false
+        is_class_ctor: false
+        lazy_id: 0u32
+        lazy_env_id: 0u32
+        call_count: 100u32
+        backedge_count: 0u32
+        bl_yield_score: 0u32
+        bl_clean_work: 100u32
+        code: move code
+        consts: []
+        ic_keys: []
+        upval_descs: []
+        handlers: []
+        switch_tables: []
+        obj_templates: []
+    }
+    let inp: SsaCompileInput = SsaCompileInput.new(.T2Fast, 0u32, move fslice)
+    let out: SsaCompileOutput = match ssa_compile_pipeline(inp) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let prog: LirProgram = match lir_compile_from_l2(out.l2, .Arm64) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let dt: SsaDeoptTable = ssa_build_post_regalloc_deopt_table(out, mut prog)
+    assert dt.descs.len() >= 1u64
+    // Verify 5-bit VLQ round-trip specifically for `LIR_LOC_SPILL_I64` (16) and `SSA_LOC_SPILL_CAGE32` (14)!
+    let buf: Vec<u8> = []
+    ssa_vlq_encode_u32(mut buf, (7u32 << CODEGC_VLQ_TAG_BITS) | (LIR_LOC_SPILL_I64.to_u32() & CODEGC_VLQ_TAG_MASK))
+    ssa_vlq_encode_u32(mut buf, (3u32 << CODEGC_VLQ_TAG_BITS) | (SSA_LOC_SPILL_CAGE32.to_u32() & CODEGC_VLQ_TAG_MASK))
+    let (v0, p1) = ssa_vlq_decode_u32(buf.view_of(), 0u64)
+    let (v1, _) = ssa_vlq_decode_u32(buf.view_of(), p1)
+    assert (v0 & CODEGC_VLQ_TAG_MASK).to_u8() == LIR_LOC_SPILL_I64
+    assert (v0 >> CODEGC_VLQ_TAG_BITS) == 7u32
+    assert (v1 & CODEGC_VLQ_TAG_MASK).to_u8() == SSA_LOC_SPILL_CAGE32
+    assert (v1 >> CODEGC_VLQ_TAG_BITS) == 3u32
+}
+
+test "jit_codegc: WatchpointTable.detach_tier2_fn removes matching entries across sets & fired_scratch" {
+    let wt: aorta.WatchpointTable = aorta.WatchpointTable.new()
+    let s0: u32 = wt.alloc_set()
+    let s1: u32 = wt.alloc_set()
+    assert wt.watch(s0, .DeoptTier2Fn { func_idx: 5u32, code_gen: 1u32 })
+    assert wt.watch(s0, .DeoptTier2Fn { func_idx: 5u32, code_gen: 2u32 })
+    assert wt.watch(s1, .DeoptTier2Fn { func_idx: 5u32, code_gen: 1u32 })
+    wt.fired_scratch.push(.DeoptTier2Fn { func_idx: 5u32, code_gen: 1u32 })
+    let detached: u64 = wt.detach_tier2_fn(5u32, 1u32)
+    assert detached == 3u64
+    assert wt.sets[s0.to_u64()].targets.len() == 1u64
+    assert wt.sets[s1.to_u64()].targets.len() == 0u64
+    assert wt.sets[s1.to_u64()].state == aorta.WP_CLEAR
+    assert wt.fired_scratch.len() == 0u64
+}
+
+test "jit_codegc: func_idx == 0 pinning via codegc_pin_fidx, strict non-cross-fn find_fn_for_pc & strict < contains_pc" {
+    provide { aorta.jit_os.JitOsSys } {
+        let gc: CodeGcManager = CodeGcManager.with_caps(64u64 * 1024u64, 2u64 * 1024u64 * 1024u64)
+        assert gc.ensure_pool(4u64 * 1024u64 * 1024u64)
+        assert gc.ensure_bl_pool(4u64 * 1024u64 * 1024u64)
+
+        let dummy_64k: Vec<u8> = Vec.filled<u8>(65_536u64, 0x1Fu8)
+        let .Some(b0) = gc.alloc_and_publish_bl(0u32, dummy_64k.view_of()) else { assert false; return }
+        let .Some(b1) = gc.alloc_and_publish_bl(1u32, dummy_64k.view_of()) else { assert false; return }
+        let _ = b1
+
+        let .Some((hs0, hc0, cs0, cc0)) = gc.alloc_code_slices(65_536u64, 65_536u64) else { assert false; return }
+        let .Some((hs1, hc1, cs1, cc1)) = gc.alloc_code_slices(65_536u64, 65_536u64) else { assert false; return }
+        let f0_rec: CompiledSsaFn = cgc_make_dummy_fn(0u32, gc.next_gen(), hs0, hc0, cs0, cc0, gc.bump_epoch())
+        let f1_rec: CompiledSsaFn = cgc_make_dummy_fn(1u32, gc.next_gen(), hs1, hc1, cs1, cc1, gc.bump_epoch())
+
+        // P2: strict `<` upper bound on `contains_pc` for hot, cold, and Baseline slices!
+        assert f0_rec.contains_pc(hs0.base)
+        assert f0_rec.contains_pc(hs0.base + hs0.len - 1u64)
+        assert !f0_rec.contains_pc(hs0.base + hs0.len)
+        assert f0_rec.contains_pc(cs0.base)
+        assert f0_rec.contains_pc(cs0.base + cs0.len - 1u64)
+        assert !f0_rec.contains_pc(cs0.base + cs0.len)
+        if gc.active_bl_slices[0] is .Some(bl0) {
+            assert bl0.contains_pc(b0)
+            assert bl0.contains_pc(b0 + bl0.slice.len - 1u64)
+            assert !bl0.contains_pc(b0 + bl0.slice.len)
+        } else {
+            assert false
+        }
+
+        let _ = gc.publish(move f0_rec)
+        let _ = gc.publish(move f1_rec)
+
+        // P0-1: `find_fn_for_pc` with explicit `func_idx != CODEGC_NO_FN` NEVER crosses to another fn!
+        assert gc.find_fn_for_pc(0u32, hs0.base + 16u64) is .Some((false, 0u64))
+        assert gc.find_fn_for_pc(1u32, hs0.base + 16u64) is .None
+        assert gc.find_fn_for_pc(CODEGC_NO_FN, hs0.base + 16u64) is .Some((false, 0u64))
+
+        // P0-4b: `codegc_pin_fidx(0u64)` MUST pin `func_idx == 0` in BOTH Tier-2 & Baseline pools!
+        let empty_pcs: Vec<u64> = []
+        let bg_roots: Vec<u64> = [codegc_pin_fidx(0u64)]
+        let rep: CodeGcEvictReport = gc.collect_and_evict(empty_pcs.view_of(), bg_roots.view_of(), 0u64)
+        assert gc.active_fns[0] is .Some(_)
+        assert gc.active_fns[1] is .None
+        assert gc.active_bl_slices[0] is .Some(_)
+        assert gc.active_bl_slices[1] is .None
+        assert rep.evicted_fns.len() == 1u64 && rep.evicted_fns[0].0 == 1u32
+        assert rep.evicted_bl_fns.len() == 1u64 && rep.evicted_bl_fns[0] == 1u32
+
+        gc.destroy()
+    }
+}

@@ -1,0 +1,1955 @@
+namespace aorta.jit
+
+// ============================================================================
+// PR 3B-Cutover: Per-Fn Code GC, Unified OSR Entry Table & Post-Regalloc
+// Multi-Frame Deopt Tables (`SplitRxPool` 64 MiB Split RX, 12/32 MiB Caps)
+//
+// Owns all Wave 3 compiled Tier-2/Tier-3 SSA code (`CompiledSsaFn`) and fixes
+// all 4 Recon 3B retirement hazards:
+//   1. Complete live-code slab marking across `top_js_fp`, ALL active native
+//      FP chains (`vm.jit_active_fp_chains`), and `vm.jit_bg_plan_roots`
+//      (hot AND cold ranges, active AND retired-still-on-stack functions).
+//   2. Clean retirement reporting so callers patch `NativeCodeBlock`s &
+//      `RwPool` `CallLinkInfo`s back to miss/slow, reset evicted leaf-stub
+//      `DataIC`s, and detach `WatchpointTarget.DeoptTier2Fn` BEFORE slab reuse.
+//   3. Active + retired PC & safepoint lookup across BOTH hot and cold slices.
+//   4. Post-regalloc `SsaDeoptTable` encoding with 5-bit `SSA_LOC_*` /
+//      `LIR_LOC_SPILL_I64` tags so every deopt site reads exact physical
+//      registers & FP-relative Region-1 / Region-2 spill slots.
+// ============================================================================
+
+pub const CODEGC_SOFT_CAP_BYTES: u64 = 12 * 1024 * 1024
+pub const CODEGC_HARD_CAP_BYTES: u64 = 32 * 1024 * 1024
+pub const CODEGC_NO_SM: u32 = 0xFFFF_FFFF
+pub const CODEGC_NO_FN: u32 = 0xFFFF_FFFF
+pub const CODEGC_VLQ_TAG_BITS: u32 = 5
+pub const CODEGC_VLQ_TAG_MASK: u32 = 0x1F
+pub const SUNK_REF_SENTINEL_TAG: u64 = 0xFFFA_0001_0000_0000u64
+pub const CODEGC_PIN_FIDX_TAG: u64 = 0x8000_0000_0000_0000u64
+
+@inline
+@overflow(wrap)
+pub fn codegc_pin_fidx(func_idx: u64) -> u64 {
+    CODEGC_PIN_FIDX_TAG | (func_idx & 0xFFFF_FFFFu64)
+}
+
+// ============================================================================
+// Unified `OsrEntryTable[(func_idx << 32) | header_pc]` across BL / T2 / T3
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn osr_entry_key(func_idx: u32, header_pc: u32) -> u64 {
+    (func_idx.to_u64() << 32) | header_pc.to_u64()
+}
+
+@derive(Copy, Eq)
+pub struct CompiledOsrEntry {
+    pub header_pc: u32
+    pub entry_addr: u64
+    pub is_cold: bool
+}
+
+pub struct OsrEntryTable {
+    pub entries: Map<u64, u64>
+}
+
+pub fn OsrEntryTable.new() -> OsrEntryTable {
+    OsrEntryTable { entries: Map.new() }
+}
+
+pub fn OsrEntryTable.register(mut t: OsrEntryTable, func_idx: u32, header_pc: u32, entry_addr: u64) {
+    if entry_addr == 0u64 { return }
+    t.entries.insert(osr_entry_key(func_idx, header_pc), entry_addr)
+}
+
+pub fn OsrEntryTable.lookup(t: OsrEntryTable, func_idx: u32, header_pc: u32) -> Option<u64> {
+    t.entries.lookup(osr_entry_key(func_idx, header_pc))
+}
+
+pub fn OsrEntryTable.unregister_fn(mut t: OsrEntryTable, func_idx: u32, osr_entries: [CompiledOsrEntry]) {
+    for i in 0..osr_entries.len() {
+        let _ = t.entries.remove(osr_entry_key(func_idx, osr_entries[i].header_pc))
+    }
+}
+
+pub fn OsrEntryTable.clear(mut t: OsrEntryTable) {
+    t.entries.clear()
+}
+
+pub fn OsrEntryTable.len(t: OsrEntryTable) -> u64 {
+    t.entries.len()
+}
+
+// ============================================================================
+// Per-Safepoint Metadata & Post-Regalloc `SsaDeoptTable`
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct CompiledSafepoint {
+    pub ret_pc: u64
+    pub ret_pc_off: u32
+    pub is_cold: bool
+    pub flags: u8
+    pub stackmap_idx: u32
+    pub deopt_idx: u32
+    pub scratch0_off: i32
+    pub backedge_gp_save_off: i32
+}
+
+/// Post-regalloc delta-VLQ multi-frame deopt table encoded with 5-bit location tags
+/// (`(loc_idx << 5) | (kind & 0x1F)`) so `LIR_LOC_SPILL_I64` (`16`) never truncates!
+pub struct SsaDeoptTable {
+    pub descs: Vec<DeoptSiteDesc>
+    pub vlq: Vec<u8>
+    pub inline_frames: Vec<InlineFrameDesc>
+    pub sunk_descs: Vec<SunkAllocDesc>
+    pub sunk_field_locs: Vec<SunkFieldLoc>
+    pub f64_pool: Vec<f64>
+    pub val_pool: Vec<u64>
+}
+
+pub fn SsaDeoptTable.empty() -> SsaDeoptTable {
+    SsaDeoptTable {
+        descs: []
+        vlq: []
+        inline_frames: []
+        sunk_descs: []
+        sunk_field_locs: []
+        f64_pool: []
+        val_pool: []
+    }
+}
+
+@overflow(wrap)
+priv fn codegc_intern_val(mut val_pool: Vec<u64>, bits: u64) -> u32 {
+    for i in 0..val_pool.len() {
+        if val_pool[i] == bits {
+            return i.to_u32()
+        }
+    }
+    let idx: u32 = val_pool.len().to_u32()
+    val_pool.push(bits)
+    idx
+}
+
+@inline
+priv fn codegc_rep_to_gp_kind(rep: u8) -> u8 {
+    if rep == L2_REP_I32 { SSA_LOC_GP_I32 }
+    else if rep == L2_REP_BOOL { SSA_LOC_GP_BOOL }
+    else if rep == L2_REP_CAGE32 { SSA_LOC_GP_CAGE32 }
+    else if rep == L2_REP_I64 { SSA_LOC_GP_I64 }
+    else { SSA_LOC_GP_VAL }
+}
+
+@inline
+priv fn codegc_rep_to_spill_kind(rep: u8) -> u8 {
+    if rep == L2_REP_I32 { SSA_LOC_SPILL_I32 }
+    else if rep == L2_REP_F64 { SSA_LOC_SPILL_F64 }
+    else if rep == L2_REP_BOOL { SSA_LOC_SPILL_BOOL }
+    else if rep == L2_REP_CAGE32 { SSA_LOC_SPILL_CAGE32 }
+    else if rep == L2_REP_I64 { LIR_LOC_SPILL_I64 }
+    else { SSA_LOC_SPILL_VAL }
+}
+
+@overflow(wrap)
+priv fn codegc_pack_loc(kind: u8, loc_idx: u32) -> u32 {
+    (loc_idx << CODEGC_VLQ_TAG_BITS) | (kind.to_u32() & CODEGC_VLQ_TAG_MASK)
+}
+
+@overflow(wrap)
+priv fn codegc_node_to_alloc_id(g: SsaGraph, nid: u32) -> Option<u32> {
+    let ni: u64 = nid.to_u64()
+    if ni >= g.nodes.len() { return .None }
+    let op: u16 = g.nodes.op[ni]
+    if op == L1_OP_NEW_OBJECT || op == L1_OP_NEW_OBJECT_LIT || op == L1_OP_NEW_ARRAY
+        || op == L1_OP_MAKE_CLOSURE || op == L1_OP_NEW_ITER_RESULT || op == L1_OP_NEW_BOX
+    {
+        let aid: u32 = g.nodes.aux[ni]
+        if aid.to_u64() < g.alloc_metas.len() {
+            return .Some(aid)
+        }
+    }
+    .None
+}
+
+/// Resolves an L1 node using a per-site contiguous slice `[dl_lo .. dl_hi)` of `prog.deopt_locs`
+/// (with L2 constant pool fast-path and `l2_to_vreg` fallback for unused/unspilled snapshots).
+@overflow(wrap)
+priv fn codegc_resolve_l1_loc_slice(
+    l2: L2Graph,
+    l1_to_l2: [u32],
+    prog: LirProgram,
+    dl_lo: u64,
+    dl_hi: u64,
+    l2_to_vreg: [u32],
+    mut val_pool: Vec<u64>,
+    l1_nid: u32,
+) -> Option<(u8, u32)> {
+    if l1_nid == SSA_NO_NODE || l1_nid.to_u64() >= l1_to_l2.len() {
+        return .None
+    }
+    let l2_nid: u32 = l1_to_l2[l1_nid.to_u64()]
+    if l2_nid == SSA_NO_NODE || l2_nid.to_u64() >= l2.nodes.len() {
+        return .None
+    }
+    let ni: u64 = l2_nid.to_u64()
+    let op: u16 = l2.nodes.op[ni]
+    let rep: u8 = l2.nodes.rep[ni]
+    if rep == L2_REP_PTR {
+        return .None
+    }
+    if op == L2_OP_CONST_I32 {
+        let bits: u64 = aorta.Val.int32(l2.nodes.aux[ni].to_i32()).bits
+        let vidx: u32 = codegc_intern_val(mut val_pool, bits)
+        return .Some((SSA_LOC_CONST_VAL, vidx))
+    }
+    if op == L2_OP_CONST_F64 {
+        return .Some((SSA_LOC_CONST_F64, l2.nodes.aux[ni]))
+    }
+    if op == L2_OP_CONST_VAL {
+        return .Some((SSA_LOC_CONST_VAL, l2.nodes.aux[ni]))
+    }
+    for dli in dl_lo..dl_hi {
+        if dli >= prog.deopt_locs.len() { break }
+        let dl: LirDeoptLoc = prog.deopt_locs[dli]
+        if dl.orig_l2_node == l2_nid {
+            return .Some((dl.loc_kind, dl.loc_idx))
+        }
+    }
+    if ni < l2_to_vreg.len() {
+        let vr: u32 = l2_to_vreg[ni]
+        if vr != LIR_NO_VREG && vr.to_u64() < prog.vregs.len() {
+            let vi: u64 = vr.to_u64()
+            let pr: i16 = prog.vregs.phys_reg[vi]
+            let sl: i16 = prog.vregs.spill_slot[vi]
+            if pr >= 0 {
+                let k: u8 = if prog.vregs.reg_class[vi] == LIR_RC_FP {
+                    SSA_LOC_FP_F64
+                } else {
+                    codegc_rep_to_gp_kind(prog.vregs.rep[vi])
+                }
+                return .Some((k, pr.to_u32()))
+            }
+            if sl >= 0 {
+                return .Some((codegc_rep_to_spill_kind(prog.vregs.rep[vi]), sl.to_u32()))
+            }
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn codegc_site_slices_equal(locs: [LirDeoptLoc], lo1: u64, hi1: u64, lo2: u64, hi2: u64) -> bool {
+    if (hi1 - lo1) != (hi2 - lo2) { return false }
+    for k in 0..(hi1 - lo1) {
+        let a: LirDeoptLoc = locs[lo1 + k]
+        let b: LirDeoptLoc = locs[lo2 + k]
+        if a.orig_l2_node != b.orig_l2_node || a.loc_kind != b.loc_kind || a.loc_idx != b.loc_idx {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes one `DeoptSiteDesc` (plus its exact per-site `InlineFrameDesc` chain and topological
+/// `SunkAllocDesc`s) using `[dl_lo .. dl_hi)` from `prog.deopt_locs`.
+@overflow(wrap)
+priv fn codegc_encode_one_deopt_site(
+    g: SsaGraph,
+    l2: L2Graph,
+    l1_to_l2: [u32],
+    prog: LirProgram,
+    dl_lo: u64,
+    dl_hi: u64,
+    l2_to_vreg: [u32],
+    mut val_pool: Vec<u64>,
+    undef_pool_idx: u32,
+    orig_sn: u32,
+    target_deopt_idx: u32,
+    mut vlq: Vec<u8>,
+    mut inline_frames: Vec<InlineFrameDesc>,
+    mut sunk_descs: Vec<SunkAllocDesc>,
+    mut sunk_field_locs: Vec<SunkFieldLoc>,
+) -> DeoptSiteDesc {
+    let sn: SsaStateSnap = g.state_snaps[orig_sn.to_u64()]
+
+    // 1. Encode per-site inline frame chain (outermost-to-innermost) using THIS site's `[dl_lo..dl_hi)`!
+    let final_ifi_u16: u16 = 0xFFFFu16
+    if sn.inlined_depth > 0u16 && sn.inline_frame_idx != SSA_NO_FRAME {
+        let rev_chain: Vec<u32> = []
+        let cur_fi: u32 = sn.inline_frame_idx
+        let steps: u32 = 0u32
+        while cur_fi != SSA_NO_FRAME && cur_fi.to_u64() < g.inline_frame_snaps.len() && steps < 16u32 {
+            steps += 1u32
+            rev_chain.push(cur_fi)
+            cur_fi = g.inline_frame_snaps[cur_fi.to_u64()].parent_frame_idx
+        }
+        let prev_out_ifi: u16 = 0xFFFFu16
+        let rj: u64 = rev_chain.len()
+        while rj > 0u64 {
+            rj -= 1u64
+            let ifsn: SsaInlineFrameSnap = g.inline_frame_snaps[rev_chain[rj].to_u64()]
+            let (tk, ti) = match codegc_node_to_alloc_id(g, ifsn.this_node) {
+                .Some(aid) => {
+                    if g.alloc_metas[aid.to_u64()].is_sunk {
+                        (SSA_LOC_SUNK_OBJ, aid)
+                    } else {
+                        match codegc_resolve_l1_loc_slice(
+                            l2, l1_to_l2, prog, dl_lo, dl_hi, l2_to_vreg, mut val_pool, ifsn.this_node,
+                        ) {
+                            .Some(p) => p
+                            .None => (SSA_LOC_CONST_VAL, undef_pool_idx)
+                        }
+                    }
+                }
+                .None => match codegc_resolve_l1_loc_slice(
+                    l2, l1_to_l2, prog, dl_lo, dl_hi, l2_to_vreg, mut val_pool, ifsn.this_node,
+                ) {
+                    .Some(p) => p
+                    .None => (SSA_LOC_CONST_VAL, undef_pool_idx)
+                }
+            }
+            let (ck, ci) = match codegc_node_to_alloc_id(g, ifsn.callee_node) {
+                .Some(aid) => {
+                    if g.alloc_metas[aid.to_u64()].is_sunk {
+                        (SSA_LOC_SUNK_OBJ, aid)
+                    } else {
+                        match codegc_resolve_l1_loc_slice(
+                            l2, l1_to_l2, prog, dl_lo, dl_hi, l2_to_vreg, mut val_pool, ifsn.callee_node,
+                        ) {
+                            .Some(p) => p
+                            .None => (SSA_LOC_CONST_VAL, undef_pool_idx)
+                        }
+                    }
+                }
+                .None => match codegc_resolve_l1_loc_slice(
+                    l2, l1_to_l2, prog, dl_lo, dl_hi, l2_to_vreg, mut val_pool, ifsn.callee_node,
+                ) {
+                    .Some(p) => p
+                    .None => (SSA_LOC_CONST_VAL, undef_pool_idx)
+                }
+            }
+            let args_vlq_off: u32 = vlq.len().to_u32()
+            for ai in 0..ifsn.argc.to_u64() {
+                let p_a: u64 = ifsn.args_off.to_u64() + ai
+                let an: u32 = if p_a < g.inline_arg_nodes.len() { g.inline_arg_nodes[p_a] } else { SSA_NO_NODE }
+                let (ak, idx_a) = match codegc_node_to_alloc_id(g, an) {
+                    .Some(aid) => {
+                        if g.alloc_metas[aid.to_u64()].is_sunk {
+                            (SSA_LOC_SUNK_OBJ, aid)
+                        } else {
+                            match codegc_resolve_l1_loc_slice(
+                                l2, l1_to_l2, prog, dl_lo, dl_hi, l2_to_vreg, mut val_pool, an,
+                            ) {
+                                .Some(p) => p
+                                .None => (SSA_LOC_CONST_VAL, undef_pool_idx)
+                            }
+                        }
+                    }
+                    .None => match codegc_resolve_l1_loc_slice(
+                        l2, l1_to_l2, prog, dl_lo, dl_hi, l2_to_vreg, mut val_pool, an,
+                    ) {
+                        .Some(p) => p
+                        .None => (SSA_LOC_CONST_VAL, undef_pool_idx)
+                    }
+                }
+                ssa_vlq_encode_u32(mut vlq, codegc_pack_loc(ak, idx_a))
+            }
+            let locals_vlq_off: u32 = vlq.len().to_u32()
+            let prev_lv: u32 = 0u32
+            let l_emitted: u16 = 0u16
+            for li in 0..ifsn.locals_len.to_u64() {
+                let pi: u64 = ifsn.locals_off.to_u64() + li
+                if pi >= g.state_pairs.len() { break }
+                let pair: SsaVregPair = g.state_pairs[pi]
+                if pair.vreg.to_u32() < prev_lv { continue }
+                let sunk_aid: Option<u32> = match codegc_node_to_alloc_id(g, pair.node) {
+                    .Some(aid) => if g.alloc_metas[aid.to_u64()].is_sunk { .Some(aid) } else { .None }
+                    .None => .None
+                }
+                if sunk_aid is .Some(aid) {
+                    let delta: u32 = pair.vreg.to_u32() - prev_lv
+                    prev_lv = pair.vreg.to_u32()
+                    ssa_vlq_encode_u32(mut vlq, delta)
+                    ssa_vlq_encode_u32(mut vlq, codegc_pack_loc(SSA_LOC_SUNK_OBJ, aid))
+                    l_emitted += 1u16
+                    continue
+                }
+                let .Some((lk, lidx)) = codegc_resolve_l1_loc_slice(
+                    l2, l1_to_l2, prog, dl_lo, dl_hi, l2_to_vreg, mut val_pool, pair.node,
+                ) else { continue }
+                let delta: u32 = pair.vreg.to_u32() - prev_lv
+                prev_lv = pair.vreg.to_u32()
+                ssa_vlq_encode_u32(mut vlq, delta)
+                ssa_vlq_encode_u32(mut vlq, codegc_pack_loc(lk, lidx))
+                l_emitted += 1u16
+            }
+            let out_idx: u16 = inline_frames.len().to_u16()
+            inline_frames.push(InlineFrameDesc {
+                callee_func_idx: ifsn.callee_func_idx
+                caller_call_pc: ifsn.caller_call_pc
+                dst_vreg: ifsn.dst_vreg
+                parent_frame_idx: prev_out_ifi
+                yield_pc: ifsn.yield_pc.to_u16()
+                argc: ifsn.argc
+                is_method: if ifsn.is_method { 1u8 } else { 0u8 }
+                this_loc_kind: tk
+                callee_loc_kind: ck
+                pad0: 0u8
+                this_loc_idx: ti
+                callee_loc_idx: ci
+                args_vlq_off
+                locals_vlq_off
+                locals_count: l_emitted
+                pad1: 0u16
+            })
+            prev_out_ifi = out_idx
+        }
+        final_ifi_u16 = prev_out_ifi
+    }
+
+    // 2. Encode outer frame 0 VLQ pairs
+    let off: u32 = vlq.len().to_u32()
+    let prev_vreg: u32 = 0u32
+    let emitted: u16 = 0u16
+    for pi in 0..sn.pairs_len.to_u64() {
+        let idx: u64 = sn.pairs_off.to_u64() + pi
+        if idx >= g.state_pairs.len() { break }
+        let pair: SsaVregPair = g.state_pairs[idx]
+        if pair.vreg.to_u32() < prev_vreg { continue }
+        let sunk_aid: Option<u32> = match codegc_node_to_alloc_id(g, pair.node) {
+            .Some(aid) => if g.alloc_metas[aid.to_u64()].is_sunk { .Some(aid) } else { .None }
+            .None => .None
+        }
+        if sunk_aid is .Some(aid) {
+            let delta: u32 = pair.vreg.to_u32() - prev_vreg
+            prev_vreg = pair.vreg.to_u32()
+            ssa_vlq_encode_u32(mut vlq, delta)
+            ssa_vlq_encode_u32(mut vlq, codegc_pack_loc(SSA_LOC_SUNK_OBJ, aid))
+            emitted += 1u16
+            continue
+        }
+        let .Some((kind, loc_idx)) = codegc_resolve_l1_loc_slice(
+            l2, l1_to_l2, prog, dl_lo, dl_hi, l2_to_vreg, mut val_pool, pair.node,
+        ) else { continue }
+        let delta: u32 = pair.vreg.to_u32() - prev_vreg
+        prev_vreg = pair.vreg.to_u32()
+        ssa_vlq_encode_u32(mut vlq, delta)
+        ssa_vlq_encode_u32(mut vlq, codegc_pack_loc(kind, loc_idx))
+        emitted += 1u16
+    }
+
+    // 3. Encode sunk allocations attached to `orig_sn` in topological post-order (tagged with `target_deopt_idx`)
+    let desc_start: u64 = sunk_descs.len()
+    let site_sunks: Vec<u64> = []
+    for ski in 0..g.sunk_snaps.len() {
+        if g.sunk_snaps[ski].snap_id == orig_sn {
+            site_sunks.push(ski)
+        }
+    }
+    let scnt: u64 = site_sunks.len()
+    let emitted_sk: Vec<bool> = Vec.filled<bool>(scnt, false)
+    let ordered_sk: Vec<u64> = Vec.with_capacity<u64>(scnt)
+    for _round in 0..scnt {
+        let progressed: bool = false
+        for k in 0..scnt {
+            if emitted_sk[k] { continue }
+            let sk: SsaSunkSnap = g.sunk_snaps[site_sunks[k]]
+            let deps_ok: bool = true
+            for fi in 0..sk.field_count.to_u64() {
+                let fidx: u64 = sk.fields_off.to_u64() + fi
+                if fidx >= g.sunk_snap_ref_alloc.len() { break }
+                let ref_aid: u32 = g.sunk_snap_ref_alloc[fidx]
+                if ref_aid == SSA_NO_ALLOC || ref_aid == sk.alloc_id { continue }
+                for m in 0..scnt {
+                    if !emitted_sk[m] && g.sunk_snaps[site_sunks[m]].alloc_id == ref_aid {
+                        deps_ok = false
+                        break
+                    }
+                }
+                if !deps_ok { break }
+            }
+            if deps_ok {
+                emitted_sk[k] = true
+                ordered_sk.push(site_sunks[k])
+                progressed = true
+            }
+        }
+        if !progressed { break }
+    }
+    for k in 0..scnt {
+        if !emitted_sk[k] { ordered_sk.push(site_sunks[k]) }
+    }
+    for ok in 0..ordered_sk.len() {
+        let sk: SsaSunkSnap = g.sunk_snaps[ordered_sk[ok]]
+        let is_alias: bool = false
+        for prev_i in desc_start..sunk_descs.len() {
+            if sunk_descs[prev_i].alloc_id == sk.alloc_id.to_u16() {
+                is_alias = true
+                break
+            }
+        }
+        if is_alias {
+            sunk_descs.push(SunkAllocDesc {
+                deopt_idx: target_deopt_idx.to_u16()
+                alloc_id: sk.alloc_id.to_u16()
+                target_vreg: sk.target_vreg
+                kind: sk.kind
+                field_count: 0u8
+                frame_depth: sk.frame_depth
+                shape_id: sk.shape_id
+                aux_id: sk.aux_id
+                scratch_off: 0u16
+                fields_off: 0u32
+            })
+            continue
+        }
+        let fl_off: u32 = sunk_field_locs.len().to_u32()
+        for fi in 0..sk.field_count.to_u64() {
+            let fidx: u64 = sk.fields_off.to_u64() + fi
+            let ref_aid: u32 = if fidx < g.sunk_snap_ref_alloc.len() { g.sunk_snap_ref_alloc[fidx] } else { SSA_NO_ALLOC }
+            if ref_aid != SSA_NO_ALLOC {
+                sunk_field_locs.push(SunkFieldLoc {
+                    loc_kind: SSA_LOC_SUNK_REF
+                    loc_idx: ref_aid
+                })
+            } else {
+                let fnode: u32 = if fidx < g.sunk_snap_fields.len() { g.sunk_snap_fields[fidx] } else { SSA_NO_NODE }
+                let (fk, f_loc) = match codegc_resolve_l1_loc_slice(
+                    l2, l1_to_l2, prog, dl_lo, dl_hi, l2_to_vreg, mut val_pool, fnode,
+                ) {
+                    .Some(p) => p
+                    .None => (SSA_LOC_CONST_VAL, undef_pool_idx)
+                }
+                sunk_field_locs.push(SunkFieldLoc {
+                    loc_kind: fk
+                    loc_idx: f_loc
+                })
+            }
+        }
+        sunk_descs.push(SunkAllocDesc {
+            deopt_idx: target_deopt_idx.to_u16()
+            alloc_id: sk.alloc_id.to_u16()
+            target_vreg: sk.target_vreg
+            kind: sk.kind
+            field_count: sk.field_count
+            frame_depth: sk.frame_depth
+            shape_id: sk.shape_id
+            aux_id: sk.aux_id
+            scratch_off: 0u16
+            fields_off: fl_off
+        })
+    }
+
+    DeoptSiteDesc {
+        yield_pc: sn.yield_pc.to_u16()
+        entry_count: emitted
+        vlq_offset: off
+        reason: sn.reason
+        is_safepoint: if sn.is_safepoint { 1u8 } else { 0u8 }
+        inlined_depth: sn.inlined_depth
+        inline_frame_idx: final_ifi_u16
+        pad: 0u16
+    }
+}
+
+/// Builds the exact post-regalloc `SsaDeoptTable` from `SsaCompileOutput` + register-allocated `LirProgram`.
+/// Disambiguates shared `snap_id`s whenever two LIR instructions have different post-regalloc locations
+/// (cloning a fresh `snap_id` on `prog.insts.snap_id[pos]` and `prog.stackmaps` BEFORE emission!),
+/// encodes per-site `InlineFrameDesc` chains and 5-bit VLQ location tags (`LIR_LOC_SPILL_I64` = 16).
+@overflow(wrap)
+pub fn ssa_build_post_regalloc_deopt_table(
+    ssa_out: SsaCompileOutput,
+    mut prog: LirProgram,
+) -> SsaDeoptTable {
+    let g: SsaGraph = ssa_out.l1
+    let l2: L2Graph = ssa_out.l2
+    let f64_pool: Vec<f64> = prog.f64_pool.clone()
+    let val_pool: Vec<u64> = prog.val_pool.clone()
+    let undef_pool_idx: u32 = codegc_intern_val(mut val_pool, aorta.VAL_UNDEFINED)
+
+    // Index `orig_l2_node -> vreg` (first primary vreg) as fallback for unused snapshots.
+    let l2_to_vreg: Vec<u32> = Vec.filled<u32>(l2.nodes.len(), LIR_NO_VREG)
+    for vi in 0..prog.vregs.len() {
+        let on: u32 = prog.vregs.orig_l2_node[vi]
+        if on != SSA_NO_NODE && on.to_u64() < l2_to_vreg.len() && l2_to_vreg[on.to_u64()] == LIR_NO_VREG {
+            l2_to_vreg[on.to_u64()] = vi.to_u32()
+        }
+    }
+
+    let base_scnt: u64 = g.state_snaps.len()
+    let empty_desc: DeoptSiteDesc = DeoptSiteDesc {
+        yield_pc: 0u16, entry_count: 0u16, vlq_offset: 0u32, reason: 0u8,
+        is_safepoint: 0u8, inlined_depth: 0u16, inline_frame_idx: 0xFFFFu16, pad: 0u16,
+    }
+    let descs: Vec<DeoptSiteDesc> = Vec.filled<DeoptSiteDesc>(base_scnt, empty_desc)
+    let vlq: Vec<u8> = Vec.with_capacity<u8>(g.state_pairs.len() * 3 + 32)
+    let inline_frames: Vec<InlineFrameDesc> = Vec.with_capacity<InlineFrameDesc>(g.inline_frame_snaps.len())
+    let sunk_descs: Vec<SunkAllocDesc> = []
+    let sunk_field_locs: Vec<SunkFieldLoc> = []
+
+    let canon_bound: Vec<bool> = Vec.filled<bool>(base_scnt, false)
+    let canon_lo: Vec<u64> = Vec.filled<u64>(base_scnt, 0u64)
+    let canon_hi: Vec<u64> = Vec.filled<u64>(base_scnt, 0u64)
+
+    // Walk live LIR instructions in ascending order alongside contiguous `prog.deopt_locs`!
+    let dl_cur: u64 = 0u64
+    let dl_n: u64 = prog.deopt_locs.len()
+    for pos_u in 0..prog.insts.len() {
+        let fl: u16 = prog.insts.flags[pos_u]
+        if (fl & LIR_FLAG_DEAD) != 0 { continue }
+        let sn: u32 = prog.insts.snap_id[pos_u]
+        if sn == SSA_NO_SNAP || sn.to_u64() >= base_scnt { continue }
+        let pos32: u32 = pos_u.to_u32()
+        while dl_cur < dl_n && prog.deopt_locs[dl_cur].site_inst_idx < pos32 {
+            dl_cur += 1u64
+        }
+        let lo: u64 = dl_cur
+        while dl_cur < dl_n && prog.deopt_locs[dl_cur].site_inst_idx == pos32 {
+            dl_cur += 1u64
+        }
+        let hi: u64 = dl_cur
+        let su: u64 = sn.to_u64()
+        if !canon_bound[su] {
+            canon_bound[su] = true
+            canon_lo[su] = lo
+            canon_hi[su] = hi
+            descs[su] = codegc_encode_one_deopt_site(
+                g, l2, ssa_out.l1_to_l2.view_of(), prog, lo, hi, l2_to_vreg.view_of(),
+                mut val_pool, undef_pool_idx, sn, sn,
+                mut vlq, mut inline_frames, mut sunk_descs, mut sunk_field_locs,
+            )
+        } else if !codegc_site_slices_equal(prog.deopt_locs.view_of(), canon_lo[su], canon_hi[su], lo, hi) {
+            // Diverging post-regalloc locations on a shared `snap_id` -> clone a dedicated deopt_idx!
+            let new_sn: u32 = descs.len().to_u32()
+            prog.insts.snap_id[pos_u] = new_sn
+            for smi in 0..prog.stackmaps.len() {
+                if prog.stackmaps[smi].inst_idx == pos32 {
+                    prog.stackmaps[smi].snap_id = new_sn
+                }
+            }
+            let d: DeoptSiteDesc = codegc_encode_one_deopt_site(
+                g, l2, ssa_out.l1_to_l2.view_of(), prog, lo, hi, l2_to_vreg.view_of(),
+                mut val_pool, undef_pool_idx, sn, new_sn,
+                mut vlq, mut inline_frames, mut sunk_descs, mut sunk_field_locs,
+            )
+            descs.push(d)
+            while prog.deopt_descs.len() < descs.len() {
+                prog.deopt_descs.push(d)
+            }
+        }
+    }
+
+    // Encode any remaining unvisited snapshots (e.g. standalone tests or dead ops) via fallback.
+    for si in 0..base_scnt {
+        if !canon_bound[si] {
+            descs[si] = codegc_encode_one_deopt_site(
+                g, l2, ssa_out.l1_to_l2.view_of(), prog, 0u64, 0u64, l2_to_vreg.view_of(),
+                mut val_pool, undef_pool_idx, si.to_u32(), si.to_u32(),
+                mut vlq, mut inline_frames, mut sunk_descs, mut sunk_field_locs,
+            )
+        }
+    }
+
+    SsaDeoptTable {
+        descs: move descs
+        vlq: move vlq
+        inline_frames: move inline_frames
+        sunk_descs: move sunk_descs
+        sunk_field_locs: move sunk_field_locs
+        f64_pool: move f64_pool
+        val_pool: move val_pool
+    }
+}
+
+// ============================================================================
+// `CompiledSsaFn` — Complete Owned Record for One Compiled Wave 3 Function
+// ============================================================================
+
+pub struct CompiledSsaFn {
+    pub func_idx: u32
+    pub code_gen: u32
+    pub tier: OptMode
+    pub hot_slice: RxSlice
+    pub hot_slab_count: u32
+    pub cold_slice: RxSlice
+    pub cold_slab_count: u32
+    pub hot_used_bytes: u64
+    pub cold_used_bytes: u64
+    pub fast_entry_addr: u64
+    pub exact_arity_entry_addr: u64
+    pub deopt_bridge_cold_addr: u64
+    pub osr_entries: Vec<CompiledOsrEntry>
+    pub safepoint_pcs: Vec<CompiledSafepoint>
+    pub stackmaps: Vec<LirStackmap>
+    pub cage32_slot_union_bitmap: Vec<u64>
+    pub deopt_table: SsaDeoptTable
+    pub deopt_locs: Vec<LirDeoptLoc>
+    pub frame: LirFrameLayout
+    pub backedge_gp_save_off: u32
+    pub backedge_gp_save_mask: u32
+    pub wp_subscriptions: Vec<WpSubscription>
+    pub last_used_epoch: u64
+    pub retired: bool
+    pub is_leaf: bool
+    pub reg_count: u16
+    pub param_count: u16
+    pub inlined_calls: u32
+}
+
+/// True if `pc` lies inside this function's hot OR cold RX code range `[base, base + len)`.
+@inline
+@overflow(wrap)
+pub fn CompiledSsaFn.contains_pc(f: CompiledSsaFn, pc: u64) -> bool {
+    if pc == 0u64 { return false }
+    if f.hot_slice.base != 0u64 && pc >= f.hot_slice.base && pc < f.hot_slice.base + f.hot_slice.len {
+        return true
+    }
+    if f.cold_slice.base != 0u64 && pc >= f.cold_slice.base && pc < f.cold_slice.base + f.cold_slice.len {
+        return true
+    }
+    false
+}
+
+/// True if `deopt_pc` belongs to this function's `deopt_bridge_cold_addr` or hot/cold range.
+@inline
+pub fn CompiledSsaFn.contains_deopt_pc(f: CompiledSsaFn, deopt_pc: u64) -> bool {
+    if deopt_pc == 0u64 { return false }
+    if f.deopt_bridge_cold_addr != 0u64 && deopt_pc == f.deopt_bridge_cold_addr {
+        return true
+    }
+    f.contains_pc(deopt_pc)
+}
+
+/// Resolves an exact hot or cold safepoint record by return PC address.
+@overflow(wrap)
+pub fn CompiledSsaFn.find_safepoint(f: CompiledSsaFn, ret_pc: u64) -> Option<CompiledSafepoint> {
+    if ret_pc == 0u64 { return .None }
+    for i in 0..f.safepoint_pcs.len() {
+        if f.safepoint_pcs[i].ret_pc == ret_pc {
+            return .Some(f.safepoint_pcs[i])
+        }
+    }
+    .None
+}
+
+/// Helper: build `CompiledOsrEntry` + `CompiledSafepoint` lists from an ARM64 `EmitArm64Output`.
+@overflow(wrap)
+pub fn compiled_from_arm64(
+    func_idx: u32,
+    code_gen: u32,
+    tier: OptMode,
+    hot_slice: RxSlice,
+    hot_slab_count: u32,
+    cold_slice: RxSlice,
+    cold_slab_count: u32,
+    emitted: EmitArm64Output,
+    ssa_out: SsaCompileOutput,
+    prog: LirProgram,
+    move deopt_table: SsaDeoptTable,
+    epoch: u64,
+    is_leaf: bool,
+) -> CompiledSsaFn {
+    let osrs: Vec<CompiledOsrEntry> = Vec.with_capacity<CompiledOsrEntry>(emitted.osr_entries.len())
+    for i in 0..emitted.osr_entries.len() {
+        let oe: EmittedOsrEntry = emitted.osr_entries[i]
+        let obase: u64 = if oe.is_cold { cold_slice.base } else { hot_slice.base }
+        osrs.push(CompiledOsrEntry {
+            header_pc: oe.header_pc
+            entry_addr: obase + oe.hot_off.to_u64()
+            is_cold: oe.is_cold
+        })
+    }
+    let sps: Vec<CompiledSafepoint> = Vec.with_capacity<CompiledSafepoint>(emitted.safepoint_pcs.len())
+    for i in 0..emitted.safepoint_pcs.len() {
+        let esp: EmittedSafepoint = emitted.safepoint_pcs[i]
+        let base: u64 = if esp.is_cold { cold_slice.base } else { hot_slice.base }
+        sps.push(CompiledSafepoint {
+            ret_pc: base + esp.ret_pc_off.to_u64()
+            ret_pc_off: esp.ret_pc_off
+            is_cold: esp.is_cold
+            flags: esp.flags
+            stackmap_idx: esp.stackmap_idx
+            deopt_idx: esp.deopt_idx
+            scratch0_off: 0i32
+            backedge_gp_save_off: emitted.backedge_gp_save_off.to_i32()
+        })
+    }
+    let wps: Vec<WpSubscription> = ssa_out.l2.wp_subscriptions.clone()
+    let reg_count: u16 = ssa_out.l2.reg_count
+    let param_count: u16 = ssa_out.l2.param_count
+    let inlined_calls: u32 = ssa_out.stats.inlined_calls
+    let stackmaps: Vec<LirStackmap> = prog.stackmaps.clone()
+    let cage32_union: Vec<u64> = codegc_build_cage32_slot_union(prog)
+    let deopt_locs: Vec<LirDeoptLoc> = prog.deopt_locs.clone()
+    let frame: LirFrameLayout = prog.frame
+    CompiledSsaFn {
+        func_idx
+        code_gen
+        tier
+        hot_slice
+        hot_slab_count
+        cold_slice
+        cold_slab_count
+        hot_used_bytes: emitted.staged.hot_len
+        cold_used_bytes: emitted.staged.cold_len
+        fast_entry_addr: hot_slice.base + emitted.fast_entry_off.to_u64()
+        exact_arity_entry_addr: hot_slice.base + emitted.exact_arity_entry_off.to_u64()
+        deopt_bridge_cold_addr: cold_slice.base + emitted.deopt_bridge_cold_off.to_u64()
+        osr_entries: move osrs
+        safepoint_pcs: move sps
+        stackmaps: move stackmaps
+        cage32_slot_union_bitmap: move cage32_union
+        deopt_table: move deopt_table
+        deopt_locs: move deopt_locs
+        frame
+        backedge_gp_save_off: emitted.backedge_gp_save_off.to_u32()
+        backedge_gp_save_mask: emitted.backedge_gp_save_mask
+        wp_subscriptions: move wps
+        last_used_epoch: epoch
+        retired: false
+        is_leaf
+        reg_count
+        param_count
+        inlined_calls
+    }
+}
+
+/// Builds the union bitmap of all Region-1 GC spill slots that ever hold a raw 32-bit `Cage32` oid
+/// so conservative fallback tracing (`sp_opt is .None` or `!has_sm`) never drops `Cage32` roots.
+@overflow(wrap)
+priv fn codegc_build_cage32_slot_union(prog: LirProgram) -> Vec<u64> {
+    let n_slots: u64 = prog.frame.gc_spill_slots.to_u64()
+    let n_words: u64 = (n_slots + 63u64) >> 6
+    let out: Vec<u64> = Vec.filled<u64>(n_words, 0u64)
+    if n_words == 0u64 { return out }
+    for si in 0..prog.stackmaps.len() {
+        let bm = prog.stackmaps[si].cage32_spill_bitmap.view_of()
+        for wi in 0..bm.len() {
+            if wi < n_words {
+                out[wi] = out[wi] | bm[wi]
+            }
+        }
+    }
+    for vi in 0..prog.vregs.len() {
+        if prog.vregs.rep[vi] == L2_REP_CAGE32
+            && prog.vregs.spill_region[vi] == LIR_SPILL_GC_R1
+            && prog.vregs.spill_slot[vi] >= 0i16
+        {
+            let sl: u64 = prog.vregs.spill_slot[vi].to_u64()
+            let wi: u64 = sl >> 6
+            if wi < n_words {
+                out[wi] = out[wi] | (1u64 << (sl & 63u64))
+            }
+        }
+    }
+    for sl in 0..prog.gc_spill_is_cage32.len() {
+        if prog.gc_spill_is_cage32[sl] {
+            let wi: u64 = sl >> 6
+            if wi < n_words {
+                out[wi] = out[wi] | (1u64 << (sl & 63u64))
+            }
+        }
+    }
+    out
+}
+
+/// Helper: build `CompiledSsaFn` from an x86_64 `EmitX64Output`.
+@overflow(wrap)
+pub fn compiled_from_x86_64(
+    func_idx: u32,
+    code_gen: u32,
+    tier: OptMode,
+    hot_slice: RxSlice,
+    hot_slab_count: u32,
+    cold_slice: RxSlice,
+    cold_slab_count: u32,
+    emitted: EmitX64Output,
+    ssa_out: SsaCompileOutput,
+    prog: LirProgram,
+    move deopt_table: SsaDeoptTable,
+    epoch: u64,
+    is_leaf: bool,
+) -> CompiledSsaFn {
+    let osrs: Vec<CompiledOsrEntry> = Vec.with_capacity<CompiledOsrEntry>(emitted.osr_entries.len())
+    for i in 0..emitted.osr_entries.len() {
+        let oe: EmittedX64OsrEntry = emitted.osr_entries[i]
+        let obase: u64 = if oe.is_cold { cold_slice.base } else { hot_slice.base }
+        osrs.push(CompiledOsrEntry {
+            header_pc: oe.header_pc
+            entry_addr: obase + oe.entry_off.to_u64()
+            is_cold: oe.is_cold
+        })
+    }
+    let sps: Vec<CompiledSafepoint> = Vec.with_capacity<CompiledSafepoint>(emitted.safepoint_pcs.len())
+    for i in 0..emitted.safepoint_pcs.len() {
+        let esp: EmittedX64Safepoint = emitted.safepoint_pcs[i]
+        let base: u64 = if esp.is_cold { cold_slice.base } else { hot_slice.base }
+        // Resolve `stackmap_idx` by matching `inst_idx` in `prog.stackmaps`.
+        let sm_idx: u32 = CODEGC_NO_SM
+        if esp.inst_idx != LIR_NO_META {
+            for si in 0..prog.stackmaps.len() {
+                if prog.stackmaps[si].inst_idx == esp.inst_idx {
+                    sm_idx = si.to_u32()
+                    break
+                }
+            }
+        }
+        let sc0: i32 = if (esp.flags & SP_FLAG_SCRATCH0_VAL) != 0u8 { esp.extra_slot_off } else { 0i32 }
+        let be_off: i32 = if (esp.flags & SP_FLAG_BACKEDGE_SAVE_AREA) != 0u8 {
+            esp.extra_slot_off
+        } else {
+            emitted.backedge_gp_save_off.to_i32()
+        }
+        sps.push(CompiledSafepoint {
+            ret_pc: base + esp.ret_pc_off.to_u64()
+            ret_pc_off: esp.ret_pc_off
+            is_cold: esp.is_cold
+            flags: esp.flags
+            stackmap_idx: sm_idx
+            deopt_idx: if esp.snap_id == SSA_NO_SNAP { CODEGC_NO_SM } else { esp.snap_id }
+            scratch0_off: sc0
+            backedge_gp_save_off: be_off
+        })
+    }
+    let wps: Vec<WpSubscription> = ssa_out.l2.wp_subscriptions.clone()
+    let reg_count: u16 = ssa_out.l2.reg_count
+    let param_count: u16 = ssa_out.l2.param_count
+    let inlined_calls: u32 = ssa_out.stats.inlined_calls
+    let stackmaps: Vec<LirStackmap> = prog.stackmaps.clone()
+    let cage32_union: Vec<u64> = codegc_build_cage32_slot_union(prog)
+    let deopt_locs: Vec<LirDeoptLoc> = prog.deopt_locs.clone()
+    let frame: LirFrameLayout = prog.frame
+    // Volatile save mask for x86_64 backedge poll: Win64=[R10,RCX,R8,R9], SysV=[R10,RCX,R8,R9,RDI,RSI].
+    let be_mask: u32 = if prog.target == .X86_64Win64 {
+        (1u32 << 10) | (1u32 << 1) | (1u32 << 8) | (1u32 << 9)
+    } else {
+        (1u32 << 10) | (1u32 << 1) | (1u32 << 8) | (1u32 << 9) | (1u32 << 7) | (1u32 << 6)
+    }
+    CompiledSsaFn {
+        func_idx
+        code_gen
+        tier
+        hot_slice
+        hot_slab_count
+        cold_slice
+        cold_slab_count
+        hot_used_bytes: emitted.staged.hot_len
+        cold_used_bytes: emitted.staged.cold_len
+        fast_entry_addr: hot_slice.base + emitted.fast_entry_off.to_u64()
+        exact_arity_entry_addr: hot_slice.base + emitted.exact_arity_entry_off.to_u64()
+        deopt_bridge_cold_addr: cold_slice.base + emitted.deopt_bridge_cold_off.to_u64()
+        osr_entries: move osrs
+        safepoint_pcs: move sps
+        stackmaps: move stackmaps
+        cage32_slot_union_bitmap: move cage32_union
+        deopt_table: move deopt_table
+        deopt_locs: move deopt_locs
+        frame
+        backedge_gp_save_off: emitted.backedge_gp_save_off
+        backedge_gp_save_mask: be_mask
+        wp_subscriptions: move wps
+        last_used_epoch: epoch
+        retired: false
+        is_leaf
+        reg_count
+        param_count
+        inlined_calls
+    }
+}
+
+// ============================================================================
+// Baseline Slab Slice Tracking (`CompiledBlSlice`) & Rebase Helper
+// ============================================================================
+
+/// Pre-allocated Native Baseline machine-code bytes + offset-relative metadata (`std.Portable`).
+pub struct BuiltBaselineBytes {
+    pub bytes: Vec<u8>
+    pub meta: CompiledBaselineFn
+}
+
+/// Rebinds a zero-based `CompiledBaselineFn` metadata record to concrete `entry_addr`.
+@overflow(wrap)
+pub fn jit_baseline_bind_entry(move meta: CompiledBaselineFn, entry_addr: u64) -> CompiledBaselineFn {
+    meta.entry_addr = entry_addr
+    meta.fast_entry_addr += entry_addr
+    meta.exact_arity_entry += entry_addr
+    meta.warmup_fast_entry_addr += entry_addr
+    meta.warmup_exact_entry_addr += entry_addr
+    meta.bl_osr_resume_addr += entry_addr
+    move meta
+}
+
+/// Owned 64 KiB slab-backed Baseline code slice tracked by `CodeGcManager` for Per-Fn Baseline Eviction.
+@derive(Copy, Eq)
+pub struct CompiledBlSlice {
+    pub func_idx: u32
+    pub slice: RxSlice
+    pub slab_count: u32
+    pub last_used_epoch: u64
+}
+
+@inline
+@overflow(wrap)
+pub fn CompiledBlSlice.contains_pc(b: CompiledBlSlice, pc: u64) -> bool {
+    pc != 0u64 && b.slice.base != 0u64 && pc >= b.slice.base && pc < b.slice.base + b.slice.len
+}
+
+// ============================================================================
+// `CodeGcManager` — Per-Fn Code GC, Baseline Eviction & Unified OSR Registry
+// ============================================================================
+
+/// Result of a `CodeGcManager.collect_and_evict` cycle.
+/// Every `(func_idx, code_gen)` in `evicted_fns` was retired from `active_fns` & `osr_table`;
+/// every `func_idx` in `evicted_bl_fns` had its Baseline code slab reclaimed;
+/// the caller MUST patch `NativeCodeBlock`, patch `CallLinkInfo`s, reset leaf-stub `DataIC`s,
+/// and detach `WatchpointTarget.DeoptTier2Fn` entries!
+pub struct CodeGcEvictReport {
+    pub evicted_fns: Vec<(u32, u32)>
+    pub evicted_bl_fns: Vec<u32>
+    pub reclaimed_slabs: u32
+    pub reclaimed_bytes: u64
+    pub retired_dropped: u32
+}
+
+pub fn CodeGcEvictReport.empty() -> CodeGcEvictReport {
+    CodeGcEvictReport {
+        evicted_fns: []
+        evicted_bl_fns: []
+        reclaimed_slabs: 0u32
+        reclaimed_bytes: 0u64
+        retired_dropped: 0u32
+    }
+}
+
+pub struct CodeGcManager {
+    pub pool: Option<SplitRxPool>
+    pub bl_pool: Option<SplitRxPool>
+    pub soft_cap_bytes: u64
+    pub hard_cap_bytes: u64
+    pub active_fns: Vec<Option<CompiledSsaFn>>
+    pub retired_fns: Vec<CompiledSsaFn>
+    pub active_bl_slices: Vec<Option<CompiledBlSlice>>
+    pub retired_bl_slices: Vec<CompiledBlSlice>
+    pub osr_table: OsrEntryTable
+    pub epoch: u64
+    pub next_code_gen: u32
+    pub compiles: u64
+    pub evictions: u64
+    pub bl_evictions: u64
+    pub retirements: u64
+    pub reclaimed_slabs: u64
+    pub bl_reclaimed_slabs: u64
+    pub reclaimed_bytes: u64
+    pub peak_used_bytes: u64
+    pub bl_peak_used_bytes: u64
+}
+
+/// Pure, zero-effect constructor (lazily reserves `SplitRxPool` on first JIT compile
+/// so `Vm.new()` remains at `needs { std.Unsafe, aorta.cage.CageSys }`!).
+pub fn CodeGcManager.new() -> CodeGcManager {
+    CodeGcManager.with_caps(CODEGC_SOFT_CAP_BYTES, CODEGC_HARD_CAP_BYTES)
+}
+
+pub fn CodeGcManager.with_caps(soft_cap_bytes: u64, hard_cap_bytes: u64) -> CodeGcManager {
+    CodeGcManager {
+        pool: .None
+        bl_pool: .None
+        soft_cap_bytes
+        hard_cap_bytes
+        active_fns: []
+        retired_fns: []
+        active_bl_slices: []
+        retired_bl_slices: []
+        osr_table: OsrEntryTable.new()
+        epoch: 1u64
+        next_code_gen: 1u32
+        compiles: 0u64
+        evictions: 0u64
+        bl_evictions: 0u64
+        retirements: 0u64
+        reclaimed_slabs: 0u64
+        bl_reclaimed_slabs: 0u64
+        reclaimed_bytes: 0u64
+        peak_used_bytes: 0u64
+        bl_peak_used_bytes: 0u64
+    }
+}
+
+/// Ensures the backing Baseline `SplitRxPool` is reserved (`SPLIT_RX_DEFAULT_BYTES` = 64 MiB virtual,
+/// 32 MiB usable hot 64 KiB slabs, 0 cold slabs ever committed).
+pub fn CodeGcManager.ensure_bl_pool(mut gc: CodeGcManager, total_bytes: u64) -> bool needs { aorta.jit_os.JitOsSys } {
+    if gc.bl_pool is .Some(p) {
+        if !p.destroyed && p.base != 0u64 {
+            return true
+        }
+    }
+    let sz: u64 = if total_bytes == 0u64 { SPLIT_RX_DEFAULT_BYTES } else { total_bytes }
+    match SplitRxPool.with_size(sz) {
+        .Some(p) => {
+            gc.bl_pool = .Some(move p)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Ensures the backing `SplitRxPool` is reserved (`SPLIT_RX_DEFAULT_BYTES` = 64 MiB default).
+pub fn CodeGcManager.ensure_pool(mut gc: CodeGcManager, total_bytes: u64) -> bool needs { aorta.jit_os.JitOsSys } {
+    if gc.pool is .Some(p) {
+        if !p.destroyed && p.base != 0u64 {
+            return true
+        }
+    }
+    let sz: u64 = if total_bytes == 0u64 { SPLIT_RX_DEFAULT_BYTES } else { total_bytes }
+    match SplitRxPool.with_size(sz) {
+        .Some(p) => {
+            gc.pool = .Some(move p)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn CodeGcManager.used_bytes(gc: CodeGcManager) -> u64 {
+    match gc.pool {
+        .Some(p) => p.used_bytes()
+        .None => 0u64
+    }
+}
+
+pub fn CodeGcManager.bl_used_bytes(gc: CodeGcManager) -> u64 {
+    match gc.bl_pool {
+        .Some(p) => p.used_bytes()
+        .None => 0u64
+    }
+}
+
+pub fn CodeGcManager.total_used_bytes(gc: CodeGcManager) -> u64 {
+    gc.used_bytes() + gc.bl_used_bytes()
+}
+
+/// Allocates a reclaimable 64 KiB slab-backed Baseline code slice, writes `code_bytes` (W^X + icache flush),
+/// and tracks it in `active_bl_slices[func_idx]` for Per-Fn Baseline Eviction.
+@overflow(wrap)
+pub fn CodeGcManager.alloc_and_publish_bl(
+    mut gc: CodeGcManager,
+    func_idx: u32,
+    code_bytes: [u8],
+) -> Option<u64> needs { aorta.jit_os.JitOsSys } {
+    if code_bytes.len() == 0u64 { return .None }
+    if !gc.ensure_bl_pool(SPLIT_RX_DEFAULT_BYTES) {
+        return .None
+    }
+    let req: u64 = if code_bytes.len() < 32u64 { 32u64 } else { code_bytes.len() }
+    if gc.total_used_bytes() + req > gc.hard_cap_bytes {
+        return .None
+    }
+    let .Some(bpool) = std.mem.take(mut gc.bl_pool) else { return .None }
+    let .Some((bslice, bcnt)) = bpool.alloc_hot_span(req, 32u64) else {
+        gc.bl_pool = .Some(move bpool)
+        return .None
+    }
+    if bpool.write_rx_span(bslice, bcnt, code_bytes) != 0i32 {
+        if bcnt > 1u32 {
+            let _ = bpool.free_slab_span(bslice.slab_id, bcnt)
+        }
+        gc.bl_pool = .Some(move bpool)
+        return .None
+    }
+    let now_bl: u64 = bpool.used_bytes()
+    if now_bl > gc.bl_peak_used_bytes {
+        gc.bl_peak_used_bytes = now_bl
+    }
+    gc.bl_pool = .Some(move bpool)
+
+    let fu: u64 = func_idx.to_u64()
+    while gc.active_bl_slices.len() <= fu {
+        gc.active_bl_slices.push(.None)
+    }
+    if gc.active_bl_slices[fu] is .Some(_) {
+        if std.mem.replace(mut gc.active_bl_slices[fu], .None) is .Some(prev) {
+            gc.retired_bl_slices.push(prev)
+        }
+    }
+    let ep: u64 = gc.bump_epoch()
+    gc.active_bl_slices[fu] = .Some(CompiledBlSlice {
+        func_idx
+        slice: bslice
+        slab_count: bcnt
+        last_used_epoch: ep
+    })
+    .Some(bslice.base)
+}
+
+pub fn CodeGcManager.hot_used_bytes(gc: CodeGcManager) -> u64 {
+    match gc.pool {
+        .Some(p) => if p.destroyed { 0u64 } else { p.hot_used_bytes }
+        .None => 0u64
+    }
+}
+
+pub fn CodeGcManager.cold_used_bytes(gc: CodeGcManager) -> u64 {
+    match gc.pool {
+        .Some(p) => if p.destroyed { 0u64 } else { p.cold_used_bytes }
+        .None => 0u64
+    }
+}
+
+pub fn CodeGcManager.next_gen(mut gc: CodeGcManager) -> u32 {
+    let g: u32 = gc.next_code_gen
+    gc.next_code_gen = if g >= 0xFFFF_FFFEu32 { 1u32 } else { g + 1u32 }
+    g
+}
+
+pub fn CodeGcManager.bump_epoch(mut gc: CodeGcManager) -> u64 {
+    gc.epoch += 1u64
+    gc.epoch
+}
+
+/// Allocates `(hot_slice, hot_slabs, cold_slice, cold_slabs)` respecting `hard_cap_bytes`.
+@overflow(wrap)
+pub fn CodeGcManager.alloc_code_slices(
+    mut gc: CodeGcManager,
+    hot_req: u64,
+    cold_req: u64,
+) -> Option<(RxSlice, u32, RxSlice, u32)> needs { aorta.jit_os.JitOsSys } {
+    if !gc.ensure_pool(SPLIT_RX_DEFAULT_BYTES) {
+        return .None
+    }
+    let h_bytes: u64 = if hot_req < 16u64 { 16u64 } else { hot_req }
+    let c_bytes: u64 = if cold_req < 16u64 { 16u64 } else { cold_req }
+    let cur_used: u64 = gc.total_used_bytes()
+    if cur_used + h_bytes + c_bytes > gc.hard_cap_bytes {
+        return .None
+    }
+    let .Some(pool) = std.mem.take(mut gc.pool) else { return .None }
+    let .Some((hs, h_cnt)) = pool.alloc_hot_span(h_bytes, 16u64) else {
+        gc.pool = .Some(move pool)
+        return .None
+    }
+    let .Some((cs, c_cnt)) = pool.alloc_cold_span(c_bytes, 16u64) else {
+        // Only free newly carved multi-slab hot span; single-slab open slab is reclaimed by Code GC.
+        if h_cnt > 1u32 {
+            let _ = pool.free_slab_span(hs.slab_id, h_cnt)
+        }
+        gc.pool = .Some(move pool)
+        return .None
+    }
+    let now_used: u64 = pool.used_bytes()
+    if now_used > gc.peak_used_bytes {
+        gc.peak_used_bytes = now_used
+    }
+    gc.pool = .Some(move pool)
+    .Some((hs, h_cnt, cs, c_cnt))
+}
+
+/// Writes finalized hot + cold machine code into reserved `SplitRxPool` slices (W^X + icache flush).
+pub fn CodeGcManager.write_code_slices(
+    gc: CodeGcManager,
+    hot_slice: RxSlice,
+    hot_slab_count: u32,
+    hot_bytes: [u8],
+    cold_slice: RxSlice,
+    cold_slab_count: u32,
+    cold_bytes: [u8],
+) -> bool needs { aorta.jit_os.JitOsSys } {
+    let .Some(pool) = gc.pool else { return false }
+    if hot_bytes.len() > 0u64 {
+        if pool.write_rx_span(hot_slice, hot_slab_count, hot_bytes) != 0i32 {
+            return false
+        }
+    }
+    if cold_bytes.len() > 0u64 {
+        if pool.write_rx_span(cold_slice, cold_slab_count, cold_bytes) != 0i32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Publishes `fn_rec` into `active_fns[func_idx]` and registers all of its OSR trampolines in
+/// `osr_table`. Any previously active `CompiledSsaFn` for `func_idx` is moved into `retired_fns`
+/// (preserving on-stack frames!) and its old `code_gen` is returned so the caller can detach WPs.
+pub fn CodeGcManager.publish(mut gc: CodeGcManager, move fn_rec: CompiledSsaFn) -> Option<u32> {
+    let fidx: u32 = fn_rec.func_idx
+    let fidx_u: u64 = fidx.to_u64()
+    while gc.active_fns.len() <= fidx_u {
+        gc.active_fns.push(.None)
+    }
+    let old_gen: Option<u32> = .None
+    if gc.active_fns[fidx_u] is .Some(_) {
+        let prev_opt: Option<CompiledSsaFn> = std.mem.replace(mut gc.active_fns[fidx_u], .None)
+        if prev_opt is .Some(prev) {
+            gc.osr_table.unregister_fn(fidx, prev.osr_entries.view_of())
+            old_gen = .Some(prev.code_gen)
+            prev.retired = true
+            gc.retired_fns.push(move prev)
+            gc.retirements += 1u64
+        }
+    }
+    for i in 0..fn_rec.osr_entries.len() {
+        let oe: CompiledOsrEntry = fn_rec.osr_entries[i]
+        gc.osr_table.register(fidx, oe.header_pc, oe.entry_addr)
+    }
+    gc.active_fns[fidx_u] = .Some(move fn_rec)
+    gc.compiles += 1u64
+    let cur_used: u64 = gc.used_bytes()
+    if cur_used > gc.peak_used_bytes {
+        gc.peak_used_bytes = cur_used
+    }
+    old_gen
+}
+
+/// Retires the active `CompiledSsaFn` for `func_idx` (if `expected_gen == 0` or matches `code_gen`)
+/// into `retired_fns`, unregisters its OSR entries, and returns its `code_gen`.
+pub fn CodeGcManager.retire_fn(mut gc: CodeGcManager, func_idx: u32, expected_gen: u32) -> Option<u32> {
+    let fidx_u: u64 = func_idx.to_u64()
+    if fidx_u >= gc.active_fns.len() {
+        return .None
+    }
+    let matches: bool = match gc.active_fns[fidx_u] {
+        .Some(f) => expected_gen == 0u32 || f.code_gen == expected_gen
+        .None => false
+    }
+    if !matches {
+        return .None
+    }
+    let prev_opt: Option<CompiledSsaFn> = std.mem.replace(mut gc.active_fns[fidx_u], .None)
+    if prev_opt is .Some(prev) {
+        gc.osr_table.unregister_fn(func_idx, prev.osr_entries.view_of())
+        let old_gen: u32 = prev.code_gen
+        prev.retired = true
+        gc.retired_fns.push(move prev)
+        gc.retirements += 1u64
+        return .Some(old_gen)
+    }
+    .None
+}
+
+/// Marks `func_idx` recently used for LRU Code GC ordering.
+pub fn CodeGcManager.touch(mut gc: CodeGcManager, func_idx: u32) {
+    let fidx_u: u64 = func_idx.to_u64()
+    if fidx_u >= gc.active_fns.len() { return }
+    let ep: u64 = gc.bump_epoch()
+    match std.mem.take(mut gc.active_fns[fidx_u]) {
+        .Some(f) => {
+            let fm: CompiledSsaFn = move f
+            fm.last_used_epoch = ep
+            gc.active_fns[fidx_u] = .Some(move fm)
+        }
+        .None => {}
+    }
+}
+
+/// Recon 3B Bug #3: Resolves `(is_retired, index)` for a native `pc` (hot OR cold) across BOTH
+/// active AND retired-still-on-stack `CompiledSsaFn`s!
+/// Pass `func_idx == CODEGC_NO_FN` to scan all functions when `func_idx` is unknown.
+/// When `func_idx != CODEGC_NO_FN`, NEVER falls back to matching a different function!
+@overflow(wrap)
+pub fn CodeGcManager.find_fn_for_pc(gc: CodeGcManager, func_idx: u32, pc: u64) -> Option<(bool, u64)> {
+    if pc == 0u64 { return .None }
+    if func_idx != CODEGC_NO_FN {
+        let fidx_u: u64 = func_idx.to_u64()
+        if fidx_u < gc.active_fns.len() {
+            if gc.active_fns[fidx_u] is .Some(f) {
+                if f.contains_deopt_pc(pc) {
+                    return .Some((false, fidx_u))
+                }
+            }
+        }
+        // Search retired functions matching `func_idx` (newest first).
+        let ri: u64 = gc.retired_fns.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            if gc.retired_fns[ri].func_idx == func_idx && gc.retired_fns[ri].contains_deopt_pc(pc) {
+                return .Some((true, ri))
+            }
+        }
+        return .None
+    }
+    // Full scan across all active + retired functions (ONLY when `func_idx == CODEGC_NO_FN`).
+    for fi in 0..gc.active_fns.len() {
+        if gc.active_fns[fi] is .Some(f) {
+            if f.contains_deopt_pc(pc) {
+                return .Some((false, fi))
+            }
+        }
+    }
+    let ri2: u64 = gc.retired_fns.len()
+    while ri2 > 0u64 {
+        ri2 -= 1u64
+        if gc.retired_fns[ri2].contains_deopt_pc(pc) {
+            return .Some((true, ri2))
+        }
+    }
+    .None
+}
+
+/// Releases freshly allocated multi-slab spans when `finalize` or `write_code_slices` fails
+/// before publication (avoids leaking `>64 KiB` dedicated spans until the next Code GC cycle).
+@overflow(wrap)
+pub fn CodeGcManager.free_code_slices(
+    mut gc: CodeGcManager,
+    hot_slice: RxSlice,
+    hot_slab_count: u32,
+    cold_slice: RxSlice,
+    cold_slab_count: u32,
+) {
+    let .Some(pool) = std.mem.take(mut gc.pool) else { return }
+    if !pool.destroyed && pool.base != 0u64 {
+        if hot_slab_count > 1u32 && hot_slice.base != 0u64 {
+            let _ = pool.free_slab_span(hot_slice.slab_id, hot_slab_count)
+        }
+        if cold_slab_count > 1u32 && cold_slice.base != 0u64 {
+            let _ = pool.free_slab_span(cold_slice.slab_id, cold_slab_count)
+        }
+    }
+    gc.pool = .Some(move pool)
+}
+
+/// Resolves `(is_retired, fn_index, CompiledSafepoint)` for an exact hot/cold safepoint `ret_pc`
+/// across BOTH active AND retired-still-on-stack `CompiledSsaFn`s.
+@overflow(wrap)
+pub fn CodeGcManager.resolve_safepoint(
+    gc: CodeGcManager,
+    func_idx: u32,
+    ret_pc: u64,
+) -> Option<(bool, u64, CompiledSafepoint)> {
+    if ret_pc == 0u64 { return .None }
+    let .Some((is_ret, idx)) = gc.find_fn_for_pc(func_idx, ret_pc) else { return .None }
+    if is_ret {
+        if idx < gc.retired_fns.len() {
+            if gc.retired_fns[idx].find_safepoint(ret_pc) is .Some(sp) {
+                return .Some((true, idx, sp))
+            }
+        }
+    } else if idx < gc.active_fns.len() {
+        if gc.active_fns[idx] is .Some(f) {
+            if f.find_safepoint(ret_pc) is .Some(sp) {
+                return .Some((false, idx, sp))
+            }
+        }
+    }
+    .None
+}
+
+/// Marks the hot or cold slab containing `addr` live if `addr` lies inside `pool`.
+@overflow(wrap)
+priv fn codegc_mark_addr_slab(
+    pool: SplitRxPool,
+    addr: u64,
+    mut live_hot: Vec<bool>,
+    mut live_cold: Vec<bool>,
+) {
+    if addr == 0u64 || pool.base == 0u64 || addr < pool.base || addr >= pool.base + pool.total_bytes {
+        return
+    }
+    let rel: u64 = addr - pool.base
+    if rel < pool.half_bytes {
+        let s: u64 = rel / pool.slab_bytes
+        if s < live_hot.len() { live_hot[s] = true }
+    } else {
+        let s: u64 = (rel - pool.half_bytes) / pool.slab_bytes
+        if s < live_cold.len() { live_cold[s] = true }
+    }
+}
+
+/// Marks all hot & cold slabs owned by `f` live.
+@overflow(wrap)
+priv fn codegc_mark_fn_slabs(
+    pool: SplitRxPool,
+    f: CompiledSsaFn,
+    mut live_hot: Vec<bool>,
+    mut live_cold: Vec<bool>,
+) {
+    if f.hot_slice.base != 0u64 && !f.hot_slice.is_cold {
+        for j in 0..f.hot_slab_count.to_u64() {
+            let sid: u64 = f.hot_slice.slab_id.to_u64() + j
+            if sid < live_hot.len() { live_hot[sid] = true }
+        }
+    }
+    if f.cold_slice.base != 0u64 && f.cold_slice.is_cold && f.cold_slice.slab_id >= pool.hot_slabs_total {
+        let local_base: u64 = (f.cold_slice.slab_id - pool.hot_slabs_total).to_u64()
+        for j in 0..f.cold_slab_count.to_u64() {
+            let sid: u64 = local_base + j
+            if sid < live_cold.len() { live_cold[sid] = true }
+        }
+    }
+}
+
+/// Recon 3B Bugs #1 & #2: Full live-code marking, LRU eviction under `target_bytes`, and O(1)
+/// 64 KiB slab reclamation across `on_stack_pcs` (from `top_js_fp` + ALL `vm.jit_active_fp_chains`)
+/// AND `bg_plan_roots` (`vm.jit_bg_plan_roots` for PR 3C).
+///
+/// Guarantees:
+/// - NEVER frees a slab while ANY active OR retired-still-on-stack native frame (or BG plan root)
+///   points into its hot OR cold range!
+/// - Returns `evicted_fns: Vec<(func_idx, code_gen)>` so the caller immediately restores Baseline
+///   on each evicted `NativeCodeBlock`, patches `RwPool` `CallLinkInfo`s back to miss/slow,
+///   resets leaf-stub `DataIC`s, and detaches `WatchpointTarget.DeoptTier2Fn` entries!
+@overflow(wrap)
+pub fn CodeGcManager.collect_and_evict(
+    mut gc: CodeGcManager,
+    on_stack_pcs: [u64],
+    bg_plan_roots: [u64],
+    target_bytes: u64,
+) -> CodeGcEvictReport {
+    let empty_hot: Vec<u64> = []
+    gc.collect_and_evict_with_hotness(on_stack_pcs, bg_plan_roots, target_bytes, empty_hot.view_of())
+}
+
+/// Hotness-aware variant of `collect_and_evict`: `fn_hotness[func_idx]` weights both Baseline slab
+/// eviction and Tier-2 function eviction so cold functions are reclaimed before hot functions (e.g. `scan`).
+@overflow(wrap)
+pub fn CodeGcManager.collect_and_evict_with_hotness(
+    mut gc: CodeGcManager,
+    on_stack_pcs: [u64],
+    bg_plan_roots: [u64],
+    target_bytes: u64,
+    fn_hotness: [u64],
+) -> CodeGcEvictReport {
+    let report: CodeGcEvictReport = CodeGcEvictReport.empty()
+    let n_act: u64 = gc.active_fns.len()
+
+    // =========================================================================
+    // Part A: Slab-Aware Per-Fn Baseline Eviction (`bl_pool`, 64 KiB slabs)
+    //   1. Pin EVERY slab referenced by `on_stack_pcs` or `bg_plan_roots` (propagated across multi-slab fns!).
+    //   2. Reclaim unpinned retired Baseline slices first.
+    //   3. While `total_used_bytes() > target_bytes`, evict the coldest unpinned Baseline slab
+    //      (prioritizing slabs whose functions are ALL already active in Tier-2 -> zero perf loss!).
+    // =========================================================================
+    let bpool_opt: Option<SplitRxPool> = std.mem.take(mut gc.bl_pool)
+    if bpool_opt is .Some(bpool) {
+        if !bpool.destroyed && bpool.base != 0u64 {
+            let n_bl_slabs: u64 = bpool.hot_slabs_total.to_u64()
+            let bl_pinned: Vec<bool> = Vec.filled<bool>(n_bl_slabs, false)
+            let bl_dummy_cold: Vec<bool> = Vec.filled<bool>(1u64, false)
+
+            // Pin Baseline slabs containing any on-stack PC
+            for pi in 0..on_stack_pcs.len() {
+                codegc_mark_addr_slab(bpool, on_stack_pcs[pi], mut bl_pinned, mut bl_dummy_cold)
+            }
+            // Pin Baseline slabs containing any `bg_plan_roots` (RX address OR tagged/untagged func_idx pin!)
+            for bi in 0..bg_plan_roots.len() {
+                let root: u64 = bg_plan_roots[bi]
+                if (root & CODEGC_PIN_FIDX_TAG) != 0u64 {
+                    let pf: u64 = root & 0xFFFF_FFFFu64
+                    if pf < gc.active_bl_slices.len() {
+                        if gc.active_bl_slices[pf] is .Some(bs) {
+                            for j in 0..bs.slab_count.to_u64() {
+                                let sid: u64 = bs.slice.slab_id.to_u64() + j
+                                if sid < n_bl_slabs { bl_pinned[sid] = true }
+                            }
+                        }
+                    }
+                    continue
+                }
+                if root == 0u64 { continue }
+                if root >= bpool.base && root < bpool.base + bpool.total_bytes {
+                    codegc_mark_addr_slab(bpool, root, mut bl_pinned, mut bl_dummy_cold)
+                } else if root < gc.active_bl_slices.len() {
+                    if gc.active_bl_slices[root] is .Some(bs) {
+                        for j in 0..bs.slab_count.to_u64() {
+                            let sid: u64 = bs.slice.slab_id.to_u64() + j
+                            if sid < n_bl_slabs { bl_pinned[sid] = true }
+                        }
+                    }
+                }
+            }
+            // Propagate pins across retired Baseline slices still on stack; drop unpinned retired slices!
+            let kept_ret_bl: Vec<CompiledBlSlice> = []
+            for ri in 0..gc.retired_bl_slices.len() {
+                let rb: CompiledBlSlice = gc.retired_bl_slices[ri]
+                let is_p: bool = false
+                for j in 0..rb.slab_count.to_u64() {
+                    let sid: u64 = rb.slice.slab_id.to_u64() + j
+                    if sid < n_bl_slabs && bl_pinned[sid] { is_p = true; break }
+                }
+                if is_p {
+                    for j in 0..rb.slab_count.to_u64() {
+                        let sid: u64 = rb.slice.slab_id.to_u64() + j
+                        if sid < n_bl_slabs { bl_pinned[sid] = true }
+                    }
+                    kept_ret_bl.push(rb)
+                } else {
+                    report.retired_dropped += 1u32
+                }
+            }
+            gc.retired_bl_slices = move kept_ret_bl
+
+            // Propagate pins across multi-slab active Baseline functions so we NEVER half-free a span!
+            let n_bl_act: u64 = gc.active_bl_slices.len()
+            for fi in 0..n_bl_act {
+                if gc.active_bl_slices[fi] is .Some(bs) {
+                    if bs.slab_count > 1u32 {
+                        let any_p: bool = false
+                        for j in 0..bs.slab_count.to_u64() {
+                            let sid: u64 = bs.slice.slab_id.to_u64() + j
+                            if sid < n_bl_slabs && bl_pinned[sid] { any_p = true; break }
+                        }
+                        if any_p {
+                            for j in 0..bs.slab_count.to_u64() {
+                                let sid: u64 = bs.slice.slab_id.to_u64() + j
+                                if sid < n_bl_slabs { bl_pinned[sid] = true }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Reclaim any live Baseline slabs that already have zero active or pinned retired references!
+            let bl_has_ref: Vec<bool> = Vec.filled<bool>(n_bl_slabs, false)
+            for s in 0..n_bl_slabs {
+                if bl_pinned[s] { bl_has_ref[s] = true }
+            }
+            for fi in 0..n_bl_act {
+                if gc.active_bl_slices[fi] is .Some(bs) {
+                    for j in 0..bs.slab_count.to_u64() {
+                        let sid: u64 = bs.slice.slab_id.to_u64() + j
+                        if sid < n_bl_slabs { bl_has_ref[sid] = true }
+                    }
+                }
+            }
+            for s in 0..n_bl_slabs {
+                if s < bpool.hot_slab_live.len() && bpool.hot_slab_live[s] && !bl_has_ref[s] {
+                    let b: u64 = bpool.hot_slab_used[s]
+                    if bpool.free_slab(s.to_u32()) {
+                        report.reclaimed_slabs += 1u32
+                        report.reclaimed_bytes += b
+                        gc.bl_reclaimed_slabs += 1u64
+                    }
+                }
+            }
+
+            // Slab-aware eviction loop while combined `t2_used + bl_used > target_bytes`!
+            let t2_used_now: u64 = gc.used_bytes()
+            while t2_used_now + bpool.used_bytes() > target_bytes {
+                // Score every live, unpinned Baseline slab:
+                //   prio 0: ALL active Baseline fns on slab are ALREADY active in Tier-2 (zero perf cost!)
+                //   prio 1: contains Baseline-only fns -> pick lowest hotness bucket, then oldest `max_epoch`!
+                let slab_non_t2: Vec<bool> = Vec.filled<bool>(n_bl_slabs, false)
+                let slab_max_hot: Vec<u64> = Vec.filled<u64>(n_bl_slabs, 0u64)
+                let slab_max_ep: Vec<u64> = Vec.filled<u64>(n_bl_slabs, 0u64)
+                for fi in 0..n_bl_act {
+                    if gc.active_bl_slices[fi] is .Some(bs) {
+                        let in_t2: bool = fi < n_act && gc.active_fns[fi].is_some()
+                        let h_bkt: u64 = if !in_t2 && fi < fn_hotness.len() { fn_hotness[fi] >> 6 } else { 0u64 }
+                        for j in 0..bs.slab_count.to_u64() {
+                            let sid: u64 = bs.slice.slab_id.to_u64() + j
+                            if sid < n_bl_slabs {
+                                if !in_t2 {
+                                    slab_non_t2[sid] = true
+                                    if h_bkt > slab_max_hot[sid] {
+                                        slab_max_hot[sid] = h_bkt
+                                    }
+                                }
+                                if bs.last_used_epoch > slab_max_ep[sid] {
+                                    slab_max_ep[sid] = bs.last_used_epoch
+                                }
+                            }
+                        }
+                    }
+                }
+                let best_s: u64 = n_bl_slabs
+                let best_prio: u64 = 99u64
+                let best_hot: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+                let best_ep: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+                for s in 0..n_bl_slabs {
+                    if s >= bpool.hot_slab_live.len() || !bpool.hot_slab_live[s] || bl_pinned[s] {
+                        continue
+                    }
+                    let pr: u64 = if slab_non_t2[s] { 1u64 } else { 0u64 }
+                    let hb: u64 = if pr == 0u64 { 0u64 } else { slab_max_hot[s] }
+                    let ep: u64 = slab_max_ep[s]
+                    if pr < best_prio
+                        || (pr == best_prio && hb < best_hot)
+                        || (pr == best_prio && hb == best_hot && ep < best_ep)
+                    {
+                        best_prio = pr
+                        best_hot = hb
+                        best_ep = ep
+                        best_s = s
+                    }
+                }
+                if best_s >= n_bl_slabs {
+                    break
+                }
+                // Evict all active Baseline fns overlapping `best_s` (plus all slabs of any multi-slab fn!).
+                for fi in 0..n_bl_act {
+                    if gc.active_bl_slices[fi] is .Some(bs) {
+                        let lo_s: u64 = bs.slice.slab_id.to_u64()
+                        let hi_s: u64 = lo_s + bs.slab_count.to_u64()
+                        if best_s >= lo_s && best_s < hi_s {
+                            gc.active_bl_slices[fi] = .None
+                            report.evicted_bl_fns.push(bs.func_idx)
+                            gc.bl_evictions += 1u64
+                            report.retired_dropped += 1u32
+                            if bs.slab_count > 1u32 {
+                                for j in 0..bs.slab_count.to_u64() {
+                                    let sid: u64 = lo_s + j
+                                    if sid < bpool.hot_slab_live.len() && bpool.hot_slab_live[sid] && !bl_pinned[sid] {
+                                        let b: u64 = bpool.hot_slab_used[sid]
+                                        if bpool.free_slab(sid.to_u32()) {
+                                            report.reclaimed_slabs += 1u32
+                                            report.reclaimed_bytes += b
+                                            gc.bl_reclaimed_slabs += 1u64
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if best_s < bpool.hot_slab_live.len() && bpool.hot_slab_live[best_s] {
+                    let b: u64 = bpool.hot_slab_used[best_s]
+                    if bpool.free_slab(best_s.to_u32()) {
+                        report.reclaimed_slabs += 1u32
+                        report.reclaimed_bytes += b
+                        gc.bl_reclaimed_slabs += 1u64
+                    }
+                }
+            }
+        }
+        gc.bl_pool = .Some(move bpool)
+    }
+
+    // =========================================================================
+    // Part B: Per-Fn Tier-2 Code GC & Slab Reclamation (`pool`, 64 KiB slabs)
+    // =========================================================================
+    let .Some(pool) = std.mem.take(mut gc.pool) else {
+        gc.reclaimed_slabs += report.reclaimed_slabs.to_u64()
+        gc.reclaimed_bytes += report.reclaimed_bytes
+        return report
+    }
+    if pool.destroyed || pool.base == 0u64 {
+        gc.pool = .Some(move pool)
+        gc.reclaimed_slabs += report.reclaimed_slabs.to_u64()
+        gc.reclaimed_bytes += report.reclaimed_bytes
+        return report
+    }
+
+    let n_ret: u64 = gc.retired_fns.len()
+    let active_pinned: Vec<bool> = Vec.filled<bool>(n_act, false)
+    let retired_pinned: Vec<bool> = Vec.filled<bool>(n_ret, false)
+    let live_hot: Vec<bool> = Vec.filled<bool>(pool.hot_slabs_total.to_u64(), false)
+    let live_cold: Vec<bool> = Vec.filled<bool>(pool.cold_slabs_total.to_u64(), false)
+
+    // 1. Pin every active & retired function reachable from `on_stack_pcs` (hot OR cold!).
+    for pi in 0..on_stack_pcs.len() {
+        let pc: u64 = on_stack_pcs[pi]
+        if pc == 0u64 { continue }
+        codegc_mark_addr_slab(pool, pc, mut live_hot, mut live_cold)
+        for fi in 0..n_act {
+            if !active_pinned[fi] {
+                if gc.active_fns[fi] is .Some(f) {
+                    if f.contains_deopt_pc(pc) {
+                        active_pinned[fi] = true
+                    }
+                }
+            }
+        }
+        for ri in 0..n_ret {
+            if !retired_pinned[ri] && gc.retired_fns[ri].contains_deopt_pc(pc) {
+                retired_pinned[ri] = true
+            }
+        }
+    }
+
+    // 2. Pin every `bg_plan_roots` entry (handles tagged `CODEGC_PIN_FIDX_TAG | fidx` incl. fidx==0,
+    //    RX addresses, and untagged non-zero func_idx pins for PR 3C).
+    for bi in 0..bg_plan_roots.len() {
+        let root: u64 = bg_plan_roots[bi]
+        if (root & CODEGC_PIN_FIDX_TAG) != 0u64 {
+            let pf: u64 = root & 0xFFFF_FFFFu64
+            if pf < n_act { active_pinned[pf] = true }
+            continue
+        }
+        if root == 0u64 { continue }
+        if root >= pool.base && root < pool.base + pool.total_bytes {
+            codegc_mark_addr_slab(pool, root, mut live_hot, mut live_cold)
+            for fi in 0..n_act {
+                if !active_pinned[fi] {
+                    if gc.active_fns[fi] is .Some(f) {
+                        if f.contains_deopt_pc(root) {
+                            active_pinned[fi] = true
+                        }
+                    }
+                }
+            }
+            for ri in 0..n_ret {
+                if !retired_pinned[ri] && gc.retired_fns[ri].contains_deopt_pc(root) {
+                    retired_pinned[ri] = true
+                }
+            }
+        } else if root < n_act {
+            active_pinned[root] = true
+        }
+    }
+
+    // Pre-mark slabs pinned by active/retired on-stack & BG-plan fns so Part B eviction accounting
+    // skips slabs that cannot actually be reclaimed this cycle!
+    for fi in 0..n_act {
+        if active_pinned[fi] {
+            if gc.active_fns[fi] is .Some(f) {
+                codegc_mark_fn_slabs(pool, f, mut live_hot, mut live_cold)
+            }
+        }
+    }
+    for ri in 0..n_ret {
+        if retired_pinned[ri] {
+            codegc_mark_fn_slabs(pool, gc.retired_fns[ri], mut live_hot, mut live_cold)
+        }
+    }
+
+    // 3. If combined pool pressure STILL exceeds `target_bytes`, evict coldest unpinned Tier-2 fns.
+    let bl_used_after_a: u64 = gc.bl_used_bytes()
+    let used_now: u64 = pool.used_bytes() + bl_used_after_a
+    if used_now > target_bytes {
+        // Gather evictable candidates `(hot_bucket, last_used_epoch, func_idx, reclaimable_bytes)`.
+        let cand_hots: Vec<u64> = []
+        let cand_epochs: Vec<u64> = []
+        let cand_fidxs: Vec<u32> = []
+        let cand_bytes: Vec<u64> = []
+        for fi in 0..n_act {
+            if active_pinned[fi] { continue }
+            if gc.active_fns[fi] is .Some(f) {
+                let raw_h: u64 = if fi < fn_hotness.len() { fn_hotness[fi] } else { 0u64 }
+                let osr_bonus: u64 = if f.osr_entries.len() > 0u64 { 1_000_000u64 } else { 0u64 }
+                let hot_reclaim: u64 = f.hot_slice.len
+                if f.hot_slice.base != 0u64 && !f.hot_slice.is_cold {
+                    for j in 0..f.hot_slab_count.to_u64() {
+                        let sid: u64 = f.hot_slice.slab_id.to_u64() + j
+                        if sid < live_hot.len() && live_hot[sid] {
+                            hot_reclaim = 0u64
+                            break
+                        }
+                    }
+                }
+                let cold_reclaim: u64 = f.cold_slice.len
+                if f.cold_slice.base != 0u64 && f.cold_slice.is_cold && f.cold_slice.slab_id >= pool.hot_slabs_total {
+                    let local_base: u64 = (f.cold_slice.slab_id - pool.hot_slabs_total).to_u64()
+                    for j in 0..f.cold_slab_count.to_u64() {
+                        let sid: u64 = local_base + j
+                        if sid < live_cold.len() && live_cold[sid] {
+                            cold_reclaim = 0u64
+                            break
+                        }
+                    }
+                }
+                if hot_reclaim == 0u64 && cold_reclaim == 0u64 { continue }
+                cand_hots.push((raw_h + osr_bonus) >> 8)
+                cand_epochs.push(f.last_used_epoch)
+                cand_fidxs.push(f.func_idx)
+                cand_bytes.push(hot_reclaim + cold_reclaim)
+            }
+        }
+        // Insertion sort candidates by ascending `(hot_bucket, last_used_epoch)` (evict coldest first).
+        let cn: u64 = cand_fidxs.len()
+        for i in 1..cn {
+            let kh: u64 = cand_hots[i]
+            let ke: u64 = cand_epochs[i]
+            let kf: u32 = cand_fidxs[i]
+            let kb: u64 = cand_bytes[i]
+            let j: u64 = i
+            while j > 0u64 && (cand_hots[j - 1u64] > kh || (cand_hots[j - 1u64] == kh && cand_epochs[j - 1u64] > ke)) {
+                cand_hots[j] = cand_hots[j - 1u64]
+                cand_epochs[j] = cand_epochs[j - 1u64]
+                cand_fidxs[j] = cand_fidxs[j - 1u64]
+                cand_bytes[j] = cand_bytes[j - 1u64]
+                j -= 1u64
+            }
+            cand_hots[j] = kh
+            cand_epochs[j] = ke
+            cand_fidxs[j] = kf
+            cand_bytes[j] = kb
+        }
+        let est_used: u64 = used_now
+        for ci in 0..cn {
+            if est_used <= target_bytes { break }
+            let fidx: u32 = cand_fidxs[ci]
+            let fidx_u: u64 = fidx.to_u64()
+            let prev_opt: Option<CompiledSsaFn> = std.mem.replace(mut gc.active_fns[fidx_u], .None)
+            if prev_opt is .Some(prev) {
+                gc.osr_table.unregister_fn(fidx, prev.osr_entries.view_of())
+                report.evicted_fns.push((fidx, prev.code_gen))
+                gc.evictions += 1u64
+                if est_used >= cand_bytes[ci] {
+                    est_used -= cand_bytes[ci]
+                } else {
+                    est_used = 0u64
+                }
+                // Evicted unpinned fn is not on any stack; drop it right away so its slabs reclaim.
+                report.retired_dropped += 1u32
+            }
+        }
+    }
+
+    // 4. Mark slabs live for ALL remaining active functions + ALL pinned retired functions.
+    for fi in 0..n_act {
+        if gc.active_fns[fi] is .Some(f) {
+            codegc_mark_fn_slabs(pool, f, mut live_hot, mut live_cold)
+        }
+    }
+    let kept_retired: Vec<CompiledSsaFn> = []
+    let old_retired: Vec<CompiledSsaFn> = std.mem.take(mut gc.retired_fns)
+    while old_retired.len() > 0u64 {
+        let ri: u64 = old_retired.len() - 1u64
+        match try old_retired.pop() {
+            .Ok(rf) => {
+                let is_pin: bool = ri < retired_pinned.len() && retired_pinned[ri]
+                if is_pin {
+                    codegc_mark_fn_slabs(pool, rf, mut live_hot, mut live_cold)
+                    kept_retired.push(move rf)
+                } else {
+                    report.retired_dropped += 1u32
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    gc.retired_fns = move kept_retired
+
+    // 5. Reclaim every live pool slab with zero remaining active or on-stack references!
+    for s in 0..pool.hot_slabs_total.to_u64() {
+        if s < pool.hot_slab_live.len() && pool.hot_slab_live[s] && !live_hot[s] {
+            let b: u64 = pool.hot_slab_used[s]
+            if pool.free_slab(s.to_u32()) {
+                report.reclaimed_slabs += 1u32
+                report.reclaimed_bytes += b
+            }
+        }
+    }
+    for s in 0..pool.cold_slabs_total.to_u64() {
+        if s < pool.cold_slab_live.len() && pool.cold_slab_live[s] && !live_cold[s] {
+            let b: u64 = pool.cold_slab_used[s]
+            let gid: u32 = pool.hot_slabs_total + s.to_u32()
+            if pool.free_slab(gid) {
+                report.reclaimed_slabs += 1u32
+                report.reclaimed_bytes += b
+            }
+        }
+    }
+    gc.reclaimed_slabs += report.reclaimed_slabs.to_u64()
+    gc.reclaimed_bytes += report.reclaimed_bytes
+    gc.pool = .Some(move pool)
+    report
+}
+
+/// Idempotent teardown: frees `SplitRxPool`s (Tier-2 + Baseline) and clears all compiled metadata & OSR entries.
+pub fn CodeGcManager.destroy(mut gc: CodeGcManager) needs { aorta.jit_os.JitOsSys } {
+    gc.active_fns.clear()
+    gc.retired_fns.clear()
+    gc.active_bl_slices.clear()
+    gc.retired_bl_slices.clear()
+    gc.osr_table.clear()
+    let p_opt: Option<SplitRxPool> = std.mem.replace(mut gc.pool, .None)
+    if p_opt is .Some(p) {
+        p.destroy()
+    }
+    let bp_opt: Option<SplitRxPool> = std.mem.replace(mut gc.bl_pool, .None)
+    if bp_opt is .Some(bp) {
+        bp.destroy()
+    }
+}

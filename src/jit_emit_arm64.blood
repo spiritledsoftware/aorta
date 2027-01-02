@@ -122,6 +122,7 @@ pub fn Arm64EmitConfig.from_math(math: JitMathAddrs) -> Arm64EmitConfig {
 pub struct EmittedOsrEntry {
     pub header_pc: u32
     pub hot_off: u32
+    pub is_cold: bool
 }
 
 @derive(Copy, Eq)
@@ -760,11 +761,13 @@ priv struct E64State {
     pub hot_unwind_epilogue: aorta.arm64.Label
     pub cold_deopt_bridge: aorta.arm64.Label
     pub cold_stack_ovf: aorta.arm64.Label
-    pub cold_arity_pad: aorta.arm64.Label
     pub cold_epilogue_slow: aorta.arm64.Label
     pub cold_backedge_helper: aorta.arm64.Label
-    pub need_arity_pad: bool
+    pub cold_resolve_upval: aorta.arm64.Label
+    pub cold_wb_upval: aorta.arm64.Label
     pub need_backedge_helper: bool
+    pub need_resolve_upval: bool
+    pub need_wb_upval: bool
 }
 
 /// Returns the cold deopt stub label for `snap_id` (lazily deduplicated; 0 duplicate pads!).
@@ -1065,6 +1068,12 @@ priv fn e64_anchor_safepoint_cold(mut a: aorta.arm64.Arm64Asm, ret_pc_lbl: aorta
     a.str_x(E64_IP0, E64_CTX, EMIT_CTX_OFF_SAFEPOINT_PC)
 }
 
+/// P0-1: clears `EMIT_CTX_OFF_SAFEPOINT_PC` immediately after an anchored non-`SLOW_OP` call returns!
+@overflow(wrap)
+priv fn e64_clear_safepoint(mut a: aorta.arm64.Arm64Asm) {
+    a.str_x(E64_XZR, E64_CTX, EMIT_CTX_OFF_SAFEPOINT_PC)
+}
+
 /// Shared strict dense-array store guards (matching `jit_opt_arm64.blood`):
 /// checks `CELL_KIND_ARRAY | CELL_FLAG_EXTENSIBLE | CELL_FLAG_ALIVE`, `!CELL_FLAG_PROTO_WATCHED`,
 /// `shape_id == [CTX + CTX_OFF_SHAPE_ROOT_ARRAY]`, and `([CTX + CTX_OFF_ARR_ELEM_CLEAN] & 1) != 0`.
@@ -1358,17 +1367,9 @@ priv fn e64_load_pics_ptr(mut a: aorta.arm64.Arm64Asm, dst: u32) {
 priv fn e64_emit_prologue(mut st: E64State, prog: LirProgram) -> (u32, u32) {
     let fast_off: u32 = (st.buf.hot.code.len() * 4u64).to_u32()
 
-    // --- Entrypoint 1: `fast_entry` (arity check -> cold pad/adapter when argc or N_args < param_count) ---
-    if prog.param_count > 0 {
-        st.need_arity_pad = true
-        e64_cmp_w_u32(mut st.buf.hot, E64_S2, prog.param_count.to_u32(), E64_IP0)
-        st.buf.b_cond_to_cold(.Lo, st.cold_arity_pad)
-        st.buf.hot.lsr_x_imm(E64_IP0, E64_S2, 48)
-        e64_cmp_w_u32(mut st.buf.hot, E64_IP0, prog.param_count.to_u32(), E64_IP1)
-        st.buf.b_cond_to_cold(.Lo, st.cold_arity_pad)
-    }
-
-    // --- Entrypoint 2: `exact_arity_entry` (skips arity check!) ---
+    // --- Entrypoint 1 & 2: unified `fast_entry == exact_arity_entry` (P0-5) ---
+    // Parameter bounds (`argc <= idx -> VAL_UNDEFINED`) are checked inline at each `LIR_FRAME_PARAM`
+    // load (matching `jit_emit_x86_64.blood`), eliminating any arity-padding adapter frame!
     let exact_off: u32 = (st.buf.hot.code.len() * 4u64).to_u32()
     st.buf.bind_hot(st.exact_entry_lbl)
 
@@ -1568,30 +1569,42 @@ priv fn e64_emit_inst(
         let idx: u32 = aux & 0x0FFF_FFFFu32
         let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
         if kind == LIR_FRAME_PARAM {
+            let p_undef: aorta.arm64.Label = st.buf.new_hot_label()
+            let p_done: aorta.arm64.Label = st.buf.new_hot_label()
+            st.buf.hot.ldr_w(E64_IP0, E64_FP, 32)
+            e64_cmp_w_u32(mut st.buf.hot, E64_IP0, idx, E64_IP1)
+            st.buf.hot.b_cond(.Ls, p_undef)
             let arg_off: u32 = 48u32 + idx * 8u32
             e64_ldr_off(mut st.buf.hot, 8, false, gdst, E64_FP, arg_off, E64_IP0)
+            st.buf.hot.b(p_done)
+            st.buf.bind_hot(p_undef)
+            st.buf.hot.movz_x(gdst, 0xFFFA, 48)
+            st.buf.bind_hot(p_done)
         } else if kind == LIR_FRAME_THIS {
-            // Sloppy-mode `this` nullish coercion -> `CTX_OFF_GLOBAL_THIS_VAL` (exact match to `jit_opt_arm64.blood`)!
-            let this_ok: aorta.arm64.Label = st.buf.new_hot_label()
+            // Strict/arrow: load `[FP+40]` verbatim. Sloppy (`idx & 1 != 0`): accept Object fast-path,
+            // coerce `null`/`undefined` -> `globalThis`, and deopt on primitives (ToObject boxing!).
             st.buf.hot.ldr_x(gdst, E64_FP, 40)
-            st.buf.hot.mov_imm64(E64_IP0, 0xFFFF_FFFF_FFFF_FFFEu64)
-            st.buf.hot.and_x(E64_IP0, gdst, E64_IP0)
-            st.buf.hot.movz_x(E64_IP1, 0xFFFA, 48)
-            st.buf.hot.cmp_x(E64_IP0, E64_IP1)
-            st.buf.hot.b_cond(.Ne, this_ok)
-            st.buf.hot.ldr_x(E64_IP0, E64_FP, 24)
-            st.buf.hot.lsr_x_imm(E64_IP0, E64_IP0, 1)
-            st.buf.hot.lsl_x_imm(E64_IP0, E64_IP0, 1)
-            st.buf.hot.cbz_x(E64_IP0, this_ok)
-            st.buf.hot.ldr_w(E64_IP0, E64_IP0, NCB_OFF_FLAGS)
-            st.buf.hot.mov_imm32(E64_IP1, (aorta.jit_ffi.CALL_TARGET_STRICT | aorta.jit_ffi.CALL_TARGET_ARROW).to_i32())
-            st.buf.hot.tst_x(E64_IP0, E64_IP1)
-            st.buf.hot.b_cond(.Ne, this_ok)
-            st.buf.hot.ldr_x(E64_IP0, E64_CTX, CTX_OFF_GLOBAL_THIS_VAL)
-            st.buf.hot.cbz_x(E64_IP0, this_ok)
-            st.buf.hot.mov_x(gdst, E64_IP0)
-            st.buf.hot.str_x(gdst, E64_FP, 40)
-            st.buf.bind_hot(this_ok)
+            if (idx & 1u32) != 0 {
+                let this_ok: aorta.arm64.Label = st.buf.new_hot_label()
+                st.buf.hot.asr_x_imm(E64_IP0, gdst, 48)
+                st.buf.hot.cmn_x_imm(E64_IP0, 4)
+                st.buf.hot.b_cond(.Eq, this_ok)
+                st.buf.hot.mov_imm64(E64_IP0, 0xFFFF_FFFF_FFFF_FFFEu64)
+                st.buf.hot.and_x(E64_IP0, gdst, E64_IP0)
+                st.buf.hot.movz_x(E64_IP1, 0xFFFA, 48)
+                st.buf.hot.cmp_x(E64_IP0, E64_IP1)
+                if snap_id != SSA_NO_SNAP {
+                    let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)?
+                    st.buf.b_cond_to_cold(.Ne, d_lbl)
+                } else {
+                    st.buf.hot.b_cond(.Ne, this_ok)
+                }
+                st.buf.hot.ldr_x(E64_IP0, E64_CTX, CTX_OFF_GLOBAL_THIS_VAL)
+                st.buf.hot.cbz_x(E64_IP0, this_ok)
+                st.buf.hot.mov_x(gdst, E64_IP0)
+                st.buf.hot.str_x(gdst, E64_FP, 40)
+                st.buf.bind_hot(this_ok)
+            }
         } else if kind == LIR_FRAME_NEW_TARGET || kind == LIR_FRAME_SUPER {
             // Never return raw `[FP+16]` for `super` or `Reflect.construct` `newTarget` -> clean deopt!
             let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)?
@@ -2611,8 +2624,8 @@ priv fn e64_emit_inst(
                     st.buf.hot.ldr_x(gdst, E64_S1, UV_OFF_VAL)
                     e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
                 } else {
-                    let r_val: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, b)
-                    st.buf.hot.str_x(r_val, E64_S1, UV_OFF_VAL)
+                    e64_load_boxed(mut st.buf.hot, prog, E64_S2, b)
+                    st.buf.hot.str_x(E64_S2, E64_S1, UV_OFF_VAL)
                 }
             } else {
                 let bx_null: aorta.arm64.Label = st.buf.new_hot_label()
@@ -2628,82 +2641,29 @@ priv fn e64_emit_inst(
                     st.buf.bind_hot(bx_done)
                     e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
                 } else {
-                    let r_val: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, b)
-                    st.buf.hot.str_x(r_val, E64_S1, UV_OFF_VAL)
+                    e64_load_boxed(mut st.buf.hot, prog, E64_S2, b)
+                    st.buf.hot.str_x(E64_S2, E64_S1, UV_OFF_VAL)
                     st.buf.bind_hot(bx_null)
                     st.buf.bind_hot(bx_done)
                 }
             }
             return .Ok(())
         }
-        // Closure upvalue load / store via `[FP+16]` -> nursery inline `bf_ptr` (`aux == -1`) OR `ClosureHot` -> `Upvalue`
+        // Closure upvalue load / store via shared leaf `cold_resolve_upval(W1 = uidx) -> X1 = Upvalue* (or 0)`!
+        // Saves ~38 hot ARM64 insns (152 B) per closure upvalue access!
         let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)?
         let uidx: u32 = if is_store { meta_id } else { a }
-        let uv_nursery: aorta.arm64.Label = st.buf.new_hot_label()
-        let uv_have_uid: aorta.arm64.Label = st.buf.new_hot_label()
-        st.buf.hot.ldr_x(E64_S0, E64_FP, 16)
-        st.buf.hot.asr_x_imm(E64_S1, E64_S0, 48)
-        st.buf.hot.cmn_x_imm(E64_S1, 4)
-        st.buf.b_cond_to_cold(.Ne, d_lbl)
-        st.buf.hot.uxtw(E64_S1, E64_S0)
-        st.buf.hot.add_x_lsl(E64_S1, E64_CAGE, E64_S1, 6)
-        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_FLAGS)
-        st.buf.hot.mov_imm32(E64_IP0, aorta.CELL_FLAG_ZERO_UPVALS.to_i32())
-        st.buf.hot.and_w(E64_S2, E64_S2, E64_IP0)
-        st.buf.cbnz_w_to_cold(E64_S2, d_lbl)
-        st.buf.hot.ldr_w(E64_S2, E64_S1, CELL_OFF_AUX)
-        // Nursery inline closure (`cell.aux == -1`): read `uid` directly from `cell.bf_ptr`!
-        st.buf.hot.cmn_w_imm(E64_S2, 1)
-        st.buf.hot.b_cond(.Eq, uv_nursery)
-        st.buf.hot.ldr_w(E64_S3, E64_CTX, CTX_OFF_CLOSURE_HOT_LEN)
-        st.buf.hot.cmp_w(E64_S2, E64_S3)
-        st.buf.b_cond_to_cold(.Hs, d_lbl)
-        st.buf.hot.ldr_x(E64_S3, E64_CTX, CTX_OFF_CLOSURE_HOT_PTR)
-        st.buf.cbz_x_to_cold(E64_S3, d_lbl)
-        st.buf.hot.uxtw(E64_S2, E64_S2)
-        st.buf.hot.lsl_x_imm(E64_S2, E64_S2, 5)
-        st.buf.hot.add_x(E64_S3, E64_S3, E64_S2)
-        st.buf.hot.ldr_w(E64_S2, E64_S3, CH_OFF_UV_LEN)
+        st.need_resolve_upval = true
         st.buf.hot.mov_imm32(E64_S1, uidx.to_i32())
-        st.buf.hot.cmp_w(E64_S1, E64_S2)
-        st.buf.b_cond_to_cold(.Hs, d_lbl)
-        st.buf.hot.uxtw(E64_S1, E64_S1)
-        st.buf.hot.ldr_x(E64_S2, E64_S3, CH_OFF_UV_PTR)
-        if uidx < 4 {
-            let uv_inl: aorta.arm64.Label = st.buf.new_hot_label()
-            st.buf.hot.cbz_x(E64_S2, uv_inl)
-            st.buf.hot.ldr_w_reg_lsl2(E64_S0, E64_S2, E64_S1)
-            st.buf.hot.b(uv_have_uid)
-            st.buf.bind_hot(uv_inl)
-            st.buf.hot.ldr_w_reg_lsl2(E64_S0, E64_S3, E64_S1)
-            st.buf.hot.b(uv_have_uid)
-        } else {
-            st.buf.cbz_x_to_cold(E64_S2, d_lbl)
-            st.buf.hot.ldr_w_reg_lsl2(E64_S0, E64_S2, E64_S1)
-            st.buf.hot.b(uv_have_uid)
-        }
-        st.buf.bind_hot(uv_nursery)
-        st.buf.hot.ldr_x(E64_S3, E64_S1, CELL_OFF_BF_PTR)
-        st.buf.cbz_x_to_cold(E64_S3, d_lbl)
-        bl_ldurh(mut st.buf.hot, E64_S2, E64_S3, -4)
-        e64_cmp_w_u32(mut st.buf.hot, E64_S2, uidx, E64_IP0)
-        st.buf.b_cond_to_cold(.Ls, d_lbl)
-        e64_ldr_off(mut st.buf.hot, 4, false, E64_S0, E64_S3, uidx * 4u32, E64_IP0)
-        st.buf.bind_hot(uv_have_uid)
-        st.buf.hot.uxtw(E64_S0, E64_S0)
-        st.buf.hot.lsl_x_imm(E64_S0, E64_S0, 4)
-        st.buf.hot.ldr_x(E64_S1, E64_CTX, CTX_OFF_UPVALS_ALL_PTR)
+        st.buf.bl_to_cold(st.cold_resolve_upval)
         st.buf.cbz_x_to_cold(E64_S1, d_lbl)
-        st.buf.hot.add_x(E64_S1, E64_S1, E64_S0)
-        st.buf.hot.ldr_w(E64_S2, E64_S1, UV_OFF_IS_OPEN)
-        st.buf.cbnz_w_to_cold(E64_S2, d_lbl)
         if !is_store {
             let gdst: u32 = e64_dst_gp(prog, E64_S0, dst)
             st.buf.hot.ldr_x(gdst, E64_S1, UV_OFF_VAL)
             e64_store_gp(mut st.buf.hot, prog, dst, gdst, E64_IP1)
         } else {
-            let r_val: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S2, a)
-            st.buf.hot.str_x(r_val, E64_S1, UV_OFF_VAL)
+            e64_load_boxed(mut st.buf.hot, prog, E64_S2, a)
+            st.buf.hot.str_x(E64_S2, E64_S1, UV_OFF_VAL)
         }
         return .Ok(())
     }
@@ -2731,61 +2691,16 @@ priv fn e64_emit_inst(
             if (fl & LIR_FLAG_A_IS_VREG) != 0 {
                 let r_uid: u32 = e64_src_gp(mut st.buf.hot, prog, E64_S0, a)
                 st.buf.hot.lsr_w_imm(E64_S3, r_uid, 4)
+                st.buf.hot.ldr_x(E64_IP1, E64_CTX, CTX_OFF_UV_CARD_TABLE_PTR)
+                st.buf.hot.cbz_x(E64_IP1, wb_done)
+                st.buf.hot.movz_x(E64_IP0, aorta.cage.CARD_DIRTY.to_u32(), 0)
+                st.buf.hot.strb_reg_uxtw(E64_IP0, E64_IP1, E64_S3)
             } else {
-                // Closure upvalue index in `a`: resolve uid via `[FP+16]` -> nursery `bf_ptr` (`aux == -1`) OR `ClosureHot`!
-                let wb_nurs: aorta.arm64.Label = st.buf.new_hot_label()
-                let got_uid: aorta.arm64.Label = st.buf.new_hot_label()
-                st.buf.hot.ldr_x(E64_S0, E64_FP, 16)
-                st.buf.hot.asr_x_imm(E64_S1, E64_S0, 48)
-                st.buf.hot.cmn_x_imm(E64_S1, 4)
-                st.buf.hot.b_cond(.Ne, wb_done)
-                st.buf.hot.uxtw(E64_S0, E64_S0)
-                st.buf.hot.add_x_lsl(E64_S0, E64_CAGE, E64_S0, 6)
-                st.buf.hot.ldr_w(E64_S1, E64_S0, CELL_OFF_AUX)
-                st.buf.hot.cmn_w_imm(E64_S1, 1)
-                st.buf.hot.b_cond(.Eq, wb_nurs)
-                st.buf.hot.ldr_w(E64_S3, E64_CTX, CTX_OFF_CLOSURE_HOT_LEN)
-                st.buf.hot.cmp_w(E64_S1, E64_S3)
-                st.buf.hot.b_cond(.Hs, wb_done)
-                st.buf.hot.ldr_x(E64_S3, E64_CTX, CTX_OFF_CLOSURE_HOT_PTR)
-                st.buf.hot.cbz_x(E64_S3, wb_done)
-                st.buf.hot.uxtw(E64_S1, E64_S1)
-                st.buf.hot.lsl_x_imm(E64_S1, E64_S1, 5)
-                st.buf.hot.add_x(E64_S1, E64_S3, E64_S1)
-                st.buf.hot.ldr_w(E64_S3, E64_S1, CH_OFF_UV_LEN)
-                e64_cmp_w_u32(mut st.buf.hot, E64_S3, a, E64_IP0)
-                st.buf.hot.b_cond(.Ls, wb_done)
-                st.buf.hot.mov_imm32(E64_S0, a.to_i32())
-                st.buf.hot.uxtw(E64_S0, E64_S0)
-                st.buf.hot.ldr_x(E64_S3, E64_S1, CH_OFF_UV_PTR)
-                if a < 4 {
-                    let use_inl: aorta.arm64.Label = st.buf.new_hot_label()
-                    st.buf.hot.cbz_x(E64_S3, use_inl)
-                    st.buf.hot.ldr_w_reg_lsl2(E64_S3, E64_S3, E64_S0)
-                    st.buf.hot.b(got_uid)
-                    st.buf.bind_hot(use_inl)
-                    st.buf.hot.ldr_w_reg_lsl2(E64_S3, E64_S1, E64_S0)
-                    st.buf.hot.b(got_uid)
-                } else {
-                    st.buf.hot.cbz_x(E64_S3, wb_done)
-                    st.buf.hot.ldr_w_reg_lsl2(E64_S3, E64_S3, E64_S0)
-                    st.buf.hot.b(got_uid)
-                }
-                st.buf.bind_hot(wb_nurs)
-                st.buf.hot.ldr_x(E64_S1, E64_S0, CELL_OFF_BF_PTR)
-                st.buf.hot.cbz_x(E64_S1, wb_done)
-                bl_ldurh(mut st.buf.hot, E64_S3, E64_S1, -4)
-                e64_cmp_w_u32(mut st.buf.hot, E64_S3, a, E64_IP0)
-                st.buf.hot.b_cond(.Ls, wb_done)
-                e64_ldr_off(mut st.buf.hot, 4, false, E64_S3, E64_S1, a * 4u32, E64_IP0)
-                st.buf.bind_hot(got_uid)
-                st.buf.hot.lsr_w_imm(E64_S3, E64_S3, 4)
+                // Closure upvalue WB via shared leaf `cold_wb_upval(W1 = uidx)` (saves ~34 hot insns per store!)
+                st.need_wb_upval = true
+                st.buf.hot.mov_imm32(E64_S1, a.to_i32())
+                st.buf.bl_to_cold(st.cold_wb_upval)
             }
-            // Load `uv_card_table_ptr` into `E64_IP1` AFTER `e64_src_gp` (which clobbers `E64_IP1` for `fp_off < -256`!)
-            st.buf.hot.ldr_x(E64_IP1, E64_CTX, CTX_OFF_UV_CARD_TABLE_PTR)
-            st.buf.hot.cbz_x(E64_IP1, wb_done)
-            st.buf.hot.movz_x(E64_IP0, aorta.cage.CARD_DIRTY.to_u32(), 0)
-            st.buf.hot.strb_reg_uxtw(E64_IP0, E64_IP1, E64_S3)
             st.buf.bind_hot(wb_done)
         }
         return .Ok(())
@@ -3368,7 +3283,10 @@ priv fn e64_emit_inst(
     if op == LIR_OP_CALL_DIRECT || op == LIR_OP_CALL_IC {
         let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, snap_id)?
         // Never bypass a local static `try/catch/finally` handler on call throw -> deopt cleanly!
-        if blk_id.to_u64() < prog.blocks.len() && prog.blocks[blk_id.to_u64()].handler_idx != SSA_NO_HANDLER {
+        if blk_id.to_u64() < prog.blocks.len()
+            && ((prog.blocks[blk_id.to_u64()].flags & BLK_FLAG_IN_TRY) != 0
+                || prog.blocks[blk_id.to_u64()].handler_idx != SSA_NO_HANDLER)
+        {
             st.buf.b_to_cold(d_lbl)
             return .Ok(())
         }
@@ -3443,7 +3361,8 @@ priv fn e64_emit_inst(
                 st.buf.hot.movk_x(E64_S2, ac16, 48)
             }
             st.buf.hot.ldp_x(E64_S0, E64_IP1, E64_SP, 16)
-            e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+            st.buf.hot.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+            e64_clear_safepoint(mut st.buf.hot)
             st.buf.hot.blr(E64_IP1)
             st.buf.bind_hot(ret_pc)
             e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
@@ -3475,7 +3394,7 @@ priv fn e64_emit_inst(
             return .Ok(())
         }
         let cm: SsaCallMeta = prog.call_metas[meta_id.to_u64()]
-        if aux == LIR_CALL_NEW || cm.is_new || cm.is_spread {
+        if aux == LIR_CALL_NEW || cm.is_new || cm.is_spread || cm.call_ic_idx == 0xFFFF_FFFFu32 {
             st.buf.b_to_cold(d_lbl)
             return .Ok(())
         }
@@ -3530,7 +3449,8 @@ priv fn e64_emit_inst(
             st.buf.hot.movk_x(E64_S2, ac16, 48)
         }
         st.buf.hot.ldp_x(E64_S0, E64_IP1, E64_SP, 16)
-        e64_anchor_safepoint_hot(mut st.buf.hot, ret_pc)
+        st.buf.hot.str_x(E64_FP, E64_CTX, CTX_OFF_TOP_JS_FP)
+        e64_clear_safepoint(mut st.buf.hot)
         st.buf.hot.blr(E64_IP1)
         st.buf.bind_hot(ret_pc)
         e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
@@ -3582,6 +3502,7 @@ priv fn e64_emit_inst(
             st.buf.hot.blr(E64_IP1)
             st.buf.bind_hot(ret_pc)
             e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
+            e64_clear_safepoint(mut st.buf.hot)
             st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
             st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
             st.buf.hot.cmp_x(E64_S0, E64_IP0)
@@ -3611,6 +3532,7 @@ priv fn e64_emit_inst(
             st.buf.hot.blr(E64_IP1)
             st.buf.bind_hot(ret_pc)
             e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
+            e64_clear_safepoint(mut st.buf.hot)
             st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
             st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
             st.buf.hot.cmp_x(E64_S0, E64_IP0)
@@ -3691,6 +3613,7 @@ priv fn e64_emit_inst(
                     st.buf.hot.blr(E64_IP1)
                     st.buf.bind_hot(ret_pi)
                     e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_SCRATCH0_VAL)
+                    e64_clear_safepoint(mut st.buf.hot)
                     st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
                     st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
                     st.buf.hot.cmp_x(E64_S0, E64_IP0)
@@ -3724,6 +3647,7 @@ priv fn e64_emit_inst(
             st.buf.hot.blr(E64_IP1)
             st.buf.bind_hot(ret_pc)
             e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
+            e64_clear_safepoint(mut st.buf.hot)
             st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
             st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
             st.buf.hot.cmp_x(E64_S0, E64_IP0)
@@ -3751,6 +3675,7 @@ priv fn e64_emit_inst(
             st.buf.hot.blr(E64_IP1)
             st.buf.bind_hot(ret_pc)
             e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
+            e64_clear_safepoint(mut st.buf.hot)
             st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
             st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
             st.buf.hot.cmp_x(E64_S0, E64_IP0)
@@ -3785,6 +3710,7 @@ priv fn e64_emit_inst(
             st.buf.hot.blr(E64_IP1)
             st.buf.bind_hot(ret_pc)
             e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
+            e64_clear_safepoint(mut st.buf.hot)
             st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
             st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
             st.buf.hot.cmp_x(E64_S0, E64_IP0)
@@ -3865,6 +3791,7 @@ priv fn e64_emit_inst(
         st.buf.hot.blr(E64_IP1)
         st.buf.bind_hot(ret_pc)
         e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
+        e64_clear_safepoint(mut st.buf.hot)
         st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
         st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
         st.buf.hot.cmp_x(E64_S0, E64_IP0)
@@ -4206,11 +4133,6 @@ priv fn e64_emit_inst(
     }
 
     if op == LIR_OP_SAFEPOINT {
-        if (fl & LIR_FLAG_ALLOC) != 0 {
-            let sp_lbl: aorta.arm64.Label = st.buf.new_hot_label()
-            e64_anchor_safepoint_hot(mut st.buf.hot, sp_lbl)
-            st.buf.bind_hot(sp_lbl)
-        }
         e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
         return .Ok(())
     }
@@ -4308,6 +4230,8 @@ priv fn e64_emit_inst(
                 stub_cold_lbl: miss_cold
                 ret_hot_lbl: done_lbl
             })
+        } else if ic_idx == 0xFFFF_FFFFu32 {
+            st.buf.b_to_cold(d_lbl)
         } else {
             // Exact Wave 2 `stub_load_ic(X0 = obj, W1 = ic_idx, W2 = key_id)` ABI (ZERO RwPool corruption!).
             let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
@@ -4323,6 +4247,7 @@ priv fn e64_emit_inst(
             st.buf.hot.blr(E64_IP1)
             st.buf.bind_hot(ret_pc)
             e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
+            e64_clear_safepoint(mut st.buf.hot)
             st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
             st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
             st.buf.hot.cmp_x(E64_S0, E64_IP0)
@@ -4391,6 +4316,8 @@ priv fn e64_emit_inst(
                 stub_cold_lbl: miss_cold
                 ret_hot_lbl: done_lbl
             })
+        } else if ic_idx == 0xFFFF_FFFFu32 {
+            st.buf.b_to_cold(d_lbl)
         } else {
             // Exact Wave 2 `stub_store_ic(X0 = obj, X1 = val, W2 = ic_idx, W3 = key_id)` ABI!
             let ret_pc: aorta.arm64.Label = st.buf.new_hot_label()
@@ -4407,6 +4334,7 @@ priv fn e64_emit_inst(
             st.buf.hot.blr(E64_IP1)
             st.buf.bind_hot(ret_pc)
             e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
+            e64_clear_safepoint(mut st.buf.hot)
             st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
             st.buf.cbz_x_to_cold(E64_S0, d_lbl)
         }
@@ -4495,6 +4423,7 @@ priv fn e64_emit_inst(
         st.buf.hot.blr(E64_IP1)
         st.buf.bind_hot(ret_pc)
         e64_record_safepoint_hot(mut st, pos32, snap_id, SP_FLAG_NONE)
+        e64_clear_safepoint(mut st.buf.hot)
         st.buf.hot.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
         st.buf.hot.mov_imm64(E64_IP0, aorta.VAL_HOLE)
         st.buf.hot.cmp_x(E64_S0, E64_IP0)
@@ -4551,80 +4480,9 @@ priv fn e64_emit_inst(
 
 @overflow(wrap)
 priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> Result<(u32, u32), EmitErr> {
-    // 1. Cold arity check / padding adapter (`fast_entry` miss -> pad to `param_count` -> `exact_arity_entry`)
-    if st.need_arity_pad {
-        st.buf.bind_cold(st.cold_arity_pad)
-        let pc_u32: u32 = prog.param_count.to_u32()
-        let need_adapter: aorta.arm64.Label = st.buf.new_cold_label()
-        // Check if caller already allocated `N_args >= param_count`: if so, pad in place!
-        st.buf.cold.lsr_x_imm(E64_IP0, E64_S2, 48)
-        e64_cmp_w_u32(mut st.buf.cold, E64_IP0, pc_u32, E64_IP1)
-        st.buf.cold.b_cond(.Lo, need_adapter)
-        // In-place pad `[SP + 32 + 8*i] = VAL_UNDEFINED` for `i = argc .. param_count - 1`
-        st.buf.cold.uxtw(E64_IP0, E64_S2) // argc
-        st.buf.cold.mov_imm32(E64_IP1, pc_u32.to_i32())
-        st.buf.cold.uxtw(E64_IP1, E64_IP1)
-        // At JS function entry, X4..X15 are caller-saved volatile registers!
-        st.buf.cold.add_x_imm(aorta.arm64.X4, E64_SP, 32)
-        st.buf.cold.movz_x(aorta.arm64.X5, 0xFFFA, 48)
-        let pad_loop: aorta.arm64.Label = st.buf.new_cold_label()
-        let pad_done: aorta.arm64.Label = st.buf.new_cold_label()
-        st.buf.bind_cold(pad_loop)
-        st.buf.cold.cmp_x(E64_IP0, E64_IP1)
-        st.buf.cold.b_cond(.Hs, pad_done)
-        st.buf.cold.str_x_reg_lsl3(aorta.arm64.X5, aorta.arm64.X4, E64_IP0)
-        st.buf.cold.add_x_imm(E64_IP0, E64_IP0, 1)
-        st.buf.cold.b(pad_loop)
-        st.buf.bind_cold(pad_done)
-        st.buf.b_to_hot(st.exact_entry_lbl)
-
-        // Stack-expanding adapter when `N_args < param_count` (preserves caller's FP chain cleanly!)
-        st.buf.bind_cold(need_adapter)
-        let pad_bytes: u32 = 32u32 + (((pc_u32 * 8u32) + 15u32) & 0xFFFF_FFF0u32)
-        // Save orig LR + pad_bytes header (16 B), then allocate `pad_bytes` for padded args
-        st.buf.cold.mov_sp_to_x(aorta.arm64.X6) // X6 = orig SP (incoming args at `[X6 + 32 + 8*i]`)
-        st.buf.cold.stp_pre(E64_XZR, E64_LR, E64_SP, -16)
-        e64_sub_sp(mut st.buf.cold, pad_bytes, E64_IP0, E64_IP1)
-        // Copy `min(argc, N_args)` args from `[X6 + 32]` -> `[SP + 32]`
-        st.buf.cold.uxtw(aorta.arm64.X7, E64_S2)      // argc
-        st.buf.cold.lsr_x_imm(aorta.arm64.X8, E64_S2, 48) // N_args
-        st.buf.cold.cmp_x(aorta.arm64.X7, aorta.arm64.X8)
-        st.buf.cold.csel_x(aorta.arm64.X7, aorta.arm64.X7, aorta.arm64.X8, .Lo)
-        st.buf.cold.add_x_imm(aorta.arm64.X6, aorta.arm64.X6, 32)
-        st.buf.cold.add_x_imm(aorta.arm64.X4, E64_SP, 32)
-        st.buf.cold.movz_x(aorta.arm64.X9, 0, 0)
-        let cp_loop: aorta.arm64.Label = st.buf.new_cold_label()
-        let cp_done: aorta.arm64.Label = st.buf.new_cold_label()
-        st.buf.bind_cold(cp_loop)
-        st.buf.cold.cmp_x(aorta.arm64.X9, aorta.arm64.X7)
-        st.buf.cold.b_cond(.Hs, cp_done)
-        st.buf.cold.ldr_x_reg_lsl3(E64_IP0, aorta.arm64.X6, aorta.arm64.X9)
-        st.buf.cold.str_x_reg_lsl3(E64_IP0, aorta.arm64.X4, aorta.arm64.X9)
-        st.buf.cold.add_x_imm(aorta.arm64.X9, aorta.arm64.X9, 1)
-        st.buf.cold.b(cp_loop)
-        st.buf.bind_cold(cp_done)
-        st.buf.cold.mov_imm32(aorta.arm64.X8, pc_u32.to_i32())
-        st.buf.cold.uxtw(aorta.arm64.X8, aorta.arm64.X8)
-        st.buf.cold.movz_x(aorta.arm64.X5, 0xFFFA, 48)
-        let ap_loop: aorta.arm64.Label = st.buf.new_cold_label()
-        let ap_done: aorta.arm64.Label = st.buf.new_cold_label()
-        st.buf.bind_cold(ap_loop)
-        st.buf.cold.cmp_x(aorta.arm64.X9, aorta.arm64.X8)
-        st.buf.cold.b_cond(.Hs, ap_done)
-        st.buf.cold.str_x_reg_lsl3(aorta.arm64.X5, aorta.arm64.X4, aorta.arm64.X9)
-        st.buf.cold.add_x_imm(aorta.arm64.X9, aorta.arm64.X9, 1)
-        st.buf.cold.b(ap_loop)
-        st.buf.bind_cold(ap_done)
-        // Update high 16 bits of `X2` (`N_args = param_count`), preserving low 48 bits (`argc` & flags)
-        st.buf.cold.movk_x(E64_S2, pc_u32 & 0xFFFFu32, 48)
-        st.buf.bl_to_hot(st.exact_entry_lbl)
-        e64_record_safepoint_cold(mut st, E64_NO_DEOPT, SSA_NO_SNAP, SP_FLAG_NONE)
-        e64_add_sp(mut st.buf.cold, pad_bytes, E64_IP0, E64_IP1)
-        st.buf.cold.ldp_post(E64_IP0, E64_LR, E64_SP, 16)
-        st.buf.cold.ret()
-    }
-
-    // 2. Cold stack overflow exit (callee-saved regs NOT yet clobbered -> unwind cleanly!)
+    // 1. Cold stack overflow exit (callee-saved regs NOT yet clobbered -> unwind cleanly!)
+    // P0-7: publish caller's `prev_FP = [FP+0]` and anchor caller's actual return PC `[FP+8]`
+    // into `EMIT_CTX_OFF_SAFEPOINT_PC` so GC walks caller's exact call-site stackmap!
     st.buf.bind_cold(st.cold_stack_ovf)
     st.buf.cold.mov_x_to_sp(E64_FP)
     st.buf.cold.ldr_x(E64_S0, E64_FP, 0)
@@ -4632,17 +4490,13 @@ priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> Result<(u32
     st.buf.cold.ldr_x(E64_S0, E64_FP, 8)
     st.buf.cold.str_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
     let no_so_cb: aorta.arm64.Label = st.buf.new_cold_label()
-    let so_ret_pc: aorta.arm64.Label = st.buf.new_cold_label()
     st.buf.cold.ldr_x(E64_IP1, E64_CTX, CTX_OFF_FN_SLOW_OP)
     st.buf.cold.cbz_x(E64_IP1, no_so_cb)
-    st.buf.cold.adr_label(E64_IP0, so_ret_pc)
-    st.buf.cold.str_x(E64_IP0, E64_CTX, EMIT_CTX_OFF_SAFEPOINT_PC)
+    st.buf.cold.str_x(E64_S0, E64_CTX, EMIT_CTX_OFF_SAFEPOINT_PC)
     st.buf.cold.mov_x(E64_S0, E64_CTX)
     st.buf.cold.movz_x(E64_S1, 0, 0)
     st.buf.cold.movz_x(E64_S2, SLOW_OP_TAG_STACK_OVERFLOW, 0)
     st.buf.cold.blr(E64_IP1)
-    st.buf.bind_cold(so_ret_pc)
-    e64_record_safepoint_cold(mut st, E64_NO_DEOPT, SSA_NO_SNAP, SP_FLAG_NONE)
     st.buf.cold.ldr_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
     st.buf.bind_cold(no_so_cb)
     st.buf.cold.movz_x(E64_S1, 1, 0)
@@ -4659,6 +4513,7 @@ priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> Result<(u32
     st.buf.cold.b_cond(.Eq, ep_no_clean)
     st.buf.cold.ldr_x(E64_IP1, E64_CTX, CTX_OFF_FN_SLOW_OP)
     st.buf.cold.cbz_x(E64_IP1, ep_no_clean)
+    st.buf.cold.str_x(E64_S0, E64_CTX, CTX_OFF_RET_VAL)
     st.buf.cold.stp_pre(E64_S0, E64_S2, E64_SP, -16)
     e64_anchor_safepoint_cold(mut st.buf.cold, ep_clean_ret)
     st.buf.cold.mov_x(E64_S0, E64_CTX)
@@ -4943,6 +4798,10 @@ priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> Result<(u32
         } else if ool.kind == E64_OOL_LOAD_IC_MISS {
             // Mono shape miss -> call Wave 2 `stub_load_ic(X0 = obj, W1 = ic_idx, W2 = key_id)` -> deopt on `VAL_HOLE`!
             let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, ool.snap_id)?
+            if ool.aux == 0xFFFF_FFFFu32 {
+                st.buf.cold.b(d_lbl)
+                continue
+            }
             let ret_c: aorta.arm64.Label = st.buf.new_cold_label()
             st.buf.cold.ldr_x(E64_IP0, E64_FP, 24)
             st.buf.cold.lsr_x_imm(E64_IP0, E64_IP0, 1)
@@ -4961,6 +4820,7 @@ priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> Result<(u32
             st.buf.cold.blr(E64_IP1)
             st.buf.bind_cold(ret_c)
             e64_record_safepoint_cold(mut st, ool.inst_idx, ool.snap_id, SP_FLAG_NONE)
+            e64_clear_safepoint(mut st.buf.cold)
             st.buf.cold.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
             st.buf.cold.mov_imm64(E64_IP0, aorta.VAL_HOLE)
             st.buf.cold.cmp_x(E64_S0, E64_IP0)
@@ -4969,6 +4829,10 @@ priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> Result<(u32
         } else if ool.kind == E64_OOL_STORE_IC_MISS {
             // Mono shape miss -> call Wave 2 `stub_store_ic(X0 = obj, X1 = val, W2 = ic_idx, W3 = key_id)` -> deopt on `0`!
             let d_lbl: aorta.arm64.Label = e64_deopt_lbl(mut st, ool.snap_id)?
+            if ool.aux == 0xFFFF_FFFFu32 {
+                st.buf.cold.b(d_lbl)
+                continue
+            }
             let ret_c: aorta.arm64.Label = st.buf.new_cold_label()
             st.buf.cold.ldr_x(E64_IP0, E64_FP, 24)
             st.buf.cold.lsr_x_imm(E64_IP0, E64_IP0, 1)
@@ -4988,6 +4852,7 @@ priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> Result<(u32
             st.buf.cold.blr(E64_IP1)
             st.buf.bind_cold(ret_c)
             e64_record_safepoint_cold(mut st, ool.inst_idx, ool.snap_id, SP_FLAG_NONE)
+            e64_clear_safepoint(mut st.buf.cold)
             st.buf.cold.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
             st.buf.cold.cbz_x(E64_S0, d_lbl)
             st.buf.b_to_hot(ool.ret_hot_lbl)
@@ -5025,6 +4890,7 @@ priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> Result<(u32
                 st.buf.cold.blr(E64_IP1)
                 st.buf.bind_cold(ret_c)
                 e64_record_safepoint_cold(mut st, ool.inst_idx, ool.snap_id, SP_FLAG_NONE)
+                e64_clear_safepoint(mut st.buf.cold)
                 if arr_bytes > 0 {
                     e64_add_sp(mut st.buf.cold, arr_bytes, E64_IP0, E64_IP1)
                 }
@@ -5099,6 +4965,7 @@ priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> Result<(u32
                 st.buf.cold.blr(E64_IP1)
                 st.buf.bind_cold(ret_c)
                 e64_record_safepoint_cold(mut st, ool.inst_idx, ool.snap_id, SP_FLAG_NONE)
+                e64_clear_safepoint(mut st.buf.cold)
                 if arr_bytes > 0 {
                     e64_add_sp(mut st.buf.cold, arr_bytes, E64_IP0, E64_IP1)
                 }
@@ -5158,12 +5025,205 @@ priv fn e64_emit_cold_section(mut st: E64State, prog: LirProgram) -> Result<(u32
             st.buf.cold.blr(E64_IP1)
             st.buf.bind_cold(ret_c)
             e64_record_safepoint_cold(mut st, ool.inst_idx, ool.snap_id, SP_FLAG_NONE)
+            e64_clear_safepoint(mut st.buf.cold)
             st.buf.cold.ldr_x(E64_CAGE, E64_CTX, CTX_OFF_CELLS_PTR)
             st.buf.cold.mov_imm64(E64_IP0, aorta.VAL_HOLE)
             st.buf.cold.cmp_x(E64_S0, E64_IP0)
             st.buf.cold.b_cond(.Eq, d_lbl)
             st.buf.b_to_hot(ool.ret_hot_lbl)
         }
+    }
+
+    // 5B. Shared cold leaf helpers for closure upvalue resolve & upvalue card write-barrier!
+    if st.need_resolve_upval {
+        let uv_fail: aorta.arm64.Label = st.buf.new_cold_label()
+        let uv_nurs: aorta.arm64.Label = st.buf.new_cold_label()
+        let uv_inl: aorta.arm64.Label = st.buf.new_cold_label()
+        let uv_have: aorta.arm64.Label = st.buf.new_cold_label()
+        st.buf.bind_cold(st.cold_resolve_upval)
+        st.buf.cold.uxtw(E64_IP1, E64_S1) // uidx zero-extended
+        st.buf.cold.ldr_x(E64_S0, E64_FP, 16)
+        st.buf.cold.asr_x_imm(E64_S1, E64_S0, 48)
+        st.buf.cold.cmn_x_imm(E64_S1, 4)
+        st.buf.cold.b_cond(.Ne, uv_fail)
+        st.buf.cold.uxtw(E64_S1, E64_S0)
+        st.buf.cold.add_x_lsl(E64_S1, E64_CAGE, E64_S1, 6)
+        st.buf.cold.ldr_w(E64_S2, E64_S1, CELL_OFF_FLAGS)
+        st.buf.cold.mov_imm32(E64_IP0, aorta.CELL_FLAG_ZERO_UPVALS.to_i32())
+        st.buf.cold.and_w(E64_S2, E64_S2, E64_IP0)
+        st.buf.cold.cbnz_w(E64_S2, uv_fail)
+        st.buf.cold.ldr_w(E64_S2, E64_S1, CELL_OFF_AUX)
+        st.buf.cold.cmn_w_imm(E64_S2, 1)
+        st.buf.cold.b_cond(.Eq, uv_nurs)
+        st.buf.cold.ldr_w(E64_S3, E64_CTX, CTX_OFF_CLOSURE_HOT_LEN)
+        st.buf.cold.cmp_w(E64_S2, E64_S3)
+        st.buf.cold.b_cond(.Hs, uv_fail)
+        st.buf.cold.ldr_x(E64_S3, E64_CTX, CTX_OFF_CLOSURE_HOT_PTR)
+        st.buf.cold.cbz_x(E64_S3, uv_fail)
+        st.buf.cold.uxtw(E64_S2, E64_S2)
+        st.buf.cold.lsl_x_imm(E64_S2, E64_S2, 5)
+        st.buf.cold.add_x(E64_S3, E64_S3, E64_S2)
+        st.buf.cold.ldr_w(E64_S2, E64_S3, CH_OFF_UV_LEN)
+        st.buf.cold.cmp_w(E64_IP1, E64_S2)
+        st.buf.cold.b_cond(.Hs, uv_fail)
+        st.buf.cold.ldr_x(E64_S2, E64_S3, CH_OFF_UV_PTR)
+        st.buf.cold.cbz_x(E64_S2, uv_inl)
+        st.buf.cold.ldr_w_reg_lsl2(E64_S0, E64_S2, E64_IP1)
+        st.buf.cold.b(uv_have)
+        st.buf.bind_cold(uv_inl)
+        st.buf.cold.cmp_w_imm(E64_IP1, 4)
+        st.buf.cold.b_cond(.Hs, uv_fail)
+        st.buf.cold.ldr_w_reg_lsl2(E64_S0, E64_S3, E64_IP1)
+        st.buf.cold.b(uv_have)
+        st.buf.bind_cold(uv_nurs)
+        st.buf.cold.ldr_x(E64_S3, E64_S1, CELL_OFF_BF_PTR)
+        st.buf.cold.cbz_x(E64_S3, uv_fail)
+        bl_ldurh(mut st.buf.cold, E64_S2, E64_S3, -4)
+        st.buf.cold.cmp_w(E64_IP1, E64_S2)
+        st.buf.cold.b_cond(.Hs, uv_fail)
+        st.buf.cold.ldr_w_reg_lsl2(E64_S0, E64_S3, E64_IP1)
+        st.buf.bind_cold(uv_have)
+        st.buf.cold.uxtw(E64_S0, E64_S0)
+        st.buf.cold.lsl_x_imm(E64_S0, E64_S0, 4)
+        st.buf.cold.ldr_x(E64_S1, E64_CTX, CTX_OFF_UPVALS_ALL_PTR)
+        st.buf.cold.cbz_x(E64_S1, uv_fail)
+        st.buf.cold.add_x(E64_S1, E64_S1, E64_S0)
+        st.buf.cold.ldr_w(E64_S2, E64_S1, UV_OFF_IS_OPEN)
+        st.buf.cold.cbnz_w(E64_S2, uv_fail)
+        st.buf.cold.ret()
+        st.buf.bind_cold(uv_fail)
+        st.buf.cold.movz_x(E64_S1, 0, 0)
+        st.buf.cold.ret()
+    }
+    if st.need_wb_upval {
+        let w_done: aorta.arm64.Label = st.buf.new_cold_label()
+        let w_nurs: aorta.arm64.Label = st.buf.new_cold_label()
+        let w_inl: aorta.arm64.Label = st.buf.new_cold_label()
+        let w_got: aorta.arm64.Label = st.buf.new_cold_label()
+        st.buf.bind_cold(st.cold_wb_upval)
+        st.buf.cold.uxtw(E64_IP1, E64_S1)
+        st.buf.cold.ldr_x(E64_S0, E64_FP, 16)
+        st.buf.cold.asr_x_imm(E64_S1, E64_S0, 48)
+        st.buf.cold.cmn_x_imm(E64_S1, 4)
+        st.buf.cold.b_cond(.Ne, w_done)
+        st.buf.cold.uxtw(E64_S0, E64_S0)
+        st.buf.cold.add_x_lsl(E64_S0, E64_CAGE, E64_S0, 6)
+        st.buf.cold.ldr_w(E64_S1, E64_S0, CELL_OFF_AUX)
+        st.buf.cold.cmn_w_imm(E64_S1, 1)
+        st.buf.cold.b_cond(.Eq, w_nurs)
+        st.buf.cold.ldr_w(E64_S3, E64_CTX, CTX_OFF_CLOSURE_HOT_LEN)
+        st.buf.cold.cmp_w(E64_S1, E64_S3)
+        st.buf.cold.b_cond(.Hs, w_done)
+        st.buf.cold.ldr_x(E64_S3, E64_CTX, CTX_OFF_CLOSURE_HOT_PTR)
+        st.buf.cold.cbz_x(E64_S3, w_done)
+        st.buf.cold.uxtw(E64_S1, E64_S1)
+        st.buf.cold.lsl_x_imm(E64_S1, E64_S1, 5)
+        st.buf.cold.add_x(E64_S1, E64_S3, E64_S1)
+        st.buf.cold.ldr_w(E64_S3, E64_S1, CH_OFF_UV_LEN)
+        st.buf.cold.cmp_w(E64_IP1, E64_S3)
+        st.buf.cold.b_cond(.Hs, w_done)
+        st.buf.cold.ldr_x(E64_S3, E64_S1, CH_OFF_UV_PTR)
+        st.buf.cold.cbz_x(E64_S3, w_inl)
+        st.buf.cold.ldr_w_reg_lsl2(E64_S3, E64_S3, E64_IP1)
+        st.buf.cold.b(w_got)
+        st.buf.bind_cold(w_inl)
+        st.buf.cold.cmp_w_imm(E64_IP1, 4)
+        st.buf.cold.b_cond(.Hs, w_done)
+        st.buf.cold.ldr_w_reg_lsl2(E64_S3, E64_S1, E64_IP1)
+        st.buf.cold.b(w_got)
+        st.buf.bind_cold(w_nurs)
+        st.buf.cold.ldr_x(E64_S1, E64_S0, CELL_OFF_BF_PTR)
+        st.buf.cold.cbz_x(E64_S1, w_done)
+        bl_ldurh(mut st.buf.cold, E64_S3, E64_S1, -4)
+        st.buf.cold.cmp_w(E64_IP1, E64_S3)
+        st.buf.cold.b_cond(.Hs, w_done)
+        st.buf.cold.ldr_w_reg_lsl2(E64_S3, E64_S1, E64_IP1)
+        st.buf.bind_cold(w_got)
+        st.buf.cold.lsr_w_imm(E64_S3, E64_S3, 4)
+        st.buf.cold.ldr_x(E64_IP1, E64_CTX, CTX_OFF_UV_CARD_TABLE_PTR)
+        st.buf.cold.cbz_x(E64_IP1, w_done)
+        st.buf.cold.movz_x(E64_IP0, aorta.cage.CARD_DIRTY.to_u32(), 0)
+        st.buf.cold.strb_reg_uxtw(E64_IP0, E64_IP1, E64_S3)
+        st.buf.bind_cold(w_done)
+        st.buf.cold.ret()
+    }
+
+    // 5C. Emit all red-zone-safe OSR entry trampolines strictly in `buf.cold` (keeps `hot_rx` lean)!
+    for oi in 0..st.pending_osr.len() {
+        let (hdr_pc, osr_blk) = st.pending_osr[oi]
+        let obi: u64 = osr_blk.to_u64()
+        if obi >= st.blk_lbls.len() { continue }
+        let cold_off: u32 = (st.buf.cold.code.len() * 4u64).to_u32()
+        st.osr_entries.push(EmittedOsrEntry { header_pc: hdr_pc, hot_off: cold_off, is_cold: true })
+
+        let bl_vregs: Vec<u32> = []
+        let b: LirBlock = prog.blocks[obi]
+        let ioff: u64 = b.insts_off.to_u64()
+        let ilen: u64 = b.insts_len.to_u64()
+        for k in 0..ilen {
+            let p: u64 = ioff + k
+            if p >= prog.insts.len() { break }
+            if (prog.insts.flags[p] & LIR_FLAG_DEAD) != 0 { continue }
+            if prog.insts.op[p] == LIR_OP_OSR_ENTRY && prog.insts.dst[p] != LIR_NO_VREG {
+                bl_vregs.push(prog.insts.aux[p])
+            }
+        }
+
+        let kcnt: u32 = bl_vregs.len().to_u32()
+        if kcnt > 0 {
+            let rc: u32 = prog.reg_count.to_u32()
+            let bl_bytes: u32 = rc * 8u32
+            let base_bytes: u32 = if prog.frame.frame_bytes > bl_bytes { prog.frame.frame_bytes } else { bl_bytes }
+            let copy_bytes: u32 = ((kcnt * 8u32) + 15u32) & 0xFFFF_FFF0u32
+            let total_bytes: u32 = ((base_bytes + copy_bytes) + 15u32) & 0xFFFF_FFF0u32
+            e64_sub_x_u32(mut st.buf.cold, E64_IP0, E64_FP, total_bytes, E64_IP1)
+            st.buf.cold.mov_sp_to_x(E64_IP1)
+            st.buf.cold.cmp_x(E64_IP1, E64_IP0)
+            st.buf.cold.csel_x(E64_IP0, E64_IP0, E64_IP1, .Hi)
+            st.buf.cold.mov_x_to_sp(E64_IP0)
+            for ki in 0..kcnt {
+                let bl_v: u32 = bl_vregs[ki.to_u64()]
+                let off_pos: u32 = if rc > bl_v { (rc - bl_v) * 8u32 } else { 8u32 }
+                e64_ldr_x_fp(mut st.buf.cold, E64_S0, -(off_pos.to_i32()), E64_IP0)
+                e64_str_off(mut st.buf.cold, 8, false, E64_S0, E64_SP, ki * 8u32, E64_IP0)
+            }
+            st.buf.cold.ldr_x(E64_IP0, E64_FP, 24)
+            st.buf.cold.movz_x(E64_IP1, 1, 0)
+            st.buf.cold.orr_x(E64_IP0, E64_IP0, E64_IP1)
+            st.buf.cold.str_x(E64_IP0, E64_FP, 24)
+            if st.callee_gp_regs.len() > 0 {
+                e64_save_callee_gp(mut st.buf.cold, st.callee_gp_regs.view_of(), prog.frame.region1_bytes)
+            }
+            let gc_slots: u32 = prog.frame.gc_spill_slots.to_u32()
+            if gc_slots > 0 {
+                st.buf.cold.movz_x(E64_S0, 0xFFFA, 48)
+                for s in 0..gc_slots {
+                    e64_str_x_fp(mut st.buf.cold, E64_S0, prog.frame.gc_spill_fp_off(s), E64_IP0)
+                }
+            }
+        } else {
+            st.buf.cold.ldr_x(E64_IP0, E64_FP, 24)
+            st.buf.cold.movz_x(E64_IP1, 1, 0)
+            st.buf.cold.orr_x(E64_IP0, E64_IP0, E64_IP1)
+            st.buf.cold.str_x(E64_IP0, E64_FP, 24)
+            if prog.frame.frame_bytes > 0 {
+                e64_sub_x_u32(mut st.buf.cold, E64_IP0, E64_FP, prog.frame.frame_bytes, E64_IP1)
+                st.buf.cold.mov_x_to_sp(E64_IP0)
+            } else {
+                st.buf.cold.mov_x_to_sp(E64_FP)
+            }
+            if st.callee_gp_regs.len() > 0 {
+                e64_save_callee_gp(mut st.buf.cold, st.callee_gp_regs.view_of(), prog.frame.region1_bytes)
+            }
+            let gc_slots: u32 = prog.frame.gc_spill_slots.to_u32()
+            if gc_slots > 0 {
+                st.buf.cold.movz_x(E64_S0, 0xFFFA, 48)
+                for s in 0..gc_slots {
+                    e64_str_x_fp(mut st.buf.cold, E64_S0, prog.frame.gc_spill_fp_off(s), E64_IP0)
+                }
+            }
+        }
+        st.buf.b_to_hot(st.blk_lbls[obi])
     }
 
     // 6. Emit deduplicated 2-insn cold deopt trampolines (`mov_imm32 x16, #di; b cold_deopt_bridge`)
@@ -5431,9 +5491,10 @@ pub fn jit_emit_arm64_build_with_config(
     let hot_unwind_epilogue: aorta.arm64.Label = buf.new_hot_label()
     let cold_deopt_bridge: aorta.arm64.Label = buf.new_cold_label()
     let cold_stack_ovf: aorta.arm64.Label = buf.new_cold_label()
-    let cold_arity_pad: aorta.arm64.Label = buf.new_cold_label()
     let cold_epilogue_slow: aorta.arm64.Label = buf.new_cold_label()
     let cold_backedge_helper: aorta.arm64.Label = buf.new_cold_label()
+    let cold_resolve_upval: aorta.arm64.Label = buf.new_cold_label()
+    let cold_wb_upval: aorta.arm64.Label = buf.new_cold_label()
 
     let st: E64State = E64State {
         buf: move buf
@@ -5460,11 +5521,13 @@ pub fn jit_emit_arm64_build_with_config(
         hot_unwind_epilogue
         cold_deopt_bridge
         cold_stack_ovf
-        cold_arity_pad
         cold_epilogue_slow
         cold_backedge_helper
-        need_arity_pad: false
+        cold_resolve_upval
+        cold_wb_upval
         need_backedge_helper: false
+        need_resolve_upval: false
+        need_wb_upval: false
     }
 
     // 1. Emit dual-entrypoint prologue (`fast_entry` + `exact_arity_entry`) into `buf.hot`
@@ -5507,93 +5570,8 @@ pub fn jit_emit_arm64_build_with_config(
         }
     }
 
-    // 3. Emit shared hot epilogue + red-zone-safe out-of-line OSR entry trampolines (P0-7)!
+    // 3. Emit shared hot epilogue (red-zone-safe OSR entry trampolines emit in `buf.cold` in Step 5C!)
     e64_emit_hot_epilogue(mut st, prog)
-    for oi in 0..st.pending_osr.len() {
-        let (hdr_pc, osr_blk) = st.pending_osr[oi]
-        let obi: u64 = osr_blk.to_u64()
-        if obi >= st.blk_lbls.len() { continue }
-        let hot_off: u32 = (st.buf.hot.code.len() * 4u64).to_u32()
-        st.osr_entries.push(EmittedOsrEntry { header_pc: hdr_pc, hot_off })
-
-        // Collect all `LIR_OP_OSR_ENTRY (dst != NO_VREG)` Baseline local vregs in `osr_blk`
-        let bl_vregs: Vec<u32> = []
-        let b: LirBlock = prog.blocks[obi]
-        let ioff: u64 = b.insts_off.to_u64()
-        let ilen: u64 = b.insts_len.to_u64()
-        for k in 0..ilen {
-            let p: u64 = ioff + k
-            if p >= prog.insts.len() { break }
-            if (prog.insts.flags[p] & LIR_FLAG_DEAD) != 0 { continue }
-            if prog.insts.op[p] == LIR_OP_OSR_ENTRY && prog.insts.dst[p] != LIR_NO_VREG {
-                bl_vregs.push(prog.insts.aux[p])
-            }
-        }
-
-        let kcnt: u32 = bl_vregs.len().to_u32()
-        if kcnt > 0 {
-            // ARM64 has NO red zone: monotonically lower `SP = min(SP, FP - total_bytes)` FIRST
-            // (NEVER raising `SP` above unread Baseline locals!) and copy all Baseline locals
-            // `[FP - 8*(reg_count - v)]` into `[SP + 8*k]` BEFORE saving `X21..X27` into Region 2a
-            // and BEFORE zeroing Region-1 GC spill slots!
-            let rc: u32 = prog.reg_count.to_u32()
-            let bl_bytes: u32 = rc * 8u32
-            let base_bytes: u32 = if prog.frame.frame_bytes > bl_bytes { prog.frame.frame_bytes } else { bl_bytes }
-            let copy_bytes: u32 = ((kcnt * 8u32) + 15u32) & 0xFFFF_FFF0u32
-            let total_bytes: u32 = ((base_bytes + copy_bytes) + 15u32) & 0xFFFF_FFF0u32
-            e64_sub_x_u32(mut st.buf.hot, E64_IP0, E64_FP, total_bytes, E64_IP1)
-            st.buf.hot.mov_sp_to_x(E64_IP1)
-            st.buf.hot.cmp_x(E64_IP1, E64_IP0)
-            st.buf.hot.csel_x(E64_IP0, E64_IP0, E64_IP1, .Hi)
-            st.buf.hot.mov_x_to_sp(E64_IP0)
-            for ki in 0..kcnt {
-                let bl_v: u32 = bl_vregs[ki.to_u64()]
-                let off_pos: u32 = if rc > bl_v { (rc - bl_v) * 8u32 } else { 8u32 }
-                e64_ldr_x_fp(mut st.buf.hot, E64_S0, -(off_pos.to_i32()), E64_IP0)
-                e64_str_off(mut st.buf.hot, 8, false, E64_S0, E64_SP, ki * 8u32, E64_IP0)
-            }
-            // Now Baseline locals are safely preserved in `[SP .. SP + copy_bytes)`:
-            // flip `[FP+24] |= 1`, save `X21..X27`, zero Region-1 GC slots (`VAL_UNDEFINED`),
-            // and jump to `osr_blk` (which imports from `[SP + 8*k]` and then restores `SP = FP - frame_bytes`)!
-            st.buf.hot.ldr_x(E64_IP0, E64_FP, 24)
-            st.buf.hot.movz_x(E64_IP1, 1, 0)
-            st.buf.hot.orr_x(E64_IP0, E64_IP0, E64_IP1)
-            st.buf.hot.str_x(E64_IP0, E64_FP, 24)
-            if st.callee_gp_regs.len() > 0 {
-                e64_save_callee_gp(mut st.buf.hot, st.callee_gp_regs.view_of(), prog.frame.region1_bytes)
-            }
-            let gc_slots: u32 = prog.frame.gc_spill_slots.to_u32()
-            if gc_slots > 0 {
-                st.buf.hot.movz_x(E64_S0, 0xFFFA, 48)
-                for s in 0..gc_slots {
-                    e64_str_x_fp(mut st.buf.hot, E64_S0, prog.frame.gc_spill_fp_off(s), E64_IP0)
-                }
-            }
-        } else {
-            // No Baseline locals to import: upgrade frame & resize SP atomically in ONE instruction!
-            st.buf.hot.ldr_x(E64_IP0, E64_FP, 24)
-            st.buf.hot.movz_x(E64_IP1, 1, 0)
-            st.buf.hot.orr_x(E64_IP0, E64_IP0, E64_IP1)
-            st.buf.hot.str_x(E64_IP0, E64_FP, 24)
-            if prog.frame.frame_bytes > 0 {
-                e64_sub_x_u32(mut st.buf.hot, E64_IP0, E64_FP, prog.frame.frame_bytes, E64_IP1)
-                st.buf.hot.mov_x_to_sp(E64_IP0)
-            } else {
-                st.buf.hot.mov_x_to_sp(E64_FP)
-            }
-            if st.callee_gp_regs.len() > 0 {
-                e64_save_callee_gp(mut st.buf.hot, st.callee_gp_regs.view_of(), prog.frame.region1_bytes)
-            }
-            let gc_slots: u32 = prog.frame.gc_spill_slots.to_u32()
-            if gc_slots > 0 {
-                st.buf.hot.movz_x(E64_S0, 0xFFFA, 48)
-                for s in 0..gc_slots {
-                    e64_str_x_fp(mut st.buf.hot, E64_S0, prog.frame.gc_spill_fp_off(s), E64_IP0)
-                }
-            }
-        }
-        st.buf.hot.b(st.blk_lbls[obi])
-    }
 
     // 4. Patch all hot-stream `LIR_OP_SWITCH` PC-relative 32-bit jump tables
     for sfi in 0..st.switch_fixups.len() {
