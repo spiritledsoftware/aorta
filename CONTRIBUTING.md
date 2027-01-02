@@ -40,7 +40,7 @@ blood test
 If you use [offrig](https://github.com/spiritledsoftware/offrig), `offrig.toml` is configured to offload heavy builds
 and test suites onto remote Linux sandboxes.
 
-Read [AGENTS.md](AGENTS.md) before making changes for Blood `v0.0.28` syntax conventions and module layout.
+Read [AGENTS.md](AGENTS.md) for Blood `v0.0.28` syntax conventions and build rules, [docs/agents/module-layout.md](docs/agents/module-layout.md) for module layout, and [docs/agents/release-build.md](docs/agents/release-build.md) for the release build recipe.
 
 ## Making a change
 
